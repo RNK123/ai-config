@@ -20,11 +20,12 @@ import json
 import os
 import shutil
 import subprocess
-import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+
+import common
 
 try:
     import yaml  # type: ignore
@@ -87,25 +88,7 @@ def maintenance_lock(timeout_s: float = 15.0) -> Iterator[bool]:
 
 
 def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600, backup: bool = True) -> Path | None:
-    bak: Path | None = None
-    if backup and path.exists():
-        bak = path.with_name(f"{path.name}.bak")
-        shutil.copy2(path, bak)
-        os.chmod(bak, mode)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(tmp_name, mode)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    return bak
+    return common.atomic_write_text(path, text, mode=mode, backup=backup)
 
 
 def _compact_entry(res: dict[str, Any]) -> dict[str, Any]:

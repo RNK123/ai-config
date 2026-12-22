@@ -11,15 +11,14 @@ Provides:
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 import bench as ds_bench
+import common
 
 STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
 CACHE_PATH = STATE_DIR / "candidate-cache.json"
@@ -44,21 +43,7 @@ HARD_HTTP_ERRS = ("http_400", "http_401", "http_402", "http_404", "http_422", "u
 TRANSIENT_ERR_PREFIXES = ("http_429", "http_5", "timeout", "URLError", "OSError", "retry_exhausted", "empty_response")
 
 
-def _atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(tmp_name, mode)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+_atomic_write_json = common.atomic_write_json
 
 
 def load_candidate_cache(path: Path = CACHE_PATH) -> dict[str, dict[str, Any]]:
@@ -100,7 +85,7 @@ def should_skip_candidate(
         return "noise_or_tiny"
     if provider == "apinex" and not model_id.startswith("free/"):
         return "non_free_apinex"
-    if provider in ds_bench.FREE_TAG_PROVIDERS and not model_id.endswith(":free"):
+    if provider in common.FREE_TAG_PROVIDERS and not model_id.endswith(":free"):
         return "non_free_tag"
     if model_id == "openrouter/free" or model_id.startswith("~"):
         return "meta_router"
@@ -115,8 +100,14 @@ def should_skip_candidate(
     return None
 
 
-def list_opencode_free_models(timeout: int = 15) -> list[str]:
-    """Discover live `opencode/*-free` models via `opencode models`."""
+_OPENCODE_MODELS_CACHE: tuple[list[str], list[str]] | None = None
+
+
+def list_opencode_models(timeout: int = 15, *, force: bool = False) -> tuple[list[str], list[str]]:
+    """Discover live `opencode/*-free` and `opencode-go/*` models via a single cached `opencode models` call."""
+    global _OPENCODE_MODELS_CACHE
+    if _OPENCODE_MODELS_CACHE is not None and not force:
+        return list(_OPENCODE_MODELS_CACHE[0]), list(_OPENCODE_MODELS_CACHE[1])
     oc_bin = str(OPENCODE_BIN) if OPENCODE_BIN.exists() else "opencode"
     try:
         proc = subprocess.run(
@@ -127,41 +118,24 @@ def list_opencode_free_models(timeout: int = 15) -> list[str]:
             check=False,
         )
         if proc.returncode != 0:
-            return []
-        found = sorted(
-            {
-                line.strip()
-                for line in proc.stdout.splitlines()
-                if line.strip().startswith("opencode/") and line.strip().endswith("-free")
-            }
-        )
-        return found
+            return [], []
+        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        zen_free = sorted({line for line in lines if line.startswith("opencode/") and line.endswith("-free")})
+        go_models = sorted({line for line in lines if line.startswith("opencode-go/")})
+        _OPENCODE_MODELS_CACHE = (zen_free, go_models)
+        return list(zen_free), list(go_models)
     except Exception:
-        return []
+        return [], []
+
+
+def list_opencode_free_models(timeout: int = 15) -> list[str]:
+    """Discover live `opencode/*-free` models via cached `opencode models`."""
+    return list_opencode_models(timeout=timeout)[0]
 
 
 def list_opencode_go_models(timeout: int = 15) -> list[str]:
-    """Discover live `opencode-go/*` subscription models via `opencode models`."""
-    oc_bin = str(OPENCODE_BIN) if OPENCODE_BIN.exists() else "opencode"
-    try:
-        proc = subprocess.run(
-            [oc_bin, "models"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return []
-        return sorted(
-            {
-                line.strip()
-                for line in proc.stdout.splitlines()
-                if line.strip().startswith("opencode-go/")
-            }
-        )
-    except Exception:
-        return []
+    """Discover live `opencode-go/*` subscription models via cached `opencode models`."""
+    return list_opencode_models(timeout=timeout)[1]
 
 
 def _run_opencode_prompt(model_label: str, prompt: str, timeout: int = 55) -> tuple[bool, str, float, str]:

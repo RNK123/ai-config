@@ -26,35 +26,19 @@ import json
 import os
 import re
 import subprocess
-import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterator
+
+import common
 
 STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
 STATE_PATH = STATE_DIR / "router-state.json"
 LOCK_PATH = STATE_DIR / ".router-state.lock"
 
-DEFAULT_PROVIDER_RPM_CAPS: dict[str, int] = {
-    "apinex": 4,
-    "groq": 12,
-    "infron": 15,
-    "opencode": 15,
-    "opencode-go": 10,
-    "openrouter": 15,
-    "openrouter_paid": 6,
-    "routeway": 4,
-    "tokenlab": 10,
-}
-DEFAULT_PROVIDER_PRIMARY_RPD_CAPS: dict[str, int] = {
-    "groq": 180,
-    "infron": 700,
-    "openrouter": 700,
-}
-DEFAULT_PROVIDER_HARD_RPD_CAPS: dict[str, int] = {
-    "opencode-go": 80,
-    "openrouter_paid": 25,
-}
+DEFAULT_PROVIDER_RPM_CAPS = common.DEFAULT_PROVIDER_RPM_CAPS
+DEFAULT_PROVIDER_PRIMARY_RPD_CAPS = common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS
+DEFAULT_PROVIDER_HARD_RPD_CAPS = common.DEFAULT_PROVIDER_HARD_RPD_CAPS
 CAPPED_RPM_PROVIDERS = {"apinex", "routeway"}
 
 COOLDOWN_RATE_LIMIT_S = 65.0
@@ -69,7 +53,10 @@ COOLDOWN_TRANSIENT_MAX_S = 300.0
 
 
 def _today_str(now: float | None = None) -> str:
-    return _dt.datetime.fromtimestamp(now if now is not None else time.time()).strftime("%Y-%m-%d")
+    return _dt.datetime.fromtimestamp(
+        now if now is not None else time.time(),
+        tz=_dt.timezone.utc,
+    ).strftime("%Y-%m-%d")
 
 
 def provider_from_label(label: str) -> str:
@@ -140,21 +127,7 @@ def _read_state_unlocked(state_path: Path, now: float) -> dict[str, Any]:
 
 
 def _write_state_unlocked(state_path: Path, state: dict[str, Any]) -> None:
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".router-state-", suffix=".tmp", dir=str(state_path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(state, fh, ensure_ascii=False, indent=2, sort_keys=True)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, state_path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    common.atomic_write_json(state_path, state, mode=0o600, sort_keys=True)
 
 
 @contextlib.contextmanager
@@ -463,7 +436,14 @@ def _classify_failure(error_text: str, status_code: int | None, kind: str | None
     text = (error_text or "").lower()
     if kind == "payload_too_large" or status_code == 413 or re.search(r"http\s+413\b", text):
         return "http_413", COOLDOWN_PAYLOAD_S, False
-    if kind == "rate_limit" or status_code == 429 or "429" in text or "rate limit" in text:
+    is_rate_limit = (
+        kind == "rate_limit"
+        or status_code == 429
+        or (status_code is None and bool(re.search(r"\bhttp\s+429\b|\b429\b", text)))
+        or "rate limit" in text
+        or "too many requests" in text
+    )
+    if is_rate_limit:
         is_daily = any(
             tok in text
             for tok in ("daily limit", "requests per day", "per day", "free-models-per-day", "daily quota")

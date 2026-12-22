@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
-import os
 import re
 import subprocess
 import sys
@@ -27,11 +26,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+import common
+
 OPENCODE_JSON = Path.home() / ".config" / "opencode" / "opencode.json"
 DEFAULT_OUTPUT = Path.home() / ".gemini" / "config" / "free-router" / "bench-results.json"
 
-ALL_FREE_PROVIDERS = {"apinex", "groq", "tokenlab", "cheapllm"}
-FREE_TAG_PROVIDERS = {"infron", "openrouter", "routeway"}
+ALL_FREE_PROVIDERS = common.ALL_FREE_PROVIDERS
+FREE_TAG_PROVIDERS = common.FREE_TAG_PROVIDERS
 
 PROVIDER_PACING_S: dict[str, float] = {
     "apinex": 13.5,    # 5 RPM shared
@@ -43,14 +44,7 @@ PROVIDER_PACING_S: dict[str, float] = {
     "cheapllm": 3.0,
 }
 
-UPSTREAM_BANNER_RE = re.compile(
-    r"subscription\s+has\s+expired|api\s*key\s*status\s*:\s*expired|"
-    r"insufficient[_\s]+quota|rate\s+limit\s+exceeded|available\s+only\s+with\s+a\s+subscription|"
-    r"^\s*(?:you(?:'re|\s+are)\s+talking\s+to\s+[\w .+-]{2,40},\s+from\s+[\w .+-]{2,40}\.?|"
-    r"[\w .+-]{2,30}\s+here\.\s+[\w .+-]{2,40}\s+built\s+me\.?|"
-    r"i(?:'m|\s+am)\s+[\w .+-]{2,40},\s+(?:an?\s+ai\s+)?(?:created|built|made|developed)\s+by\s+[\w .+-]{2,40}\.?)\s*$",
-    re.IGNORECASE,
-)
+UPSTREAM_BANNER_RE = common.UPSTREAM_BANNER_RE
 
 # ---------------------------------------------------------------------------
 # Task prompts & deterministic evaluators
@@ -824,7 +818,7 @@ def run_bench(
         "count": len(results),
         "results": sorted(results, key=lambda r: (r["overall"], r["coding"], -r["avg_latency_s"]), reverse=True),
     }
-    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    common.atomic_write_json(out_path, payload, mode=0o600)
     print_leaderboard(results)
     print(f"\nSaved full results -> {out_path}")
     return 0

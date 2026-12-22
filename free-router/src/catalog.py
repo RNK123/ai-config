@@ -16,17 +16,17 @@ with a persistent TTL cache, adds qualified winners across all configs with full
 
 from __future__ import annotations
 
+import itertools
 import json
-import os
 import re
-import shutil
-import tempfile
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
+
+import common
 
 try:
     import yaml  # type: ignore
@@ -37,8 +37,8 @@ OPENCODE_JSON = Path.home() / ".config" / "opencode" / "opencode.json"
 CORDIS_YML = Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
 ENV_FILE = Path.home() / ".gemini" / "config" / "free-router.env"
 
-FREE_TAG_PROVIDERS = {"infron", "openrouter", "routeway"}
-ALL_FREE_PROVIDERS = {"groq", "apinex", "tokenlab", "cheapllm"}
+FREE_TAG_PROVIDERS = common.FREE_TAG_PROVIDERS
+ALL_FREE_PROVIDERS = common.ALL_FREE_PROVIDERS
 # Paid multimodal escalation intentionally present only in opencode.json (never auto chains)
 INTENTIONAL_OC_ONLY = {("openrouter", "meta/muse-glimmer-1.5")}
 
@@ -230,22 +230,7 @@ def _parse_env_models(env_path: Path) -> dict[str, list[str]]:
 
 
 def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600, backup: bool = True) -> None:
-    if backup and path.exists():
-        bak = path.with_name(f"{path.name}.bak")
-        shutil.copy2(path, bak)
-        os.chmod(bak, mode)
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.chmod(tmp_name, mode)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    common.atomic_write_text(path, text, mode=mode, backup=backup)
 
 
 def _load_cordis_with_header(path: Path) -> tuple[str, list[dict[str, Any]]]:
@@ -395,50 +380,53 @@ def _qualify_new_candidates(
 
     print(f"\nLive-qualifying up to {min(max_qualify, total_due)}/{total_due} new free candidates...", flush=True)
 
-    # Interleave Zen & HTTP so a single provider never starves others
-    for lbl in zen_queue:
-        if tested >= max_qualify:
-            break
-        tested += 1
-        verdict, reason, res = ds_qualify.qualify_opencode_candidate(lbl, timeout=55)
-        ttl = ds_qualify.cache_ttl_for_verdict(verdict)
-        cache[lbl] = {
-            "status": verdict,
-            "reason": reason,
-            "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "retry_after": round(now + ttl, 1) if verdict != "qualified" else 0.0,
-            "overall": res["overall"] if res else 0.0,
-        }
-        print(f"  qualify {lbl:<52} -> {verdict} ({reason})", flush=True)
-        if verdict == "qualified" and res is not None:
-            qualified_zen.append((lbl, res))
-            notes.append(f"QUALIFIED new Zen model {lbl} ({reason})")
+    # Interleave Zen & HTTP round-robin so neither queue starves the other
+    for zen_item, http_item in itertools.zip_longest(zen_queue, http_queue):
+        if zen_item is not None:
+            if tested >= max_qualify:
+                break
+            lbl = zen_item
+            tested += 1
+            verdict, reason, res = ds_qualify.qualify_opencode_candidate(lbl, timeout=55)
+            ttl = ds_qualify.cache_ttl_for_verdict(verdict)
+            cache[lbl] = {
+                "status": verdict,
+                "reason": reason,
+                "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "retry_after": round(now + ttl, 1) if verdict != "qualified" else 0.0,
+                "overall": res["overall"] if res else 0.0,
+            }
+            print(f"  qualify {lbl:<52} -> {verdict} ({reason})", flush=True)
+            if verdict == "qualified" and res is not None:
+                qualified_zen.append((lbl, res))
+                notes.append(f"QUALIFIED new Zen model {lbl} ({reason})")
 
-    for pname, mid, raw in http_queue:
-        if tested >= max_qualify:
-            break
-        opts = (oc_providers.get(pname) or {}).get("options") or {}
-        base_url = str(opts.get("baseURL") or "")
-        api_key = str(opts.get("apiKey") or "")
-        if not base_url or not api_key:
-            continue
-        if pname not in clients:
-            clients[pname] = ds_bench.ProviderClient(pname, base_url, api_key, timeout=45)
-        tested += 1
-        lbl = f"{pname}/{mid}"
-        verdict, reason, res = ds_qualify.qualify_http_candidate(clients[pname], mid)
-        ttl = ds_qualify.cache_ttl_for_verdict(verdict)
-        cache[lbl] = {
-            "status": verdict,
-            "reason": reason,
-            "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "retry_after": round(now + ttl, 1) if verdict != "qualified" else 0.0,
-            "overall": res["overall"] if res else 0.0,
-        }
-        print(f"  qualify {lbl:<52} -> {verdict} ({reason})", flush=True)
-        if verdict == "qualified" and res is not None:
-            qualified_http.append((pname, mid, raw, res))
-            notes.append(f"QUALIFIED new HTTP model {lbl} ({reason})")
+        if http_item is not None:
+            if tested >= max_qualify:
+                break
+            pname, mid, raw = http_item
+            opts = (oc_providers.get(pname) or {}).get("options") or {}
+            base_url = str(opts.get("baseURL") or "")
+            api_key = str(opts.get("apiKey") or "")
+            if not base_url or not api_key:
+                continue
+            if pname not in clients:
+                clients[pname] = ds_bench.ProviderClient(pname, base_url, api_key, timeout=45)
+            tested += 1
+            lbl = f"{pname}/{mid}"
+            verdict, reason, res = ds_qualify.qualify_http_candidate(clients[pname], mid)
+            ttl = ds_qualify.cache_ttl_for_verdict(verdict)
+            cache[lbl] = {
+                "status": verdict,
+                "reason": reason,
+                "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "retry_after": round(now + ttl, 1) if verdict != "qualified" else 0.0,
+                "overall": res["overall"] if res else 0.0,
+            }
+            print(f"  qualify {lbl:<52} -> {verdict} ({reason})", flush=True)
+            if verdict == "qualified" and res is not None:
+                qualified_http.append((pname, mid, raw, res))
+                notes.append(f"QUALIFIED new HTTP model {lbl} ({reason})")
 
     ds_qualify.save_candidate_cache(cache)
     return qualified_http, qualified_zen, notes
@@ -449,7 +437,9 @@ def _insert_before_paid_tail(items: list[str], lbl: str) -> None:
         return
     insert_at = len(items)
     for idx, existing in enumerate(items):
-        if existing.startswith("openrouter/") and not existing.endswith(":free"):
+        if existing.startswith("opencode-go/") or (
+            existing.startswith("openrouter/") and not existing.endswith(":free")
+        ):
             insert_at = idx
             break
     items.insert(insert_at, lbl)
@@ -708,17 +698,21 @@ def _sync_free_configs(
     if not changes or dry_run:
         return changes
 
-    # Validate & atomically persist modified files
+    # Validate & atomically persist only modified files
     oc_text = json.dumps(opencode_data, indent=2, ensure_ascii=False) + "\n"
     json.loads(oc_text)
-    _atomic_write_text(OPENCODE_JSON, oc_text, mode=0o600)
+    orig_oc_text = OPENCODE_JSON.read_text(encoding="utf-8") if OPENCODE_JSON.exists() else None
+    if oc_text != orig_oc_text:
+        _atomic_write_text(OPENCODE_JSON, oc_text, mode=0o600)
 
     yml_body = yaml.safe_dump(cordis_docs, sort_keys=False, allow_unicode=True, width=140)
     # Preserve YAML 1.1 unquoted `off: none` key under reasoningEfforts
     yml_body = re.sub(r"^(\s+)false:\s+none$", r"\1off: none", yml_body, flags=re.MULTILINE)
     yml_text = cordis_header + yml_body
     yaml.safe_load(yml_text)
-    _atomic_write_text(CORDIS_YML, yml_text, mode=0o600)
+    orig_yml_text = CORDIS_YML.read_text(encoding="utf-8") if CORDIS_YML.exists() else None
+    if yml_text != orig_yml_text:
+        _atomic_write_text(CORDIS_YML, yml_text, mode=0o600)
 
     if env_changed:
         _atomic_write_text(ENV_FILE, "\n".join(new_env_lines) + "\n", mode=0o600)
@@ -749,8 +743,7 @@ def run_check(
     env_models = _parse_env_models(ENV_FILE)
 
     catalogs, errors, or_key_info = fetch_all_catalogs(opencode_data)
-    zen_live = ds_qualify.list_opencode_free_models()
-    go_live = ds_qualify.list_opencode_go_models()
+    zen_live, go_live = ds_qualify.list_opencode_models()
 
     # 1. Reachability + OpenRouter key summary
     print("Providers (/models live check, $0):")
@@ -793,6 +786,8 @@ def run_check(
     cp_pairs: set[tuple[str, str]] = set()
     for pname, pdata in c_providers.items():
         for item in pdata.get("models") or []:
+            if isinstance(item, dict) and item.get("status") == "deprecated":
+                continue
             mid = str(item.get("id") or "")
             cp_pairs.add((pname, mid))
             if pname in catalogs and mid not in catalogs[pname] and mid != "openrouter/free":

@@ -14,13 +14,6 @@ MCP_DIR = Path.home() / ".gemini" / "config" / "free-router"
 if str(MCP_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_DIR))
 
-import server as ds_server  # noqa: E402
-import router as ds_router  # noqa: E402
-import catalog as ds_catalog  # noqa: E402
-import bench as ds_bench  # noqa: E402
-import optimize as ds_optimize  # noqa: E402
-import benchmarks as ds_benchmarks  # noqa: E402
-
 
 def resolve_path(p: str) -> str:
     return os.path.abspath(os.path.expanduser(p))
@@ -43,6 +36,8 @@ def resolve_text(direct: str | None, file_path: str | None, label: str) -> str:
 
 
 def dispatch(tool_name: str, tool_args: dict) -> None:
+    import server as ds_server
+
     result = ds_server.handle_tool_call(tool_name, tool_args)
     parts = [
         item.get("text", "")
@@ -103,6 +98,9 @@ def cmd_ask(ns: argparse.Namespace) -> None:
 
 
 def cmd_status(_ns: argparse.Namespace) -> None:
+    import router as ds_router
+    import server as ds_server
+
     cfg = ds_server.load_config()
     snap = ds_router.get_status_snapshot(cfg)
     print(f"Smart routing: {cfg.get('DEEPSEEK_SMART_ROUTING', '1')}  (date: {snap['today']})")
@@ -128,11 +126,15 @@ def cmd_status(_ns: argparse.Namespace) -> None:
 
 
 def cmd_reset(_ns: argparse.Namespace) -> None:
+    import router as ds_router
+
     ds_router.reset_cooldowns()
     print("free-router: cooldowns reset.")
 
 
 def cmd_check(ns: argparse.Namespace) -> None:
+    import catalog as ds_catalog
+
     rc = ds_catalog.run_check(
         days=ns.days,
         max_in=ns.max_in,
@@ -147,6 +149,8 @@ def cmd_check(ns: argparse.Namespace) -> None:
 
 
 def cmd_bench(ns: argparse.Namespace) -> None:
+    import bench as ds_bench
+
     rc = ds_bench.run_bench(
         providers=ns.providers,
         models=ns.models,
@@ -157,6 +161,8 @@ def cmd_bench(ns: argparse.Namespace) -> None:
     )
     if rc == 0 and ns.record_history:
         import json
+        import optimize as ds_optimize
+
         out_path = Path(ns.output).expanduser() if ns.output else ds_bench.DEFAULT_OUTPUT
         if out_path.exists():
             raw = json.loads(out_path.read_text(encoding="utf-8"))
@@ -165,6 +171,8 @@ def cmd_bench(ns: argparse.Namespace) -> None:
 
 
 def cmd_optimize(ns: argparse.Namespace) -> None:
+    import optimize as ds_optimize
+
     changes = ds_optimize.optimize_configs(dry_run=not ns.apply, refresh_public=ns.refresh_public)
     mode = "APPLIED" if ns.apply else "DRY-RUN"
     print(f"Dynamic hybrid chain & agent optimizer ({mode}):")
@@ -177,10 +185,14 @@ def cmd_optimize(ns: argparse.Namespace) -> None:
 
 
 def cmd_benchmarks(ns: argparse.Namespace) -> None:
+    import benchmarks as ds_benchmarks
+
     sys.exit(ds_benchmarks.run_benchmarks_report(force=ns.refresh))
 
 
 def cmd_maintain(ns: argparse.Namespace) -> None:
+    import optimize as ds_optimize
+
     mode = "full" if ns.full else "sync"
     rc = ds_optimize.run_maintain(
         mode=mode,
@@ -193,6 +205,8 @@ def cmd_maintain(ns: argparse.Namespace) -> None:
 
 
 def cmd_health(_ns: argparse.Namespace) -> None:
+    import optimize as ds_optimize
+
     sys.exit(ds_optimize.run_health())
 
 

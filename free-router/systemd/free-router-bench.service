@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -lc 'LOG=$HOME/.gemini/config/free-router/bench.log; $HOME/.local/bin/free-router maintain --full --max-qualify 6 --notify >> "$LOG" 2>&1 || true; tail -n 2500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; chmod 600 "$LOG"'
+ExecStart=/bin/bash -lc 'LOG=%h/.gemini/config/free-router/bench.log; %h/.local/bin/free-router maintain --full --max-qualify 6 --notify >> "$LOG" 2>&1; rc=$?; tail -n 2500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; chmod 600 "$LOG"; exit $rc'
 Nice=15
 IOSchedulingClass=idle
 TimeoutStartSec=1800

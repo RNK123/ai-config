@@ -21,6 +21,7 @@ from pathlib import Path
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+import common  # noqa: E402
 import router as smart_router  # noqa: E402
 
 
@@ -77,29 +78,29 @@ def load_config() -> dict:
         "DEEPSEEK_DRAFT_PRIMARY": os.environ.get("DEEPSEEK_DRAFT_PRIMARY", ""),
         "DEEPSEEK_DRAFT_MODELS": os.environ.get("DEEPSEEK_DRAFT_MODELS", ""),
         "DEEPSEEK_SMART_ROUTING": os.environ.get("DEEPSEEK_SMART_ROUTING", "1"),
-        "DEEPSEEK_APINEX_RPM": os.environ.get("DEEPSEEK_APINEX_RPM", "4"),
-        "DEEPSEEK_GROQ_RPM": os.environ.get("DEEPSEEK_GROQ_RPM", "12"),
-        "DEEPSEEK_GROQ_PRIMARY_RPD": os.environ.get("DEEPSEEK_GROQ_PRIMARY_RPD", "180"),
+        "DEEPSEEK_APINEX_RPM": os.environ.get("DEEPSEEK_APINEX_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["apinex"])),
+        "DEEPSEEK_GROQ_RPM": os.environ.get("DEEPSEEK_GROQ_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["groq"])),
+        "DEEPSEEK_GROQ_PRIMARY_RPD": os.environ.get("DEEPSEEK_GROQ_PRIMARY_RPD", str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["groq"])),
         "DEEPSEEK_GROQ_MAX_TPM": os.environ.get("DEEPSEEK_GROQ_MAX_TPM", "7500"),
-        "DEEPSEEK_INFRON_RPM": os.environ.get("DEEPSEEK_INFRON_RPM", "15"),
-        "DEEPSEEK_INFRON_PRIMARY_RPD": os.environ.get("DEEPSEEK_INFRON_PRIMARY_RPD", "700"),
-        "DEEPSEEK_OPENCODE_RPM": os.environ.get("DEEPSEEK_OPENCODE_RPM", "15"),
-        "DEEPSEEK_OPENCODE_GO_RPM": os.environ.get("DEEPSEEK_OPENCODE_GO_RPM", "10"),
-        "DEEPSEEK_OPENCODE_GO_RPD": os.environ.get("DEEPSEEK_OPENCODE_GO_RPD", "80"),
+        "DEEPSEEK_INFRON_RPM": os.environ.get("DEEPSEEK_INFRON_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["infron"])),
+        "DEEPSEEK_INFRON_PRIMARY_RPD": os.environ.get("DEEPSEEK_INFRON_PRIMARY_RPD", str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["infron"])),
+        "DEEPSEEK_OPENCODE_RPM": os.environ.get("DEEPSEEK_OPENCODE_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["opencode"])),
+        "DEEPSEEK_OPENCODE_GO_RPM": os.environ.get("DEEPSEEK_OPENCODE_GO_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["opencode-go"])),
+        "DEEPSEEK_OPENCODE_GO_RPD": os.environ.get("DEEPSEEK_OPENCODE_GO_RPD", str(common.DEFAULT_PROVIDER_HARD_RPD_CAPS["opencode-go"])),
         "DEEPSEEK_OPENCODE_GO_ALLOWLIST": os.environ.get(
             "DEEPSEEK_OPENCODE_GO_ALLOWLIST",
             "deepseek-v4.1-flash,muse-ember-1.1,hy4-flash,mimo-v2.6-flash,gpt-6-luna,claude-haiku-5-5,qwen3.8-flash,glm-5.3-flash,minimax-m3.1-flash,subq-savant-1.4-free,mimo-v2.6-pro,deepseek-v4-pro,minimax-m4",
         ),
-        "DEEPSEEK_OPENROUTER_RPM": os.environ.get("DEEPSEEK_OPENROUTER_RPM", "15"),
-        "DEEPSEEK_OPENROUTER_PRIMARY_RPD": os.environ.get("DEEPSEEK_OPENROUTER_PRIMARY_RPD", "700"),
-        "DEEPSEEK_OPENROUTER_PAID_RPM": os.environ.get("DEEPSEEK_OPENROUTER_PAID_RPM", "6"),
-        "DEEPSEEK_OPENROUTER_PAID_RPD": os.environ.get("DEEPSEEK_OPENROUTER_PAID_RPD", "25"),
+        "DEEPSEEK_OPENROUTER_RPM": os.environ.get("DEEPSEEK_OPENROUTER_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["openrouter"])),
+        "DEEPSEEK_OPENROUTER_PRIMARY_RPD": os.environ.get("DEEPSEEK_OPENROUTER_PRIMARY_RPD", str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["openrouter"])),
+        "DEEPSEEK_OPENROUTER_PAID_RPM": os.environ.get("DEEPSEEK_OPENROUTER_PAID_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["openrouter_paid"])),
+        "DEEPSEEK_OPENROUTER_PAID_RPD": os.environ.get("DEEPSEEK_OPENROUTER_PAID_RPD", str(common.DEFAULT_PROVIDER_HARD_RPD_CAPS["openrouter_paid"])),
         "DEEPSEEK_OPENROUTER_PAID_ALLOWLIST": os.environ.get(
             "DEEPSEEK_OPENROUTER_PAID_ALLOWLIST",
             "deepseek/deepseek-v4.1-flash-1214,anthropic/claude-haiku-5.5,openai/gpt-6-luna,mistralai/mistral-5-flash",
         ),
-        "DEEPSEEK_ROUTEWAY_RPM": os.environ.get("DEEPSEEK_ROUTEWAY_RPM", "4"),
-        "DEEPSEEK_TOKENLAB_RPM": os.environ.get("DEEPSEEK_TOKENLAB_RPM", "10"),
+        "DEEPSEEK_ROUTEWAY_RPM": os.environ.get("DEEPSEEK_ROUTEWAY_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["routeway"])),
+        "DEEPSEEK_TOKENLAB_RPM": os.environ.get("DEEPSEEK_TOKENLAB_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["tokenlab"])),
         "DEEPSEEK_TIMEOUT": os.environ.get("DEEPSEEK_TIMEOUT", "50"),
         "DEEPSEEK_TOTAL_TIMEOUT": os.environ.get("DEEPSEEK_TOTAL_TIMEOUT", "145"),
     }
@@ -277,7 +278,9 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
             parts.append(content)
     prompt = "\n\n".join(parts)
 
-    timeout = int(timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "120") or "120")
+    per_attempt_timeout = max(10, int(timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "120") or "120"))
+    total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "145") or "145"))
+    deadline = time.monotonic() + total_timeout
     primary_models = [
         m.strip() for m in (cfg.get("OPENCODE_PRIMARY_MODELS") or "").split(",")
         if m.strip() and _is_opencode_model_allowed(m.strip(), cfg=cfg)
@@ -302,14 +305,19 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
 
     errors = []
     for idx, (model, is_primary_slot, is_deferred_slot) in enumerate(plan):
+        remaining = deadline - time.monotonic()
+        if remaining < 8:
+            errors.append(f"Budget global ({total_timeout}s) atteint avant {model}")
+            break
         if smart and idx > 0:
             if not smart_router.try_claim_candidate(
                 model, is_primary_slot, cfg, allow_deferred=is_deferred_slot
             ):
                 continue
+        attempt_timeout = min(per_attempt_timeout, max(8, int(remaining)))
         t0 = time.monotonic()
         try:
-            text = _run_opencode_once(opencode_bin, model, prompt, cwd, auto_approve, timeout, cfg=cfg)
+            text = _run_opencode_once(opencode_bin, model, prompt, cwd, auto_approve, attempt_timeout, cfg=cfg)
             if smart:
                 smart_router.record_success(model, time.monotonic() - t0)
             return text, model
@@ -333,15 +341,19 @@ def _resolve_spec_list(raw_specs: str, cfg: dict, providers: dict) -> list[tuple
         if "/" in spec:
             prov_name, model_id = spec.split("/", 1)
             prov = providers.get(prov_name)
-            if prov:
-                opts = prov.get("options") or {}
-                base = str(opts.get("baseURL") or "").rstrip("/")
-                key = str(opts.get("apiKey") or "")
-                if not (_is_zero_cost_allowed(prov_name, model_id, cfg=cfg) and _is_zero_cost_allowed(base, model_id, cfg=cfg)):
-                    continue
-                if base and key:
-                    resolved.append((base, key, model_id, f"{prov_name}/{model_id}"))
-                    continue
+            if not prov:
+                sys.stderr.write(f"free-router: skipping unknown provider spec '{spec}'\n")
+                continue
+            opts = prov.get("options") or {}
+            base = str(opts.get("baseURL") or "").rstrip("/")
+            key = str(opts.get("apiKey") or "")
+            if not (_is_zero_cost_allowed(prov_name, model_id, cfg=cfg) and _is_zero_cost_allowed(base, model_id, cfg=cfg)):
+                continue
+            if not (base and key):
+                sys.stderr.write(f"free-router: skipping incomplete provider '{prov_name}' for spec '{spec}'\n")
+                continue
+            resolved.append((base, key, model_id, f"{prov_name}/{model_id}"))
+            continue
         # Otherwise treat as another model on the primary base URL
         resolved.append((cfg["DEEPSEEK_API_BASE"].rstrip("/"), cfg["DEEPSEEK_API_KEY"], spec, spec))
     return resolved
@@ -473,14 +485,15 @@ def _call_openai_once(
     timeout: int,
     allow_reasoning_fallback: bool = True,
     cfg: dict | None = None,
+    provider_name: str | None = None,
 ) -> str:
     if not api_key or api_key in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY"):
         raise RuntimeError(
             f"Clé API non configurée. Ouvre {ENV_PATH} et remplace COLLE_TA_CLE_ICI par ta clé API."
         )
-    if not _is_zero_cost_allowed(base, model, cfg=cfg):
+    if (provider_name and not _is_zero_cost_allowed(provider_name, model, cfg=cfg)) or not _is_zero_cost_allowed(base, model, cfg=cfg):
         raise LLMCallError(
-            f"Sécurité budget: modèle bloqué en routage auto ({model} sur {base})",
+            f"Sécurité budget: modèle bloqué en routage auto ({model} sur {provider_name or base})",
             status_code=403,
             kind="forbidden",
         )
@@ -660,6 +673,7 @@ def call_openai_http(
                 attempt_timeout,
                 allow_reasoning_fallback=allow_reasoning_fallback,
                 cfg=cfg,
+                provider_name=(label.split("/", 1)[0] if "/" in label else None),
             )
             if use_smart:
                 smart_router.record_success(label, time.monotonic() - t0)
@@ -902,8 +916,12 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 allow_reasoning_fallback=False,
             )
             clean_content = strip_outer_code_fence(raw_content)
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            out_path.write_text(clean_content + ("\n" if not clean_content.endswith("\n") else ""), encoding="utf-8")
+            common.atomic_write_text(
+                out_path,
+                clean_content + ("\n" if not clean_content.endswith("\n") else ""),
+                mode=0o644,
+                backup=False,
+            )
             line_count = clean_content.count("\n") + 1
             return {
                 "content": [

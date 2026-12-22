@@ -21,13 +21,14 @@ import json
 import os
 import re
 import statistics
-import tempfile
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
+
+import common
 
 try:
     import yaml  # type: ignore
@@ -87,21 +88,7 @@ CANONICAL_ALIASES: dict[str, list[str]] = {
 }
 
 
-def _atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        os.chmod(tmp_name, mode)
-        os.replace(tmp_name, path)
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+_atomic_write_json = common.atomic_write_json
 
 
 def _load_aa_api_key() -> str:
