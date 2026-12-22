@@ -26,7 +26,14 @@ opencode/
   opencode.json.template       Multi-provider catalog + specialist agents
   AGENTS.md                    Agent instructions
   plugins/                     delegation-guard, desktop-notify,
-                               refusal-fallback, subagent-model-guard
+                               refusal-fallback, rtk, subagent-model-guard
+
+rtk/
+  config.toml                  RTK CLI output compression config
+
+git-hooks/
+  post-{commit,merge,checkout} Non-blocking global hooks chaining local hooks
+  codegraph-auto-sync.sh       Detached flock-guarded CodeGraph auto-sync
 
 dsh/
   cordis.patch.yml.template    DeepSeek Harness profile patch
