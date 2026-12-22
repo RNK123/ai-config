@@ -535,6 +535,14 @@ export function handleRunCommandGuard(payload) {
   return { decision: 'allow' };
 }
 
+const COMPACTION_TYPES = new Set([
+  'CHECKPOINT',
+  'CONVERSATION_HISTORY',
+  'COMPACT',
+  'COMPACTION',
+  'SUMMARY',
+]);
+
 function readLatestContextTokens(transcriptPath) {
   if (!transcriptPath || typeof transcriptPath !== 'string') return 0;
   try {
@@ -548,9 +556,19 @@ function readLatestContextTokens(transcriptPath) {
       const lines = buf.toString('utf8', 0, n).split('\n');
       for (let i = lines.length - 1; i >= 0; i -= 1) {
         const line = lines[i].trim();
-        if (!line || !line.startsWith('{') || !line.includes('"input_tokens"')) continue;
+        if (!line || !line.startsWith('{')) continue;
+        const hasTokens = line.includes('"input_tokens"');
+        const maybeCompact =
+          line.includes('CHECKPOINT') ||
+          line.includes('COMPACT') ||
+          line.includes('CONVERSATION_HISTORY') ||
+          line.includes('SUMMARY');
+        if (!hasTokens && !maybeCompact) continue;
         try {
           const obj = JSON.parse(line);
+          const rawType = String(obj.type ?? obj.stepType ?? obj.step_type ?? '').toUpperCase();
+          if (COMPACTION_TYPES.has(rawType)) return 0;
+          if (!hasTokens) continue;
           const inp = Number(obj.input_tokens || 0);
           const cr = Number(obj.cache_read_tokens || 0);
           if (inp + cr > 0) return inp + cr;
@@ -568,6 +586,9 @@ function readLatestContextTokens(transcriptPath) {
 }
 
 export function handlePreInvocationGuard(payload) {
+  const rawUserInput = typeof payload?.lastUserInput === 'string' ? payload.lastUserInput.trim() : '';
+  if (/^\/compact\b/i.test(rawUserInput)) return {};
+
   const transcriptPath = payload?.transcriptPath || '';
   const totalCtx = readLatestContextTokens(transcriptPath);
   const convId = payload?.conversationId || transcriptPath || 'default';
@@ -576,6 +597,9 @@ export function handlePreInvocationGuard(payload) {
   let stateDirty = false;
   if (totalCtx > 0 && state.lastCtxTokens !== totalCtx) {
     state.lastCtxTokens = totalCtx;
+    stateDirty = true;
+  } else if (totalCtx === 0 && (state.lastCtxTokens || 0) > 0) {
+    state.lastCtxTokens = 0;
     stateDirty = true;
   }
 
@@ -601,7 +625,11 @@ export function handlePreInvocationGuard(payload) {
   const kLabel = `${Math.round(totalCtx / 1000)}K`;
   const urgency =
     bucket >= 140
-      ? `CONTEXT CAP REACHED (${kLabel} >= 140K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to 150L). If you are a /swarm worker, finish your current edit/check and post your final summary to the board NOW. If you are a main session, update HANDOFF.md (< 40 lines) and tell the user to run /compact or agy-guard rollover.`
+      ? `CONTEXT CAP REACHED (${kLabel} >= 140K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to 150L). ` +
+        `If you are a /swarm worker or subagent: do NOT run agy-guard rollover; finish your current edit/check and report back NOW. ` +
+        `If you are a main session: execute AUTO-ROLLOVER NOW — (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Next), ` +
+        `(2) run \`agy-guard rollover --archive --prompt "<concise next step from HANDOFF.md, or 'Read HANDOFF.md, confirm ready in 1 line, and wait for user.' if done>"\` via run_command, ` +
+        `(3) reply with the clickable \`[Ouvrir le nouveau fil](conversation://<new-id>)\` link + brief summary and STOP (no further tool calls). If rollover fails, tell the user to run /compact.`
       : bucket >= 130
         ? `Context is at ${kLabel} / 140K (read cap tightened to 150L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 140K.`
         : `Context is approaching the 140K hard limit (${kLabel} / 140K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 140K.`;
