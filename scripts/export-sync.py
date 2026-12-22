@@ -209,10 +209,11 @@ def sanitize_cordis_patch_yml(src: Path) -> str:
 def sanitize_mcp_config(src: Path) -> str:
     data = json.loads(src.read_text(encoding="utf-8"))
     servers = data.get("mcpServers", {})
-    fr = servers.get("free-router")
     out: dict[str, Any] = {"mcpServers": {}}
-    if isinstance(fr, dict):
-        out["mcpServers"]["free-router"] = json.loads(normalize_home(json.dumps(fr)))
+    for key in ("free-router", "codegraph"):
+        entry = servers.get(key)
+        if isinstance(entry, dict):
+            out["mcpServers"][key] = json.loads(normalize_home(json.dumps(entry)))
     return json.dumps(out, indent=2, ensure_ascii=False) + "\n"
 
 

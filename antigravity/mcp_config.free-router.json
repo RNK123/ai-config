@@ -5,6 +5,14 @@
       "args": [
         "$HOME/.gemini/config/free-router/server.py"
       ]
+    },
+    "codegraph": {
+      "command": "$HOME/.local/bin/codegraph",
+      "args": [
+        "serve",
+        "--mcp",
+        "--no-telemetry"
+      ]
     }
   }
 }

@@ -1371,5 +1371,17 @@
       "resource": "groq",
       "effect": "deny"
     }
-  ]
+  ],
+  "mcp": {
+    "codegraph": {
+      "type": "local",
+      "command": [
+        "$HOME/.local/bin/codegraph",
+        "serve",
+        "--mcp",
+        "--no-telemetry"
+      ],
+      "enabled": true
+    }
+  }
 }
