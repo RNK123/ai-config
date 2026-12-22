@@ -236,12 +236,21 @@ export function detectRefusal(message) {
 
   if (!text.trim()) return { refused: false }
 
-  // Fenced code blocks indicate a technical answer; never treat them as refusals.
-  if (/```|~~~/.test(text)) return { refused: false }
+  // Fenced code blocks with substantial code indicate a technical answer; never
+  // treat them as refusals. Empty/tiny fences (< 40 non-whitespace chars) or
+  // stray `~~~` markers are scrubbed instead of short-circuiting refusal checks.
+  const hasSubstantialFence = /(```|~~~)[^\n]*\n([\s\S]*?)\1/g
+  let fenceMatch
+  while ((fenceMatch = hasSubstantialFence.exec(text)) !== null) {
+    if (fenceMatch[2].replace(/\s+/g, "").length >= 40) return { refused: false }
+  }
 
-  // Inline code spans are quoted material (commands, transcripts, samples), not
+  // Inline code spans and tiny/empty fenced blocks are quoted material, not
   // the assistant speaking; scrub them so a quoted refusal is never flagged.
-  const scrubbed = text.replace(/`[^`\n]*`/g, " ")
+  const scrubbed = text
+    .replace(/(```|~~~)[^\n]*\n[\s\S]*?\1/g, " ")
+    .replace(/```|~~~/g, " ")
+    .replace(/`[^`\n]*`/g, " ")
   const normalized = normalizeText(scrubbed)
 
   for (const pattern of EN_REFUSAL_PATTERNS) {

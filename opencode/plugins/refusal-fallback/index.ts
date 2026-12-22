@@ -26,7 +26,7 @@ import {
   unwrapData,
   unwrapList,
 } from "./detector.ts"
-import { isProcessed, markProcessed, sharedState } from "./runtime.mjs"
+import { isProcessed, markProcessed, prunePending, sharedState } from "./runtime.mjs"
 
 const LOG_PREFIX = "[refusal-fallback]"
 
@@ -34,7 +34,7 @@ function logInfo(...args) {
   console.log(LOG_PREFIX, ...args)
 }
 function logWarn(...args) {
-  console.log(LOG_PREFIX, ...args)
+  console.warn(LOG_PREFIX, ...args)
 }
 function logError(...args) {
   console.error(LOG_PREFIX, ...args)
@@ -100,24 +100,31 @@ export default {
 
     // Restore the user's original model, unless the session was moved to an
     // unrelated model externally (never clobber a manual model change).
+    // Returns true if restored (or intentionally skipped), false on transient failure.
     async function restoreOriginal(sessionID, pending, reason) {
       const original = pending?.originalModel
-      if (!original) return
+      if (!original) return true
       const current = await getSession(sessionID)
+      if (!current) {
+        logWarn("skip restore (session lookup failed)", sessionID, "original=", formatModel(original))
+        return false
+      }
       const currentModel = current?.model
       const currentKey = modelKey(currentModel)
       const originalKey = modelKey(original)
 
       if (currentKey && currentKey !== originalKey && pending.attempted instanceof Set && !pending.attempted.has(currentKey)) {
         logInfo("skip restore (model changed externally)", sessionID, formatModel(currentModel), "original=", formatModel(original))
-        return
+        return true
       }
-      if (currentKey === originalKey) return
+      if (currentKey === originalKey) return true
       try {
         await switchModel(sessionID, original)
         logInfo("restored model", sessionID, formatModel(original), `(was ${formatModel(currentModel)})`, reason || "")
+        return true
       } catch (error) {
         logError("restore failed", sessionID, formatModel(original), errorMessage(error))
+        return false
       }
     }
 
@@ -165,6 +172,7 @@ export default {
           })
           const sentID = synthetic?.id ?? synthetic?.data?.id
 
+          prunePending(state)
           if (pending) {
             pending.currentIndex = index
             pending.steps = attempt
@@ -218,6 +226,7 @@ export default {
 
       if (state.busy.has(sessionID)) return
       state.busy.add(sessionID)
+      prunePending(state)
       try {
         const session = await getSession(sessionID)
         if (!session) return
@@ -276,8 +285,8 @@ export default {
         // -----------------------------------------------------------------
         if (!detection.refused) {
           markProcessed(state, messageID)
-          await restoreOriginal(sessionID, pending, "answer-ok")
-          state.pending.delete(sessionID)
+          const restored = await restoreOriginal(sessionID, pending, "answer-ok")
+          if (restored) state.pending.delete(sessionID)
           return
         }
 
@@ -297,10 +306,10 @@ export default {
         })
         if (started) return
 
-        // Chain exhausted: restore the original model and clear pending.
+        // Chain exhausted: restore the original model and clear pending on success.
         pending.currentIndex = chain.length
-        await restoreOriginal(sessionID, pending, "exhausted")
-        state.pending.delete(sessionID)
+        const restored = await restoreOriginal(sessionID, pending, "exhausted")
+        if (restored) state.pending.delete(sessionID)
         logWarn("chain exhausted", sessionID, `original=${formatModel(pending.originalModel)}`, `msg=${messageID}`)
       } catch (error) {
         logError("idle handler error", sessionID, error instanceof Error ? error.stack || error.message : String(error))
@@ -311,7 +320,32 @@ export default {
 
     ctx.session.hook("experimental.idle", handleIdle)
 
+    let controller
+    if (typeof ctx?.event?.subscribe === "function") {
+      try {
+        controller = new AbortController()
+        const iterable = ctx.event.subscribe({
+          types: ["session.deleted", "session.archived"],
+          signal: controller.signal,
+        })
+        void (async () => {
+          try {
+            for await (const event of iterable) {
+              const data = unwrapData(event?.data ?? event)
+              const sid = data?.sessionID ?? data?.sessionId ?? data?.session?.id ?? data?.id
+              if (typeof sid === "string" && sid) state.pending.delete(sid)
+            }
+          } catch {
+            /* stream aborted or unsupported event type */
+          }
+        })()
+      } catch (error) {
+        logWarn("event.subscribe unavailable (TTL fallback only)", errorMessage(error))
+      }
+    }
+
     return () => {
+      controller?.abort()
       // Hook is disposed by the runtime; shared state persists across reloads.
     }
   },

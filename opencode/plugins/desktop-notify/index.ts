@@ -4,7 +4,8 @@
 // - permission.asked      -> OpenCode waits for your approval (sticky notification)
 // - session.execution.failed -> a top-level turn failed
 //
-// Subagent sessions stay silent: only top-level sessions (no parentID) notify.
+// Subagent sessions stay silent for idle/failed; permission.asked always
+// notifies because approval blocks execution until the user responds.
 import { execFile } from "node:child_process"
 import { basename } from "node:path"
 import { promisify } from "node:util"
@@ -44,8 +45,12 @@ export default {
           body,
         ])
       } catch (error) {
-        unavailable = true
-        console.error("[desktop-notify] notify-send unavailable:", error)
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+          unavailable = true
+          console.error("[desktop-notify] notify-send unavailable:", error)
+        } else {
+          console.warn("[desktop-notify] notify-send failed:", error)
+        }
       }
     }
 

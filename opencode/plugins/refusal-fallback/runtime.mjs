@@ -45,3 +45,16 @@ export function markProcessed(state, messageID, cap = 500) {
 export function isProcessed(state, messageID) {
   return Boolean(messageID && state.processed.has(messageID))
 }
+
+export function prunePending(state, now = Date.now(), ttlMs = 30 * 60_000, cap = 200) {
+  if (!(state?.pending instanceof Map)) return
+  for (const [sid, entry] of state.pending) {
+    const createdAt = typeof entry?.createdAt === "number" ? entry.createdAt : 0
+    if (createdAt && now - createdAt > ttlMs) state.pending.delete(sid)
+  }
+  while (state.pending.size > cap) {
+    const oldest = state.pending.keys().next().value
+    if (oldest === undefined) break
+    state.pending.delete(oldest)
+  }
+}

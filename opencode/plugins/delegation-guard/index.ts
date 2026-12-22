@@ -36,7 +36,7 @@ function logInfo(...args: any[]) {
 }
 
 function logWarn(...args: any[]) {
-  console.log(LOG_PREFIX, ...args)
+  console.warn(LOG_PREFIX, ...args)
 }
 
 function errorMessage(error: unknown) {
@@ -83,14 +83,17 @@ export default {
 
     function getCounters(sessionID: string) {
       let entry = counters.get(sessionID)
-      if (!entry) {
-        if (counters.size >= MAX_TRACKED_SESSIONS) {
-          const oldest = counters.keys().next().value as string | undefined
-          if (oldest !== undefined) counters.delete(oldest)
-        }
-        entry = { stateful: 0, recon: 0 }
+      if (entry) {
+        counters.delete(sessionID)
         counters.set(sessionID, entry)
+        return entry
       }
+      if (counters.size >= MAX_TRACKED_SESSIONS) {
+        const oldest = counters.keys().next().value as string | undefined
+        if (oldest !== undefined) counters.delete(oldest)
+      }
+      entry = { stateful: 0, recon: 0 }
+      counters.set(sessionID, entry)
       return entry
     }
 
@@ -106,7 +109,11 @@ export default {
     // errors so subagent sessions are never falsely blocked.
     async function isPrimarySession(sessionID: string): Promise<boolean> {
       const cached = primaryCache.get(sessionID)
-      if (cached !== undefined) return cached
+      if (cached !== undefined) {
+        primaryCache.delete(sessionID)
+        primaryCache.set(sessionID, cached)
+        return cached
+      }
       try {
         const res = await ctx.session.get({ sessionID })
         const session = unwrapData(res)

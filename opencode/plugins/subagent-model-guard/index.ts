@@ -67,6 +67,18 @@
 // allowUnknownRoutes.
 
 import { readFileSync, statSync } from "node:fs"
+import {
+  AGENT_FREE_KEYS,
+  BUILTIN_AGENT_DEFAULTS,
+  CAPPED_PROVIDERS,
+  FREE_KEYS,
+  FREE_UNION_ROUTES,
+  PAID_P1_KEYS,
+  PAID_P1_ROUTES,
+  PAID_P2_KEYS,
+  PROVIDER_CAPS_DEFAULT,
+  SUGGESTION_POOLS,
+} from "./routes.ts"
 
 const LOG_PREFIX = "[subagent-model-guard]"
 const DEFAULT_CONFIG_PATH = `${process.env.HOME ?? ""}/.config/opencode/opencode.json`
@@ -128,307 +140,14 @@ function getRegistryState(shared: boolean): SharedRegistryState {
 
 const GUARDED_TOOLS = new Set(["subagent", "task"])
 
-// ---------------------------------------------------------------------------
-// Routing matrix derived from AGENTS.md section 2 (free + OpenCode Go Eco/Pro
-// routes, plus Tier P1/Go-reviewer and Tier P2/Go-heavy). Exact ids,
-// case-insensitive comparison.
-// ---------------------------------------------------------------------------
-
-const GO_ECO_ROUTES = [
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode-go/muse-ember-1.1",
-  "opencode-go/hy4-flash",
-  "opencode-go/mimo-v2.6-flash",
-  "opencode-go/gpt-6-luna",
-  "opencode-go/claude-haiku-5-5",
-  "opencode-go/qwen3.8-flash",
-  "opencode-go/glm-5.3-flash",
-  "opencode-go/minimax-m3.1-flash",
-  "opencode-go/subq-savant-1.4-free",
-]
-
-const GO_PRO_ROUTES = [
-  "opencode-go/mimo-v2.6-pro",
-  "opencode-go/deepseek-v4-pro",
-  "opencode-go/minimax-m4",
-  "opencode-go/hy4",
-  "opencode-go/step-5",
-  "opencode-go/qwen3.7-plus",
-  "opencode-go/minimax-m3",
-  "opencode-go/longcat-2.5",
-  "opencode-go/gpt-5.6-luna",
-  "opencode-go/deepseek-v4.1-flash-fast",
-]
-
-const GO_REVIEWER_ONLY_ROUTES = [
-  "opencode-go/glm-5.4",
-  "opencode-go/qwen4-max",
-  "opencode-go/glm-5.3",
-]
-
-const GO_HEAVY_ROUTES = [
-  "opencode-go/grok-4.7",
-  "opencode-go/qwen3.8-max",
-  "opencode-go/kimi-k3.1-pro",
-  "opencode-go/glm-5.3-fast",
-  "opencode-go/kimi-k3",
-  "opencode-go/gemini-4-argon",
-  "opencode-go/kimi-k3.1-pro-fast",
-]
-
-const PRIMARY_ROUTES = [
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode-go/muse-ember-1.1",
-  "infron/deepseek/deepseek-v4.1-flash-1017:free",
-  "opencode/deepseek-v4.1-flash-free",
-  "opencode/muse-ember-1.1-free",
-]
-
-const ZEN_FREE_ROUTES = [
-  "opencode/muse-ember-1.1-free",
-  "opencode/deepseek-v4.1-flash-free",
-  "opencode/hy4-flash-free",
-  "opencode/nemotron-3.5-super-vl-free",
-  "opencode/mimo-v2.6-flash-free",
-  "opencode/subq-savant-1.4-free",
-  "opencode/flint-v1.1-free",
-  "opencode/nemotron-3.5-lightning-free",
-  "opencode/iceman-free",
-  "opencode/big-pickle",
-]
-
-const CODING_WORKER_ROUTES = [
-  "tokenlab/DeepSeek-V4.1-Flash",
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode-go/muse-ember-1.1",
-  "infron/deepseek/deepseek-v4.1-flash-1017:free",
-  "infron/qwen/qwen3.8-27b:free",
-  "opencode/muse-ember-1.1-free",
-  "opencode-go/hy4-flash",
-  "opencode-go/mimo-v2.6-flash",
-  "opencode-go/gpt-6-luna",
-  "opencode-go/claude-haiku-5-5",
-  "opencode-go/qwen3.8-flash",
-  "opencode-go/glm-5.3-flash",
-  "opencode-go/minimax-m3.1-flash",
-  "opencode/hy4-flash-free",
-  "opencode/deepseek-v4.1-flash-free",
-  "tokenlab/Gemma-4-31B-IT",
-]
-
-const SECONDARY_FREE_ROUTES = [
-  "apinex/free/minimax-m3.1-flash",
-  "apinex/free/deepseek-v4.1-flash",
-  "apinex/free/glm-5.3",
-  "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-  "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-  "openrouter/prime-intellect/intellect-4:free",
-  "openrouter/z-ai/glm-5.3:free",
-  "openrouter/recursive/flint-v1.1:free",
-  "openrouter/nvidia/nemotron-3.5-lightning:free",
-  "openrouter/google/gemma-4-31b-it:free",
-  "tokenlab/Qwen3.8-27B",
-]
-
-const ARCHITECT_ROUTES = [
-  "opencode-go/muse-ember-1.1",
-  "opencode-go/mimo-v2.6-pro",
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode-go/deepseek-v4-pro",
-  "opencode-go/minimax-m4",
-  "opencode-go/hy4",
-  "opencode-go/step-5",
-  "opencode-go/qwen3.7-plus",
-  "opencode-go/minimax-m3",
-  "opencode-go/longcat-2.5",
-  "opencode-go/gpt-5.6-luna",
-  "opencode-go/deepseek-v4.1-flash-fast",
-  "opencode/muse-ember-1.1-free",
-  "apinex/free/qwen-3.8-max",
-  "apinex/free/deepseek-v4-pro-0813",
-  "apinex/free/kimi-k3",
-  "apinex/free/glm-5.3-flashx",
-  "apinex/free/muse-spark-1.3",
-  "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-]
-
-const VISION_ROUTES = [
-  "opencode-go/mimo-v2.6-flash",
-  "opencode-go/muse-ember-1.1",
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode-go/mimo-v2.6-pro",
-  "opencode-go/hy4-flash",
-  "opencode-go/gpt-6-luna",
-  "opencode-go/claude-haiku-5-5",
-  "opencode-go/qwen3.8-flash",
-  "opencode-go/glm-5.3-flash",
-  "opencode-go/minimax-m3.1-flash",
-  "opencode/nemotron-3.5-super-vl-free",
-  "opencode/muse-ember-1.1-free",
-  "tokenlab/Gemma-4-31B-IT",
-  "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-  "tokenlab/MiniCPM-V-4.7-35B-A3B",
-  "infron/deepseek/deepseek-v4.1-flash-1017:free",
-  "openrouter/nvidia/nemotron-3.5-super-vl:free",
-]
-
-const MEGA_ROUTES = [
-  "infron/deepseek/deepseek-v4.1-flash-1017:free",
-  "tokenlab/DeepSeek-V4.1-Flash",
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode-go/muse-ember-1.1",
-  "opencode-go/hy4-flash",
-  "opencode-go/subq-savant-1.4-free",
-  "opencode/muse-ember-1.1-free",
-  "opencode/hy4-flash-free",
-  "apinex/free/deepseek-v4-pro-0813",
-  "apinex/free/minimax-m3.1-flash",
-  "opencode/subq-savant-1.4-free",
-]
-
-const FAST_ROUTES = [
-  "tokenlab/Gemma-4-31B-IT",
-  "opencode-go/hy4-flash",
-  "opencode-go/muse-ember-1.1",
-  "opencode-go/gpt-6-luna",
-  "opencode-go/claude-haiku-5-5",
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode/muse-ember-1.1-free",
-  "tokenlab/MiniCPM-V-4.7-35B-A3B",
-  "opencode/hy4-flash-free",
-  "apinex/free/qwen-3.8-max",
-]
-
-const UNCENSORED_ROUTES = [
-  "infron/z-ai/glm-5.3-flash-abliterated:free",
-  "routeway/gemma-4-26b-a4b-it-chimerax:free",
-  "routeway/gemma-4-26b-a4b-it-darksoul:free",
-  "infron/qwen/qwen4-35b-a3b-uncensored:free",
-]
-
-const SUMMARIZER_ROUTES = [
-  "tokenlab/Qwen4-35B-A3B",
-  "opencode-go/hy4-flash",
-  "opencode-go/muse-ember-1.1",
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode/muse-ember-1.1-free",
-  "opencode/hy4-flash-free",
-  "apinex/free/minimax-m3.1-flash",
-  "cheapllm/qwen4-35b-a3b",
-]
-
-const FREE_UNION_ROUTES = [
-  ...PRIMARY_ROUTES,
-  ...CODING_WORKER_ROUTES,
-  ...GO_ECO_ROUTES,
-  ...GO_PRO_ROUTES,
-  ...ZEN_FREE_ROUTES,
-  ...SECONDARY_FREE_ROUTES,
-  ...ARCHITECT_ROUTES,
-  ...VISION_ROUTES,
-  ...MEGA_ROUTES,
-  ...FAST_ROUTES,
-  ...UNCENSORED_ROUTES,
-  ...SUMMARIZER_ROUTES,
-]
-
-const PAID_P1_ROUTES = [
-  ...GO_REVIEWER_ONLY_ROUTES,
-  "openrouter/reflection/beam-1.0-501b-a23b",
-  "openrouter/mistralai/mistral-5-flash",
-  "openrouter/mistralai/mistral-5-nano",
-  "openrouter/deepseek/deepseek-v4.1-flash-1214",
-  "openrouter/meta/muse-ember-1.1",
-  "openrouter/anthropic/claude-haiku-5.5",
-  "openrouter/openai/gpt-6-luna",
-  "openrouter/meta/muse-glimmer-1.5",
-]
-
-const PAID_P2_ROUTES = [
-  ...GO_HEAVY_ROUTES,
-  "openrouter/xiaomi/mimo-v2.6-pro",
-  "openrouter/minimax/minimax-m4",
-  "openrouter/amazon/ergo-1.0",
-]
-
-const REVIEWER_FREE_ROUTES = [
-  "opencode-go/mimo-v2.6-pro",
-  "opencode-go/deepseek-v4-pro",
-  "opencode-go/minimax-m4",
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode-go/muse-ember-1.1",
-  "opencode-go/hy4",
-  "opencode-go/step-5",
-  "opencode/muse-ember-1.1-free",
-  "infron/qwen/qwen3.8-27b:free",
-  "tokenlab/DeepSeek-V4.1-Flash",
-  "apinex/free/qwen-3.8-max",
-  "apinex/free/deepseek-v4-pro-0813",
-  "opencode/deepseek-v4.1-flash-free",
-]
-
-// Free & Go-included routes allowed per agent (own matrix row). `worker`,
-// `general` and `explore` share the coding/primary/GoEco/Zen/secondary failover
-// union so they can spread across providers and fail over cleanly on 429.
-const AGENT_FREE_ROUTES: Record<string, string[]> = {
-  worker: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES],
-  general: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES],
-  explore: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES],
-  architect: ARCHITECT_ROUTES,
-  vision: VISION_ROUTES,
-  mega: MEGA_ROUTES,
-  fast: FAST_ROUTES,
-  uncensored: UNCENSORED_ROUTES,
-  summarizer: SUMMARIZER_ROUTES,
-  reviewer: [...REVIEWER_FREE_ROUTES, ...PAID_P1_ROUTES],
-  boss: PRIMARY_ROUTES,
-  build: PRIMARY_ROUTES,
-  plan: PRIMARY_ROUTES,
-}
-
-// Suggestion pools: for each agent, the routes that are valid for THAT agent,
-// grouped by provider (one suggestion per provider, best first).
-const SUGGESTION_POOLS: Record<string, string[]> = {
-  worker: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES, ...MEGA_ROUTES, ...FAST_ROUTES],
-  general: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES, ...MEGA_ROUTES, ...FAST_ROUTES],
-  explore: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES, ...MEGA_ROUTES, ...FAST_ROUTES],
-  architect: ARCHITECT_ROUTES,
-  vision: VISION_ROUTES,
-  mega: MEGA_ROUTES,
-  fast: FAST_ROUTES,
-  uncensored: UNCENSORED_ROUTES,
-  summarizer: SUMMARIZER_ROUTES,
-  reviewer: [...REVIEWER_FREE_ROUTES, "opencode-go/glm-5.4", "opencode-go/qwen4-max", "openrouter/reflection/beam-1.0-501b-a23b"],
-}
-
-const FREE_KEYS = new Set(FREE_UNION_ROUTES.map((r) => r.toLowerCase()))
-const PAID_P1_KEYS = new Set(PAID_P1_ROUTES.map((r) => r.toLowerCase()))
-const PAID_P2_KEYS = new Set(PAID_P2_ROUTES.map((r) => r.toLowerCase()))
-const AGENT_FREE_KEYS: Record<string, Set<string>> = Object.fromEntries(
-  Object.entries(AGENT_FREE_ROUTES).map(([agent, routes]) => [agent, new Set(routes.map((r) => r.toLowerCase()))]),
-)
-
-const PROVIDER_CAPS_DEFAULT: Record<string, number> = {
-  apinex: 1,
-  routeway: 1,
-}
-const CAPPED_PROVIDERS = new Set(["apinex", "routeway"])
-
-// Agent default routes, used only when opencode.json / ctx.agent.get cannot
-// resolve the agent (kept in sync with the local opencode.json).
-const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
-  worker: "tokenlab/DeepSeek-V4.1-Flash",
-  architect: "opencode-go/muse-ember-1.1",
-  general: "opencode-go/muse-ember-1.1",
-  explore: "opencode-go/deepseek-v4.1-flash",
-  vision: "opencode-go/mimo-v2.6-flash",
-  mega: "infron/deepseek/deepseek-v4.1-flash-1017:free",
-  boss: "infron/deepseek/deepseek-v4.1-flash-1017:free",
-  fast: "tokenlab/Gemma-4-31B-IT",
-  summarizer: "tokenlab/Qwen4-35B-A3B",
-  reviewer: "opencode-go/mimo-v2.6-pro",
-  uncensored: "infron/z-ai/glm-5.3-flash-abliterated:free",
-  compaction: "opencode-go/muse-ember-1.1",
+function setBounded<K, V>(map: Map<K, V>, key: K, value: V, max = MAX_TRACKED_SESSIONS) {
+  if (map.has(key)) {
+    map.delete(key)
+  } else if (map.size >= max) {
+    const oldest = map.keys().next().value as K | undefined
+    if (oldest !== undefined) map.delete(oldest)
+  }
+  map.set(key, value)
 }
 
 function logInfo(...args: any[]) {
@@ -436,7 +155,7 @@ function logInfo(...args: any[]) {
 }
 
 function logWarn(...args: any[]) {
-  console.log(LOG_PREFIX, ...args)
+  console.warn(LOG_PREFIX, ...args)
 }
 
 function errorMessage(error: unknown) {
@@ -586,8 +305,6 @@ export default {
       for (const [k, v] of Object.entries(options.maxPerProvider)) {
         providerCaps[k.toLowerCase()] = positiveInt(v, DEFAULT_MAX_PER_PROVIDER)
       }
-    } else if (options.maxPerProvider !== undefined) {
-      // eslint-disable-next-line no-self-assign
     }
     const defaultProviderCap =
       typeof providerCaps["*"] === "number" ? providerCaps["*"] : DEFAULT_MAX_PER_PROVIDER
@@ -667,7 +384,7 @@ export default {
         const res = await ctx.agent.get({ agentID: agent })
         const info = unwrapData(res)
         const route = parseRoute(info?.model)
-        if (route) agentDefaultCache.set(agent, route)
+        if (route) setBounded(agentDefaultCache, agent, route)
         return route
       } catch {
         return undefined
@@ -715,9 +432,9 @@ export default {
           return true
         }
         const parentID = stringOrEmpty(session.parentID ?? session.parentId ?? session.parent?.id)
-        if (parentID) parentSessionOf.set(sessionID, parentID)
+        if (parentID) setBounded(parentSessionOf, sessionID, parentID)
         const primary = !parentID
-        primaryCache.set(sessionID, primary)
+        setBounded(primaryCache, sessionID, primary)
         return primary
       } catch (error) {
         logWarn("session lookup failed (fail-open)", `session=${sessionID}`, errorMessage(error))
@@ -753,10 +470,8 @@ export default {
       } else {
         // No message id: time-window turn (reset by the prompt hook).
         if (!entry || now - entry.firstSeenAt > windowMs || entry.tourKey.startsWith("msg:")) {
-          if (!entry || now - entry.firstSeenAt > windowMs) {
-            entry = { tourKey: `win:${now}`, routes: new Map<string, string>(), providers: new Set<string>(), firstSeenAt: now, lastSeenAt: now, messageID: "" }
-            sessions.set(sessionKey, entry)
-          }
+          entry = { tourKey: `win:${now}`, routes: new Map<string, string>(), providers: new Set<string>(), firstSeenAt: now, lastSeenAt: now, messageID: "" }
+          sessions.set(sessionKey, entry)
         }
       }
       entry.lastSeenAt = now
@@ -1113,7 +828,7 @@ export default {
         }
         followUpCounts.set(followUpSessionID, usedFollowUps + 1)
         const followCallID = callIDOf(event)
-        if (followCallID) callToFollowUp.set(followCallID, followUpSessionID)
+        if (followCallID) setBounded(callToFollowUp, followCallID, followUpSessionID)
         const refreshed = refreshFollowUp(sessionKey, followRoute, followUpSessionID, now)
         logInfo(
           "allow",
@@ -1127,11 +842,11 @@ export default {
         return
       }
 
+      const modelProvided = isModelProvided(input.model)
+      const { route, source } = await resolveEffectiveRoute(agent, sessionID, modelProvided ? input.model : undefined)
       const now = Date.now()
       pruneActive(now)
       const bucket = bucketFor(sessionKey, event, now)
-      const modelProvided = isModelProvided(input.model)
-      const { route, source } = await resolveEffectiveRoute(agent, sessionID, modelProvided ? input.model : undefined)
 
       // (b) Route policy (matrix AGENTS.md section 2).
       const routeClass = enforceRoutePolicy(agent, route)
@@ -1213,7 +928,7 @@ export default {
         if (isFollowUp) {
           const trackedChild = callID ? callToFollowUp.get(callID) : undefined
           if (callID) callToFollowUp.delete(callID)
-          if (event?.status === "error") {
+          if (event?.status === "error" || Boolean(event?.error)) {
             const targetChild = trackedChild || followUpSessionID
             const prev = followUpCounts.get(targetChild) ?? 0
             if (prev <= 1) followUpCounts.delete(targetChild)
@@ -1222,7 +937,7 @@ export default {
           }
           return
         }
-        if (event?.status === "error") {
+        if (event?.status === "error" || Boolean(event?.error)) {
           if (callID) rollbackFailedSpawn(callID)
           return
         }
@@ -1305,8 +1020,11 @@ export default {
           releaseByChildSession(sessionID, "child-idle")
           return
         }
-        // Record end in case execute.after binds this child slightly later.
-        recentlyEndedChildren.set(sessionID, Date.now())
+        // Record end in case execute.after binds this child slightly later,
+        // but never record known primary/parent sessions as ended children.
+        if (primaryCache.get(sessionID) !== true && !activeByParent.has(sessionID)) {
+          recentlyEndedChildren.set(sessionID, Date.now())
+        }
         // A parent session going idle does NOT mean its children stopped
         // (subagents run in background, the parent may idle while one is
         // still running): only prune TTL here.
@@ -1388,6 +1106,9 @@ export default {
         clearInterval(timer)
         sessions.clear()
         recentResets.clear()
+        primaryCache.clear()
+        parentSessionOf.clear()
+        agentDefaultCache.clear()
         if (!useSharedState) {
           active.length = 0
           activeByParent.clear()
