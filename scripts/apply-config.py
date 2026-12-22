@@ -513,6 +513,19 @@ def apply_antigravity(tr: Tracker) -> None:
             content = expand_home(read_text_safe(hook_file) or "")
             tr.write(dst_dir / "hooks" / hook_file.name, content, executable=True)
 
+    # Global on-demand skills (progressive disclosure -> saves cold-start tokens)
+    skills_src = src_dir / "skills"
+    skills_dst = dst_dir / "skills"
+    if skills_src.is_dir():
+        for skill_file in sorted(skills_src.rglob("*")):
+            if skill_file.is_symlink() or not skill_file.is_file():
+                continue
+            if any(part in ("__pycache__", "node_modules", ".git") for part in skill_file.parts):
+                continue
+            rel = skill_file.relative_to(skills_src)
+            content = expand_home(read_text_safe(skill_file) or "")
+            tr.write(skills_dst / rel, content, executable=os.access(skill_file, os.X_OK))
+
     # mcp_config.free-router.json -> merge into mcp_config.json
     src = src_dir / "mcp_config.free-router.json"
     dst = dst_dir / "mcp_config.json"

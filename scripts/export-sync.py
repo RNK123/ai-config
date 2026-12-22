@@ -82,6 +82,7 @@ SCAN_SELF_ALLOW_FILES = {"scripts/export-sync.py"}
 MIRRORED_DIRS = (
     ("free-router/src", ".gemini/config/free-router", {".py"}),
     ("opencode/plugins", ".config/opencode/plugins", {".ts", ".js", ".mjs", ".json", ".md"}),
+    ("antigravity/skills", ".gemini/config/skills", {".md", ".json", ".sh", ".py", ".mjs", ".js"}),
 )
 
 
@@ -410,6 +411,9 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
                 sanitize_text_file(hook_src, special_ts=(hook_src.suffix in (".mjs", ".js"))),
                 executable=True,
             )
+
+    agy_skills_dst, agy_skills_home, agy_skills_exts = MIRRORED_DIRS[2]
+    plan.update(collect_directory_plan(HOME / agy_skills_home, agy_skills_dst, allowed_exts=agy_skills_exts))
 
     mcp_cfg = HOME / ".gemini/config/mcp_config.json"
     if mcp_cfg.is_file() and not mcp_cfg.is_symlink():
