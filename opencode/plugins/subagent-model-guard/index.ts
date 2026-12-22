@@ -651,9 +651,9 @@ export default {
           const isGoHeavy = route.provider === "opencode-go"
           throw new Error(
             isGoHeavy
-              ? `[subagent-model-guard] Route OpenCode Go lourde "${route.display}" ($2-$4/M) refusée en auto-spawn : ` +
+              ? `[subagent-model-guard] Route OpenCode Go lourde "${route.display}" (< 90 tours/5 h) refusée en auto-spawn : ` +
                   `réservée à une demande explicite utilisateur pour protéger la fenêtre 5 h Go (20 %/5 h). ` +
-                  `Utilise une route gratuite ou Go économique/Pro autorisée pour ${agent} : ${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`
+                  `Utilise une route gratuite ou Go Eco/Pro autorisée pour ${agent} : ${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`
               : `[subagent-model-guard] Route Tier P2 payante "${route.display}" refusée : Tier P2 = "EXPLICIT USER REQUEST ONLY" ` +
                   `(AGENTS.md §2) — demande explicite utilisateur requise, jamais d'auto-spawn en boucle subagent. ` +
                   `Reste sur une route gratuite ou Go autorisée pour ${agent} : ${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,

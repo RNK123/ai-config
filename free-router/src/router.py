@@ -39,7 +39,7 @@ LOCK_PATH = STATE_DIR / ".router-state.lock"
 DEFAULT_PROVIDER_RPM_CAPS = common.DEFAULT_PROVIDER_RPM_CAPS
 DEFAULT_PROVIDER_PRIMARY_RPD_CAPS = common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS
 DEFAULT_PROVIDER_HARD_RPD_CAPS = common.DEFAULT_PROVIDER_HARD_RPD_CAPS
-CAPPED_RPM_PROVIDERS = {"apinex", "routeway", "opencode-go"}
+CAPPED_RPM_PROVIDERS = {"apinex", "routeway"}
 
 COOLDOWN_RATE_LIMIT_S = 65.0
 COOLDOWN_PROVIDER_429_S = 60.0
@@ -233,7 +233,7 @@ def _check_eligibility(
     """Return (status, retry_at_ts): 'eligible', 'rpd_demoted', 'hard_rpd_exceeded', or 'deferred'."""
     if hard_rpd_caps is not None:
         hard_cap = hard_rpd_caps.get(prov)
-        if hard_cap is not None and _provider_daily_count(state, prov, today) >= hard_cap:
+        if hard_cap is not None and hard_cap > 0 and _provider_daily_count(state, prov, today) >= hard_cap:
             return "hard_rpd_exceeded", 0.0
 
     cd = _cooldown_until(state, label, prov, now)

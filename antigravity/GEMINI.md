@@ -19,7 +19,7 @@
      - Skip for < ~60-line edits, tightly coupled core logic, exact symbol edits, or subtle debug/security/arch; verify output and fall back to Tier 1/2 on error/rate-limit/degraded output.
    - **Tier 1 (`Helium`)**: `Helium (Low)` default `/swarm` worker & Tier 0 fallback; `Helium (Medium)` (or `High` for bounded multi-file work) for standard coding/audits/integration. Avoid `Helium (xHigh)` — escalate to `Neon`.
    - **Tier 2 (`Neon`)**: Escalate `Neon (Low)` → `Medium` → `High` (`xHigh` only for hard root-cause/arch). Keep complex logic, hard debugging, security/perf reviews, and final verification (`git diff` + tests + commits) on `Neon`.
-   - **Tier 2.5 (1M multimodal / unblock)**: Load the `budget-models` skill before invoking `opencode-go/*` or last-resort paid OpenRouter (`never` auto-spawn heavy Go models).
+   - **Tier 2.5 (1M multimodal / unblock)**: `opencode-go/*` Eco/Pro models (flat \$10/mo, generous per-model allowances) may be used freely via `free-router` or `opencode run`; load the `budget-models` skill before invoking **Go Heavy** (< 90 turns/5h — `never` auto-spawn) or last-resort paid OpenRouter (\$5 cap).
 3. **`/swarm` & `invoke_subagent`**:
    - **Active `/swarm`**: Load the `swarm-routing` skill before briefing/spawning workers (`Neon (High)` coordinator, `Helium (Low)` default workers, no cross-phase `fork`, kill idle `Neon` > 3 min).
    - **`invoke_subagent`**: 1–3 lookups directly; `"flash_lite"` trivial recon only; `"flash"` for `browser` and bounded mid-scope (never deep bug/perf/code audits); never parallel `inherit`.

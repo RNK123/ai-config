@@ -18,7 +18,7 @@ DEFAULT_PROVIDER_RPM_CAPS: dict[str, int] = {
     "groq": 12,
     "infron": 15,
     "opencode": 15,
-    "opencode-go": 10,
+    "opencode-go": 25,
     "openrouter": 15,
     "openrouter_paid": 6,
     "routeway": 4,
@@ -27,11 +27,10 @@ DEFAULT_PROVIDER_RPM_CAPS: dict[str, int] = {
 DEFAULT_PROVIDER_PRIMARY_RPD_CAPS: dict[str, int] = {
     "groq": 180,
     "infron": 700,
-    "opencode-go": 45,
+    "opencode-go": 250,
     "openrouter": 700,
 }
 DEFAULT_PROVIDER_HARD_RPD_CAPS: dict[str, int] = {
-    "opencode-go": 80,
     "openrouter_paid": 25,
 }
 

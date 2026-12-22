@@ -3,45 +3,46 @@
 // plus Tier P1/Go-reviewer and Tier P2/Go-heavy). Exact ids, case-insensitive.
 
 export const GO_ECO_ROUTES = [
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode-go/muse-ember-1.1",
   "opencode-go/hy4-flash",
+  "opencode-go/muse-ember-1.1",
+  "opencode-go/deepseek-v4.1-flash",
   "opencode-go/mimo-v2.6-flash",
-  "opencode-go/gpt-6-luna",
-  "opencode-go/claude-haiku-5-5",
-  "opencode-go/qwen3.8-flash",
   "opencode-go/glm-5.3-flash",
+  "opencode-go/longcat-2.5",
+  "opencode-go/qwen3.8-flash",
+  "opencode-go/minimax-m3",
+  "opencode-go/qwen3.7-plus",
+  "opencode-go/claude-haiku-5-5",
+  "opencode-go/gpt-6-luna",
   "opencode-go/minimax-m3.1-flash",
+  "opencode-go/glm-5.3",
+  "opencode-go/hy4",
   "opencode-go/subq-savant-1.4-free",
 ]
 
 export const GO_PRO_ROUTES = [
+  "opencode-go/deepseek-v4.1-flash-fast",
   "opencode-go/mimo-v2.6-pro",
-  "opencode-go/deepseek-v4-pro",
-  "opencode-go/minimax-m4",
-  "opencode-go/hy4",
-  "opencode-go/step-5",
-  "opencode-go/qwen3.7-plus",
-  "opencode-go/minimax-m3",
-  "opencode-go/longcat-2.5",
+  "opencode-go/kimi-k3.2-flash",
   "opencode-go/gpt-5.6-luna",
+  "opencode-go/deepseek-v4-pro",
+  "opencode-go/kimi-k3.1-pro",
+  "opencode-go/minimax-m4",
+  "opencode-go/step-5",
 ]
 
 export const GO_REVIEWER_ONLY_ROUTES = [
-  "opencode-go/glm-5.4",
   "opencode-go/qwen4-max",
-  "opencode-go/glm-5.3",
+  "opencode-go/glm-5.4",
 ]
 
 export const GO_HEAVY_ROUTES = [
-  "opencode-go/grok-4.7",
   "opencode-go/qwen3.8-max",
-  "opencode-go/kimi-k3.1-pro",
   "opencode-go/glm-5.3-fast",
+  "opencode-go/grok-4.7",
   "opencode-go/kimi-k3",
-  "opencode-go/gemini-4-argon",
   "opencode-go/kimi-k3.1-pro-fast",
-  "opencode-go/deepseek-v4.1-flash-fast",
+  "opencode-go/gemini-4-argon",
 ]
 
 export const PRIMARY_ROUTES = [
@@ -69,11 +70,14 @@ export const CODING_WORKER_ROUTES = [
   "tokenlab/DeepSeek-V4.1-Flash",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
+  "opencode-go/glm-5.3",
   "infron/deepseek/deepseek-v4.1-flash-1017:free",
   "infron/qwen/qwen3.8-27b:free",
   "opencode/muse-ember-1.1-free",
   "opencode-go/hy4-flash",
   "opencode-go/mimo-v2.6-flash",
+  "opencode-go/deepseek-v4.1-flash-fast",
+  "opencode-go/kimi-k3.2-flash",
   "opencode-go/gpt-6-luna",
   "opencode-go/claude-haiku-5-5",
   "opencode-go/qwen3.8-flash",
@@ -99,10 +103,14 @@ export const SECONDARY_FREE_ROUTES = [
 ]
 
 export const ARCHITECT_ROUTES = [
+  "opencode-go/glm-5.3",
+  "opencode-go/kimi-k3.1-pro",
   "opencode-go/muse-ember-1.1",
   "opencode-go/mimo-v2.6-pro",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/deepseek-v4-pro",
+  "opencode-go/kimi-k3.2-flash",
+  "opencode-go/deepseek-v4.1-flash-fast",
   "opencode-go/minimax-m4",
   "opencode-go/hy4",
   "opencode-go/step-5",
@@ -123,7 +131,10 @@ export const VISION_ROUTES = [
   "opencode-go/mimo-v2.6-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/deepseek-v4.1-flash",
+  "opencode-go/kimi-k3.2-flash",
   "opencode-go/mimo-v2.6-pro",
+  "opencode-go/kimi-k3.1-pro",
+  "opencode-go/deepseek-v4.1-flash-fast",
   "opencode-go/hy4-flash",
   "opencode-go/gpt-6-luna",
   "opencode-go/claude-haiku-5-5",
@@ -156,6 +167,8 @@ export const MEGA_ROUTES = [
 export const FAST_ROUTES = [
   "tokenlab/Gemma-4-31B-IT",
   "opencode-go/hy4-flash",
+  "opencode-go/deepseek-v4.1-flash-fast",
+  "opencode-go/kimi-k3.2-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/gpt-6-luna",
   "opencode-go/claude-haiku-5-5",
@@ -220,8 +233,11 @@ export const PAID_P2_ROUTES = [
 
 export const REVIEWER_FREE_ROUTES = [
   "opencode-go/mimo-v2.6-pro",
+  "opencode-go/kimi-k3.1-pro",
+  "opencode-go/glm-5.3",
   "opencode-go/deepseek-v4-pro",
   "opencode-go/minimax-m4",
+  "opencode-go/kimi-k3.2-flash",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/hy4",
@@ -285,7 +301,7 @@ export const CAPPED_PROVIDERS = new Set(["apinex", "routeway"])
 // resolve the agent (kept in sync with the local opencode.json).
 export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   worker: "tokenlab/DeepSeek-V4.1-Flash",
-  architect: "opencode-go/muse-ember-1.1",
+  architect: "opencode-go/glm-5.3",
   general: "opencode-go/muse-ember-1.1",
   explore: "opencode-go/deepseek-v4.1-flash",
   vision: "opencode-go/mimo-v2.6-flash",
