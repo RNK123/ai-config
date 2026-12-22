@@ -311,8 +311,9 @@ def plan_and_claim_first(
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         today = _today_str(ts)
         last_used = state.get("last_used") or {}
+        model_failures = state.get("model_failures") or {}
 
-        eligible_primary: list[tuple[tuple[int, float, int], str]] = []
+        eligible_primary: list[tuple[tuple[int, int, float, int], str]] = []
         rpd_demoted_primary: list[str] = []
         deferred_primary: list[tuple[tuple[float, int], str]] = []
         for idx, lbl in enumerate(primaries):
@@ -323,7 +324,8 @@ def plan_and_claim_first(
             if status == "hard_rpd_exceeded":
                 continue
             if status == "eligible":
-                score = (_provider_rpm_count(state, prov), float(last_used.get(lbl, 0.0)), idx)
+                fail_penalty = 1 if int(model_failures.get(lbl, 0)) >= 2 else 0
+                score = (fail_penalty, _provider_rpm_count(state, prov), float(last_used.get(lbl, 0.0)), idx)
                 eligible_primary.append((score, lbl))
             elif status == "rpd_demoted":
                 rpd_demoted_primary.append(lbl)

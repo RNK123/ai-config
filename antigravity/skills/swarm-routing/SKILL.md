@@ -12,10 +12,10 @@ description: >-
 ## Coordinator
 - Prefer `Neon (High)` — never `Carbon`/`Opus`. If started on `Neon (xHigh)` for a non-extreme task, switch self to `Neon (High)` via `swarm(action="model")`.
 - **Start & finish hygiene**: On repos with `origin` and a clean tracked tree, run `git pull --ff-only` before spawning authors. Before concluding, review final `git diff`, commit/push verified milestones, update `<project>/HANDOFF.md` (< 40 lines), and kill **all** workers (including `monitor` and `bench`).
-- **Briefs (ALL phases — audits, editors, AND `verifier`)**: Remind every non-monitor worker to use `~/.local/bin/free-router` CLI (`analyze` for > 300L files/logs, `draft` for > 60L new files), `codegraph explore` if `.codegraph/` exists, `~/.local/bin/bg-build` (serialized via exclusive lock, cap `-j4`/`--maxWorkers=4`) / `~/.local/bin/bench-run`, and stay under the **140K** context cap.
+- **Briefs (ALL phases — audits, editors, AND `verifier`)**: Give exact Tier 0 CLI syntax (`~/.local/bin/free-router analyze -i "<q>" <files...>` for > 300L files/logs; `~/.local/bin/free-router draft -o <out> -i "<spec>" -c <refs...>` for > 60L new files), `codegraph explore "<q>"` first if `.codegraph/` exists, `~/.local/bin/bg-build` (serialized via exclusive lock, cap `-j4`/`--maxWorkers=4`) / `~/.local/bin/bench-run`, and stay under the **140K** context cap (read cap tightens to 150L at 130K).
 - **Workspaces & build serialization**: Use `workspace: "share"` when ≥ 2 workers edit or build concurrently, or centralize full builds/tests on `bench`/`integrator` so workers do not fight for CPU/IO.
 - Avoid empty board-poll turns.
-- Kill finished `Neon` workers promptly instead of leaving them idle in `swarm_wait` > 3 min (avoids 100K+ KV cache-miss spikes on wake).
+- Kill finished workers promptly (`Neon` workers before 3 min idle; `integrator` once merged) instead of leaving them idling in `swarm_wait`.
 
 ## Monitor & Forking
 - **Monitor**: skip on short swarms (< ~15 min); when used, pin strictly to `Helium (Low)`.

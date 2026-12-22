@@ -342,7 +342,8 @@ def _resolve_spec_list(raw_specs: str, cfg: dict, providers: dict) -> list[tuple
             prov_name, model_id = spec.split("/", 1)
             prov = providers.get(prov_name)
             if not prov:
-                sys.stderr.write(f"free-router: skipping unknown provider spec '{spec}'\n")
+                if prov_name not in ("opencode", "opencode-go"):
+                    sys.stderr.write(f"free-router: skipping unknown provider spec '{spec}'\n")
                 continue
             opts = prov.get("options") or {}
             base = str(opts.get("baseURL") or "").rstrip("/")
@@ -725,7 +726,7 @@ def total_files_bytes(paths: list) -> int:
     return total
 
 
-def read_files_bundle(paths: list, max_bytes: int) -> str:
+def read_files_bundle(paths: list, max_bytes: int, line_numbers: bool = False) -> str:
     chunks = []
     total = 0
     for p in paths:
@@ -741,6 +742,9 @@ def read_files_bundle(paths: list, max_bytes: int) -> str:
         truncated = len(raw) > remaining
         text = raw[:remaining].decode("utf-8", errors="replace")
         total += len(raw[:remaining])
+        if line_numbers:
+            numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(text.splitlines(), 1))
+            text = numbered
         suffix = "\n...[TRUNCATED]..." if truncated else ""
         chunks.append(f"=== {path} ===\n{text}{suffix}\n")
     return "\n".join(chunks)
@@ -851,13 +855,14 @@ def handle_tool_call(name: str, args: dict) -> dict:
             if args.get("system"):
                 messages.append({"role": "system", "content": str(args["system"])})
             messages.append({"role": "user", "content": str(args["prompt"])})
-            reply, _ = call_llm(
+            reply, model_used = call_llm(
                 messages,
                 max_tokens=args.get("max_tokens", 2048),
                 chain_key="DEEPSEEK_ASK_MODELS",
                 primary_key="DEEPSEEK_ASK_PRIMARY",
+                allow_reasoning_fallback=False,
             )
-            return {"content": [{"type": "text", "text": reply}], "isError": False}
+            return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
         if name in ("free_analyze_files", "deepseek_analyze_files"):
             paths = args.get("paths") or []
@@ -867,12 +872,13 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 and bool(cfg.get("DEEPSEEK_ANALYZE_MEGA_PRIMARY") or cfg.get("DEEPSEEK_ANALYZE_MEGA_MODELS"))
             )
             bundle_cap = MAX_CONTEXT_BYTES_MEGA if use_mega else max_bytes
-            bundle = read_files_bundle(paths, max_bytes=bundle_cap)
+            bundle = read_files_bundle(paths, max_bytes=bundle_cap, line_numbers=True)
             messages = [
                 {
                     "role": "system",
                     "content": (
                         "You are a concise, precise code & document analyst. "
+                        "Lines are prefixed with 1-based line numbers (`N: ...`); cite those exact line numbers. "
                         "Do NOT run tools or modify files; answer directly from the provided content."
                     ),
                 },
@@ -881,14 +887,15 @@ def handle_tool_call(name: str, args: dict) -> dict:
                     "content": f"{args['instruction']}\n\nFiles:\n{bundle}",
                 },
             ]
-            reply, _ = call_llm(
+            reply, model_used = call_llm(
                 messages,
-                max_tokens=args.get("max_tokens", 2048),
+                max_tokens=args.get("max_tokens", 4096),
                 chain_key="DEEPSEEK_ANALYZE_MEGA_MODELS" if use_mega else "DEEPSEEK_ANALYZE_MODELS",
                 primary_key="DEEPSEEK_ANALYZE_MEGA_PRIMARY" if use_mega else "DEEPSEEK_ANALYZE_PRIMARY",
+                allow_reasoning_fallback=False,
                 per_attempt_timeout_override=90 if use_mega else None,
             )
-            return {"content": [{"type": "text", "text": reply}], "isError": False}
+            return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
         if name in ("free_write_draft", "deepseek_write_draft"):
             out_path = Path(args["output_path"]).expanduser()

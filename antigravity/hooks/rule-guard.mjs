@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 // Deterministic rule-enforcement hook for Antigravity (PreToolUse + PreInvocation).
 // Strictly fail-open (< 30 ms). Enforces:
-//   1. PreToolUse(read_file|view_file): blocks unsliced whole-file reads > 300 lines
-//      (redirecting to free-router analyze or StartLine..EndLine), with 1-retry escape hatch.
-//   2. PreToolUse(run_command): auto-wraps unwrapped heavy build/test/lint commands with
+//   1. PreToolUse(read_file|view_file): blocks unsliced reads and huge slices > 300 lines
+//      (tightened to 150 lines when context >= 130K), redirecting to free-router analyze,
+//      with 1-retry escape hatch.
+//   2. PreToolUse(write_file|write_to_file): blocks creating new standalone files > 60 lines
+//      (tests/docs/scripts/fixtures) or > 100 lines (other new files), redirecting to
+//      free-router draft, with 1-retry escape hatch.
+//   3. PreToolUse(run_command): auto-wraps unwrapped heavy build/test/lint commands with
 //      ~/.local/bin/bg-build (or bench-run for benchmarks) and caps -j / --maxWorkers > 4.
-//   3. PreToolUse(swarm): auto-appends mandatory rule footer (free-router, codegraph,
-//      bg-build/bench-run, 140K cap) to non-monitor worker briefs; blocks forbidden models.
-//   4. PreInvocation: injects a model-visible context warning at 125K / 140K / 160K so
-//      autonomous swarm workers wrap up instead of drifting past 140K.
+//   4. PreToolUse(swarm): auto-appends mandatory rule footer (exact free-router CLI syntax,
+//      codegraph, bg-build/bench-run, 140K cap) to non-monitor worker briefs; blocks forbidden models.
+//   5. PreInvocation: tracks latest context size and injects warnings at 115K / 130K / 140K / 160K.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -17,6 +20,10 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const MAX_UNSLICED_LINES = 300;
+const HIGH_CTX_MAX_READ_LINES = 150;
+const HIGH_CTX_THRESHOLD = 130_000;
+const MAX_NEW_DRAFTABLE_LINES = 60;
+const MAX_NEW_GENERAL_LINES = 100;
 const ESCAPE_TTL_MS = 3 * 60 * 1000;
 const STATE_DIR = path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
 
@@ -26,7 +33,11 @@ const ALLOWLIST_BASENAMES = new Set([
   'HANDOFF.md',
   'AGENTS.md',
   'CLAUDE.md',
+  'plan.json',
 ]);
+
+const WRITE_SKIP_PATH_RE = /(?:^|\/)(?:\.system_generated|\.git|antigravity\/brain)(?:\/|$)/;
+const DRAFTABLE_FILE_RE = /(?:^|\/)(?:tests?|__tests__|specs?|scripts?|docs?|fixtures?|mocks?)\/|\.(?:test|spec)\.[a-z0-9]+$|\.md$/i;
 
 const BINARY_EXTS = new Set([
   '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.bmp', '.avif',
@@ -44,9 +55,12 @@ const ALREADY_WRAPPED_RE = /(?:^|[\s;&|(])(?:~\/\.local\/bin\/|\/home\/[^/\s]+\/
 
 const SWARM_BRIEF_FOOTER =
   '\n\n[Mandatory rules — auto-enforced]\n' +
-  '- Tier 0 (`~/.local/bin/free-router`, $0 quota): use `free-router analyze` instead of whole `read_file` on >300L files/logs; `free-router draft` for new standalone files >60L. Use `codegraph explore "<query>"` first if `.codegraph/` exists.\n' +
+  '- Tier 0 (`~/.local/bin/free-router`, $0 quota, exact CLI syntax):\n' +
+  '  • Analyze >300L files/logs (returns line-numbered findings): `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
+  '  • Draft new standalone files >60L (tests/docs/scripts/boilerplate): `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
+  '- CodeGraph: run `codegraph explore "<query>"` BEFORE grep/find/read_file whenever `.codegraph/` exists.\n' +
   '- Builds/tests/benchmarks: wrap builds/tests/linters with `~/.local/bin/bg-build` (cap `-j4`/`--maxWorkers=4`; serialized via lock) and benchmarks with `~/.local/bin/bench-run`.\n' +
-  '- Context cap: stay < 140K tokens (slice files, bound outputs); wrap up and post if nearing 125K.';
+  '- Context cap: stay < 140K tokens (slices <= 250L; tightened to <= 150L above 130K); wrap up and post if nearing 115K.';
 
 function readStdin() {
   try {
@@ -206,7 +220,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
   const hasStart = args.StartLine !== undefined && args.StartLine !== null;
   const hasEnd = args.EndLine !== undefined && args.EndLine !== null;
   const hasByteOffset = Number(args.ByteOffset ?? 0) > 0;
-  if (hasStart || hasEnd || hasByteOffset) return { decision: 'allow' };
+  if (hasByteOffset) return { decision: 'allow' };
 
   const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
   const resolved = resolveFilePath(rawPath, cwd);
@@ -216,11 +230,31 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
     return { decision: 'allow' };
   }
 
-  const lineCount = countLinesFast(resolved);
-  if (lineCount <= MAX_UNSLICED_LINES) return { decision: 'allow' };
-
   const convId = payload?.conversationId || 'default';
   const state = loadState(convId);
+  const highCtx = Number(state.lastCtxTokens || 0) >= HIGH_CTX_THRESHOLD;
+  const maxLines = highCtx ? HIGH_CTX_MAX_READ_LINES : MAX_UNSLICED_LINES;
+
+  const lineCount = countLinesFast(resolved);
+  let requestedLines = lineCount;
+  let escapeKey = resolved;
+
+  if (hasStart && hasEnd) {
+    const start = Math.max(1, Number(args.StartLine) || 1);
+    const end = Math.max(start, Number(args.EndLine) || start);
+    requestedLines = end - start + 1;
+    escapeKey = `${resolved}:${start}-${end}`;
+  } else if (hasStart) {
+    const start = Math.max(1, Number(args.StartLine) || 1);
+    requestedLines = lineCount > 0 ? Math.max(0, lineCount - start + 1) : 0;
+    escapeKey = `${resolved}:${start}-eof`;
+  } else if (hasEnd) {
+    requestedLines = Math.max(0, Number(args.EndLine) || 0);
+    escapeKey = `${resolved}:1-${requestedLines}`;
+  }
+
+  if (requestedLines <= maxLines) return { decision: 'allow' };
+
   state.readEscapes = state.readEscapes && typeof state.readEscapes === 'object' ? state.readEscapes : {};
 
   // Prune expired escape entries
@@ -228,22 +262,83 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
     if (nowMs - Number(ts) > ESCAPE_TTL_MS) delete state.readEscapes[k];
   }
 
-  if (state.readEscapes[resolved]) {
-    delete state.readEscapes[resolved];
+  if (state.readEscapes[escapeKey]) {
+    delete state.readEscapes[escapeKey];
     saveState(convId, state);
     return { decision: 'allow' };
   }
 
-  state.readEscapes[resolved] = nowMs;
+  state.readEscapes[escapeKey] = nowMs;
   if (!saveState(convId, state)) return { decision: 'allow' }; // fail-open if escape hatch cannot persist
+
+  const isSlice = hasStart || hasEnd;
+  const ctxNote = highCtx ? ` (tightened to ${maxLines}L because context >= 130K)` : '';
+  const targetDesc = isSlice
+    ? `Slice of ${base} requests ${requestedLines} lines (> ${maxLines}L cap${ctxNote}).`
+    : `Whole-file read of ${base} has ~${lineCount} lines (> ${maxLines}L cap${ctxNote}).`;
 
   return {
     decision: 'deny',
     reason:
-      `[rule-guard] Whole-file read blocked: ${base} has ~${lineCount} lines (> ${MAX_UNSLICED_LINES}L cap). ` +
-      `Use free_analyze_files (or \`~/.local/bin/free-router analyze\` in /swarm) to map/triage large files & logs, ` +
-      `or call read_file with explicit StartLine..EndLine (<= 250 lines). ` +
-      `If you genuinely need the full file verbatim, repeat the exact same read_file call once to override.`,
+      `[rule-guard] ${targetDesc} ` +
+      `Use free_analyze_files (MCP) or \`~/.local/bin/free-router analyze -i "<question>" ${rawPath}\` (returns line-numbered findings at $0 quota), ` +
+      `or read a smaller StartLine..EndLine slice (<= ${Math.min(maxLines, 250)} lines). ` +
+      `If you genuinely need this exact range verbatim, repeat the exact same read_file call once to override.`,
+  };
+}
+
+export function handleWriteGuard(payload, nowMs = Date.now()) {
+  const args = payload?.toolCall?.args || {};
+  if (args.Append === true) return { decision: 'allow' };
+
+  const rawPath = args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path ?? args.file_path ?? '';
+  const content = args.Content ?? args.CodeContent ?? args.content ?? '';
+  if (typeof rawPath !== 'string' || !rawPath.trim() || typeof content !== 'string') {
+    return { decision: 'allow' };
+  }
+
+  const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
+  const resolved = resolveFilePath(rawPath, cwd);
+  const base = path.basename(resolved);
+  if (ALLOWLIST_BASENAMES.has(base) || WRITE_SKIP_PATH_RE.test(resolved.replace(/\\/g, '/'))) {
+    return { decision: 'allow' };
+  }
+
+  // Only guard creation of NEW files (existing file rewrites are allowed)
+  try {
+    if (fs.existsSync(resolved)) return { decision: 'allow' };
+  } catch {
+    return { decision: 'allow' };
+  }
+
+  const lineCount = content ? content.split('\n').length : 0;
+  const isDraftable = DRAFTABLE_FILE_RE.test(resolved.replace(/\\/g, '/'));
+  const threshold = isDraftable ? MAX_NEW_DRAFTABLE_LINES : MAX_NEW_GENERAL_LINES;
+  if (lineCount <= threshold) return { decision: 'allow' };
+
+  const convId = payload?.conversationId || 'default';
+  const state = loadState(convId);
+  state.writeEscapes = state.writeEscapes && typeof state.writeEscapes === 'object' ? state.writeEscapes : {};
+
+  for (const [k, ts] of Object.entries(state.writeEscapes)) {
+    if (nowMs - Number(ts) > ESCAPE_TTL_MS) delete state.writeEscapes[k];
+  }
+
+  if (state.writeEscapes[resolved]) {
+    delete state.writeEscapes[resolved];
+    saveState(convId, state);
+    return { decision: 'allow' };
+  }
+
+  state.writeEscapes[resolved] = nowMs;
+  if (!saveState(convId, state)) return { decision: 'allow' };
+
+  return {
+    decision: 'deny',
+    reason:
+      `[rule-guard] Creating new file ${base} (${lineCount} lines > ${threshold}L threshold) directly with write_file is blocked on first try. ` +
+      `Use Tier 0 ($0 quota): free_write_draft (MCP) or \`~/.local/bin/free-router draft -o ${rawPath} -i "<spec>" -c <ref_files...>\`. ` +
+      `If this is tightly-coupled core logic or free-router failed, repeat the exact same write_file call once to override.`,
   };
 }
 
@@ -266,10 +361,19 @@ export function handleSwarmGuard(payload) {
     const name = String(args.name || '').toLowerCase();
     const brief = typeof args.brief === 'string' ? args.brief : '';
     if (name !== 'monitor' && brief.trim()) {
-      const hasFr = /free-router/i.test(brief);
+      const hasFrSyntax = /free-router\s+analyze\s+-i\b/i.test(brief);
       const hasBg = /bg-build|bench-run/i.test(brief);
       const hasCap = /140k|140,000|context cap/i.test(brief);
-      if (!hasFr || !hasBg || !hasCap) {
+      const cwd = typeof payload?.cwd === 'string' ? payload.cwd : '';
+      let needsCg = false;
+      if (cwd) {
+        try {
+          needsCg = fs.existsSync(path.join(cwd, '.codegraph')) && !/codegraph/i.test(brief);
+        } catch {
+          needsCg = false;
+        }
+      }
+      if (!hasFrSyntax || !hasBg || !hasCap || needsCg) {
         return {
           decision: 'allow',
           overwrite: {
@@ -338,16 +442,27 @@ export function handlePreInvocationGuard(payload) {
   const convId = payload?.conversationId || transcriptPath || 'default';
   const state = loadState(convId);
 
-  if (totalCtx < 125_000) {
+  let stateDirty = false;
+  if (totalCtx > 0 && state.lastCtxTokens !== totalCtx) {
+    state.lastCtxTokens = totalCtx;
+    stateDirty = true;
+  }
+
+  if (totalCtx < 115_000) {
     if ((state.lastCtxBucket || 0) > 0) {
       state.lastCtxBucket = 0;
-      saveState(convId, state);
+      stateDirty = true;
     }
+    if (stateDirty) saveState(convId, state);
     return {};
   }
 
-  const bucket = totalCtx >= 160_000 ? 160 : totalCtx >= 140_000 ? 140 : 125;
-  if ((state.lastCtxBucket || 0) >= bucket) return {};
+  const bucket =
+    totalCtx >= 160_000 ? 160 : totalCtx >= 140_000 ? 140 : totalCtx >= 130_000 ? 130 : 115;
+  if ((state.lastCtxBucket || 0) >= bucket) {
+    if (stateDirty) saveState(convId, state);
+    return {};
+  }
 
   state.lastCtxBucket = bucket;
   saveState(convId, state);
@@ -355,8 +470,10 @@ export function handlePreInvocationGuard(payload) {
   const kLabel = `${Math.round(totalCtx / 1000)}K`;
   const urgency =
     bucket >= 140
-      ? `CONTEXT CAP REACHED (${kLabel} >= 140K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs. If you are a /swarm worker, finish your current edit/check and post your final summary to the board now. If you are a main session, update HANDOFF.md (< 40 lines) and tell the user to run /compact or agy-guard rollover.`
-      : `Context is approaching the 140K hard limit (${kLabel} / 140K). Avoid reading large files (use free-router analyze or small slices), bound command outputs, and wrap up this milestone cleanly before hitting 140K.`;
+      ? `CONTEXT CAP REACHED (${kLabel} >= 140K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to 150L). If you are a /swarm worker, finish your current edit/check and post your final summary to the board NOW. If you are a main session, update HANDOFF.md (< 40 lines) and tell the user to run /compact or agy-guard rollover.`
+      : bucket >= 130
+        ? `Context is at ${kLabel} / 140K (read cap tightened to 150L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 140K.`
+        : `Context is approaching the 140K hard limit (${kLabel} / 140K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 140K.`;
 
   return {
     injectSteps: [
@@ -391,6 +508,8 @@ function main() {
       let res = { decision: 'allow' };
       if (toolName === 'read_file' || toolName === 'view_file') {
         res = handleReadGuard(payload);
+      } else if (toolName === 'write_file' || toolName === 'write_to_file') {
+        res = handleWriteGuard(payload);
       } else if (toolName === 'run_command') {
         res = handleRunCommandGuard(payload);
       } else if (toolName === 'swarm') {

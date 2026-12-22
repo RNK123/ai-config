@@ -54,9 +54,33 @@ def dispatch(tool_name: str, tool_args: dict) -> None:
     sys.exit(0)
 
 
+def _looks_like_path(token: str) -> bool:
+    if not token or "\n" in token:
+        return False
+    expanded = Path(token).expanduser()
+    if expanded.exists():
+        return True
+    # Looks like a path only if no whitespace and has path separator or file extension
+    if " " not in token and ("\t" not in token) and ("/" in token or token.startswith(".")):
+        return True
+    return False
+
+
 def cmd_analyze(ns: argparse.Namespace) -> None:
-    instruction = resolve_text(ns.instruction, ns.instruction_file, "instruction")
-    paths = [resolve_path(p) for p in ns.paths]
+    raw_paths = list(ns.flag_paths or []) + list(ns.paths or [])
+    direct_instr = ns.instruction
+    # Ergonomic fallback: accept `free-router analyze file1 file2 "instruction"` or
+    # `free-router analyze "instruction" file1 file2` when -i is omitted.
+    if direct_instr is None and not ns.instruction_file and len(raw_paths) >= 2:
+        if not _looks_like_path(raw_paths[-1]) and any(_looks_like_path(p) for p in raw_paths[:-1]):
+            direct_instr = raw_paths.pop()
+        elif not _looks_like_path(raw_paths[0]) and any(_looks_like_path(p) for p in raw_paths[1:]):
+            direct_instr = raw_paths.pop(0)
+    if not raw_paths:
+        sys.stderr.write("free-router: analyze requires at least one file path\n")
+        sys.exit(2)
+    instruction = resolve_text(direct_instr, ns.instruction_file, "instruction")
+    paths = [resolve_path(p) for p in raw_paths]
     dispatch(
         "free_analyze_files",
         {"paths": paths, "instruction": instruction, "max_tokens": ns.max_tokens},
@@ -64,8 +88,15 @@ def cmd_analyze(ns: argparse.Namespace) -> None:
 
 
 def cmd_draft(ns: argparse.Namespace) -> None:
-    instruction = resolve_text(ns.instruction, ns.instruction_file, "instruction")
-    context_paths = [resolve_path(p) for p in (ns.context or [])]
+    direct_instr = ns.instruction
+    context_raw = list(ns.context or [])
+    for tok in (ns.extra or []):
+        if direct_instr is None and not ns.instruction_file and not _looks_like_path(tok):
+            direct_instr = tok
+        else:
+            context_raw.append(tok)
+    instruction = resolve_text(direct_instr, ns.instruction_file, "instruction")
+    context_paths = [resolve_path(p) for p in context_raw]
     args = {
         "output_path": resolve_path(ns.output),
         "instruction": instruction,
@@ -218,18 +249,20 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_analyze = sub.add_parser("analyze", help="Summarize/map files (>300 lines or multiple >200 lines)")
-    p_analyze.add_argument("-i", "--instruction", help="Analysis instruction (or '-' / stdin)")
+    p_analyze.add_argument("-i", "--instruction", help="Analysis instruction (or '-' / stdin, or trailing positional text)")
     p_analyze.add_argument("--instruction-file", help="Read instruction from file")
-    p_analyze.add_argument("--max-tokens", type=int, default=2048)
-    p_analyze.add_argument("paths", nargs="+", help="File paths to analyze")
+    p_analyze.add_argument("-p", "--paths", dest="flag_paths", action="extend", nargs="+", help="Alias for file paths to analyze")
+    p_analyze.add_argument("--max-tokens", type=int, default=4096)
+    p_analyze.add_argument("paths", nargs="*", help="File paths to analyze (plus optional trailing instruction)")
     p_analyze.set_defaults(func=cmd_analyze)
 
     p_draft = sub.add_parser("draft", help="Generate a standalone file (>60 lines) directly to disk")
     p_draft.add_argument("-o", "--output", required=True, help="Output file path")
     p_draft.add_argument("-c", "--context", action="extend", nargs="+", help="Reference/context file paths")
-    p_draft.add_argument("-i", "--instruction", help="Generation instruction (or '-' / stdin)")
+    p_draft.add_argument("-i", "--instruction", help="Generation instruction (or '-' / stdin, or positional text)")
     p_draft.add_argument("--instruction-file", help="Read instruction from file")
     p_draft.add_argument("--max-tokens", type=int, default=4096)
+    p_draft.add_argument("extra", nargs="*", help="Optional positional instruction and/or context file paths")
     p_draft.set_defaults(func=cmd_draft)
 
     p_agent = sub.add_parser("agent", help="Run an autonomous multi-file edit task via OpenCode CLI")
