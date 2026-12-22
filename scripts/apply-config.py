@@ -28,6 +28,7 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 PLACEHOLDER_RE = re.compile(r"^__YOUR_")
 DSH_ACCOUNT_RE = re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")
 DSH_PLACEHOLDER = "DSH_OPENCODE_GO_ACCOUNT_<YOUR_ACCOUNT_ID>"
+YAML_KV_RE = re.compile(r'^(\s*)(?:-\s*)?(["\']?)([A-Za-z0-9_.-]+)\2(\s*:\s*)(.*)$')
 
 ALL_COMPONENTS = ("codegraph", "antigravity", "free-router", "opencode", "dsh", "bin", "systemd")
 CODEGRAPH_INSTALL_URL = "https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh"
@@ -42,7 +43,7 @@ def expand_home(text: str) -> str:
 
 
 def is_placeholder(value: str) -> bool:
-    return bool(PLACEHOLDER_RE.match(value.strip()))
+    return bool(PLACEHOLDER_RE.match(value.strip().strip('"').strip("'")))
 
 
 def read_text_safe(path: Path) -> str | None:
@@ -53,19 +54,47 @@ def read_text_safe(path: Path) -> str | None:
 
 
 def write_file(path: Path, content: str, *, executable: bool = False, mode: int | None = None) -> None:
+    """Atomically write UTF-8 text via a sibling temp file with exact permissions from creation."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    if mode is not None:
-        path.chmod(mode)
-    elif executable:
-        path.chmod(0o755)
+    target_mode = mode if mode is not None else (0o755 if executable else 0o644)
+    data = content.encode("utf-8")
+    tmp_path: Path | None = None
+    fd = -1
+    try:
+        for _ in range(16):
+            candidate = path.parent / f".{path.name}.tmp.{os.getpid()}.{os.urandom(6).hex()}"
+            try:
+                fd = os.open(str(candidate), os.O_CREAT | os.O_WRONLY | os.O_EXCL, target_mode)
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if fd < 0 or tmp_path is None:
+            raise RuntimeError(f"failed to create unique temp file for {path}")
+        # Ensure exact mode regardless of process umask (no 0644 window for secrets)
+        os.fchmod(fd, target_mode)
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def backup_once(path: Path, *, enabled: bool) -> None:
     """Create ``<path>.bak`` once before modifying an existing file."""
-    if not enabled:
-        return
-    if not path.is_file():
+    if not enabled or not path.is_file():
         return
     bak = path.with_name(path.name + ".bak")
     if not bak.exists():
@@ -91,6 +120,44 @@ def files_identical(a: Path, b: Path) -> bool:
         return a.read_bytes() == b.read_bytes()
     except OSError:
         return False
+
+
+def _yaml_value_paths(text: str) -> tuple[dict[str, str], list[str]]:
+    """Build lightweight indentation-based YAML key->raw_value map and DSH account list."""
+    values: dict[str, str] = {}
+    accounts: list[str] = []
+    seen_accounts: set[str] = set()
+    stack: list[tuple[int, str]] = []
+
+    for raw in text.splitlines():
+        for acct in DSH_ACCOUNT_RE.findall(raw):
+            if acct not in seen_accounts:
+                seen_accounts.add(acct)
+                accounts.append(acct)
+        stripped = raw.lstrip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw) - len(stripped)
+        m = YAML_KV_RE.match(raw)
+        if not m:
+            continue
+        key = m.group(3)
+        val = m.group(5).strip()
+        is_list_item = stripped.startswith("- ")
+        effective_indent = indent + (2 if is_list_item else 0)
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        if key == "id" and is_list_item:
+            clean_id = val.strip('"').strip("'").split(" #", 1)[0].strip()
+            stack.append((indent, clean_id))
+            continue
+        path_parts = [seg for _, seg in stack] + [key.lower()]
+        values[".".join(path_parts)] = val
+        # Also track nested mapping keys for child lines
+        if not val or val.startswith("#"):
+            stack.append((effective_indent, key.lower()))
+
+    return values, accounts
 
 
 # ---------------------------------------------------------------------------
@@ -123,15 +190,24 @@ class Tracker:
             self.unchanged += 1
 
     def write(self, path: Path, content: str, *, executable: bool = False, mode: int | None = None) -> None:
-        """Write a text file with backup + dry-run support."""
+        """Write a text file atomically with backup + dry-run + mode-drift reporting."""
         exists = path.is_file()
+        target_mode = mode if mode is not None else (0o755 if executable else None)
         if exists:
             current = read_text_safe(path)
             if current is not None and current == content:
+                if target_mode is not None:
+                    try:
+                        actual_mode = stat.S_IMODE(path.stat().st_mode)
+                    except OSError:
+                        actual_mode = target_mode
+                    if actual_mode != target_mode:
+                        print(f"{self.prefix}[CHMOD] {path} ({oct(actual_mode)} -> {oct(target_mode)})")
+                        self.updated += 1
+                        if not self.dry_run:
+                            path.chmod(target_mode)
+                        return
                 self._record("unchanged", path)
-                if mode is not None:
-                    if not self.dry_run:
-                        path.chmod(mode)
                 return
             self._record("update", path)
         else:
@@ -283,28 +359,46 @@ def apply_antigravity(tr: Tracker) -> None:
             print(f"{tr.prefix}[WARN] failed to parse {src}", file=sys.stderr)
             return
 
-        # Expand $HOME in the template
-        def expand_obj(obj: Any) -> Any:
-            if isinstance(obj, dict):
-                return {k: expand_obj(v) for k, v in obj.items()}
-            if isinstance(obj, list):
-                return [expand_obj(v) for v in obj]
-            if isinstance(obj, str):
-                return expand_home(obj)
-            return obj
-
-        template = expand_obj(template)
+        template = _expand_json(template)
         template_servers = template.get("mcpServers", {})
+        if not isinstance(template_servers, dict):
+            template_servers = {}
 
-        # Load existing local mcp_config.json
+        # Load existing local mcp_config.json — NEVER wipe secrets on malformed JSON
         existing: dict[str, Any] = {}
         if dst.is_file():
+            raw_existing = read_text_safe(dst)
+            if raw_existing is None:
+                print(f"{tr.prefix}[ERROR] failed to read {dst}; refusing to overwrite.", file=sys.stderr)
+                return
             try:
-                existing = json.loads(read_text_safe(dst) or "{}")
-            except json.JSONDecodeError:
-                existing = {}
+                parsed = json.loads(raw_existing)
+            except json.JSONDecodeError as exc:
+                print(
+                    f"{tr.prefix}[ERROR] malformed JSON in {dst} ({exc}); refusing to overwrite.",
+                    file=sys.stderr,
+                )
+                return
+            if not isinstance(parsed, dict):
+                print(
+                    f"{tr.prefix}[ERROR] expected JSON object in {dst}; refusing to overwrite.",
+                    file=sys.stderr,
+                )
+                return
+            existing = parsed
 
-        existing_servers = existing.get("mcpServers", {})
+        raw_servers = existing.get("mcpServers")
+        if raw_servers is None:
+            existing_servers: dict[str, Any] = {}
+        elif isinstance(raw_servers, dict):
+            existing_servers = raw_servers
+        else:
+            print(
+                f"{tr.prefix}[ERROR] expected 'mcpServers' object in {dst}; refusing to overwrite.",
+                file=sys.stderr,
+            )
+            return
+
         cg_bin = find_codegraph_bin()
         # Preserve all other entries, only set/update managed servers
         for key, val in template_servers.items():
@@ -320,6 +414,15 @@ def apply_antigravity(tr: Tracker) -> None:
                         file=sys.stderr,
                     )
                     continue
+            if isinstance(val, dict) and isinstance(existing_servers.get(key), dict):
+                val = _merge_dict(
+                    val,
+                    existing_servers[key],
+                    tr,
+                    prefix=f"mcp_config.json:{key}",
+                    preserve_extra_local=True,
+                    preserve_all_extra=True,
+                )
             existing_servers[key] = val
         existing["mcpServers"] = existing_servers
 
@@ -336,11 +439,15 @@ def apply_free_router(tr: Tracker) -> None:
     src_dir = REPO_DIR / "free-router"
     dst_dir = HOME / ".gemini/config/free-router"
 
-    # Copy src/*.py
+    # Copy src/**/*.py (preserving nested layout)
     src_py = src_dir / "src"
     if src_py.is_dir():
-        for py_file in sorted(src_py.glob("*.py")):
-            tr.copy(py_file, dst_dir / py_file.name)
+        for py_file in sorted(src_py.rglob("*.py")):
+            if py_file.is_symlink() or not py_file.is_file():
+                continue
+            if any(part in ("__pycache__", "node_modules", ".git") for part in py_file.parts):
+                continue
+            tr.copy(py_file, dst_dir / py_file.relative_to(src_py))
 
     # Copy bin/free-router
     fr_bin = src_dir / "bin" / "free-router"
@@ -364,14 +471,14 @@ def apply_free_router(tr: Tracker) -> None:
                 k, v = stripped.split("=", 1)
                 local_values[k.strip()] = v.strip()
 
-        # Parse template lines (skip the 4-line auto-generated template banner)
+        # Strip auto-generated template header comment block cleanly (no hardcoded line count)
         raw_lines = template_text.splitlines()
         if raw_lines and raw_lines[0].startswith("# Template generated automatically from"):
             idx = 0
-            while idx < len(raw_lines) and (raw_lines[idx].startswith("#") or not raw_lines[idx].strip()):
+            while idx < len(raw_lines) and raw_lines[idx].startswith("#"):
                 idx += 1
-                if idx >= 5:
-                    break
+            while idx < len(raw_lines) and not raw_lines[idx].strip():
+                idx += 1
             raw_lines = raw_lines[idx:]
 
         out_lines: list[str] = []
@@ -387,7 +494,6 @@ def apply_free_router(tr: Tracker) -> None:
             template_keys.add(key)
 
             if is_placeholder(val):
-                # Check local for a real value
                 local_val = local_values.get(key, "")
                 if local_val and not is_placeholder(local_val):
                     out_lines.append(f"{key}={local_val}")
@@ -395,7 +501,6 @@ def apply_free_router(tr: Tracker) -> None:
                     out_lines.append(f"{key}={val}")
                     tr.note_missing(f"free-router.env:{key}")
             else:
-                # Non-placeholder: update from template with $HOME expanded
                 out_lines.append(f"{key}={expand_home(val)}")
 
         # Append local-only keys
@@ -432,19 +537,30 @@ def _merge_dict(
     *,
     prefix: str = "opencode.json",
     preserve_extra_local: bool = False,
+    preserve_all_extra: bool = False,
+    _parts: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Recursively merge template dict into local, preserving secrets and tracking placeholders."""
     result: dict[str, Any] = {}
     for key, tval in template.items():
-        path = f"{prefix}:{key}" if prefix == "opencode.json" else f"{prefix}.{key}"
+        path = f"{prefix}:{key}" if not _parts else f"{prefix}.{key}"
         lval = local.get(key)
+        child_parts = _parts + (key,)
         if isinstance(tval, dict):
+            child_preserve = (
+                preserve_all_extra
+                or (len(_parts) == 0 and key in ("provider", "mcp"))
+                or (len(_parts) == 2 and _parts[0] == "provider" and key in ("options", "models"))
+                or (len(_parts) == 3 and _parts[0] == "provider" and _parts[2] == "options" and key == "headers")
+            )
             result[key] = _merge_dict(
                 tval,
                 lval if isinstance(lval, dict) else {},
                 tr,
                 prefix=path,
-                preserve_extra_local=(key in ("provider", "mcp")),
+                preserve_extra_local=child_preserve,
+                preserve_all_extra=preserve_all_extra,
+                _parts=child_parts,
             )
         elif isinstance(tval, list):
             result[key] = tval
@@ -471,40 +587,63 @@ def apply_opencode(tr: Tracker) -> None:
     template_path = src_dir / "opencode.json.template"
     dst_json = dst_dir / "opencode.json"
     if template_path.is_file():
+        template: dict[str, Any] | None = None
         try:
-            template = json.loads(read_text_safe(template_path) or "{}")
+            parsed_t = json.loads(read_text_safe(template_path) or "{}")
+            if isinstance(parsed_t, dict):
+                template = _expand_json(parsed_t)
+            else:
+                print(f"{tr.prefix}[WARN] expected JSON object in {template_path}", file=sys.stderr)
         except json.JSONDecodeError:
             print(f"{tr.prefix}[WARN] failed to parse {template_path}", file=sys.stderr)
-            return
-        template = _expand_json(template)
 
-        # Resolve or skip codegraph MCP entry depending on binary availability
-        mcp_block = template.get("mcp")
-        if isinstance(mcp_block, dict) and isinstance(mcp_block.get("codegraph"), dict):
-            cg_bin = find_codegraph_bin()
-            if cg_bin:
-                cmd = mcp_block["codegraph"].get("command")
-                if isinstance(cmd, list) and cmd:
-                    cmd[0] = cg_bin
-            elif not (tr.dry_run and tr.codegraph_planned):
-                print(
-                    f"{tr.prefix}[WARN] codegraph binary not found; skipping OpenCode MCP entry.",
-                    file=sys.stderr,
-                )
-                mcp_block.pop("codegraph", None)
-                if not mcp_block:
-                    template.pop("mcp", None)
+        if template is not None:
+            # Resolve or skip codegraph MCP entry depending on binary availability
+            mcp_block = template.get("mcp")
+            if isinstance(mcp_block, dict) and isinstance(mcp_block.get("codegraph"), dict):
+                cg_bin = find_codegraph_bin()
+                if cg_bin:
+                    cmd = mcp_block["codegraph"].get("command")
+                    if isinstance(cmd, list) and cmd:
+                        cmd[0] = cg_bin
+                elif not (tr.dry_run and tr.codegraph_planned):
+                    print(
+                        f"{tr.prefix}[WARN] codegraph binary not found; skipping OpenCode MCP entry.",
+                        file=sys.stderr,
+                    )
+                    mcp_block.pop("codegraph", None)
+                    if not mcp_block:
+                        template.pop("mcp", None)
 
-        local: dict[str, Any] = {}
-        if dst_json.is_file():
-            try:
-                local = json.loads(read_text_safe(dst_json) or "{}")
-            except json.JSONDecodeError:
-                local = {}
+            local: dict[str, Any] | None = {}
+            if dst_json.is_file():
+                raw_local = read_text_safe(dst_json)
+                if raw_local is None:
+                    print(f"{tr.prefix}[ERROR] failed to read {dst_json}; refusing to overwrite.", file=sys.stderr)
+                    local = None
+                else:
+                    try:
+                        parsed = json.loads(raw_local)
+                    except json.JSONDecodeError as exc:
+                        print(
+                            f"{tr.prefix}[ERROR] malformed JSON in {dst_json} ({exc}); refusing to overwrite.",
+                            file=sys.stderr,
+                        )
+                        local = None
+                    else:
+                        if isinstance(parsed, dict):
+                            local = parsed
+                        else:
+                            print(
+                                f"{tr.prefix}[ERROR] expected JSON object in {dst_json}; refusing to overwrite.",
+                                file=sys.stderr,
+                            )
+                            local = None
 
-        merged = _merge_dict(template, local, tr)
-        content = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
-        tr.write(dst_json, content, mode=0o600)
+            if local is not None:
+                merged = _merge_dict(template, local, tr)
+                content = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
+                tr.write(dst_json, content, mode=0o600)
 
     # Copy AGENTS.md
     agents_src = src_dir / "AGENTS.md"
@@ -512,18 +651,17 @@ def apply_opencode(tr: Tracker) -> None:
         content = expand_home(read_text_safe(agents_src) or "")
         tr.write(dst_dir / "AGENTS.md", content)
 
-    # Copy plugins (preserve subdirs, do not delete unrelated local plugins)
+    # Copy plugins (preserve subdirs, skip symlinks, do not delete unrelated local plugins)
     plugins_src = src_dir / "plugins"
     plugins_dst = dst_dir / "plugins"
     if plugins_src.is_dir():
         for src_file in sorted(plugins_src.rglob("*")):
-            if not src_file.is_file():
+            if src_file.is_symlink() or not src_file.is_file():
                 continue
             if any(part in ("__pycache__", "node_modules", ".git") for part in src_file.parts):
                 continue
             rel = src_file.relative_to(plugins_src)
-            dst_file = plugins_dst / rel
-            tr.copy(src_file, dst_file)
+            tr.copy(src_file, plugins_dst / rel)
 
 
 # ---------------------------------------------------------------------------
@@ -540,26 +678,65 @@ def apply_dsh(tr: Tracker) -> None:
     template_text = read_text_safe(src) or ""
     local_text = read_text_safe(dst) if dst.is_file() else None
 
-    # Check if local has a real DSH account token
-    local_account: str | None = None
-    if local_text:
-        m = DSH_ACCOUNT_RE.search(local_text)
-        if m:
-            local_account = m.group(0)
+    local_values, local_accounts = _yaml_value_paths(local_text) if local_text else ({}, [])
+    account_idx = 0
+    stack: list[tuple[int, str]] = []
 
-    # Process template
     out_lines: list[str] = []
     for raw in template_text.splitlines():
         line = expand_home(raw)
-        if DSH_PLACEHOLDER in line:
-            if local_account:
-                line = line.replace(DSH_PLACEHOLDER, local_account)
+        stripped = line.lstrip()
+        path_key: str | None = None
+        m = YAML_KV_RE.match(line) if stripped and not stripped.startswith("#") else None
+        if m:
+            indent = len(line) - len(stripped)
+            key = m.group(3)
+            val = m.group(5).strip()
+            is_list_item = stripped.startswith("- ")
+            effective_indent = indent + (2 if is_list_item else 0)
+            while stack and stack[-1][0] >= indent:
+                stack.pop()
+            if key == "id" and is_list_item:
+                clean_id = val.strip('"').strip("'").split(" #", 1)[0].strip()
+                stack.append((indent, clean_id))
             else:
-                tr.note_missing("dsh/cordis.patch.yml:DSH_OPENCODE_GO_ACCOUNT")
+                path_key = ".".join([seg for _, seg in stack] + [key.lower()])
+                if not val or val.startswith("#"):
+                    stack.append((effective_indent, key.lower()))
+
+        # Restore all DSH_OPENCODE_GO_ACCOUNT_* IDs (per-path first, then sequential fallback)
+        if DSH_PLACEHOLDER in line:
+            local_val = local_values.get(path_key, "") if path_key else ""
+            acct_match = DSH_ACCOUNT_RE.search(local_val) if local_val else None
+            while DSH_PLACEHOLDER in line:
+                replacement: str | None = None
+                if acct_match:
+                    replacement = acct_match.group(0)
+                    acct_match = None
+                elif account_idx < len(local_accounts):
+                    replacement = local_accounts[account_idx]
+                    account_idx += 1
+                elif len(local_accounts) == 1:
+                    replacement = local_accounts[0]
+                if replacement:
+                    line = line.replace(DSH_PLACEHOLDER, replacement, 1)
+                else:
+                    tr.note_missing("dsh/cordis.patch.yml:DSH_OPENCODE_GO_ACCOUNT")
+                    break
+
+        # Restore any redacted __YOUR_*__ YAML secret value at the matching path
+        if m and is_placeholder(m.group(5)):
+            local_val = local_values.get(path_key, "") if path_key else ""
+            if local_val and not is_placeholder(local_val):
+                prefix_end = m.start(5)
+                line = f"{line[:prefix_end]}{local_val}"
+            else:
+                tr.note_missing(f"dsh/cordis.patch.yml:{m.group(3)}")
+
         out_lines.append(line)
 
     content = "\n".join(out_lines) + "\n"
-    tr.write(dst, content)
+    tr.write(dst, content, mode=0o600)
 
 
 # ---------------------------------------------------------------------------
@@ -570,7 +747,7 @@ def apply_dsh(tr: Tracker) -> None:
 def apply_bin(tr: Tracker) -> None:
     src_dir = REPO_DIR / "bin"
     dst_dir = HOME / ".local/bin"
-    for name in ("bg-build", "bench-run"):
+    for name in ("bg-build", "bench-run", "ai-config-sync"):
         src = src_dir / name
         if src.is_file():
             tr.copy(src, dst_dir / name, executable=True)
@@ -582,12 +759,18 @@ def apply_bin(tr: Tracker) -> None:
 
 
 def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
-    src_dir = REPO_DIR / "free-router" / "systemd"
     dst_dir = HOME / ".config/systemd/user"
     installed_timers: list[str] = []
-    if src_dir.is_dir():
-        for unit in sorted(src_dir.glob("free-router-*")):
-            if unit.suffix in (".service", ".timer"):
+    sources = (
+        (REPO_DIR / "free-router" / "systemd", "free-router-*"),
+        (REPO_DIR / "systemd", "ai-config-sync.*"),
+    )
+    for src_dir, pattern in sources:
+        if not src_dir.is_dir():
+            continue
+        for unit in sorted(src_dir.glob(pattern)):
+            if unit.suffix in (".service", ".timer") and unit.is_file():
+                # Preserve %h systemd specifier; expand $HOME if present
                 content = expand_home(read_text_safe(unit) or "")
                 tr.write(dst_dir / unit.name, content)
                 if unit.suffix == ".timer":
@@ -641,7 +824,7 @@ def main() -> int:
     parser.add_argument(
         "--enable-systemd",
         action="store_true",
-        help="Reload systemd --user and enable/start free-router timers after installing units.",
+        help="Reload systemd --user and enable/start free-router and ai-config-sync timers after installing units.",
     )
     args = parser.parse_args()
 

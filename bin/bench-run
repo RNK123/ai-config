@@ -28,7 +28,7 @@ fi
 # Acquire exclusive lock before spawning the scope so concurrent benchmarks and
 # bg-build jobs never overlap across sessions.
 if [[ "${BENCH_RUN_NO_LOCK:-0}" != "1" && "${BENCH_RUN_LOCKED:-0}" != "1" && "${BG_BUILD_ACTIVE:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
-    RUNTIME_DIR="/run/user/$(id -u)"
+    RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     if [[ -d "$RUNTIME_DIR" && -w "$RUNTIME_DIR" ]]; then
         LOCK_FILE="${AGY_PERF_LOCK:-${RUNTIME_DIR}/agy-perf.lock}"
     else

@@ -44,13 +44,14 @@ systemd/
 ## Zero-leak guarantees
 
 - Every API key, token, password, account ID, and personal `$HOME` path is stripped or templated (`__YOUR_*__`, `$HOME`, `<YOUR_ACCOUNT_ID>`) before anything is written into the repo.
-- `export-sync.py` harvests live local secrets **in memory only** from `~/.gemini/config/free-router.env`, `~/.config/opencode/opencode.json`, `~/.config/opencode/service.json`, and `~/.gemini/config/mcp_config.json`.
-- Before staging, committing, or pushing, it scans the entire repo tree against **both**:
+- `export-sync.py` harvests live local secrets **in memory only** from `~/.gemini/config/free-router.env`, `~/.config/opencode/opencode.json`, `~/.config/opencode/service.json`, `~/.gemini/config/mcp_config.json`, and `~/.dsh/profiles/desktop/cordis.patch.yml` (including `DSH_OPENCODE_GO_ACCOUNT_*` IDs and any literal YAML secrets).
+- Every exported payload is sanitized and scanned **in memory before writing a single byte** into the repo, then written atomically via sibling temp files + `os.replace()`.
+- Before staging, committing, or pushing, it also scans the full repo tree against **both**:
   - the exact-match blocklist of every harvested live secret, and
-  - high-confidence secret regexes (OpenRouter, Anthropic, OpenAI, Groq, GitHub, Google, AWS, Slack, NVIDIA NIM, HuggingFace, Cerebras, private key blocks, `Bearer` literals, unredacted DSH account IDs).
-- Any hit prints `ABORT: Potential secret/PII leak detected` and exits with **code 2** — nothing is committed or pushed.
+  - high-confidence secret regexes (OpenRouter, Anthropic, OpenAI, Groq, xAI, Perplexity, GitHub, Google API & OAuth `ya29.`, AWS, Slack, NVIDIA NIM, HuggingFace, Cerebras, 3-part JWT, private key blocks, `Bearer` literals, unredacted DSH account IDs).
+- Any hit prints `ABORT: Potential secret/PII leak detected` and exits with **code 2** — nothing is written (on pre-write hit), committed, or pushed.
 - `.gitignore` excludes `*.env`, `service.json`, logs, locks, runtime caches, and benchmark/router state files.
-- Export/sync runs are serialized through `/tmp/ai-config-sync.lock`.
+- Export/sync runs are serialized through `${XDG_RUNTIME_DIR}/ai-config-sync.lock` (fallback `/tmp/ai-config-sync-<uid>.lock`), opened with `O_CREAT | O_RDWR | O_NOFOLLOW` mode `0600`.
 
 ## Quickstart
 
@@ -69,7 +70,7 @@ python3 scripts/apply-config.py --only free-router,opencode
 python3 scripts/apply-config.py --enable-systemd
 ```
 
-`apply-config.py` merges template values into your existing configs and keeps any local API keys, tokens, and passwords intact. It also automatically installs [CodeGraph](https://github.com/colbymchenry/codegraph) (100% local SQLite code graph, telemetry disabled, `.codegraph/` added to global Git ignore) and wires it into Antigravity & OpenCode; agents then auto-index any medium/large Git repo (50–5,000 tracked files) on first use without touching `git status`.
+`apply-config.py` merges template values into your existing configs using atomic writes (`0600` from creation on secret files) and refuses to overwrite malformed local JSON. It installs `bin/{bg-build,bench-run,ai-config-sync}` and `systemd/` units (`free-router-*` and `ai-config-sync.{service,timer}`); `--enable-systemd` reloads `systemd --user` and enables/starts all installed timers. It also automatically installs [CodeGraph](https://github.com/colbymchenry/codegraph) (100% local SQLite code graph, telemetry disabled, `.codegraph/` added to global Git ignore) and wires it into Antigravity & OpenCode; agents then auto-index any medium/large Git repo (50–5,000 tracked files) on first use without touching `git status`.
 
 After applying, the summary lists every unresolved placeholder. Fill those in on the target machine:
 
@@ -101,7 +102,8 @@ Behavior notes:
 
 - Exit code `0` means clean and (when applicable) synced; `2` means the leak scan aborted the run.
 - Commit messages are derived from changed top-level directories (e.g. `sync: update free-router, opencode`).
-- Pushes are never forced; on a rejected push it rebases onto `origin/<branch>` and retries once.
+- Pushes are never forced; on a rejected push it rebases onto `origin/<branch>` and retries once (aborting cleanly on rebase conflicts and refusing automatic rebase on detached `HEAD`).
+- `bg-build` (shared `flock -o -s`) and `bench-run` (exclusive `flock -o -x`) coordinate via `${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agy-perf.lock` so builds and benchmarks never overlap.
 
 ### Optional auto-sync timer
 

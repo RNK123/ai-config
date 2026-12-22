@@ -4,36 +4,50 @@
 Zero-leak design:
   1. Loads every real secret value from local config files in memory only.
   2. Strips/templates all API keys, tokens, passwords, and personal $HOME paths.
-  3. Scans the entire repository tree against BOTH the live local secret blocklist
+  3. Scans every exported payload in memory BEFORE writing a single byte to REPO_DIR.
+  4. Writes atomically (sibling temp file + os.replace) only after pre-write scan passes.
+  5. Scans the full repository tree against BOTH the live local secret blocklist
      AND high-confidence secret regexes before staging/committing/pushing.
-  4. Aborts with non-zero exit (without committing or pushing) on any suspected leak.
+  6. Aborts with exit code 2 (without writing/committing/pushing) on any suspected leak.
 """
 from __future__ import annotations
 
 import argparse
+import codecs
 import fcntl
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 HOME = Path.home()
 HOME_STR = str(HOME)
 REPO_DIR = Path(__file__).resolve().parent.parent
-LOCK_FILE = Path("/tmp/ai-config-sync.lock")
 
-# Env variable names whose values must ALWAYS be redacted in free-router.env.template
-ENV_SECRET_KEY_RE = re.compile(
-    r"(^|_)(API_KEY|KEY|TOKEN|SECRET|PASSWORD|PASS|AUTH)$", re.IGNORECASE
-)
 # Explicit non-secret env keys that might match broad patterns (e.g. RPM limits)
 ENV_NON_SECRET_KEYS = {
     "DEEPSEEK_TOKENLAB_RPM",
 }
+# Known camelCase schema keys that are NOT secret values
+NON_SECRET_KEYS_LOWER = {
+    "apikeyenv",
+    "maxtokens",
+    "maxtokensfield",
+}
+
+# Unified secret-key matcher (applied after camelCase -> snake_case boundary split).
+# Matches KEY, KEYS, APIKEY, API_KEY, API_KEYS, x-api-key, AUTHORIZATION, COOKIE,
+# CREDENTIAL(S), PASSWD, PASS, PASSWORD, SECRET, TOKEN, AUTH, and *_key / *_api_key /
+# *_token / *_secret / *_password / *_auth suffixes.
+ENV_SECRET_KEY_RE = re.compile(
+    r"(?:^|[_-])(?:(?:API[_-]?)?KEYS?|TOKEN|SECRET|PASSWORD|PASSWD|PASS|AUTH|AUTHORIZATION|COOKIE|CREDENTIALS?)$"
+    r"|^(?:X[-_]?API[-_]?KEY)$",
+    re.IGNORECASE,
+)
 
 # High-confidence secret patterns that must NEVER appear in the public repo
 HARD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
@@ -41,22 +55,51 @@ HARD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("Anthropic key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
     ("OpenAI key", re.compile(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}")),
     ("Groq key", re.compile(r"gsk_[A-Za-z0-9]{20,}")),
+    ("xAI key", re.compile(r"xai-[A-Za-z0-9_-]{20,}")),
+    ("Perplexity key", re.compile(r"pplx-[A-Za-z0-9_-]{20,}")),
     ("GitHub token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
     ("Google API key", re.compile(r"AIza[0-9A-Za-z_-]{30,}")),
+    ("Google OAuth token", re.compile(r"ya29\.[0-9A-Za-z._-]{20,}")),
     ("AWS access key", re.compile(r"AKIA[0-9A-Z]{16}")),
     ("Slack token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{16,}")),
     ("NVIDIA NIM key", re.compile(r"nvapi-[A-Za-z0-9_-]{20,}")),
     ("HuggingFace token", re.compile(r"hf_[A-Za-z0-9]{20,}")),
     ("Cerebras key", re.compile(r"csk-[A-Za-z0-9]{20,}")),
+    ("JWT token", re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
     ("Unredacted DSH Go account ID", re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")),
     ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |)?PRIVATE KEY-----")),
     ("Bearer literal", re.compile(r"Bearer\s+[A-Za-z0-9._-]{24,}")),
 ]
 
+DSH_ACCOUNT_RE = re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")
+YAML_KV_RE = re.compile(r'^(\s*(?:-\s*)?)(["\']?)([A-Za-z0-9_.-]+)\2(\s*:\s*)(.+)$')
+
 # Files/dirs inside repo to skip when scanning
 SCAN_SKIP_DIRS = {".git", "__pycache__", "node_modules"}
 # Scripts that intentionally mention regex patterns or paths
 SCAN_SELF_ALLOW_FILES = {"scripts/export-sync.py"}
+# Mirrored directory trees where stale files are pruned during export
+MIRRORED_DIRS = (
+    ("free-router/src", ".gemini/config/free-router", {".py"}),
+    ("opencode/plugins", ".config/opencode/plugins", {".ts", ".js", ".mjs", ".json", ".md"}),
+)
+
+
+def lock_file_path() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if runtime_dir:
+        return Path(runtime_dir) / "ai-config-sync.lock"
+    return Path(f"/tmp/ai-config-sync-{os.getuid()}.lock")
+
+
+def is_secret_key(key: str) -> bool:
+    """Return True if a config/env/YAML key name likely holds a secret value."""
+    k = key.strip()
+    if not k or k.upper() in ENV_NON_SECRET_KEYS or k.lower() in NON_SECRET_KEYS_LOWER:
+        return False
+    # Split camelCase boundaries (apiKey -> api_Key, accessToken -> access_Token)
+    normalized = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", k)
+    return bool(ENV_SECRET_KEY_RE.search(normalized))
 
 
 def normalize_home(text: str) -> str:
@@ -64,16 +107,54 @@ def normalize_home(text: str) -> str:
     return text.replace(HOME_STR, "$HOME")
 
 
+def strip_url_credentials(url: str) -> str:
+    """Strip embedded user[:pass]@ credentials from scheme:// URLs."""
+    return re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+@)", r"\1", url)
+
+
+def _is_yaml_literal_secret(raw_val: str) -> bool:
+    val = raw_val.strip()
+    if not val or val.startswith(("__YOUR_", "[", "{", "!!js", "#", "$")):
+        return False
+    # Ignore trailing inline comments when checking bare scalars
+    if val[0] not in ('"', "'"):
+        val_bare = val.split(" #", 1)[0].strip()
+    else:
+        val_bare = val
+    unquoted = val_bare.strip('"').strip("'").strip()
+    if not unquoted or unquoted.startswith(("__YOUR_", "$")):
+        return False
+    if unquoted.lower() in ("true", "false", "null", "~"):
+        return False
+    return True
+
+
 def collect_live_secrets() -> set[str]:
     """Harvest actual secret values currently present in local config files (in-memory only)."""
     secrets: set[str] = set()
 
     def add_secret(val: Any) -> None:
-        if isinstance(val, str):
-            v = val.strip().strip('"').strip("'")
-            # Ignore placeholders and short strings (e.g. env var names or booleans)
-            if len(v) >= 12 and not v.startswith("__YOUR_") and not v.startswith("$"):
-                secrets.add(v)
+        if not isinstance(val, str):
+            return
+        v = val.strip().strip('"').strip("'")
+        # Ignore placeholders and short strings (e.g. env var names or booleans)
+        if len(v) >= 12 and not v.startswith("__YOUR_") and not v.startswith("$"):
+            secrets.add(v)
+        if v.lower().startswith("bearer "):
+            tok = v[7:].strip()
+            if len(tok) >= 12 and not tok.startswith("__YOUR_") and not tok.startswith("$"):
+                secrets.add(tok)
+
+    def walk_json(obj: Any) -> None:
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                if is_secret_key(k) and isinstance(v, str):
+                    add_secret(v)
+                else:
+                    walk_json(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk_json(item)
 
     # 1) free-router.env
     env_path = HOME / ".gemini/config/free-router.env"
@@ -83,67 +164,58 @@ def collect_live_secrets() -> set[str]:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            k = k.strip()
-            if k not in ENV_NON_SECRET_KEYS and ENV_SECRET_KEY_RE.search(k):
+            if is_secret_key(k):
                 add_secret(v)
 
     # 2) opencode.json
     oc_path = HOME / ".config/opencode/opencode.json"
     if oc_path.is_file():
         try:
-            data = json.loads(oc_path.read_text(encoding="utf-8"))
+            walk_json(json.loads(oc_path.read_text(encoding="utf-8")))
         except Exception:
-            data = {}
-        def walk_json(obj: Any) -> None:
-            if isinstance(obj, dict):
-                for k, v in obj.items():
-                    kl = k.lower()
-                    if kl in ("apikey", "api_key", "x-api-key", "token", "secret", "password", "authorization"):
-                        add_secret(v)
-                    else:
-                        walk_json(v)
-            elif isinstance(obj, list):
-                for item in obj:
-                    walk_json(item)
-        walk_json(data)
+            pass
 
     # 3) opencode/service.json (never exported, but verify its password never leaks anywhere)
     svc_path = HOME / ".config/opencode/service.json"
     if svc_path.is_file():
         try:
             svc = json.loads(svc_path.read_text(encoding="utf-8"))
-            add_secret(svc.get("password"))
+            if isinstance(svc, dict):
+                add_secret(svc.get("password"))
+                walk_json(svc)
         except Exception:
             pass
 
-    # 4) mcp_config.json (harvest any secret env values across all configured MCP servers)
+    # 4) mcp_config.json (harvest any secret env/header values across all configured MCP servers)
     mcp_path = HOME / ".gemini/config/mcp_config.json"
     if mcp_path.is_file():
         try:
-            mcp_data = json.loads(mcp_path.read_text(encoding="utf-8"))
+            walk_json(json.loads(mcp_path.read_text(encoding="utf-8")))
         except Exception:
-            mcp_data = {}
-        def walk_mcp(obj: Any) -> None:
-            if isinstance(obj, dict):
-                for k, v in obj.items():
-                    if isinstance(v, str) and (
-                        k.lower() in ("apikey", "api_key", "x-api-key", "token", "secret", "password", "authorization")
-                        or ENV_SECRET_KEY_RE.search(k)
-                    ):
-                        add_secret(v)
-                    else:
-                        walk_mcp(v)
-            elif isinstance(obj, list):
-                for item in obj:
-                    walk_mcp(item)
-        walk_mcp(mcp_data)
+            pass
+
+    # 5) dsh cordis.patch.yml (harvest DSH Go account IDs + any literal YAML secrets)
+    cordis_path = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
+    if cordis_path.is_file():
+        for raw in cordis_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            for match in DSH_ACCOUNT_RE.findall(raw):
+                add_secret(match)
+            stripped = raw.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = YAML_KV_RE.match(raw)
+            if m and is_secret_key(m.group(3)) and _is_yaml_literal_secret(m.group(5)):
+                val = m.group(5).strip()
+                if val[0] not in ('"', "'"):
+                    val = val.split(" #", 1)[0].strip()
+                add_secret(val)
 
     return secrets
 
 
 def sanitize_free_router_env(src: Path) -> str:
     out_lines: list[str] = [
-        "# Template generated automatically from Eren's live free-router.env.",
+        "# Template generated automatically from live free-router.env.",
         "# All API keys have been redacted. Use scripts/apply-config.py to merge",
         "# updated model chains into your local ~/.gemini/config/free-router.env",
         "# without overwriting your own API keys.",
@@ -154,7 +226,7 @@ def sanitize_free_router_env(src: Path) -> str:
         if stripped and not stripped.startswith("#") and "=" in raw:
             k, v = raw.split("=", 1)
             key_clean = k.strip()
-            if key_clean not in ENV_NON_SECRET_KEYS and ENV_SECRET_KEY_RE.search(key_clean):
+            if is_secret_key(key_clean):
                 out_lines.append(f"{key_clean}=__YOUR_{key_clean}__")
                 continue
             out_lines.append(f"{key_clean}={normalize_home(v)}")
@@ -163,28 +235,36 @@ def sanitize_free_router_env(src: Path) -> str:
     return "\n".join(out_lines) + "\n"
 
 
+def _scrub_json(obj: Any, parent_key: str = "", *, preserve_env_refs: bool = False) -> Any:
+    if isinstance(obj, dict):
+        res: dict[str, Any] = {}
+        for k, v in obj.items():
+            kl = k.lower()
+            if is_secret_key(k) and isinstance(v, str):
+                vs = v.strip()
+                if vs.startswith("__YOUR_") or (preserve_env_refs and vs.startswith("$")):
+                    res[k] = normalize_home(v)
+                else:
+                    tag_src = k if preserve_env_refs else (parent_key or k)
+                    tag = re.sub(r"[^A-Za-z0-9]+", "_", tag_src).upper().strip("_")
+                    if preserve_env_refs:
+                        res[k] = f"__YOUR_{tag}__"
+                    else:
+                        res[k] = f"__YOUR_{tag}_API_KEY__" if "key" in kl else f"__YOUR_{tag}__"
+            else:
+                next_parent = k if parent_key in ("provider", "mcpServers", "env", "headers") else (parent_key or k)
+                res[k] = _scrub_json(v, next_parent, preserve_env_refs=preserve_env_refs)
+        return res
+    if isinstance(obj, list):
+        return [_scrub_json(x, parent_key, preserve_env_refs=preserve_env_refs) for x in obj]
+    if isinstance(obj, str):
+        return normalize_home(obj)
+    return obj
+
+
 def sanitize_opencode_json(src: Path) -> str:
     data = json.loads(src.read_text(encoding="utf-8"))
-
-    def scrub(obj: Any, parent_key: str = "") -> Any:
-        if isinstance(obj, dict):
-            res: dict[str, Any] = {}
-            for k, v in obj.items():
-                kl = k.lower()
-                if kl in ("apikey", "api_key", "x-api-key", "token", "secret", "password", "authorization") and isinstance(v, str):
-                    tag = re.sub(r"[^A-Za-z0-9]+", "_", parent_key or k).upper().strip("_")
-                    res[k] = f"__YOUR_{tag}_API_KEY__" if "key" in kl else f"__YOUR_{tag}__"
-                else:
-                    next_parent = k if parent_key == "provider" else parent_key or k
-                    res[k] = scrub(v, next_parent)
-            return res
-        if isinstance(obj, list):
-            return [scrub(x, parent_key) for x in obj]
-        if isinstance(obj, str):
-            return normalize_home(obj)
-        return obj
-
-    cleaned = scrub(data)
+    cleaned = _scrub_json(data, preserve_env_refs=False)
     return json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -193,27 +273,29 @@ def sanitize_cordis_patch_yml(src: Path) -> str:
     for raw in src.read_text(encoding="utf-8").splitlines():
         line = normalize_home(raw)
         # Sanitize machine/account-specific Go env suffix
-        line = re.sub(
-            r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}",
-            "DSH_OPENCODE_GO_ACCOUNT_<YOUR_ACCOUNT_ID>",
-            line,
-        )
-        # Defensively scrub any literal apiKey/secret/password/token value (not apiKeyEnv or maxTokens*)
-        m = re.match(r"^(\s*)(apiKey|api_key|secret|password|token)(\s*:\s*)(.+)$", line, re.IGNORECASE)
-        if m and not m.group(4).strip().startswith("__YOUR_"):
-            line = f"{m.group(1)}{m.group(2)}{m.group(3)}__YOUR_{m.group(2).upper()}__"
+        line = DSH_ACCOUNT_RE.sub("DSH_OPENCODE_GO_ACCOUNT_<YOUR_ACCOUNT_ID>", line)
+        # Defensively scrub any literal secret YAML value (not apiKeyEnv, maxTokens*, etc.)
+        stripped = line.lstrip()
+        if stripped and not stripped.startswith("#"):
+            m = YAML_KV_RE.match(line)
+            if m and is_secret_key(m.group(3)) and _is_yaml_literal_secret(m.group(5)):
+                tag = re.sub(r"[^A-Za-z0-9]+", "_", m.group(3)).upper().strip("_")
+                quote = m.group(2)
+                line = f"{m.group(1)}{quote}{m.group(3)}{quote}{m.group(4)}__YOUR_{tag}__"
         lines.append(line)
     return "\n".join(lines) + "\n"
 
 
 def sanitize_mcp_config(src: Path) -> str:
     data = json.loads(src.read_text(encoding="utf-8"))
-    servers = data.get("mcpServers", {})
+    servers = data.get("mcpServers") if isinstance(data, dict) else {}
+    if not isinstance(servers, dict):
+        servers = {}
     out: dict[str, Any] = {"mcpServers": {}}
     for key in ("free-router", "codegraph"):
         entry = servers.get(key)
         if isinstance(entry, dict):
-            out["mcpServers"][key] = json.loads(normalize_home(json.dumps(entry)))
+            out["mcpServers"][key] = _scrub_json(entry, key, preserve_env_refs=True)
     return json.dumps(out, indent=2, ensure_ascii=False) + "\n"
 
 
@@ -229,76 +311,97 @@ def sanitize_text_file(src: Path, special_ts: bool = False) -> str:
 
 
 def write_if_changed(dst: Path, content: str, executable: bool = False) -> bool:
+    """Atomically write content to dst if changed; enforce mode 0755 when executable."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     changed = True
-    if dst.is_file():
+    if dst.is_file() and not dst.is_symlink():
         try:
             if dst.read_text(encoding="utf-8") == content:
                 changed = False
-        except Exception:
+        except OSError:
             pass
     if changed:
-        dst.write_text(content, encoding="utf-8")
-    if executable:
+        tmp_path: Path | None = None
+        fd = -1
+        try:
+            fd, tmp_name = tempfile.mkstemp(dir=dst.parent, prefix=f".{dst.name}.tmp.")
+            tmp_path = Path(tmp_name)
+            data = content.encode("utf-8")
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                view = view[written:]
+            os.fchmod(fd, 0o755 if executable else 0o644)
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            os.replace(tmp_path, dst)
+            tmp_path = None
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    elif executable:
         dst.chmod(0o755)
     return changed
 
 
-def sync_directory_files(
+def collect_directory_plan(
     src_dir: Path,
-    dst_dir: Path,
+    dst_rel_dir: str,
     *,
     allowed_exts: set[str] | None = None,
     skip_names: set[str] | None = None,
-) -> None:
-    """Mirror text files from src_dir into dst_dir cleanly, removing deleted files."""
+) -> dict[str, tuple[str, bool]]:
+    """Read and sanitize files from src_dir into a relative-path plan, skipping symlinks."""
+    plan: dict[str, tuple[str, bool]] = {}
     skip_names = skip_names or set()
-    seen: set[Path] = set()
-    if src_dir.is_dir():
-        for src in sorted(src_dir.rglob("*")):
-            if not src.is_file():
-                continue
-            if any(part in ("__pycache__", "node_modules", ".git") for part in src.parts):
-                continue
-            if src.name in skip_names:
-                continue
-            if allowed_exts is not None and src.suffix not in allowed_exts:
-                continue
-            rel = src.relative_to(src_dir)
-            dst = dst_dir / rel
-            seen.add(dst)
-            is_exec = os.access(src, os.X_OK)
-            content = sanitize_text_file(src, special_ts=(src.suffix in (".ts", ".mjs", ".js")))
-            write_if_changed(dst, content, executable=is_exec)
-    if dst_dir.is_dir():
-        for existing in sorted(dst_dir.rglob("*")):
-            if existing.is_file() and existing not in seen:
-                existing.unlink()
-        for existing_dir in sorted(dst_dir.rglob("*"), reverse=True):
-            if existing_dir.is_dir() and not any(existing_dir.iterdir()):
-                existing_dir.rmdir()
+    if not src_dir.is_dir():
+        return plan
+    for src in sorted(src_dir.rglob("*")):
+        if src.is_symlink() or not src.is_file():
+            continue
+        if any(part in ("__pycache__", "node_modules", ".git") for part in src.parts):
+            continue
+        if src.name in skip_names:
+            continue
+        if allowed_exts is not None and src.suffix not in allowed_exts:
+            continue
+        rel = (Path(dst_rel_dir) / src.relative_to(src_dir)).as_posix()
+        is_exec = os.access(src, os.X_OK)
+        content = sanitize_text_file(src, special_ts=(src.suffix in (".ts", ".mjs", ".js")))
+        plan[rel] = (content, is_exec)
+    return plan
 
 
-def export_all() -> None:
-    """Export all sanitized AI config files into REPO_DIR."""
+def build_export_plan() -> dict[str, tuple[str, bool]]:
+    """Build complete sanitized export plan in memory before touching REPO_DIR."""
+    plan: dict[str, tuple[str, bool]] = {}
+
+    def add_file(rel: str, content: str, executable: bool = False) -> None:
+        plan[rel] = (content, executable)
+
     # 1) Antigravity
     gemini_md = HOME / ".gemini/config/GEMINI.md"
-    if gemini_md.is_file():
-        write_if_changed(REPO_DIR / "antigravity/GEMINI.md", sanitize_text_file(gemini_md))
+    if gemini_md.is_file() and not gemini_md.is_symlink():
+        add_file("antigravity/GEMINI.md", sanitize_text_file(gemini_md))
 
     agy_guard = HOME / ".gemini/config/agy-guard.json"
-    if agy_guard.is_file():
-        write_if_changed(REPO_DIR / "antigravity/agy-guard.json", sanitize_text_file(agy_guard))
+    if agy_guard.is_file() and not agy_guard.is_symlink():
+        add_file("antigravity/agy-guard.json", sanitize_text_file(agy_guard))
 
     mcp_cfg = HOME / ".gemini/config/mcp_config.json"
-    if mcp_cfg.is_file():
-        write_if_changed(REPO_DIR / "antigravity/mcp_config.free-router.json", sanitize_mcp_config(mcp_cfg))
+    if mcp_cfg.is_file() and not mcp_cfg.is_symlink():
+        add_file("antigravity/mcp_config.free-router.json", sanitize_mcp_config(mcp_cfg))
 
-    # Reference plugin manifest (public git remotes only)
+    # Reference plugin manifest (public git remotes only, stripped of any credentials)
     plugins_ref: dict[str, Any] = {"recommended_plugins": []}
     aqg_dir = HOME / ".gemini/config/plugins/antigravity-quota-guard"
     if aqg_dir.is_dir():
-        remote = ""
         try:
             remote = subprocess.check_output(
                 ["git", "-C", str(aqg_dir), "remote", "get-url", "origin"],
@@ -307,6 +410,7 @@ def export_all() -> None:
             ).strip()
         except Exception:
             remote = "https://github.com/Yaraill/antigravity-quota-guard.git"
+        remote = strip_url_credentials(remote)
         plugins_ref["recommended_plugins"].append(
             {
                 "name": "antigravity-quota-guard",
@@ -315,30 +419,23 @@ def export_all() -> None:
                 "config_file": "$HOME/.gemini/config/agy-guard.json",
             }
         )
-    write_if_changed(
-        REPO_DIR / "antigravity/plugins.json",
+    add_file(
+        "antigravity/plugins.json",
         json.dumps(plugins_ref, indent=2, ensure_ascii=False) + "\n",
     )
 
     # 2) free-router (code + CLI + env template + systemd units)
-    sync_directory_files(
-        HOME / ".gemini/config/free-router",
-        REPO_DIR / "free-router/src",
-        allowed_exts={".py"},
-    )
+    fr_src_rel, fr_home_rel, fr_exts = MIRRORED_DIRS[0]
+    plan.update(collect_directory_plan(HOME / fr_home_rel, fr_src_rel, allowed_exts=fr_exts))
+
     fr_bin = HOME / ".local/bin/free-router"
-    if fr_bin.is_file():
-        write_if_changed(
-            REPO_DIR / "free-router/bin/free-router",
-            sanitize_text_file(fr_bin),
-            executable=True,
-        )
+    if fr_bin.is_file() and not fr_bin.is_symlink():
+        add_file("free-router/bin/free-router", sanitize_text_file(fr_bin), executable=True)
+
     fr_env = HOME / ".gemini/config/free-router.env"
-    if fr_env.is_file():
-        write_if_changed(
-            REPO_DIR / "free-router/free-router.env.template",
-            sanitize_free_router_env(fr_env),
-        )
+    if fr_env.is_file() and not fr_env.is_symlink():
+        add_file("free-router/free-router.env.template", sanitize_free_router_env(fr_env))
+
     systemd_dir = HOME / ".config/systemd/user"
     for unit_name in (
         "free-router-sync.service",
@@ -347,81 +444,136 @@ def export_all() -> None:
         "free-router-bench.timer",
     ):
         unit_src = systemd_dir / unit_name
-        if unit_src.is_file():
-            write_if_changed(
-                REPO_DIR / "free-router/systemd" / unit_name,
-                sanitize_text_file(unit_src),
-            )
+        if unit_src.is_file() and not unit_src.is_symlink():
+            add_file(f"free-router/systemd/{unit_name}", sanitize_text_file(unit_src))
 
     # 3) OpenCode (config template + AGENTS.md + plugins)
     oc_json = HOME / ".config/opencode/opencode.json"
-    if oc_json.is_file():
-        write_if_changed(
-            REPO_DIR / "opencode/opencode.json.template",
-            sanitize_opencode_json(oc_json),
-        )
+    if oc_json.is_file() and not oc_json.is_symlink():
+        add_file("opencode/opencode.json.template", sanitize_opencode_json(oc_json))
+
     oc_agents = HOME / ".config/opencode/AGENTS.md"
-    if oc_agents.is_file():
-        write_if_changed(REPO_DIR / "opencode/AGENTS.md", sanitize_text_file(oc_agents))
-    sync_directory_files(
-        HOME / ".config/opencode/plugins",
-        REPO_DIR / "opencode/plugins",
-        allowed_exts={".ts", ".js", ".mjs", ".json", ".md"},
-    )
+    if oc_agents.is_file() and not oc_agents.is_symlink():
+        add_file("opencode/AGENTS.md", sanitize_text_file(oc_agents))
+
+    oc_dst_rel, oc_home_rel, oc_exts = MIRRORED_DIRS[1]
+    plan.update(collect_directory_plan(HOME / oc_home_rel, oc_dst_rel, allowed_exts=oc_exts))
 
     # 4) dsh / DeepSeek Harness
     cordis = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
-    if cordis.is_file():
-        write_if_changed(
-            REPO_DIR / "dsh/cordis.patch.yml.template",
-            sanitize_cordis_patch_yml(cordis),
-        )
+    if cordis.is_file() and not cordis.is_symlink():
+        add_file("dsh/cordis.patch.yml.template", sanitize_cordis_patch_yml(cordis))
 
     # 5) Resource/benchmark wrappers & sync wrapper
     for tool in ("bg-build", "bench-run", "ai-config-sync"):
         src = HOME / ".local/bin" / tool
-        if src.is_file():
-            write_if_changed(REPO_DIR / "bin" / tool, sanitize_text_file(src), executable=True)
+        if src.is_file() and not src.is_symlink():
+            add_file(f"bin/{tool}", sanitize_text_file(src), executable=True)
 
     # 6) ai-config-sync systemd units (if installed)
     for unit_name in ("ai-config-sync.service", "ai-config-sync.timer"):
         unit_src = systemd_dir / unit_name
-        if unit_src.is_file():
-            write_if_changed(
-                REPO_DIR / "systemd" / unit_name,
-                sanitize_text_file(unit_src),
-            )
+        if unit_src.is_file() and not unit_src.is_symlink():
+            add_file(f"systemd/{unit_name}", sanitize_text_file(unit_src))
+
+    return plan
+
+
+def apply_export_plan(plan: dict[str, tuple[str, bool]]) -> None:
+    """Atomically write all planned files and prune stale files in mirrored directories."""
+    for rel, (content, is_exec) in sorted(plan.items()):
+        write_if_changed(REPO_DIR / rel, content, executable=is_exec)
+
+    for dst_rel_dir, _, _ in MIRRORED_DIRS:
+        dst_dir = REPO_DIR / dst_rel_dir
+        if not dst_dir.is_dir():
+            continue
+        for existing in sorted(dst_dir.rglob("*")):
+            if existing.is_symlink() or not existing.is_file():
+                continue
+            rel = existing.relative_to(REPO_DIR).as_posix()
+            if rel not in plan:
+                existing.unlink()
+        for existing_dir in sorted(dst_dir.rglob("*"), reverse=True):
+            if existing_dir.is_dir() and not existing_dir.is_symlink() and not any(existing_dir.iterdir()):
+                existing_dir.rmdir()
+
+
+def compute_dry_run_changes(plan: dict[str, tuple[str, bool]]) -> list[str]:
+    """Compute planned creates/updates/mode-changes/deletes in memory without writing."""
+    changes: list[str] = []
+    for rel, (content, is_exec) in sorted(plan.items()):
+        dst = REPO_DIR / rel
+        if dst.is_symlink() or not dst.is_file():
+            changes.append(f"A  {rel}")
+            continue
+        try:
+            current = dst.read_text(encoding="utf-8")
+        except OSError:
+            changes.append(f"M  {rel}")
+            continue
+        if current != content or (is_exec and (dst.stat().st_mode & 0o777) != 0o755):
+            changes.append(f"M  {rel}")
+
+    for dst_rel_dir, _, _ in MIRRORED_DIRS:
+        dst_dir = REPO_DIR / dst_rel_dir
+        if not dst_dir.is_dir():
+            continue
+        for existing in sorted(dst_dir.rglob("*")):
+            if existing.is_symlink() or not existing.is_file():
+                continue
+            rel = existing.relative_to(REPO_DIR).as_posix()
+            if rel not in plan:
+                changes.append(f"D  {rel}")
+
+    return changes
+
+
+def scan_text(rel: str, text: str, live_secrets: set[str]) -> list[str]:
+    """Scan a single relative path + text content for secrets or personal home paths."""
+    findings: list[str] = []
+
+    # 1) Exact match against ANY live secret harvested from local machine
+    for secret in live_secrets:
+        if secret in text:
+            findings.append(f"{rel}: LIVE LOCAL SECRET MATCHED (len={len(secret)})")
+
+    # 2) Personal home path check
+    if HOME_STR in text and rel not in SCAN_SELF_ALLOW_FILES:
+        findings.append(f"{rel}: contains hardcoded personal path '{HOME_STR}'")
+
+    # 3) High-confidence secret regexes
+    if rel not in SCAN_SELF_ALLOW_FILES:
+        for label, regex in HARD_SECRET_REGEXES:
+            if regex.search(text):
+                findings.append(f"{rel}: matched {label} regex")
+
+    return findings
+
+
+def scan_plan_for_leaks(plan: dict[str, tuple[str, bool]], live_secrets: set[str]) -> list[str]:
+    """Scan every in-memory export payload BEFORE writing anything to REPO_DIR."""
+    findings: list[str] = []
+    for rel, (content, _) in sorted(plan.items()):
+        findings.extend(scan_text(rel, content, live_secrets))
+    return findings
 
 
 def scan_repo_for_leaks(live_secrets: set[str]) -> list[str]:
     """Scan every file in REPO_DIR for leaked secrets or personal home paths."""
     findings: list[str] = []
     for path in sorted(REPO_DIR.rglob("*")):
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             continue
         if any(part in SCAN_SKIP_DIRS for part in path.parts):
             continue
         rel = path.relative_to(REPO_DIR).as_posix()
         try:
             text = path.read_text(encoding="utf-8")
-        except Exception:
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"[WARN] scan skipped unreadable/non-UTF-8 file {rel}: {exc}", file=sys.stderr)
             continue
-
-        # 1) Exact match against ANY live secret harvested from local machine
-        for secret in live_secrets:
-            if secret in text:
-                findings.append(f"{rel}: LIVE LOCAL SECRET MATCHED (len={len(secret)})")
-
-        # 2) Personal home path check
-        if HOME_STR in text and rel not in SCAN_SELF_ALLOW_FILES:
-            findings.append(f"{rel}: contains hardcoded personal path '{HOME_STR}'")
-
-        # 3) High-confidence secret regexes
-        if rel not in SCAN_SELF_ALLOW_FILES:
-            for label, regex in HARD_SECRET_REGEXES:
-                if regex.search(text):
-                    findings.append(f"{rel}: matched {label} regex")
-
+        findings.extend(scan_text(rel, text, live_secrets))
     return findings
 
 
@@ -434,11 +586,26 @@ def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _unquote_git_path(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        try:
+            decoded, _ = codecs.escape_decode(inner.encode("ascii"))
+            return decoded.decode("utf-8", errors="replace")
+        except Exception:
+            return inner
+    return s
+
+
 def summarize_changes(status_lines: list[str]) -> str:
     areas: list[str] = []
     seen: set[str] = set()
     for line in status_lines:
-        path = line[3:].strip().split(" -> ")[-1]
+        raw_path = line[3:].strip()
+        if " -> " in raw_path:
+            raw_path = raw_path.split(" -> ")[-1]
+        path = _unquote_git_path(raw_path)
         top = path.split("/", 1)[0]
         if top not in seen:
             seen.add(top)
@@ -448,28 +615,56 @@ def summarize_changes(status_lines: list[str]) -> str:
     return f"sync: update {', '.join(areas[:5])}"
 
 
+def _print_leak_abort(findings: list[str], *, stage: str) -> None:
+    print(
+        f"ABORT: Potential secret/PII leak detected ({stage}) — refusing to commit or push!",
+        file=sys.stderr,
+    )
+    for item in findings:
+        print(f"  - {item}", file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sanitize & sync local AI config to GitHub")
-    parser.add_argument("--dry-run", action="store_true", help="Export and scan only; do not commit or push")
+    parser.add_argument("--dry-run", action="store_true", help="Plan and scan in memory only; do not write, commit, or push")
     parser.add_argument("--no-push", action="store_true", help="Commit locally if changed, but skip git push")
     parser.add_argument("--scan-only", action="store_true", help="Only run the secret leak scanner on the repo")
     parser.add_argument("--quiet", action="store_true", help="Suppress output when nothing changed")
     parser.add_argument("-m", "--message", help="Custom git commit message")
     args = parser.parse_args()
 
-    LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with LOCK_FILE.open("w") as lf:
+    lock_path = lock_file_path()
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
 
         live_secrets = collect_live_secrets()
         if not args.scan_only:
-            export_all()
+            plan = build_export_plan()
+            pre_findings = scan_plan_for_leaks(plan, live_secrets)
+            if pre_findings:
+                _print_leak_abort(pre_findings, stage="pre-write in-memory scan; repo untouched")
+                return 2
+            if args.dry_run:
+                repo_findings = scan_repo_for_leaks(live_secrets)
+                if repo_findings:
+                    _print_leak_abort(repo_findings, stage="full repository scan")
+                    return 2
+                changes = compute_dry_run_changes(plan)
+                print(f"[DRY-RUN] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
+                if not changes:
+                    print("[DRY-RUN] 0 live-vs-repo changes (clean parity).")
+                else:
+                    print(f"[DRY-RUN] {len(changes)} planned file change(s):")
+                    for line in changes:
+                        print(f"  {line}")
+                return 0
+            apply_export_plan(plan)
 
         findings = scan_repo_for_leaks(live_secrets)
         if findings:
-            print("ABORT: Potential secret/PII leak detected — refusing to commit or push!", file=sys.stderr)
-            for item in findings:
-                print(f"  - {item}", file=sys.stderr)
+            _print_leak_abort(findings, stage="full repository scan")
             return 2
 
         if args.scan_only:
@@ -481,13 +676,6 @@ def main() -> int:
         if not status:
             if not args.quiet:
                 print("[OK] ai-config already up to date (0 changes).")
-            return 0
-
-        if args.dry_run:
-            print(f"[DRY-RUN] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
-            print(f"[DRY-RUN] {len(status)} file(s) changed:")
-            for line in status:
-                print(f"  {line}")
             return 0
 
         git("add", "-A")
@@ -510,12 +698,31 @@ def main() -> int:
         # Push cleanly (never force-push)
         push_res = git("push", "origin", "HEAD", check=False)
         if push_res.returncode != 0:
-            # Try rebase onto current branch on origin if remote moved, then push once
-            branch = git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip() or "main"
-            git("pull", "--rebase", "origin", branch, check=False)
+            branch = git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+            if not branch or branch == "HEAD":
+                print(
+                    f"[ERROR] git push failed on detached HEAD; refusing automatic rebase:\n"
+                    f"{push_res.stderr or push_res.stdout}",
+                    file=sys.stderr,
+                )
+                return push_res.returncode
+
+            pull_res = git("pull", "--rebase", "origin", branch, check=False)
+            if pull_res.returncode != 0:
+                git("rebase", "--abort", check=False)
+                print(
+                    f"[ERROR] git pull --rebase origin {branch} failed (aborted rebase):\n"
+                    f"{pull_res.stderr or pull_res.stdout}",
+                    file=sys.stderr,
+                )
+                return pull_res.returncode
+
             push_res = git("push", "origin", "HEAD", check=False)
             if push_res.returncode != 0:
-                print(f"[ERROR] git push failed:\n{push_res.stderr}", file=sys.stderr)
+                print(
+                    f"[ERROR] git push failed after rebase:\n{push_res.stderr or push_res.stdout}",
+                    file=sys.stderr,
+                )
                 return push_res.returncode
 
         if not args.quiet:

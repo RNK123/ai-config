@@ -33,10 +33,11 @@ if [[ "${BG_BUILD_ACTIVE:-0}" == "1" ]]; then
     exec "$@"
 fi
 
-# Coordinate with bench-run via a shared lock so builds and benchmarks never overlap
-# across concurrent sessions (skipped if already inside bench-run to prevent deadlock).
+# Coordinate with bench-run via a shared RW lock (flock -o -s): multiple bg-build
+# jobs may run concurrently, while blocking against exclusive bench-run runs
+# (skipped if already inside bench-run to prevent deadlock).
 if [[ "${BENCH_RUN_ACTIVE:-0}" != "1" && "${BG_BUILD_NO_LOCK:-0}" != "1" && "${BG_BUILD_LOCKED:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
-    RUNTIME_DIR="/run/user/$(id -u)"
+    RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     if [[ -d "$RUNTIME_DIR" && -w "$RUNTIME_DIR" ]]; then
         LOCK_FILE="${AGY_PERF_LOCK:-${RUNTIME_DIR}/agy-perf.lock}"
     else
