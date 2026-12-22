@@ -201,6 +201,7 @@ const CODING_WORKER_ROUTES = [
   "tokenlab/DeepSeek-V4.1-Flash",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
+  "infron/deepseek/deepseek-v4.1-flash-1017:free",
   "infron/qwen/qwen3.8-27b:free",
   "opencode/muse-ember-1.1-free",
   "opencode-go/hy4-flash",
