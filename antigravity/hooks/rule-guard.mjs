@@ -1,18 +1,17 @@
 #!/usr/bin/env node
 // Deterministic rule-enforcement hook for Antigravity (PreToolUse + PreInvocation).
 // Strictly fail-open (< 30 ms). Enforces:
-//   1. PreToolUse(read_file|view_file): hard-blocks protected secret files (no escape hatch);
-//      blocks unsliced reads and huge slices > 300 lines (tightened to 150 lines when context >= 155K),
-//      redirecting to free-router analyze, with 1-retry escape hatch.
-//   2. PreToolUse(write_file|write_to_file): blocks creating new standalone files > 60 lines
-//      (tests/docs/scripts/fixtures) or > 100 lines (other new files), redirecting to
-//      free-router draft, with 1-retry escape hatch.
-//   3. PreToolUse(run_command): hard-blocks shell commands reading protected secret files or printing
-//      API key/token env vars; auto-wraps unwrapped heavy build/test/lint commands with
-//      ~/.local/bin/bg-build (or bench-run for benchmarks) and caps -j / --maxWorkers > 4.
-//   4. PreToolUse(swarm): auto-appends mandatory rule footer (exact free-router CLI syntax,
-//      codegraph, bg-build/bench-run, 170K cap) to non-monitor worker briefs; blocks forbidden models.
-//   5. PreInvocation: tracks latest context size and injects warnings at 140K / 155K / 170K / 185K.
+//   1. PreToolUse(call_mcp_tool): records free-router (analyze/draft/agent) & codegraph usage in session state.
+//   2. PreToolUse(read_file|view_file): hard-blocks protected secret files (no escape hatch);
+//      enforces free_analyze_files for unanalyzed files > 250 lines (single-read > 200L, cumulative > 220L,
+//      or >= 3 distinct > 250L files in 10m without free-router), with exact copy-paste MCP syntax.
+//   3. PreToolUse(write_file|write_to_file): blocks creating new files > 60L (draftable) / > 100L (general);
+//      for large new files > 180L requires attempting free_write_draft / free-router draft first (no lazy 2x repeat).
+//   4. PreToolUse(run_command): hard-blocks secret reads/env dumps; tracks free-router/codegraph CLI calls;
+//      blocks repeated repo-wide rg/grep when .codegraph/codegraph.db exists and codegraph_explore wasn't used;
+//      auto-wraps heavy builds/tests/benchmarks with bg-build / bench-run and caps -j / --maxWorkers > 4.
+//   5. PreToolUse(swarm): auto-appends mandatory rule footer to worker briefs; blocks forbidden models.
+//   6. PreInvocation: tracks latest context size and injects warnings at 140K / 155K / 170K / 185K.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -20,11 +19,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const MAX_UNSLICED_LINES = 300;
-const HIGH_CTX_MAX_READ_LINES = 150;
+const LARGE_FILE_MIN_LINES = 250;
+const MAX_UNANALYZED_SINGLE_LINES = 200;
+const MAX_UNANALYZED_CUMULATIVE_LINES = 220;
+const MAX_ANALYZED_SINGLE_LINES = 300;
+const HIGH_CTX_MAX_READ_LINES = 140;
+const HIGH_CTX_CUMULATIVE_LINES = 160;
 const HIGH_CTX_THRESHOLD = 155_000;
+const MULTI_FILE_WINDOW_MS = 10 * 60 * 1000;
+const MULTI_FILE_MIN_SLICE = 80;
+const MULTI_FILE_MAX_COUNT = 2;
+const ANALYZED_TTL_MS = 30 * 60 * 1000;
 const MAX_NEW_DRAFTABLE_LINES = 60;
 const MAX_NEW_GENERAL_LINES = 100;
+const HARD_DRAFT_LINES = 180;
+const DRAFT_ATTEMPT_TTL_MS = 10 * 60 * 1000;
+const CODEGRAPH_TTL_MS = 20 * 60 * 1000;
+const CODEGRAPH_RG_MAX_WITHOUT_CALL = 1;
 const ESCAPE_TTL_MS = 3 * 60 * 1000;
 const STATE_DIR = path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
 
@@ -84,7 +95,8 @@ function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-const HOME_PREFIX_PATTERN = `(?:~|\\$HOME|\\$\\{HOME\\}|${escapeRegExp(HOME_DIR)})`;
+const HOME_PREFIX_PATTERN = `(?:~|\\x24HOME|\\x24\\{HOME\\}|${escapeRegExp(HOME_DIR)})`;
+const FREE_ROUTER_BIN = path.join(HOME_DIR, '.local', 'bin', 'free-router');
 const PROTECTED_SECRET_CMD_RE = new RegExp(
   `(?:^|[\\s"'=:(<])(?:` +
     `${HOME_PREFIX_PATTERN}\\/(?:` +
@@ -111,11 +123,11 @@ const ENV_PRINT_CMD_RE = /\b(?:echo|printf|printenv|env|export\s+-p|declare\s+-[
 const SWARM_BRIEF_FOOTER =
   '\n\n[Mandatory rules — auto-enforced]\n' +
   '- Tier 0 (`~/.local/bin/free-router`, $0 quota, exact CLI syntax):\n' +
-  '  • Analyze >300L files/logs (returns line-numbered findings): `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
-  '  • Draft new standalone files >60L (tests/docs/scripts/boilerplate): `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
+  '  • Analyze >250L files/logs BEFORE reading (returns line-numbered findings): `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
+  '  • Draft new standalone files >60L (tests/docs/scripts/boilerplate; required >180L): `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
   '- CodeGraph: run `codegraph explore "<query>"` BEFORE grep/find/read_file whenever `.codegraph/` exists.\n' +
   '- Builds/tests/benchmarks: wrap builds/tests/linters with `~/.local/bin/bg-build` (cap `-j4`/`--maxWorkers=4`; serialized via lock) and benchmarks with `~/.local/bin/bench-run`.\n' +
-  '- Context cap: stay < 170K tokens (slices <= 250L; tightened to <= 150L above 155K); wrap up and post if nearing 140K.';
+  '- Context cap: stay < 170K tokens (analyze first, then targeted slices <= 150L; do NOT split unanalyzed files into multiple slices); wrap up and post if nearing 140K.';
 
 function readStdin() {
   try {
@@ -228,7 +240,7 @@ export function checkSecretCommand(cmdLine) {
 function countLinesFast(filePath, maxCheckBytes = 2 * 1024 * 1024) {
   try {
     const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size < 4096) return 0; // < 4 KB almost never > 300 meaningful lines
+    if (!st.isFile() || st.size < 2048) return 0; // < 2 KB rarely > 250 meaningful lines
     const len = Math.min(st.size, maxCheckBytes);
     const fd = fs.openSync(filePath, 'r');
     try {
@@ -326,6 +338,244 @@ export function rewriteBuildOrBenchCommand(cmdLine) {
   return `${wrapper} ${capped}`;
 }
 
+function hasFreeRouterInstalled() {
+  try {
+    return fs.existsSync(FREE_ROUTER_BIN);
+  } catch {
+    return false;
+  }
+}
+
+function parseMaybeJson(val) {
+  if (val && typeof val === 'object') return val;
+  if (typeof val !== 'string') return {};
+  try {
+    const parsed = JSON.parse(val);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function mergeLineRanges(ranges) {
+  if (!Array.isArray(ranges) || ranges.length === 0) return [];
+  const sorted = ranges
+    .map((r) => [Math.max(1, Number(r[0]) || 1), Math.max(1, Number(r[1]) || 1)])
+    .map(([a, b]) => (a <= b ? [a, b] : [b, a]))
+    .sort((x, y) => x[0] - y[0] || x[1] - y[1]);
+  const merged = [sorted[0]];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const prev = merged[merged.length - 1];
+    const curr = sorted[i];
+    if (curr[0] <= prev[1] + 1) {
+      prev[1] = Math.max(prev[1], curr[1]);
+    } else {
+      merged.push(curr);
+    }
+  }
+  return merged;
+}
+
+function countUniqueLines(ranges) {
+  return mergeLineRanges(ranges).reduce((acc, [a, b]) => acc + (b - a + 1), 0);
+}
+
+function pruneTimestampMap(map, nowMs, ttlMs) {
+  if (!map || typeof map !== 'object') return {};
+  for (const [k, v] of Object.entries(map)) {
+    const ts = typeof v === 'number' ? v : Number(v?.ts || 0);
+    if (!ts || nowMs - ts > ttlMs) delete map[k];
+  }
+  return map;
+}
+
+function findCodegraphRepoRoot(startDir) {
+  if (!startDir || typeof startDir !== 'string') return null;
+  let dir = path.resolve(startDir);
+  const homeNorm = path.normalize(HOME_DIR);
+  for (let depth = 0; depth < 8; depth += 1) {
+    try {
+      if (fs.existsSync(path.join(dir, '.codegraph', 'codegraph.db'))) return dir;
+      if (fs.existsSync(path.join(dir, '.git'))) return null;
+    } catch {
+      return null;
+    }
+    if (dir === homeNorm || dir === path.dirname(dir)) return null;
+    dir = path.dirname(dir);
+  }
+  return null;
+}
+
+function tokenizeSimpleShell(seg) {
+  const out = [];
+  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = re.exec(seg)) !== null) {
+    out.push(m[1] ?? m[2] ?? m[3] ?? '');
+  }
+  return out;
+}
+
+function isRepoWideSearchCommand(cmdVal, cwd, repoRoot) {
+  if (typeof cmdVal !== 'string' || !cmdVal.trim()) return false;
+  const chains = cmdVal.split(/(?:&&|\|\||[;\n])+/).map((s) => s.trim()).filter(Boolean);
+  for (const chain of chains) {
+    // Only inspect the source command of a pipeline (ignore downstream `git diff | rg ...`)
+    const firstPipe = chain.split('|')[0].trim().replace(/^\(+\s*/, '');
+    const stripped = firstPipe
+      .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)+)/, '')
+      .replace(/^(?:(?:env|rtk|command|time)\s+)+/, '')
+      .trim();
+    const tokens = tokenizeSimpleShell(stripped);
+    if (tokens.length === 0) continue;
+    const bin = path.basename(tokens[0]);
+    if (bin !== 'rg' && bin !== 'grep' && bin !== 'egrep' && bin !== 'fgrep') continue;
+
+    // Parse flags to locate positional args (pattern + optional paths)
+    const valueFlags = new Set([
+      '-e', '--regexp', '-f', '--file', '-g', '--glob', '--iglob', '-t', '--type', '-T', '--type-not',
+      '-A', '-B', '-C', '-m', '--max-count', '--max-depth', '--include', '--exclude', '--exclude-dir',
+    ]);
+    let hasExplicitPattern = false;
+    const positionals = [];
+    let afterDoubleDash = false;
+    for (let i = 1; i < tokens.length; i += 1) {
+      const tok = tokens[i];
+      if (!afterDoubleDash && tok === '--') {
+        afterDoubleDash = true;
+        continue;
+      }
+      if (!afterDoubleDash && tok.startsWith('-')) {
+        if (tok === '-e' || tok === '--regexp' || tok === '-f' || tok === '--file') hasExplicitPattern = true;
+        if (tok.startsWith('-e=') || tok.startsWith('--regexp=')) hasExplicitPattern = true;
+        if (tok === '--files') return false;
+        if (valueFlags.has(tok) && i + 1 < tokens.length) i += 1;
+        continue;
+      }
+      positionals.push(tok);
+    }
+
+    const pathArgs = hasExplicitPattern ? positionals : positionals.slice(1);
+    if (pathArgs.length === 0) return true; // searches whole cwd
+
+    // If every explicit path arg is an existing regular file or outside repoRoot, skip
+    let anyRepoDir = false;
+    for (const rawTarget of pathArgs) {
+      const resolved = resolveFilePath(rawTarget, cwd);
+      const insideRepo = resolved === repoRoot || resolved.startsWith(`${repoRoot}${path.sep}`);
+      if (!insideRepo) continue;
+      try {
+        const st = fs.statSync(resolved);
+        if (st.isDirectory()) {
+          anyRepoDir = true;
+          break;
+        }
+      } catch {
+        // glob or missing path inside repo -> treat as exploratory
+        anyRepoDir = true;
+        break;
+      }
+    }
+    if (anyRepoDir) return true;
+  }
+  return false;
+}
+
+export function handleMcpToolTracker(payload, nowMs = Date.now()) {
+  const args = payload?.toolCall?.args || {};
+  const serverName = String(args.ServerName ?? args.serverName ?? args.server ?? '').toLowerCase();
+  const toolName = String(args.ToolName ?? args.toolName ?? args.tool ?? '').toLowerCase();
+  if (!serverName) return { decision: 'allow' };
+
+  const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
+  const convId = payload?.conversationId || 'default';
+  const toolArgs = parseMaybeJson(args.Arguments ?? args.arguments);
+
+  if (serverName === 'free-router') {
+    const state = loadState(convId);
+    if (toolName === 'free_analyze_files') {
+      state.lastFreeAnalyzeAt = nowMs;
+      state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+      state.fileReadRanges = state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
+      state.recentLargeReads = {};
+      const paths = Array.isArray(toolArgs.paths) ? toolArgs.paths : [];
+      for (const p of paths) {
+        if (typeof p === 'string' && p.trim()) {
+          const res = resolveFilePath(p, cwd);
+          state.analyzedFiles[res] = nowMs;
+          delete state.fileReadRanges[res];
+        }
+      }
+      saveState(convId, state);
+    } else if (toolName === 'free_write_draft') {
+      state.lastFreeDraftAt = nowMs;
+      state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
+      if (typeof toolArgs.output_path === 'string' && toolArgs.output_path.trim()) {
+        state.draftedFiles[resolveFilePath(toolArgs.output_path, cwd)] = nowMs;
+      }
+      saveState(convId, state);
+    } else if (toolName === 'free_agent_task') {
+      state.lastFreeAgentAt = nowMs;
+      saveState(convId, state);
+    }
+  } else if (serverName === 'codegraph') {
+    const state = loadState(convId);
+    state.lastCodegraphAt = nowMs;
+    state.rgWithoutCodegraph = {};
+    saveState(convId, state);
+  }
+
+  return { decision: 'allow' };
+}
+
+function recordCliToolUsage(cmdVal, cwd, convId, nowMs) {
+  if (typeof cmdVal !== 'string' || !cmdVal.trim()) return;
+  const hasFrAnalyze = /(?:^|[\s;|&(])(?:[^\s;|&]*\/)?free-router\s+analyze\b/.test(cmdVal);
+  const hasFrDraft = /(?:^|[\s;|&(])(?:[^\s;|&]*\/)?free-router\s+draft\b/.test(cmdVal);
+  const hasFrAgent = /(?:^|[\s;|&(])(?:[^\s;|&]*\/)?free-router\s+agent\b/.test(cmdVal);
+  const hasCgExplore = /(?:^|[\s;|&(])(?:[^\s;|&]*\/)?codegraph\s+explore\b/.test(cmdVal);
+  if (!hasFrAnalyze && !hasFrDraft && !hasFrAgent && !hasCgExplore) return;
+
+  const state = loadState(convId);
+  if (hasFrAnalyze) {
+    state.lastFreeAnalyzeAt = nowMs;
+    state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+    state.fileReadRanges = state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
+    state.recentLargeReads = {};
+    for (const tok of tokenizeSimpleShell(cmdVal)) {
+      if (!tok || tok.startsWith('-')) continue;
+      const res = resolveFilePath(tok, cwd);
+      try {
+        if (fs.existsSync(res) && fs.statSync(res).isFile()) {
+          state.analyzedFiles[res] = nowMs;
+          delete state.fileReadRanges[res];
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (hasFrDraft) {
+    state.lastFreeDraftAt = nowMs;
+    state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
+    const tokens = tokenizeSimpleShell(cmdVal);
+    for (let i = 0; i < tokens.length - 1; i += 1) {
+      if (tokens[i] === '-o' || tokens[i] === '--output') {
+        state.draftedFiles[resolveFilePath(tokens[i + 1], cwd)] = nowMs;
+        break;
+      }
+    }
+  }
+  if (hasFrAgent) {
+    state.lastFreeAgentAt = nowMs;
+  }
+  if (hasCgExplore) {
+    state.lastCodegraphAt = nowMs;
+    state.rgWithoutCodegraph = {};
+  }
+  saveState(convId, state);
+}
+
 export function handleReadGuard(payload, nowMs = Date.now()) {
   const args = payload?.toolCall?.args || {};
   const rawPath = args.Path ?? args.AbsolutePath ?? args.path ?? args.file_path ?? '';
@@ -353,40 +603,112 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
     return { decision: 'allow' };
   }
 
-  const convId = payload?.conversationId || 'default';
-  const state = loadState(convId);
-  const highCtx = Number(state.lastCtxTokens || 0) >= HIGH_CTX_THRESHOLD;
-  const maxLines = highCtx ? HIGH_CTX_MAX_READ_LINES : MAX_UNSLICED_LINES;
-
   const lineCount = countLinesFast(resolved);
+  const isLargeFile = lineCount > LARGE_FILE_MIN_LINES;
+
+  let start = 1;
+  let end = Math.max(1, lineCount || 1);
   let requestedLines = lineCount;
   let escapeKey = resolved;
 
   if (hasStart && hasEnd) {
-    const start = Math.max(1, Number(args.StartLine) || 1);
-    const end = Math.max(start, Number(args.EndLine) || start);
+    start = Math.max(1, Number(args.StartLine) || 1);
+    end = Math.max(start, Number(args.EndLine) || start);
     requestedLines = end - start + 1;
     escapeKey = `${resolved}:${start}-${end}`;
   } else if (hasStart) {
-    const start = Math.max(1, Number(args.StartLine) || 1);
+    start = Math.max(1, Number(args.StartLine) || 1);
+    end = Math.max(start, lineCount || start);
     requestedLines = lineCount > 0 ? Math.max(0, lineCount - start + 1) : 0;
     escapeKey = `${resolved}:${start}-eof`;
   } else if (hasEnd) {
-    requestedLines = Math.max(0, Number(args.EndLine) || 0);
+    start = 1;
+    end = Math.max(1, Number(args.EndLine) || 1);
+    requestedLines = end;
     escapeKey = `${resolved}:1-${requestedLines}`;
   }
 
-  if (requestedLines <= maxLines) return { decision: 'allow' };
-
-  state.readEscapes = state.readEscapes && typeof state.readEscapes === 'object' ? state.readEscapes : {};
-
-  // Prune expired escape entries
-  for (const [k, ts] of Object.entries(state.readEscapes)) {
-    if (nowMs - Number(ts) > ESCAPE_TTL_MS) delete state.readEscapes[k];
+  // Small files (<= 250L) and small slices when file isn't large pass immediately
+  if (!isLargeFile && requestedLines <= MAX_ANALYZED_SINGLE_LINES) {
+    return { decision: 'allow' };
   }
 
+  const convId = payload?.conversationId || 'default';
+  const state = loadState(convId);
+  const highCtx = Number(state.lastCtxTokens || 0) >= HIGH_CTX_THRESHOLD;
+  const ctxNote = highCtx ? ' (tightened because context >= 155K)' : '';
+
+  state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+  state.fileReadRanges = pruneTimestampMap(state.fileReadRanges, nowMs, ANALYZED_TTL_MS);
+  state.recentLargeReads = pruneTimestampMap(state.recentLargeReads, nowMs, MULTI_FILE_WINDOW_MS);
+  state.readEscapes = pruneTimestampMap(state.readEscapes, nowMs, ESCAPE_TTL_MS);
+
+  const wasAnalyzed = Boolean(state.analyzedFiles[resolved]);
+  const singleCap = highCtx
+    ? HIGH_CTX_MAX_READ_LINES
+    : wasAnalyzed
+      ? MAX_ANALYZED_SINGLE_LINES
+      : MAX_UNANALYZED_SINGLE_LINES;
+  const cumulativeCap = highCtx ? HIGH_CTX_CUMULATIVE_LINES : MAX_UNANALYZED_CUMULATIVE_LINES;
+
+  const existingEntry = state.fileReadRanges[resolved];
+  const existingRanges = Array.isArray(existingEntry?.ranges) ? existingEntry.ranges : [];
+  const existingLines = countUniqueLines(existingRanges);
+  const projectedRanges = mergeLineRanges([...existingRanges, [start, end]]);
+  const projectedLines = countUniqueLines(projectedRanges);
+
+  const recordAllowedRead = () => {
+    if (isLargeFile) {
+      state.fileReadRanges[resolved] = { ts: nowMs, ranges: projectedRanges };
+      if (!wasAnalyzed && requestedLines > MULTI_FILE_MIN_SLICE) {
+        state.recentLargeReads[resolved] = nowMs;
+      }
+      saveState(convId, state);
+    }
+  };
+
+  let denyKind = null;
+  let targetDesc = '';
+  let suggestPaths = [resolved];
+
+  if (requestedLines > singleCap) {
+    denyKind = 'single';
+    const isSlice = hasStart || hasEnd;
+    targetDesc = isSlice
+      ? `Slice of ${base} (${lineCount || '?'}L file) requests ${requestedLines} lines (> ${singleCap}L cap${ctxNote}).`
+      : `Whole-file read of ${base} has ~${lineCount} lines (> ${singleCap}L cap${ctxNote}).`;
+  } else if (isLargeFile && !wasAnalyzed && projectedLines > cumulativeCap && existingLines > 0) {
+    denyKind = 'cumulative';
+    targetDesc =
+      `Cumulative reads on unanalyzed ${base} (~${lineCount}L) would reach ${projectedLines} lines ` +
+      `(already read ${existingLines}L; cap ${cumulativeCap}L${ctxNote}). Do NOT split large files into multiple read_file slices.`;
+  } else if (
+    isLargeFile &&
+    !wasAnalyzed &&
+    requestedLines > MULTI_FILE_MIN_SLICE &&
+    !state.recentLargeReads[resolved]
+  ) {
+    const recentOtherFiles = Object.keys(state.recentLargeReads).filter((p) => p !== resolved);
+    const recentFreeAnalyze =
+      Number(state.lastFreeAnalyzeAt || 0) > 0 && nowMs - Number(state.lastFreeAnalyzeAt) <= MULTI_FILE_WINDOW_MS;
+    if (!recentFreeAnalyze && recentOtherFiles.length >= MULTI_FILE_MAX_COUNT) {
+      denyKind = 'multi';
+      suggestPaths = [...recentOtherFiles.slice(-3), resolved];
+      targetDesc =
+        `Reading ${recentOtherFiles.length + 1} distinct large files (> ${LARGE_FILE_MIN_LINES}L) within 10m ` +
+        `without calling free_analyze_files.`;
+    }
+  }
+
+  if (!denyKind) {
+    recordAllowedRead();
+    return { decision: 'allow' };
+  }
+
+  // Escape hatch: 1 exact repeat allowed (so fallback works if free-router fails or verbatim edit is strictly needed)
   if (state.readEscapes[escapeKey]) {
     delete state.readEscapes[escapeKey];
+    recordAllowedRead();
     saveState(convId, state);
     return { decision: 'allow' };
   }
@@ -394,19 +716,18 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
   state.readEscapes[escapeKey] = nowMs;
   if (!saveState(convId, state)) return { decision: 'allow' }; // fail-open if escape hatch cannot persist
 
-  const isSlice = hasStart || hasEnd;
-  const ctxNote = highCtx ? ` (tightened to ${maxLines}L because context >= 155K)` : '';
-  const targetDesc = isSlice
-    ? `Slice of ${base} requests ${requestedLines} lines (> ${maxLines}L cap${ctxNote}).`
-    : `Whole-file read of ${base} has ~${lineCount} lines (> ${maxLines}L cap${ctxNote}).`;
+  const pathsJson = JSON.stringify(suggestPaths);
+  const cliPaths = suggestPaths.map((p) => JSON.stringify(p)).join(' ');
 
   return {
     decision: 'deny',
     reason:
       `[rule-guard] ${targetDesc} ` +
-      `Use free_analyze_files (MCP) or \`~/.local/bin/free-router analyze -i "<question>" ${rawPath}\` (returns line-numbered findings at $0 quota), ` +
-      `or read a smaller StartLine..EndLine slice (<= ${Math.min(maxLines, 250)} lines). ` +
-      `If you genuinely need this exact range verbatim, repeat the exact same read_file call once to override.`,
+      `Call Tier 0 ($0 quota) FIRST (no schema read needed): ` +
+      `call_mcp_tool(ServerName="free-router", ToolName="free_analyze_files", Arguments={"paths": ${pathsJson}, "instruction": "<what you need, asking for exact line numbers>"}) ` +
+      `— or in /swarm: \`~/.local/bin/free-router analyze -i "<question>" ${cliPaths}\`. ` +
+      `After free_analyze_files runs, targeted read_file slices for editing unlock automatically. ` +
+      `Do NOT bypass by slicing into smaller chunks. Only if free-router failed or exact verbatim lines are strictly needed for an immediate edit, repeat this exact call once to override.`,
   };
 }
 
@@ -441,10 +762,31 @@ export function handleWriteGuard(payload, nowMs = Date.now()) {
 
   const convId = payload?.conversationId || 'default';
   const state = loadState(convId);
-  state.writeEscapes = state.writeEscapes && typeof state.writeEscapes === 'object' ? state.writeEscapes : {};
+  state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
+  state.writeEscapes = pruneTimestampMap(state.writeEscapes, nowMs, ESCAPE_TTL_MS);
 
-  for (const [k, ts] of Object.entries(state.writeEscapes)) {
-    if (nowMs - Number(ts) > ESCAPE_TTL_MS) delete state.writeEscapes[k];
+  // If free_write_draft / free-router draft was already attempted for this file (or within 3 min), allow fallback immediately
+  const attemptedThisFile = Boolean(state.draftedFiles[resolved]);
+  const recentDraftAttempt =
+    Number(state.lastFreeDraftAt || 0) > 0 && nowMs - Number(state.lastFreeDraftAt) <= ESCAPE_TTL_MS;
+  if (attemptedThisFile || recentDraftAttempt) {
+    return { decision: 'allow' };
+  }
+
+  const mcpCall =
+    `call_mcp_tool(ServerName="free-router", ToolName="free_write_draft", ` +
+    `Arguments={"output_path": ${JSON.stringify(resolved)}, "instruction": "<detailed spec>", "context_paths": []})`;
+  const cliCall = `\`~/.local/bin/free-router draft -o ${JSON.stringify(resolved)} -i "<spec>" -c <refs>\``;
+
+  // For huge new files (> 180L), require an actual free_write_draft attempt first (prevents 2x Neon output burn)
+  if (lineCount > HARD_DRAFT_LINES && hasFreeRouterInstalled()) {
+    return {
+      decision: 'deny',
+      reason:
+        `[rule-guard] Blocked creating large new file ${base} (${lineCount} lines > ${HARD_DRAFT_LINES}L) directly with write_file. ` +
+        `Try Tier 0 ($0 quota) FIRST: ${mcpCall} — or in /swarm: ${cliCall}. ` +
+        `Direct write_file unlocks automatically if free_write_draft fails or needs fallback (repeating write_file without trying free_write_draft will stay blocked).`,
+    };
   }
 
   if (state.writeEscapes[resolved]) {
@@ -460,8 +802,8 @@ export function handleWriteGuard(payload, nowMs = Date.now()) {
     decision: 'deny',
     reason:
       `[rule-guard] Creating new file ${base} (${lineCount} lines > ${threshold}L threshold) directly with write_file is blocked on first try. ` +
-      `Use Tier 0 ($0 quota): free_write_draft (MCP) or \`~/.local/bin/free-router draft -o ${rawPath} -i "<spec>" -c <ref_files...>\`. ` +
-      `If this is tightly-coupled core logic or free-router failed, repeat the exact same write_file call once to override.`,
+      `Use Tier 0 ($0 quota): ${mcpCall} — or in /swarm: ${cliCall}. ` +
+      `Only if tightly-coupled core logic or free-router failed, repeat this exact write_file call once to override.`,
   };
 }
 
@@ -510,7 +852,7 @@ export function handleSwarmGuard(payload) {
   return { decision: 'allow' };
 }
 
-export function handleRunCommandGuard(payload) {
+export function handleRunCommandGuard(payload, nowMs = Date.now()) {
   const args = payload?.toolCall?.args || {};
   const cmdKey = 'CommandLine' in args ? 'CommandLine' : 'command' in args ? 'command' : 'CommandLine';
   const cmdVal = args[cmdKey];
@@ -522,6 +864,46 @@ export function handleRunCommandGuard(payload) {
       decision: 'deny',
       reason: secretDeny,
     };
+  }
+
+  const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
+  const convId = payload?.conversationId || 'default';
+  recordCliToolUsage(cmdVal, cwd, convId, nowMs);
+
+  // Enforce codegraph_explore before repeated repo-wide rg/grep when .codegraph/codegraph.db exists
+  const repoRoot = findCodegraphRepoRoot(cwd);
+  if (repoRoot && isRepoWideSearchCommand(cmdVal, cwd, repoRoot)) {
+    const state = loadState(convId);
+    const recentCodegraph =
+      Number(state.lastCodegraphAt || 0) > 0 && nowMs - Number(state.lastCodegraphAt) <= CODEGRAPH_TTL_MS;
+    if (!recentCodegraph) {
+      state.rgWithoutCodegraph = pruneTimestampMap(state.rgWithoutCodegraph, nowMs, CODEGRAPH_TTL_MS);
+      state.rgEscapes = pruneTimestampMap(state.rgEscapes, nowMs, ESCAPE_TTL_MS);
+      const escapeKey = `${repoRoot}:${cmdVal.trim()}`;
+      if (state.rgEscapes[escapeKey]) {
+        delete state.rgEscapes[escapeKey];
+        saveState(convId, state);
+      } else {
+        const prevCount = Number(state.rgWithoutCodegraph[repoRoot]?.count || 0);
+        const nextCount = prevCount + 1;
+        state.rgWithoutCodegraph[repoRoot] = { ts: nowMs, count: nextCount };
+        if (nextCount > CODEGRAPH_RG_MAX_WITHOUT_CALL) {
+          state.rgEscapes[escapeKey] = nowMs;
+          if (saveState(convId, state)) {
+            return {
+              decision: 'deny',
+              reason:
+                `[rule-guard] Repo ${path.basename(repoRoot)} has .codegraph/codegraph.db, and you ran ${nextCount} repo-wide rg/grep searches without calling codegraph_explore. ` +
+                `Call MCP first (no schema read needed): call_mcp_tool(ServerName="codegraph", ToolName="codegraph_explore", Arguments={"query": "<symbols or question>", "projectPath": ${JSON.stringify(repoRoot)}}) ` +
+                `— or in /swarm: \`codegraph explore "<query>"\`. ` +
+                `Only if you strictly need a literal regex grep, repeat this exact command once to override.`,
+            };
+          }
+        } else {
+          saveState(convId, state);
+        }
+      }
+    }
   }
 
   const rewritten = rewriteBuildOrBenchCommand(cmdVal);
@@ -665,7 +1047,9 @@ function main() {
     if (eventName === 'PreToolUse') {
       const toolName = String(payload?.toolCall?.name || '').toLowerCase();
       let res = { decision: 'allow' };
-      if (toolName === 'read_file' || toolName === 'view_file') {
+      if (toolName === 'call_mcp_tool') {
+        res = handleMcpToolTracker(payload);
+      } else if (toolName === 'read_file' || toolName === 'view_file') {
         res = handleReadGuard(payload);
       } else if (toolName === 'write_file' || toolName === 'write_to_file') {
         res = handleWriteGuard(payload);
