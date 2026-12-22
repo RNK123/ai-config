@@ -1,0 +1,468 @@
+"""Live candidate qualification & OpenCode Zen benchmarking for free-router.
+
+Provides:
+- Discovery & live coding benchmark for OpenCode Zen `opencode/*-free` models
+- Two-stage live qualification for newly discovered `$0` models across all 8 pools
+- Persistent TTL cache (`candidate-cache.json`) so fake-free (`402`/`400`) or
+  low-quality candidates are skipped for 14-30 days instead of hammering RPM caps,
+  while transient failures (`429`/`5xx`/timeout) retry after 24 hours.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import bench as ds_bench
+
+STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
+CACHE_PATH = STATE_DIR / "candidate-cache.json"
+OPENCODE_BIN = Path.home() / ".local" / "bin" / "opencode"
+
+# Cache TTLs in seconds
+TTL_REJECTED_HTTP_S = 14 * 86400      # 400 / 401 / 402 / 404 / fake-200 banner -> re-check every 14d
+TTL_REJECTED_QUALITY_S = 30 * 86400   # HTTP 200 but < 75% quality -> re-check every 30d
+TTL_RETRY_TRANSIENT_S = 24 * 3600     # 429 / 5xx / timeout -> retry after 24h
+
+MIN_QUALIFY_CODING = 0.75
+MIN_QUALIFY_OVERALL = 0.75
+
+SKIP_NOISE_RE = re.compile(
+    r"(whisper|guard|tts|audio-transcri|embed|moderation|safeguard|orpheus|playai|"
+    r"prompt-guard|allam|nano-banana|-(?:0\.5|1|1\.5|1\.7|2|3)b(?:\b|[-:])|"
+    r"^clef$|^d3(?:-flash)?$)",
+    re.IGNORECASE,
+)
+
+HARD_HTTP_ERRS = ("http_400", "http_401", "http_402", "http_404", "http_422", "upstream_banner")
+TRANSIENT_ERR_PREFIXES = ("http_429", "http_5", "timeout", "URLError", "OSError", "retry_exhausted", "empty_response")
+
+
+def _atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def load_candidate_cache(path: Path = CACHE_PATH) -> dict[str, dict[str, Any]]:
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("candidates"), dict):
+            return data["candidates"]
+    except Exception:
+        pass
+    return {}
+
+
+def save_candidate_cache(candidates: dict[str, dict[str, Any]], path: Path = CACHE_PATH) -> None:
+    payload = {
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "candidates": dict(sorted(candidates.items())),
+    }
+    _atomic_write_json(path, payload, mode=0o600)
+
+
+def is_cache_fresh(entry: dict[str, Any] | None, now: float | None = None) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    ts = now if now is not None else time.time()
+    retry_after = float(entry.get("retry_after") or 0.0)
+    return retry_after > ts
+
+
+def should_skip_candidate(
+    provider: str,
+    model_id: str,
+    configured_provider_models: set[str] | None = None,
+) -> str | None:
+    """Return a skip reason if candidate is obvious noise/redundant, else None."""
+    mid_leaf = model_id.split("/")[-1]
+    if SKIP_NOISE_RE.search(model_id) or SKIP_NOISE_RE.search(mid_leaf):
+        return "noise_or_tiny"
+    if provider == "apinex" and not model_id.startswith("free/"):
+        return "non_free_apinex"
+    if provider in ds_bench.FREE_TAG_PROVIDERS and not model_id.endswith(":free"):
+        return "non_free_tag"
+    if model_id == "openrouter/free" or model_id.startswith("~"):
+        return "meta_router"
+    # Routeway hosts many identical 62K uncensored Gemma-4-26B RP clones; avoid clutter once >=2 exist.
+    if (
+        provider == "routeway"
+        and model_id.startswith("gemma-4-26b-a4b-it-")
+        and configured_provider_models
+        and len(configured_provider_models) >= 2
+    ):
+        return "redundant_routeway_rp_variant"
+    return None
+
+
+def list_opencode_free_models(timeout: int = 15) -> list[str]:
+    """Discover live `opencode/*-free` models via `opencode models`."""
+    oc_bin = str(OPENCODE_BIN) if OPENCODE_BIN.exists() else "opencode"
+    try:
+        proc = subprocess.run(
+            [oc_bin, "models"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        found = sorted(
+            {
+                line.strip()
+                for line in proc.stdout.splitlines()
+                if line.strip().startswith("opencode/") and line.strip().endswith("-free")
+            }
+        )
+        return found
+    except Exception:
+        return []
+
+
+def list_opencode_go_models(timeout: int = 15) -> list[str]:
+    """Discover live `opencode-go/*` subscription models via `opencode models`."""
+    oc_bin = str(OPENCODE_BIN) if OPENCODE_BIN.exists() else "opencode"
+    try:
+        proc = subprocess.run(
+            [oc_bin, "models"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        return sorted(
+            {
+                line.strip()
+                for line in proc.stdout.splitlines()
+                if line.strip().startswith("opencode-go/")
+            }
+        )
+    except Exception:
+        return []
+
+
+def _run_opencode_prompt(model_label: str, prompt: str, timeout: int = 55) -> tuple[bool, str, float, str]:
+    oc_bin = str(OPENCODE_BIN) if OPENCODE_BIN.exists() else "opencode"
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [oc_bin, "run", "-m", model_label, prompt],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            cwd="/tmp",
+        )
+        lat = round(time.monotonic() - t0, 2)
+        out = (proc.stdout or "").strip()
+        err_text = (proc.stderr or "").strip()
+        if proc.returncode != 0:
+            tag = _classify_cli_err(err_text or out)
+            return False, "", lat, tag
+        if not out:
+            return False, "", lat, "empty_response"
+        if ds_bench.is_upstream_banner(out):
+            return False, "", lat, "upstream_banner"
+        return True, out, lat, ""
+    except subprocess.TimeoutExpired:
+        return False, "", round(time.monotonic() - t0, 2), "timeout"
+    except Exception as exc:
+        return False, "", round(time.monotonic() - t0, 2), f"cli_err:{type(exc).__name__}"
+
+
+def _classify_cli_err(text: str) -> str:
+    low = (text or "").lower()
+    for code in ("400", "401", "402", "404", "429", "500", "502", "503"):
+        if re.search(rf"\b{code}\b", low):
+            return f"http_{code}"
+    if "not found" in low or "invalid model" in low or "unknown model" in low:
+        return "http_404"
+    if "rate limit" in low or "quota" in low:
+        return "http_429"
+    if "timeout" in low:
+        return "timeout"
+    return "cli_error"
+
+
+def bench_opencode_model(model_label: str, timeout: int = 55) -> dict[str, Any]:
+    """Run deterministic bugfix + codegen harness against an OpenCode Zen model."""
+    tasks: dict[str, dict[str, Any]] = {}
+
+    ok, out, lat, err = _run_opencode_prompt(model_label, ds_bench.BUGFIX_PROMPT, timeout=timeout)
+    if ok:
+        code, clean = ds_bench.strip_fences(out)
+        p, t, herr = ds_bench.run_python_harness(code, ds_bench.BUGFIX_HARNESS, 6)
+        tasks["bugfix"] = {
+            "score": round(p / t, 4),
+            "passed": p,
+            "total": t,
+            "latency_s": lat,
+            "clean": clean,
+            "err": herr,
+            "rtok": 0,
+        }
+    else:
+        tasks["bugfix"] = {
+            "score": 0.0,
+            "passed": 0,
+            "total": 6,
+            "latency_s": lat,
+            "clean": False,
+            "err": err,
+            "rtok": 0,
+        }
+
+    ok2, out2, lat2, err2 = _run_opencode_prompt(model_label, ds_bench.CODEGEN_PROMPT, timeout=timeout)
+    if ok2:
+        code2, clean2 = ds_bench.strip_fences(out2)
+        p2, t2, herr2 = ds_bench.run_python_harness(code2, ds_bench.CODEGEN_HARNESS, 8)
+        tasks["codegen"] = {
+            "score": round(p2 / t2, 4),
+            "passed": p2,
+            "total": t2,
+            "latency_s": lat2,
+            "clean": clean2,
+            "err": herr2,
+            "rtok": 0,
+        }
+    else:
+        tasks["codegen"] = {
+            "score": 0.0,
+            "passed": 0,
+            "total": 8,
+            "latency_s": lat2,
+            "clean": False,
+            "err": err2,
+            "rtok": 0,
+        }
+
+    bg = tasks["bugfix"]["score"]
+    cg = tasks["codegen"]["score"]
+    coding = round(0.55 * cg + 0.45 * bg, 4)
+    lats = [v["latency_s"] for v in tasks.values() if v["latency_s"] > 0]
+    ok_tasks = sum(
+        1
+        for v in tasks.values()
+        if not str(v["err"]).startswith(("http_", "timeout", "upstream_", "cli_"))
+    )
+    clean_cnt = sum(1 for v in tasks.values() if v["clean"])
+    model_id = model_label.split("/", 1)[1] if "/" in model_label else model_label
+    return {
+        "label": model_label,
+        "provider": "opencode",
+        "model": model_id,
+        "overall": coding,
+        "coding": coding,
+        "reasoning": round(bg, 4),
+        "analyze": coding,
+        "agent": coding,
+        "avg_latency_s": round(sum(lats) / len(lats), 2) if lats else 0.0,
+        "ok_tasks": ok_tasks,
+        "total_tasks": 2,
+        "clean_rate": round(clean_cnt / 2.0, 2),
+        "tasks": tasks,
+    }
+
+
+def _err_category(err: str) -> str:
+    e = str(err or "")
+    for prefix in HARD_HTTP_ERRS:
+        if e.startswith(prefix):
+            return "rejected_http"
+    for prefix in TRANSIENT_ERR_PREFIXES:
+        if e.startswith(prefix):
+            return "retry_transient"
+    return "other"
+
+
+def qualify_http_candidate(
+    client: ds_bench.ProviderClient,
+    model_id: str,
+) -> tuple[str, str, dict[str, Any] | None]:
+    """Two-stage live qualification for an unconfigured HTTP candidate.
+
+    Stage 1 runs `bugfix` (1 call) to cheaply reject fake-free 402/400/404,
+    transient 429/5xx, or broken models. Only models passing bugfix >= 50%
+    proceed to the remaining 3 benchmark tasks.
+    Returns (verdict, reason, full_bench_result_or_none).
+    """
+    r = client.call(model_id, ds_bench.BUGFIX_PROMPT, max_tokens=3072)
+    if not r["ok"]:
+        err = str(r["err"] or "error")
+        cat = _err_category(err)
+        verdict = cat if cat in ("rejected_http", "retry_transient") else "retry_transient"
+        return verdict, err, None
+
+    content = r["msg"].get("content") or ""
+    if not content.strip() and r["msg"].get("reasoning_content"):
+        return "rejected_quality", "reasoning_exhausted_on_bugfix", None
+
+    code, clean = ds_bench.strip_fences(content)
+    p, t, herr = ds_bench.run_python_harness(code, ds_bench.BUGFIX_HARNESS, 6)
+    bg_score = round(p / t, 4)
+    if bg_score < 0.5:
+        return "rejected_quality", f"bugfix_{p}/{t}:{herr[:60]}", None
+
+    # Stage 2: run remaining 3 tasks (codegen, json_analyze, tools) so we get a complete profile
+    tasks: dict[str, dict[str, Any]] = {
+        "bugfix": {
+            "score": bg_score,
+            "passed": p,
+            "total": t,
+            "latency_s": r["latency_s"],
+            "clean": clean,
+            "err": herr,
+            "rtok": ds_bench._reasoning_tokens(r["usage"]),
+        }
+    }
+
+    r2 = client.call(model_id, ds_bench.CODEGEN_PROMPT, max_tokens=3072)
+    if r2["ok"]:
+        c2 = r2["msg"].get("content") or ""
+        if not c2.strip() and r2["msg"].get("reasoning_content"):
+            tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r2["latency_s"], "clean": False, "err": "reasoning_exhausted", "rtok": ds_bench._reasoning_tokens(r2["usage"])}
+        else:
+            code2, cl2 = ds_bench.strip_fences(c2)
+            p2, t2, e2 = ds_bench.run_python_harness(code2, ds_bench.CODEGEN_HARNESS, 8)
+            tasks["codegen"] = {"score": round(p2 / t2, 4), "passed": p2, "total": t2, "latency_s": r2["latency_s"], "clean": cl2, "err": e2, "rtok": ds_bench._reasoning_tokens(r2["usage"])}
+    else:
+        tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r2["latency_s"], "clean": False, "err": r2["err"], "rtok": 0}
+
+    # Short-circuit before spending 2 more calls if coding already failed hard
+    cg_score = tasks["codegen"]["score"]
+    coding_score = round(0.55 * cg_score + 0.45 * bg_score, 4)
+    if not r2["ok"]:
+        cat2 = _err_category(r2["err"])
+        return (cat2 if cat2 in ("rejected_http", "retry_transient") else "retry_transient"), f"codegen:{r2['err']}", None
+    if coding_score < MIN_QUALIFY_CODING:
+        return "rejected_quality", f"coding_{coding_score*100:.0f}%_below_{MIN_QUALIFY_CODING*100:.0f}%", None
+
+    r3 = client.call(model_id, ds_bench.JSON_LOG_PROMPT, max_tokens=2048)
+    if r3["ok"]:
+        c3 = r3["msg"].get("content") or ""
+        if not c3.strip() and r3["msg"].get("reasoning_content"):
+            tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r3["latency_s"], "clean": False, "err": "reasoning_exhausted", "rtok": ds_bench._reasoning_tokens(r3["usage"])}
+        else:
+            p3, t3, cl3, e3 = ds_bench.eval_json_analyze(c3)
+            tasks["json_analyze"] = {"score": round(p3 / t3, 4), "passed": p3, "total": t3, "latency_s": r3["latency_s"], "clean": cl3, "err": e3, "rtok": ds_bench._reasoning_tokens(r3["usage"])}
+    else:
+        tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r3["latency_s"], "clean": False, "err": r3["err"], "rtok": 0}
+
+    r4 = client.call(model_id, ds_bench.TOOLS_PROMPT, max_tokens=1024, tools=ds_bench.TOOLS_DEF)
+    if r4["ok"]:
+        p4, t4, e4 = ds_bench.eval_tools(r4["msg"])
+        tasks["tools"] = {"score": round(p4 / t4, 4), "passed": p4, "total": t4, "latency_s": r4["latency_s"], "clean": True, "err": e4, "rtok": ds_bench._reasoning_tokens(r4["usage"])}
+    else:
+        tasks["tools"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r4["latency_s"], "clean": False, "err": r4["err"], "rtok": 0}
+
+    ja = tasks["json_analyze"]["score"]
+    tl = tasks["tools"]["score"]
+    lats = [v["latency_s"] for v in tasks.values() if v["latency_s"] > 0]
+    ok_tasks = sum(
+        1 for v in tasks.values()
+        if not str(v["err"]).startswith(("http_", "timeout", "upstream_", "URLError"))
+    )
+    clean_cnt = sum(1 for k in ("bugfix", "codegen", "json_analyze") if tasks[k]["clean"])
+    overall = round(0.30 * cg_score + 0.30 * bg_score + 0.20 * ja + 0.20 * tl, 4)
+
+    res = {
+        "label": f"{client.name}/{model_id}",
+        "provider": client.name,
+        "model": model_id,
+        "overall": overall,
+        "coding": coding_score,
+        "reasoning": round(0.60 * bg_score + 0.40 * ja, 4),
+        "analyze": round(0.65 * ja + 0.35 * bg_score, 4),
+        "agent": round(0.35 * tl + 0.35 * bg_score + 0.30 * cg_score, 4),
+        "avg_latency_s": round(sum(lats) / len(lats), 2) if lats else 0.0,
+        "ok_tasks": ok_tasks,
+        "total_tasks": 4,
+        "clean_rate": round(clean_cnt / 3.0, 2),
+        "tasks": tasks,
+    }
+    if overall >= MIN_QUALIFY_OVERALL and coding_score >= MIN_QUALIFY_CODING and ok_tasks >= 3:
+        return "qualified", f"overall={overall*100:.0f}% coding={coding_score*100:.0f}% lat={res['avg_latency_s']}s", res
+    return "rejected_quality", f"overall={overall*100:.0f}% coding={coding_score*100:.0f}%", res
+
+
+def qualify_opencode_candidate(
+    model_label: str,
+    timeout: int = 55,
+) -> tuple[str, str, dict[str, Any] | None]:
+    """Two-stage live qualification for a new OpenCode Zen `opencode/*-free` model."""
+    # Stage 1: bugfix first (short-circuits immediately on timeout/error/<50%)
+    ok1, out1, lat1, err1 = _run_opencode_prompt(model_label, ds_bench.BUGFIX_PROMPT, timeout=timeout)
+    if not ok1:
+        cat = _err_category(err1)
+        return (cat if cat in ("rejected_http", "retry_transient") else "retry_transient"), err1, None
+    code1, clean1 = ds_bench.strip_fences(out1)
+    p1, t1, herr1 = ds_bench.run_python_harness(code1, ds_bench.BUGFIX_HARNESS, 6)
+    bg = round(p1 / t1, 4)
+    if bg < 0.5:
+        return "rejected_quality", f"bugfix_{p1}/{t1}:{herr1[:60]}", None
+
+    # Stage 2: codegen
+    ok2, out2, lat2, err2 = _run_opencode_prompt(model_label, ds_bench.CODEGEN_PROMPT, timeout=timeout)
+    if not ok2:
+        cat2 = _err_category(err2)
+        return (cat2 if cat2 in ("rejected_http", "retry_transient") else "retry_transient"), f"codegen:{err2}", None
+    code2, clean2 = ds_bench.strip_fences(out2)
+    p2, t2, herr2 = ds_bench.run_python_harness(code2, ds_bench.CODEGEN_HARNESS, 8)
+    cg = round(p2 / t2, 4)
+    coding = round(0.55 * cg + 0.45 * bg, 4)
+    avg_lat = round((lat1 + lat2) / 2.0, 2)
+    model_id = model_label.split("/", 1)[1] if "/" in model_label else model_label
+    res = {
+        "label": model_label,
+        "provider": "opencode",
+        "model": model_id,
+        "overall": coding,
+        "coding": coding,
+        "reasoning": bg,
+        "analyze": coding,
+        "agent": coding,
+        "avg_latency_s": avg_lat,
+        "ok_tasks": 2,
+        "total_tasks": 2,
+        "clean_rate": round(((1 if clean1 else 0) + (1 if clean2 else 0)) / 2.0, 2),
+        "tasks": {
+            "bugfix": {"score": bg, "passed": p1, "total": t1, "latency_s": lat1, "clean": clean1, "err": herr1, "rtok": 0},
+            "codegen": {"score": cg, "passed": p2, "total": t2, "latency_s": lat2, "clean": clean2, "err": herr2, "rtok": 0},
+        },
+    }
+    if coding >= MIN_QUALIFY_CODING:
+        return "qualified", f"coding={coding*100:.0f}% lat={avg_lat}s", res
+    return "rejected_quality", f"coding={coding*100:.0f}%", res
+
+
+def cache_ttl_for_verdict(verdict: str) -> float:
+    if verdict == "rejected_http":
+        return TTL_REJECTED_HTTP_S
+    if verdict == "rejected_quality":
+        return TTL_REJECTED_QUALITY_S
+    if verdict == "retry_transient":
+        return TTL_RETRY_TRANSIENT_S
+    return TTL_REJECTED_QUALITY_S

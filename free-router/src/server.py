@@ -1,0 +1,996 @@
+#!/usr/bin/env python3
+"""Zero-dependency stdio MCP server for the local multi-provider free-model router.
+Supports:
+  - DEEPSEEK_BACKEND=openai: smart-routes across configured free OpenAI-compatible
+    providers/models (DeepSeek, Muse, Savant, Qwen, GLM, Nemotron, etc.) with
+    RPM/RPD caps and automatic cooldowns.
+  - DEEPSEEK_BACKEND=opencode: runs autonomous tasks via local `opencode run`.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+_SCRIPT_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+import router as smart_router  # noqa: E402
+
+
+class LLMCallError(RuntimeError):
+    def __init__(self, message: str, *, status_code: int | None = None, kind: str | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.kind = kind
+
+
+ENV_PATH = Path.home() / ".gemini" / "config" / "free-router.env"
+MAX_CONTEXT_BYTES_HTTP = 250_000
+MAX_CONTEXT_BYTES_MEGA = 1_600_000
+MAX_CONTEXT_BYTES_CLI = 250_000
+
+
+def resolve_dsh_credential(ref_name: str) -> str:
+    cred_path = Path.home() / ".dsh" / ".credentials.yaml"
+    if not cred_path.is_file():
+        return ""
+    pattern = re.compile(rf"^\s*{re.escape(ref_name)}:\s*(\S+)\s*$", re.MULTILINE)
+    match = pattern.search(cred_path.read_text(encoding="utf-8", errors="replace"))
+    return match.group(1).strip().strip('"').strip("'") if match else ""
+
+
+def load_opencode_providers() -> dict:
+    oc_path = Path.home() / ".config" / "opencode" / "opencode.json"
+    if not oc_path.is_file():
+        return {}
+    try:
+        data = json.loads(oc_path.read_text(encoding="utf-8", errors="replace"))
+        return data.get("provider") or {}
+    except Exception:
+        return {}
+
+
+def load_config() -> dict:
+    cfg = {
+        "DEEPSEEK_BACKEND": os.environ.get("DEEPSEEK_BACKEND", "openai"),
+        "OPENCODE_BIN": os.environ.get("OPENCODE_BIN", str(Path.home() / ".local" / "bin" / "opencode")),
+        "OPENCODE_MODEL": os.environ.get("OPENCODE_MODEL", "tokenlab/DeepSeek-V4.1-Flash"),
+        "OPENCODE_PRIMARY_MODELS": os.environ.get("OPENCODE_PRIMARY_MODELS", ""),
+        "OPENCODE_FALLBACK_MODELS": os.environ.get("OPENCODE_FALLBACK_MODELS", ""),
+        "DEEPSEEK_API_BASE": os.environ.get("DEEPSEEK_API_BASE", "https://api.tokenlab.amd.com/v1"),
+        "DEEPSEEK_API_KEY": os.environ.get("DEEPSEEK_API_KEY", ""),
+        "DEEPSEEK_MODEL": os.environ.get("DEEPSEEK_MODEL", "DeepSeek-V4.1-Flash"),
+        "DEEPSEEK_FALLBACKS": os.environ.get("DEEPSEEK_FALLBACKS", ""),
+        "DEEPSEEK_ASK_PRIMARY": os.environ.get("DEEPSEEK_ASK_PRIMARY", ""),
+        "DEEPSEEK_ASK_MODELS": os.environ.get("DEEPSEEK_ASK_MODELS", ""),
+        "DEEPSEEK_ANALYZE_PRIMARY": os.environ.get("DEEPSEEK_ANALYZE_PRIMARY", ""),
+        "DEEPSEEK_ANALYZE_MODELS": os.environ.get("DEEPSEEK_ANALYZE_MODELS", ""),
+        "DEEPSEEK_ANALYZE_MEGA_PRIMARY": os.environ.get("DEEPSEEK_ANALYZE_MEGA_PRIMARY", ""),
+        "DEEPSEEK_ANALYZE_MEGA_MODELS": os.environ.get("DEEPSEEK_ANALYZE_MEGA_MODELS", ""),
+        "DEEPSEEK_DRAFT_PRIMARY": os.environ.get("DEEPSEEK_DRAFT_PRIMARY", ""),
+        "DEEPSEEK_DRAFT_MODELS": os.environ.get("DEEPSEEK_DRAFT_MODELS", ""),
+        "DEEPSEEK_SMART_ROUTING": os.environ.get("DEEPSEEK_SMART_ROUTING", "1"),
+        "DEEPSEEK_APINEX_RPM": os.environ.get("DEEPSEEK_APINEX_RPM", "4"),
+        "DEEPSEEK_GROQ_RPM": os.environ.get("DEEPSEEK_GROQ_RPM", "12"),
+        "DEEPSEEK_GROQ_PRIMARY_RPD": os.environ.get("DEEPSEEK_GROQ_PRIMARY_RPD", "180"),
+        "DEEPSEEK_GROQ_MAX_TPM": os.environ.get("DEEPSEEK_GROQ_MAX_TPM", "7500"),
+        "DEEPSEEK_INFRON_RPM": os.environ.get("DEEPSEEK_INFRON_RPM", "15"),
+        "DEEPSEEK_INFRON_PRIMARY_RPD": os.environ.get("DEEPSEEK_INFRON_PRIMARY_RPD", "700"),
+        "DEEPSEEK_OPENCODE_RPM": os.environ.get("DEEPSEEK_OPENCODE_RPM", "15"),
+        "DEEPSEEK_OPENCODE_GO_RPM": os.environ.get("DEEPSEEK_OPENCODE_GO_RPM", "10"),
+        "DEEPSEEK_OPENCODE_GO_RPD": os.environ.get("DEEPSEEK_OPENCODE_GO_RPD", "80"),
+        "DEEPSEEK_OPENCODE_GO_ALLOWLIST": os.environ.get(
+            "DEEPSEEK_OPENCODE_GO_ALLOWLIST",
+            "deepseek-v4.1-flash,muse-ember-1.1,hy4-flash,mimo-v2.6-flash,gpt-6-luna,claude-haiku-5-5,qwen3.8-flash,glm-5.3-flash,minimax-m3.1-flash,subq-savant-1.4-free,mimo-v2.6-pro,deepseek-v4-pro,minimax-m4",
+        ),
+        "DEEPSEEK_OPENROUTER_RPM": os.environ.get("DEEPSEEK_OPENROUTER_RPM", "15"),
+        "DEEPSEEK_OPENROUTER_PRIMARY_RPD": os.environ.get("DEEPSEEK_OPENROUTER_PRIMARY_RPD", "700"),
+        "DEEPSEEK_OPENROUTER_PAID_RPM": os.environ.get("DEEPSEEK_OPENROUTER_PAID_RPM", "6"),
+        "DEEPSEEK_OPENROUTER_PAID_RPD": os.environ.get("DEEPSEEK_OPENROUTER_PAID_RPD", "25"),
+        "DEEPSEEK_OPENROUTER_PAID_ALLOWLIST": os.environ.get(
+            "DEEPSEEK_OPENROUTER_PAID_ALLOWLIST",
+            "deepseek/deepseek-v4.1-flash-1214,anthropic/claude-haiku-5.5,openai/gpt-6-luna,mistralai/mistral-5-flash",
+        ),
+        "DEEPSEEK_ROUTEWAY_RPM": os.environ.get("DEEPSEEK_ROUTEWAY_RPM", "4"),
+        "DEEPSEEK_TOKENLAB_RPM": os.environ.get("DEEPSEEK_TOKENLAB_RPM", "10"),
+        "DEEPSEEK_TIMEOUT": os.environ.get("DEEPSEEK_TIMEOUT", "50"),
+        "DEEPSEEK_TOTAL_TIMEOUT": os.environ.get("DEEPSEEK_TOTAL_TIMEOUT", "145"),
+    }
+    if ENV_PATH.is_file():
+        for raw_line in ENV_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key in cfg and val:
+                cfg[key] = val
+    api_key = cfg["DEEPSEEK_API_KEY"]
+    if api_key.startswith("dsh:"):
+        cfg["DEEPSEEK_API_KEY"] = resolve_dsh_credential(api_key[4:].strip())
+    elif not api_key and "tokenlab.amd.com" in cfg["DEEPSEEK_API_BASE"]:
+        cfg["DEEPSEEK_API_KEY"] = resolve_dsh_credential("TOKENLAB_API_KEY")
+    return cfg
+
+
+ZERO_COST_FREE_ONLY_PROVIDERS = {"infron"}
+ZERO_COST_FREE_ONLY_HOSTS = ("infron.ai",)
+OPENROUTER_DEFAULT_PAID_ALLOWLIST = frozenset({
+    "deepseek/deepseek-v4.1-flash-1214",
+    "anthropic/claude-haiku-5.5",
+    "openai/gpt-6-luna",
+    "mistralai/mistral-5-flash",
+})
+OPENCODE_GO_DEFAULT_ALLOWLIST = frozenset({
+    "deepseek-v4.1-flash",
+    "muse-ember-1.1",
+    "hy4-flash",
+    "mimo-v2.6-flash",
+    "gpt-6-luna",
+    "claude-haiku-5-5",
+    "qwen3.8-flash",
+    "glm-5.3-flash",
+    "minimax-m3.1-flash",
+    "subq-savant-1.4-free",
+    "mimo-v2.6-pro",
+    "deepseek-v4-pro",
+    "minimax-m4",
+})
+
+
+def _openrouter_paid_allowlist(cfg: dict | None = None) -> set[str]:
+    raw = (cfg or {}).get("DEEPSEEK_OPENROUTER_PAID_ALLOWLIST")
+    if raw is None:
+        return set(OPENROUTER_DEFAULT_PAID_ALLOWLIST)
+    return {m.strip().lower() for m in str(raw).split(",") if m.strip()}
+
+
+def _opencode_go_allowlist(cfg: dict | None = None) -> set[str]:
+    raw = (cfg or {}).get("DEEPSEEK_OPENCODE_GO_ALLOWLIST")
+    if raw is None:
+        return set(OPENCODE_GO_DEFAULT_ALLOWLIST)
+    return {m.strip().lower() for m in str(raw).split(",") if m.strip()}
+
+
+def _is_zero_cost_allowed(prov_or_base: str, model_id: str, cfg: dict | None = None) -> bool:
+    """Hard guardrail:
+    - Infron AI: strictly $0 (:free only, never paid).
+    - OpenRouter: :free always allowed; paid models allowed ONLY if in the ultra-cheap allowlist
+      (<= $0.10/$0.75 per M tokens) so expensive flagships ($2-$40/M) can never burn the $5 key budget
+      in automatic routing (they remain available on-demand in opencode / dsh).
+    - OpenCode Go: Eco/Pro allowlist only so heavy $2-$4/M flagships never drain the 20%/5 h Go window.
+    """
+    target = (prov_or_base or "").strip().lower()
+    mid = (model_id or "").strip().lower()
+    if target in ZERO_COST_FREE_ONLY_PROVIDERS or any(h in target for h in ZERO_COST_FREE_ONLY_HOSTS):
+        return mid.endswith(":free")
+    if target == "openrouter" or "openrouter.ai" in target:
+        if mid.endswith(":free") or mid == "openrouter/free":
+            return True
+        return mid in _openrouter_paid_allowlist(cfg)
+    if target == "opencode-go":
+        return mid in _opencode_go_allowlist(cfg)
+    return True
+
+
+def _is_opencode_model_allowed(model_spec: str, cfg: dict | None = None) -> bool:
+    if "/" not in model_spec:
+        return True
+    prov, model_id = model_spec.split("/", 1)
+    return _is_zero_cost_allowed(prov, model_id, cfg=cfg)
+
+
+def _run_opencode_once(
+    opencode_bin: str,
+    model: str,
+    prompt: str,
+    cwd: str,
+    auto_approve: bool,
+    timeout: int,
+    cfg: dict | None = None,
+) -> str:
+    if not _is_opencode_model_allowed(model, cfg=cfg):
+        raise RuntimeError(f"Sécurité budget: modèle bloqué en routage auto ({model}).")
+    cmd = [
+        opencode_bin,
+        "run",
+        "--archived",
+        "--format",
+        "json",
+        "-m",
+        model,
+    ]
+    if auto_approve:
+        cmd.append("--auto")
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=cwd,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(f"Timeout OpenCode ({timeout}s) sur {model}.") from exc
+    except Exception as exc:
+        raise RuntimeError(f"Erreur lancement opencode: {exc}") from exc
+
+    texts = []
+    errors = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            ev = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        ev_type = ev.get("type")
+        if ev_type == "text":
+            t = (ev.get("part") or {}).get("text")
+            if t:
+                texts.append(t)
+        elif ev_type == "error":
+            errors.append(json.dumps(ev, ensure_ascii=False)[:300])
+
+    if texts:
+        joined = "".join(texts).strip()
+        banner = _is_upstream_error_banner(joined)
+        if banner:
+            raise LLMCallError(
+                f"Erreur upstream en HTTP 200 ({banner}) sur {model}: {joined[:160]}",
+                kind="upstream_error",
+            )
+        return joined
+    if errors:
+        raise RuntimeError(f"Erreur OpenCode ({model}): {'; '.join(errors)}")
+    detail = (proc.stderr or proc.stdout or "").strip()[:400]
+    raise RuntimeError(f"OpenCode ({model}) a terminé sans réponse (code {proc.returncode}): {detail}")
+
+
+def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bool = False, timeout_override: int | None = None) -> tuple[str, str]:
+    opencode_bin = cfg["OPENCODE_BIN"]
+    if not Path(opencode_bin).is_file():
+        found = shutil.which("opencode")
+        if not found:
+            raise RuntimeError(f"Binaire opencode introuvable ({opencode_bin}).")
+        opencode_bin = found
+
+    parts = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = str(m.get("content", "")).strip()
+        if not content:
+            continue
+        if role == "system":
+            parts.append(f"[Instructions]\n{content}")
+        else:
+            parts.append(content)
+    prompt = "\n\n".join(parts)
+
+    timeout = int(timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "120") or "120")
+    primary_models = [
+        m.strip() for m in (cfg.get("OPENCODE_PRIMARY_MODELS") or "").split(",")
+        if m.strip() and _is_opencode_model_allowed(m.strip(), cfg=cfg)
+    ]
+    if not primary_models and cfg.get("OPENCODE_MODEL") and _is_opencode_model_allowed(cfg["OPENCODE_MODEL"], cfg=cfg):
+        primary_models = [cfg["OPENCODE_MODEL"]]
+    fallback_models = [
+        m.strip() for m in (cfg.get("OPENCODE_FALLBACK_MODELS") or "").split(",")
+        if m.strip() and _is_opencode_model_allowed(m.strip(), cfg=cfg)
+    ]
+
+    smart = str(cfg.get("DEEPSEEK_SMART_ROUTING", "1")).strip().lower() not in ("0", "false", "no", "off")
+    if smart and primary_models:
+        plan, _claimed = smart_router.plan_and_claim_first(primary_models, fallback_models, cfg)
+    else:
+        seen: set[str] = set()
+        plan = []
+        for m in primary_models + fallback_models:
+            if m and m not in seen:
+                seen.add(m)
+                plan.append((m, False, True))
+
+    errors = []
+    for idx, (model, is_primary_slot, is_deferred_slot) in enumerate(plan):
+        if smart and idx > 0:
+            if not smart_router.try_claim_candidate(
+                model, is_primary_slot, cfg, allow_deferred=is_deferred_slot
+            ):
+                continue
+        t0 = time.monotonic()
+        try:
+            text = _run_opencode_once(opencode_bin, model, prompt, cwd, auto_approve, timeout, cfg=cfg)
+            if smart:
+                smart_router.record_success(model, time.monotonic() - t0)
+            return text, model
+        except LLMCallError as exc:
+            if smart:
+                smart_router.record_failure(model, str(exc), status_code=exc.status_code, kind=exc.kind)
+            errors.append(str(exc))
+        except RuntimeError as exc:
+            if smart:
+                smart_router.record_failure(model, str(exc))
+            errors.append(str(exc))
+    raise RuntimeError("Tous les modèles OpenCode ont échoué: " + " | ".join(errors))
+
+
+def _resolve_spec_list(raw_specs: str, cfg: dict, providers: dict) -> list[tuple[str, str, str, str]]:
+    resolved: list[tuple[str, str, str, str]] = []
+    for entry in raw_specs.split(","):
+        spec = entry.strip()
+        if not spec:
+            continue
+        if "/" in spec:
+            prov_name, model_id = spec.split("/", 1)
+            prov = providers.get(prov_name)
+            if prov:
+                opts = prov.get("options") or {}
+                base = str(opts.get("baseURL") or "").rstrip("/")
+                key = str(opts.get("apiKey") or "")
+                if not (_is_zero_cost_allowed(prov_name, model_id, cfg=cfg) and _is_zero_cost_allowed(base, model_id, cfg=cfg)):
+                    continue
+                if base and key:
+                    resolved.append((base, key, model_id, f"{prov_name}/{model_id}"))
+                    continue
+        # Otherwise treat as another model on the primary base URL
+        resolved.append((cfg["DEEPSEEK_API_BASE"].rstrip("/"), cfg["DEEPSEEK_API_KEY"], spec, spec))
+    return resolved
+
+
+def _resolve_http_pools(
+    cfg: dict,
+    chain_key: str | None = None,
+    primary_key: str | None = None,
+) -> tuple[list[tuple[str, str, str, str]], list[tuple[str, str, str, str]]]:
+    providers = load_opencode_providers()
+    primaries: list[tuple[str, str, str, str]] = []
+    fallbacks: list[tuple[str, str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _add(dest: list[tuple[str, str, str, str]], item: tuple[str, str, str, str]) -> None:
+        dedup_key = (item[0], item[2])
+        if dedup_key not in seen:
+            seen.add(dedup_key)
+            dest.append(item)
+
+    raw_primary = (cfg.get(primary_key) or "").strip() if primary_key else ""
+    if raw_primary:
+        for item in _resolve_spec_list(raw_primary, cfg, providers):
+            _add(primaries, item)
+
+    raw_chain = (cfg.get(chain_key) or "").strip() if chain_key else ""
+    if raw_chain:
+        dest = fallbacks if primaries else primaries
+        for item in _resolve_spec_list(raw_chain, cfg, providers):
+            _add(dest, item)
+        if primaries or fallbacks:
+            return primaries, fallbacks
+
+    # Default primary + DEEPSEEK_FALLBACKS when no task-specific chain is set
+    _add(
+        primaries,
+        (
+            cfg["DEEPSEEK_API_BASE"].rstrip("/"),
+            cfg["DEEPSEEK_API_KEY"],
+            cfg["DEEPSEEK_MODEL"],
+            cfg["DEEPSEEK_MODEL"],
+        ),
+    )
+    raw_fb = (cfg.get("DEEPSEEK_FALLBACKS") or "").strip()
+    if raw_fb:
+        for item in _resolve_spec_list(raw_fb, cfg, providers):
+            _add(fallbacks, item)
+    return primaries, fallbacks
+
+
+def _is_degenerate_repetition(text: str) -> bool:
+    """Detect blatant infinite repetition loops from flaky free endpoints."""
+    prev = None
+    run = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if len(line) < 20 or sum(ch.isalnum() for ch in line) < 2:
+            prev = None
+            run = 0
+            continue
+        if line == prev:
+            run += 1
+            if run >= 12:
+                return True
+        else:
+            prev = line
+            run = 1
+    return False
+
+
+_UPSTREAM_BANNER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("subscription_expired", re.compile(r"\byour subscription has expired\b", re.I)),
+    ("api_key_expired", re.compile(r"\bapi key status\s*:\s*(?:expired|invalid|revoked|disabled)\b", re.I)),
+    (
+        "upstream_account_error",
+        re.compile(
+            r"^\s*(?:error\s*:\s*)?(?:your\s+)?(?:api\s*key|access\s*token|subscription|account)"
+            r"\s+(?:has\s+)?(?:expired|been\s+suspended|is\s+invalid|is\s+disabled)\b",
+            re.I,
+        ),
+    ),
+    (
+        "upstream_quota_error",
+        re.compile(
+            r"^\s*(?:error\s*:\s*)?(?:insufficient[_ ]quota|insufficient\s+balance|quota\s+exceeded|"
+            r"account\s+suspended|billing\s+hard\s+limit)\b",
+            re.I,
+        ),
+    ),
+    (
+        "upstream_identity_stub",
+        re.compile(
+            r"^\s*(?:you'?re\s+talking\s+to\s+\w+,\s+from\s+\w+|"
+            r"\w+\s+here\.\s+\w+(?:\s+\w+)?\s+built\s+me)\.?\s*$",
+            re.I,
+        ),
+    ),
+)
+
+
+def _is_upstream_error_banner(text: str) -> str | None:
+    """Detect upstream billing/key error banners returned inside HTTP 200 content.
+
+    Only inspects compact, non-code-fenced responses (<= 800 chars) so real
+    code/document analysis that mentions these phrases is never rejected.
+    """
+    stripped = (text or "").strip()
+    if not stripped or len(stripped) > 800 or "```" in stripped:
+        return None
+    for tag, pat in _UPSTREAM_BANNER_PATTERNS:
+        if pat.search(stripped):
+            return tag
+    return None
+
+
+def _estimate_messages_tokens(messages: list) -> int:
+    """Conservative input token estimate (~3 chars/token for code + framing overhead)."""
+    chars = sum(len(str(m.get("content", ""))) for m in messages)
+    return (chars // 3) + 200
+
+
+def _call_openai_once(
+    base: str,
+    api_key: str,
+    model: str,
+    messages: list,
+    max_tokens: int,
+    timeout: int,
+    allow_reasoning_fallback: bool = True,
+    cfg: dict | None = None,
+) -> str:
+    if not api_key or api_key in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY"):
+        raise RuntimeError(
+            f"Clé API non configurée. Ouvre {ENV_PATH} et remplace COLLE_TA_CLE_ICI par ta clé API."
+        )
+    if not _is_zero_cost_allowed(base, model, cfg=cfg):
+        raise LLMCallError(
+            f"Sécurité budget: modèle bloqué en routage auto ({model} sur {base})",
+            status_code=403,
+            kind="forbidden",
+        )
+
+    url = f"{base}/chat/completions"
+    if "api.groq.com" in base:
+        min_tokens = 512
+    else:
+        min_tokens = 2048
+    payload = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max(min_tokens, min(int(max_tokens), 32768)),
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {api_key}",
+        "User-Agent": "antigravity-free-router/1.2",
+    }
+    if "openrouter.ai" in base:
+        headers["HTTP-Referer"] = "https://antigravity.google"
+        headers["X-Title"] = "Antigravity DeepSeek MCP"
+
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    req_deadline = time.monotonic() + max(5, int(timeout))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            chunks: list[bytes] = []
+            while True:
+                rem = req_deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError(f"Wall-clock timeout ({timeout}s)")
+                try:
+                    raw_sock = getattr(resp.fp, "raw", None)
+                    if raw_sock is not None and hasattr(raw_sock, "_sock") and raw_sock._sock is not None:
+                        raw_sock._sock.settimeout(max(1.0, rem))
+                except Exception:
+                    pass
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+            data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")[:400]
+        if exc.code == 413:
+            raise LLMCallError(
+                f"Payload/TPM dépassé (HTTP 413) sur {model}: {body}",
+                status_code=413,
+                kind="payload_too_large",
+            ) from exc
+        if exc.code == 429:
+            raise LLMCallError(
+                f"Rate limit atteint (HTTP 429) sur {model}: {body}",
+                status_code=429,
+                kind="rate_limit",
+            ) from exc
+        if exc.code == 402:
+            raise LLMCallError(
+                f"Crédit épuisé (HTTP 402) sur {model}: {body}",
+                status_code=402,
+                kind="payment_required",
+            ) from exc
+        if exc.code in (401, 403, 404):
+            raise LLMCallError(
+                f"Erreur API HTTP {exc.code} ({model}): {body}",
+                status_code=exc.code,
+                kind="forbidden",
+            ) from exc
+        kind = "server_error" if exc.code >= 500 else "error"
+        raise LLMCallError(
+            f"Erreur API HTTP {exc.code} ({model}): {body}",
+            status_code=exc.code,
+            kind=kind,
+        ) from exc
+    except TimeoutError as exc:
+        raise LLMCallError(f"Timeout réseau vers {url} ({model}): {exc}", kind="timeout") from exc
+    except Exception as exc:
+        kind = "timeout" if "timed out" in str(exc).lower() else "network"
+        raise LLMCallError(f"Erreur réseau vers {url} ({model}): {exc}", kind=kind) from exc
+
+    choices = data.get("choices") or []
+    if not choices:
+        raise LLMCallError(f"Réponse API vide ({model}): {json.dumps(data)[:300]}", kind="empty")
+    msg = choices[0].get("message") or {}
+    content = (msg.get("content") or "").strip()
+    if content:
+        banner = _is_upstream_error_banner(content)
+        if banner:
+            raise LLMCallError(
+                f"Erreur upstream en HTTP 200 ({banner}) sur {model}: {content[:160]}",
+                kind="upstream_error",
+            )
+        if _is_degenerate_repetition(content):
+            raise LLMCallError(f"Sortie dégénérée (boucle de répétition) sur {model}", kind="degenerate")
+        return content
+    if allow_reasoning_fallback:
+        reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
+        if reasoning:
+            banner = _is_upstream_error_banner(reasoning)
+            if banner:
+                raise LLMCallError(
+                    f"Erreur upstream en HTTP 200 ({banner}) sur {model}: {reasoning[:160]}",
+                    kind="upstream_error",
+                )
+            return reasoning
+    raise LLMCallError(f"Réponse texte vide ({model}): {json.dumps(msg)[:300]}", kind="empty")
+
+
+def call_openai_http(
+    messages: list,
+    max_tokens: int,
+    cfg: dict,
+    chain_key: str | None = None,
+    primary_key: str | None = None,
+    allow_reasoning_fallback: bool = True,
+    per_attempt_timeout_override: int | None = None,
+) -> tuple[str, str]:
+    per_attempt_timeout = max(10, int(per_attempt_timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "50") or "50"))
+    total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "145") or "145"))
+    deadline = time.monotonic() + total_timeout
+    primaries, fallbacks = _resolve_http_pools(cfg, chain_key=chain_key, primary_key=primary_key)
+    est_input_tokens = _estimate_messages_tokens(messages)
+    groq_max_tpm = max(0, int(cfg.get("DEEPSEEK_GROQ_MAX_TPM", "7500") or "7500"))
+    groq_min_out = 2048 if chain_key == "DEEPSEEK_DRAFT_MODELS" else 1024
+    if groq_max_tpm > 0 and (est_input_tokens + groq_min_out) > groq_max_tpm:
+        non_groq_p = [item for item in primaries if smart_router.provider_from_label(item[3]) != "groq"]
+        non_groq_f = [item for item in fallbacks if smart_router.provider_from_label(item[3]) != "groq"]
+        if non_groq_p or non_groq_f:
+            primaries, fallbacks = non_groq_p, non_groq_f
+    by_label = {item[3]: item for item in primaries + fallbacks}
+
+    smart = str(cfg.get("DEEPSEEK_SMART_ROUTING", "1")).strip().lower() not in ("0", "false", "no", "off")
+    use_smart = smart and bool(primary_key) and bool(cfg.get(primary_key))
+    if use_smart:
+        plan, _claimed = smart_router.plan_and_claim_first(
+            [item[3] for item in primaries],
+            [item[3] for item in fallbacks],
+            cfg,
+        )
+    else:
+        plan = [(item[3], False, True) for item in primaries + fallbacks]
+
+    errors = []
+    for idx, (label, is_primary_slot, is_deferred_slot) in enumerate(plan):
+        target = by_label.get(label)
+        if not target:
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining < 8:
+            errors.append(f"Budget global ({total_timeout}s) atteint avant {label}")
+            break
+        if use_smart and idx > 0:
+            if not smart_router.try_claim_candidate(
+                label, is_primary_slot, cfg, allow_deferred=is_deferred_slot
+            ):
+                continue
+        base, api_key, model, _lbl = target
+        attempt_timeout = min(per_attempt_timeout, max(8, int(remaining)))
+        attempt_max_tokens = int(max_tokens)
+        if smart_router.provider_from_label(label) == "groq" and groq_max_tpm > 0:
+            avail = max(groq_min_out, groq_max_tpm - est_input_tokens)
+            attempt_max_tokens = min(attempt_max_tokens, avail)
+        t0 = time.monotonic()
+        try:
+            text = _call_openai_once(
+                base,
+                api_key,
+                model,
+                messages,
+                attempt_max_tokens,
+                attempt_timeout,
+                allow_reasoning_fallback=allow_reasoning_fallback,
+                cfg=cfg,
+            )
+            if use_smart:
+                smart_router.record_success(label, time.monotonic() - t0)
+            return text, label
+        except LLMCallError as exc:
+            if use_smart:
+                smart_router.record_failure(
+                    label, str(exc), status_code=exc.status_code, kind=exc.kind
+                )
+            errors.append(str(exc))
+        except RuntimeError as exc:
+            if use_smart:
+                smart_router.record_failure(label, str(exc))
+            errors.append(str(exc))
+    raise RuntimeError("Tous les modèles configurés ont échoué: " + " | ".join(errors))
+
+
+def call_llm(
+    messages: list,
+    max_tokens: int = 4096,
+    chain_key: str | None = None,
+    primary_key: str | None = None,
+    allow_reasoning_fallback: bool = True,
+    per_attempt_timeout_override: int | None = None,
+) -> tuple[str, str]:
+    cfg = load_config()
+    if cfg["DEEPSEEK_BACKEND"].lower() == "opencode":
+        return call_opencode(messages, cfg)
+    return call_openai_http(
+        messages,
+        max_tokens,
+        cfg,
+        chain_key=chain_key,
+        primary_key=primary_key,
+        allow_reasoning_fallback=allow_reasoning_fallback,
+        per_attempt_timeout_override=per_attempt_timeout_override,
+    )
+
+
+def total_files_bytes(paths: list) -> int:
+    total = 0
+    for p in paths:
+        try:
+            path = Path(p).expanduser()
+            if path.is_file():
+                total += path.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def read_files_bundle(paths: list, max_bytes: int) -> str:
+    chunks = []
+    total = 0
+    for p in paths:
+        path = Path(p).expanduser()
+        if not path.is_file():
+            chunks.append(f"=== {p} (NOT FOUND) ===\n")
+            continue
+        raw = path.read_bytes()
+        remaining = max_bytes - total
+        if remaining <= 0:
+            chunks.append(f"=== {p} (SKIPPED: context cap reached) ===\n")
+            continue
+        truncated = len(raw) > remaining
+        text = raw[:remaining].decode("utf-8", errors="replace")
+        total += len(raw[:remaining])
+        suffix = "\n...[TRUNCATED]..." if truncated else ""
+        chunks.append(f"=== {path} ===\n{text}{suffix}\n")
+    return "\n".join(chunks)
+
+
+def strip_outer_code_fence(text: str) -> str:
+    m = re.match(r"^```[a-zA-Z0-9_+-]*\n(.*)\n```$", text.strip(), re.DOTALL)
+    return m.group(1) if m else text
+
+
+TOOLS = [
+    {
+        "name": "free_ask",
+        "description": (
+            "Query the local multi-provider free-model router ($0 Antigravity quota) for Q&A, "
+            "drafting text/code, explanations, or a second opinion."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "description": "The prompt or task for the free-model router."},
+                "system": {"type": "string", "description": "Optional system instruction."},
+                "max_tokens": {"type": "integer", "description": "Max output tokens (default 2048)."},
+            },
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "free_analyze_files",
+        "description": (
+            "Read one or more local files directly on disk and have the free-model router ($0 AGY quota) "
+            "analyze, summarize, or extract facts from them, returning a concise response to save Antigravity context."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Absolute paths of files to read and analyze.",
+                },
+                "instruction": {
+                    "type": "string",
+                    "description": "What to analyze, summarize, or extract from the files.",
+                },
+                "max_tokens": {"type": "integer", "description": "Max output tokens (default 2048)."},
+            },
+            "required": ["paths", "instruction"],
+        },
+    },
+    {
+        "name": "free_write_draft",
+        "description": (
+            "Have the free-model router ($0 AGY quota) generate a complete file (boilerplate, unit tests, docs, scripts) "
+            "optionally using local context files, and write it directly to output_path."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "output_path": {"type": "string", "description": "Absolute path of the file to write."},
+                "instruction": {"type": "string", "description": "Exact specification of the file to generate."},
+                "context_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional absolute paths of reference files.",
+                },
+                "max_tokens": {"type": "integer", "description": "Max output tokens (default 4096)."},
+            },
+            "required": ["output_path", "instruction"],
+        },
+    },
+    {
+        "name": "free_agent_task",
+        "description": (
+            "Delegate a full autonomous multi-step coding task (read/edit files, lint cleanup, unit tests, "
+            "well-specified features/refactors) to the free-model router via OpenCode inside workspace_dir "
+            "($0 Antigravity quota). Returns a concise summary of changes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": {
+                    "type": "string",
+                    "description": "Absolute path of the project or git worktree directory to operate in.",
+                },
+                "task": {
+                    "type": "string",
+                    "description": "Clear, self-contained specification (target files, interfaces, acceptance checks).",
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": "Max runtime in seconds (default 300, max 600).",
+                },
+            },
+            "required": ["workspace_dir", "task"],
+        },
+    },
+]
+
+
+def handle_tool_call(name: str, args: dict) -> dict:
+    try:
+        cfg = load_config()
+        max_bytes = MAX_CONTEXT_BYTES_CLI if cfg["DEEPSEEK_BACKEND"].lower() == "opencode" else MAX_CONTEXT_BYTES_HTTP
+
+        if name in ("free_ask", "deepseek_ask"):
+            messages = []
+            if args.get("system"):
+                messages.append({"role": "system", "content": str(args["system"])})
+            messages.append({"role": "user", "content": str(args["prompt"])})
+            reply, _ = call_llm(
+                messages,
+                max_tokens=args.get("max_tokens", 2048),
+                chain_key="DEEPSEEK_ASK_MODELS",
+                primary_key="DEEPSEEK_ASK_PRIMARY",
+            )
+            return {"content": [{"type": "text", "text": reply}], "isError": False}
+
+        if name in ("free_analyze_files", "deepseek_analyze_files"):
+            paths = args.get("paths") or []
+            use_mega = (
+                cfg["DEEPSEEK_BACKEND"].lower() != "opencode"
+                and total_files_bytes(paths) > max_bytes
+                and bool(cfg.get("DEEPSEEK_ANALYZE_MEGA_PRIMARY") or cfg.get("DEEPSEEK_ANALYZE_MEGA_MODELS"))
+            )
+            bundle_cap = MAX_CONTEXT_BYTES_MEGA if use_mega else max_bytes
+            bundle = read_files_bundle(paths, max_bytes=bundle_cap)
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "You are a concise, precise code & document analyst. "
+                        "Do NOT run tools or modify files; answer directly from the provided content."
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": f"{args['instruction']}\n\nFiles:\n{bundle}",
+                },
+            ]
+            reply, _ = call_llm(
+                messages,
+                max_tokens=args.get("max_tokens", 2048),
+                chain_key="DEEPSEEK_ANALYZE_MEGA_MODELS" if use_mega else "DEEPSEEK_ANALYZE_MODELS",
+                primary_key="DEEPSEEK_ANALYZE_MEGA_PRIMARY" if use_mega else "DEEPSEEK_ANALYZE_PRIMARY",
+                per_attempt_timeout_override=90 if use_mega else None,
+            )
+            return {"content": [{"type": "text", "text": reply}], "isError": False}
+
+        if name in ("free_write_draft", "deepseek_write_draft"):
+            out_path = Path(args["output_path"]).expanduser()
+            context_paths = args.get("context_paths") or []
+            bundle = read_files_bundle(context_paths, max_bytes=max_bytes) if context_paths else ""
+            user_msg = args["instruction"]
+            if bundle:
+                user_msg += f"\n\nReference files:\n{bundle}"
+            messages = [
+                {
+                    "role": "system",
+                    "content": (
+                        "Do NOT use any tools or write files yourself. "
+                        "Output ONLY the raw file content ready to be saved directly to disk. "
+                        "Do not add explanations or surrounding markdown code fences."
+                    ),
+                },
+                {"role": "user", "content": user_msg},
+            ]
+            raw_content, model_used = call_llm(
+                messages,
+                max_tokens=args.get("max_tokens", 4096),
+                chain_key="DEEPSEEK_DRAFT_MODELS",
+                primary_key="DEEPSEEK_DRAFT_PRIMARY",
+                allow_reasoning_fallback=False,
+            )
+            clean_content = strip_outer_code_fence(raw_content)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(clean_content + ("\n" if not clean_content.endswith("\n") else ""), encoding="utf-8")
+            line_count = clean_content.count("\n") + 1
+            return {
+                "content": [
+                    {
+                        "type": "text",
+                        "text": f"Wrote {line_count} lines ({len(clean_content)} chars) to {out_path} via {model_used}.",
+                    }
+                ],
+                "isError": False,
+            }
+
+        if name in ("free_agent_task", "deepseek_agent_task"):
+            ws = Path(args["workspace_dir"]).expanduser().resolve()
+            if not ws.is_dir():
+                raise RuntimeError(f"Répertoire introuvable: {ws}")
+            timeout_s = max(30, min(int(args.get("timeout_seconds", 300) or 300), 600))
+            guardrails = (
+                "Mandatory constraints:\n"
+                "- Stay strictly inside the current workspace directory.\n"
+                "- For any heavy build/compile/test (Gradle, Cargo, CMake/Make, heavy Node/Python/Go suites), "
+                "wrap with `~/.local/bin/bg-build` and cap parallelism at 4 (`-j4` / `--max-workers=4`).\n"
+                "- Do NOT run `git commit` or `git push` (the parent agent reviews diffs and commits).\n"
+                "- End with a concise summary: modified files, commands/tests run, and any blockers."
+            )
+            messages = [
+                {"role": "system", "content": guardrails},
+                {"role": "user", "content": str(args["task"])},
+            ]
+            reply, _model_used = call_opencode(messages, cfg, cwd=str(ws), auto_approve=True, timeout_override=timeout_s)
+            return {"content": [{"type": "text", "text": reply}], "isError": False}
+
+        return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
+    except Exception as exc:
+        return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+
+
+def send(obj: dict) -> None:
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main() -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params") or {}
+
+        if req_id is None:
+            continue
+
+        if method == "initialize":
+            proto = params.get("protocolVersion") or "2024-11-05"
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": proto,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "free-router", "version": "1.2.0"},
+                    },
+                }
+            )
+        elif method == "ping":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        elif method == "tools/list":
+            send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        elif method == "tools/call":
+            result = handle_tool_call(params.get("name", ""), params.get("arguments") or {})
+            send({"jsonrpc": "2.0", "id": req_id, "result": result})
+        else:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            )
+
+
+if __name__ == "__main__":
+    main()

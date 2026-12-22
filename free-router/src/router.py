@@ -1,0 +1,635 @@
+#!/usr/bin/env python3
+"""Smart provider-aware load balancer & cooldown tracker for free-router.
+
+Concurrency-safe across multiple processes (persistent MCP server + parallel
+`free-router` CLI invocations) via advisory file locking (`fcntl.flock`).
+
+Design principles:
+- Quality first: only models explicitly placed in a task's primary pool are
+  load-balanced; weaker/backup models stay strictly in ordered fallback.
+- Provider spread: burst/parallel calls spread across independent providers
+  first (lowest calls in the last 60s), then least-recently-used model.
+- Proactive rate-limit protection: enforces per-provider sliding-window RPM
+  caps (e.g. APInex 4/min, Routeway 4/min, OpenRouter 15/min, Infron 15/min)
+  and daily primary RPD budgets (e.g. OpenRouter 700/day, Infron 700/day,
+  Groq 180/day) BEFORE issuing a request, avoiding 429 stalls.
+- Automatic failure cooldowns: 429 -> 65s (+ provider cooldown on capped
+  providers), 401/403/404 -> 30m, 5xx/timeout/degenerate -> 90s..300s backoff.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as _dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Any, Iterator
+
+STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
+STATE_PATH = STATE_DIR / "router-state.json"
+LOCK_PATH = STATE_DIR / ".router-state.lock"
+
+DEFAULT_PROVIDER_RPM_CAPS: dict[str, int] = {
+    "apinex": 4,
+    "groq": 12,
+    "infron": 15,
+    "opencode": 15,
+    "opencode-go": 10,
+    "openrouter": 15,
+    "openrouter_paid": 6,
+    "routeway": 4,
+    "tokenlab": 10,
+}
+DEFAULT_PROVIDER_PRIMARY_RPD_CAPS: dict[str, int] = {
+    "groq": 180,
+    "infron": 700,
+    "openrouter": 700,
+}
+DEFAULT_PROVIDER_HARD_RPD_CAPS: dict[str, int] = {
+    "opencode-go": 80,
+    "openrouter_paid": 25,
+}
+CAPPED_RPM_PROVIDERS = {"apinex", "routeway"}
+
+COOLDOWN_RATE_LIMIT_S = 65.0
+COOLDOWN_PROVIDER_429_S = 60.0
+COOLDOWN_PAYLOAD_S = 15.0
+COOLDOWN_FORBIDDEN_S = 1800.0
+COOLDOWN_NOT_FOUND_S = 21600.0
+AUTO_SYNC_DEBOUNCE_S = 1800.0
+AUTO_SYNC_BIN = Path.home() / ".local" / "bin" / "free-router"
+COOLDOWN_TRANSIENT_BASE_S = 90.0
+COOLDOWN_TRANSIENT_MAX_S = 300.0
+
+
+def _today_str(now: float | None = None) -> str:
+    return _dt.datetime.fromtimestamp(now if now is not None else time.time()).strftime("%Y-%m-%d")
+
+
+def provider_from_label(label: str) -> str:
+    if "/" in label:
+        prov, rest = label.split("/", 1)
+        prov = prov.strip().lower()
+        if prov == "openrouter":
+            mid = rest.strip().lower()
+            if not (mid.endswith(":free") or mid == "openrouter/free"):
+                return "openrouter_paid"
+        return prov
+    return "tokenlab"
+
+
+def _empty_state() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "provider_rpm": {},
+        "provider_daily": {},
+        "provider_cooldowns": {},
+        "model_cooldowns": {},
+        "model_failures": {},
+        "last_used": {},
+        "stats": {},
+    }
+
+
+def _prune_state(state: dict[str, Any], now: float) -> None:
+    cutoff_60s = now - 60.0
+    rpm = state.setdefault("provider_rpm", {})
+    for prov in list(rpm.keys()):
+        kept = [ts for ts in rpm[prov] if isinstance(ts, (int, float)) and ts > cutoff_60s]
+        if kept:
+            rpm[prov] = kept
+        else:
+            del rpm[prov]
+
+    today = _today_str(now)
+    daily = state.setdefault("provider_daily", {})
+    for prov in list(daily.keys()):
+        entry = daily[prov]
+        if not isinstance(entry, dict) or entry.get("day") != today:
+            del daily[prov]
+
+    for key in ("provider_cooldowns", "model_cooldowns"):
+        cd = state.setdefault(key, {})
+        for name in list(cd.keys()):
+            entry = cd[name]
+            if not isinstance(entry, dict) or float(entry.get("until", 0.0)) <= now:
+                del cd[name]
+
+    state.setdefault("model_failures", {})
+    state.setdefault("last_used", {})
+    state.setdefault("stats", {})
+
+
+def _read_state_unlocked(state_path: Path, now: float) -> dict[str, Any]:
+    if not state_path.is_file():
+        return _empty_state()
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return _empty_state()
+    except Exception:
+        return _empty_state()
+    _prune_state(data, now)
+    return data
+
+
+def _write_state_unlocked(state_path: Path, state: dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".router-state-", suffix=".tmp", dir=str(state_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, state_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+@contextlib.contextmanager
+def _locked_state(
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+    now: float | None = None,
+) -> Iterator[tuple[dict[str, Any], float]]:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            ts = time.time() if now is None else now
+            state = _read_state_unlocked(state_path, ts)
+            yield state, ts
+            _prune_state(state, ts)
+            _write_state_unlocked(state_path, state)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _rpm_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
+    caps = dict(DEFAULT_PROVIDER_RPM_CAPS)
+    if not cfg:
+        return caps
+    for prov, key in (
+        ("apinex", "DEEPSEEK_APINEX_RPM"),
+        ("groq", "DEEPSEEK_GROQ_RPM"),
+        ("infron", "DEEPSEEK_INFRON_RPM"),
+        ("opencode", "DEEPSEEK_OPENCODE_RPM"),
+        ("opencode-go", "DEEPSEEK_OPENCODE_GO_RPM"),
+        ("openrouter", "DEEPSEEK_OPENROUTER_RPM"),
+        ("openrouter_paid", "DEEPSEEK_OPENROUTER_PAID_RPM"),
+        ("routeway", "DEEPSEEK_ROUTEWAY_RPM"),
+        ("tokenlab", "DEEPSEEK_TOKENLAB_RPM"),
+    ):
+        raw = str(cfg.get(key) or "").strip()
+        if raw.isdigit():
+            caps[prov] = max(0, int(raw))
+    return caps
+
+
+def _primary_rpd_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
+    caps = dict(DEFAULT_PROVIDER_PRIMARY_RPD_CAPS)
+    if not cfg:
+        return caps
+    for prov, key in (
+        ("groq", "DEEPSEEK_GROQ_PRIMARY_RPD"),
+        ("infron", "DEEPSEEK_INFRON_PRIMARY_RPD"),
+        ("openrouter", "DEEPSEEK_OPENROUTER_PRIMARY_RPD"),
+    ):
+        raw = str(cfg.get(key) or "").strip()
+        if raw.isdigit():
+            caps[prov] = max(0, int(raw))
+    return caps
+
+
+def _hard_rpd_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
+    caps = dict(DEFAULT_PROVIDER_HARD_RPD_CAPS)
+    if not cfg:
+        return caps
+    for prov, key in (
+        ("opencode-go", "DEEPSEEK_OPENCODE_GO_RPD"),
+        ("openrouter_paid", "DEEPSEEK_OPENROUTER_PAID_RPD"),
+    ):
+        raw = str(cfg.get(key) or "").strip()
+        if raw.isdigit():
+            caps[prov] = max(0, int(raw))
+    return caps
+
+
+def _cooldown_until(state: dict[str, Any], label: str, prov: str, now: float) -> float:
+    m_until = float((state.get("model_cooldowns") or {}).get(label, {}).get("until", 0.0))
+    p_until = float((state.get("provider_cooldowns") or {}).get(prov, {}).get("until", 0.0))
+    until = max(m_until, p_until)
+    return until if until > now else 0.0
+
+
+def _provider_rpm_count(state: dict[str, Any], prov: str) -> int:
+    return len((state.get("provider_rpm") or {}).get(prov) or [])
+
+
+def _provider_daily_count(state: dict[str, Any], prov: str, today: str) -> int:
+    entry = (state.get("provider_daily") or {}).get(prov)
+    if isinstance(entry, dict) and entry.get("day") == today:
+        return int(entry.get("count", 0))
+    return 0
+
+
+def _check_eligibility(
+    state: dict[str, Any],
+    label: str,
+    prov: str,
+    now: float,
+    today: str,
+    rpm_caps: dict[str, int],
+    primary_rpd_caps: dict[str, int],
+    is_primary: bool,
+    hard_rpd_caps: dict[str, int] | None = None,
+) -> tuple[str, float]:
+    """Return (status, retry_at_ts): 'eligible', 'rpd_demoted', 'hard_rpd_exceeded', or 'deferred'."""
+    if hard_rpd_caps is not None:
+        hard_cap = hard_rpd_caps.get(prov)
+        if hard_cap is not None and _provider_daily_count(state, prov, today) >= hard_cap:
+            return "hard_rpd_exceeded", 0.0
+
+    cd = _cooldown_until(state, label, prov, now)
+    if cd > now:
+        return "deferred", cd
+
+    rpm_cap = rpm_caps.get(prov)
+    if rpm_cap is not None and rpm_cap > 0:
+        timestamps = (state.get("provider_rpm") or {}).get(prov) or []
+        if len(timestamps) >= rpm_cap:
+            oldest = min(timestamps)
+            return "deferred", oldest + 60.0
+
+    if is_primary:
+        rpd_cap = primary_rpd_caps.get(prov)
+        if rpd_cap is not None and _provider_daily_count(state, prov, today) >= rpd_cap:
+            return "rpd_demoted", 0.0
+
+    return "eligible", 0.0
+
+
+def _stamp_claim(state: dict[str, Any], label: str, prov: str, now: float, today: str) -> None:
+    state.setdefault("provider_rpm", {}).setdefault(prov, []).append(now)
+    daily = state.setdefault("provider_daily", {})
+    entry = daily.get(prov)
+    if not isinstance(entry, dict) or entry.get("day") != today:
+        daily[prov] = {"day": today, "count": 1}
+    else:
+        entry["count"] = int(entry.get("count", 0)) + 1
+    state.setdefault("last_used", {})[label] = now
+
+
+def plan_and_claim_first(
+    primary_labels: list[str],
+    fallback_labels: list[str],
+    cfg: dict[str, Any] | None = None,
+    *,
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+    now: float | None = None,
+) -> tuple[list[tuple[str, bool, bool]], str | None]:
+    """Build the ordered candidate plan and atomically claim the first candidate.
+
+    Returns (plan, claimed_first_label), where each item in `plan` is:
+      (label, is_primary_slot, is_deferred_slot)
+    - Eligible primary models are ranked by:
+        (provider_calls_last_60s, last_used_timestamp, configured_index)
+      so burst/parallel requests spread across distinct providers while calm
+      requests rotate evenly through every S-tier model in the primary pool.
+    - Primary models that hit only their daily primary RPD soft cap (e.g.
+      OpenRouter 12/day) are demoted cleanly to the front of fallback (ahead
+      of weaker models) so quality stays high if all other primaries fail.
+    - Eligible fallback models follow in strict configured quality order.
+    - Deferred/cooling-down models appear last (ordered by soonest availability)
+      only as a safety net.
+    """
+    seen: set[str] = set()
+    primaries: list[str] = []
+    for lbl in primary_labels:
+        if lbl and lbl not in seen:
+            seen.add(lbl)
+            primaries.append(lbl)
+    fallbacks: list[str] = []
+    for lbl in fallback_labels:
+        if lbl and lbl not in seen:
+            seen.add(lbl)
+            fallbacks.append(lbl)
+
+    if not primaries and not fallbacks:
+        return [], None
+
+    rpm_caps = _rpm_caps(cfg)
+    rpd_caps = _primary_rpd_caps(cfg)
+    hard_rpd_caps = _hard_rpd_caps(cfg)
+
+    with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
+        today = _today_str(ts)
+        last_used = state.get("last_used") or {}
+
+        eligible_primary: list[tuple[tuple[int, float, int], str]] = []
+        rpd_demoted_primary: list[str] = []
+        deferred_primary: list[tuple[tuple[float, int], str]] = []
+        for idx, lbl in enumerate(primaries):
+            prov = provider_from_label(lbl)
+            status, retry_at = _check_eligibility(
+                state, lbl, prov, ts, today, rpm_caps, rpd_caps, is_primary=True, hard_rpd_caps=hard_rpd_caps
+            )
+            if status == "hard_rpd_exceeded":
+                continue
+            if status == "eligible":
+                score = (_provider_rpm_count(state, prov), float(last_used.get(lbl, 0.0)), idx)
+                eligible_primary.append((score, lbl))
+            elif status == "rpd_demoted":
+                rpd_demoted_primary.append(lbl)
+            else:
+                deferred_primary.append(((retry_at, idx), lbl))
+
+        eligible_primary.sort(key=lambda item: item[0])
+        deferred_primary.sort(key=lambda item: item[0])
+
+        eligible_fallback: list[str] = []
+        deferred_fallback: list[tuple[tuple[float, int], str]] = []
+        for idx, lbl in enumerate(fallbacks):
+            prov = provider_from_label(lbl)
+            status, retry_at = _check_eligibility(
+                state, lbl, prov, ts, today, rpm_caps, rpd_caps, is_primary=False, hard_rpd_caps=hard_rpd_caps
+            )
+            if status == "hard_rpd_exceeded":
+                continue
+            if status == "eligible":
+                eligible_fallback.append(lbl)
+            else:
+                deferred_fallback.append(((retry_at, idx), lbl))
+
+        deferred_fallback.sort(key=lambda item: item[0])
+
+        plan: list[tuple[str, bool, bool]] = (
+            [(lbl, True, False) for _, lbl in eligible_primary]
+            + [(lbl, False, False) for lbl in rpd_demoted_primary]
+            + [(lbl, False, False) for lbl in eligible_fallback]
+            + [(lbl, False, True) for _, lbl in deferred_primary]
+            + [(lbl, False, True) for _, lbl in deferred_fallback]
+        )
+
+        claimed = plan[0][0] if plan else None
+        if claimed:
+            _stamp_claim(state, claimed, provider_from_label(claimed), ts, today)
+        return plan, claimed
+
+
+def try_claim_candidate(
+    label: str,
+    is_primary: bool,
+    cfg: dict[str, Any] | None = None,
+    *,
+    allow_deferred: bool = False,
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+    now: float | None = None,
+) -> bool:
+    """Atomically verify eligibility (unless allow_deferred) and claim a subsequent attempt."""
+    rpm_caps = _rpm_caps(cfg)
+    rpd_caps = _primary_rpd_caps(cfg)
+    hard_rpd_caps = _hard_rpd_caps(cfg)
+    prov = provider_from_label(label)
+    with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
+        today = _today_str(ts)
+        status, _ = _check_eligibility(
+            state, label, prov, ts, today, rpm_caps, rpd_caps, is_primary=is_primary, hard_rpd_caps=hard_rpd_caps
+        )
+        if status == "hard_rpd_exceeded":
+            return False
+        if not allow_deferred and status != "eligible":
+            return False
+        _stamp_claim(state, label, prov, ts, today)
+        return True
+
+
+def record_success(
+    label: str,
+    latency_s: float,
+    *,
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+    now: float | None = None,
+) -> None:
+    with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
+        state.setdefault("model_cooldowns", {}).pop(label, None)
+        state.setdefault("model_failures", {}).pop(label, None)
+        stats = state.setdefault("stats", {}).setdefault(
+            label,
+            {"ok": 0, "err": 0, "avg_s": 0.0, "last_ok": 0.0},
+        )
+        ok_count = int(stats.get("ok", 0)) + 1
+        prev_avg = float(stats.get("avg_s", 0.0))
+        stats["ok"] = ok_count
+        stats["avg_s"] = round(latency_s if ok_count == 1 else (0.7 * prev_avg + 0.3 * latency_s), 2)
+        stats["last_ok"] = round(ts, 1)
+
+
+COOLDOWN_DAILY_429_FALLBACK_S = 3600.0
+COOLDOWN_DAILY_429_MAX_S = 86400.0
+
+
+def _parse_retry_after_seconds(text: str) -> float | None:
+    """Extract provider-supplied retry delay (e.g. 'Please try again after 16513 seconds')."""
+    for pat in (
+        r"try\s+again\s+(?:after|in)\s+(\d+)\s*(?:s|sec|secs|second|seconds)?\b",
+        r"retry[- ]after[:\s=]+(\d+)\b",
+        r"resets?\s+in\s+(\d+)\s*(?:s|sec|secs|second|seconds)\b",
+    ):
+        m = re.search(pat, text)
+        if m:
+            secs = float(int(m.group(1)))
+            return max(COOLDOWN_RATE_LIMIT_S, min(COOLDOWN_DAILY_429_MAX_S, secs))
+    return None
+
+
+def _classify_failure(error_text: str, status_code: int | None, kind: str | None) -> tuple[str, float, bool]:
+    """Return (reason_tag, cooldown_seconds, also_cooldown_provider)."""
+    text = (error_text or "").lower()
+    if kind == "payload_too_large" or status_code == 413 or re.search(r"http\s+413\b", text):
+        return "http_413", COOLDOWN_PAYLOAD_S, False
+    if kind == "rate_limit" or status_code == 429 or "429" in text or "rate limit" in text:
+        is_daily = any(
+            tok in text
+            for tok in ("daily limit", "requests per day", "per day", "free-models-per-day", "daily quota")
+        )
+        if is_daily:
+            daily_cd = _parse_retry_after_seconds(text) or COOLDOWN_DAILY_429_FALLBACK_S
+            return "http_429_daily", daily_cd, True
+        return "http_429", COOLDOWN_RATE_LIMIT_S, True
+    if kind == "payment_required" or status_code == 402 or re.search(r"http\s+402\b", text):
+        return "http_402", COOLDOWN_FORBIDDEN_S, True
+    if (
+        status_code == 404
+        or re.search(r"http\s+404\b", text)
+        or "no endpoints found" in text
+        or "model not found" in text
+        or "not a valid model" in text
+    ):
+        return "http_404", COOLDOWN_NOT_FOUND_S, False
+    if kind == "forbidden" or status_code in (401, 403) or re.search(r"http\s+(401|403)\b", text):
+        return f"http_{status_code or '403'}", COOLDOWN_FORBIDDEN_S, status_code == 401
+    if kind in ("timeout", "degenerate", "empty", "server_error", "network", "upstream_error"):
+        return kind, COOLDOWN_TRANSIENT_BASE_S, False
+    if status_code is not None and status_code >= 500:
+        return f"http_{status_code}", COOLDOWN_TRANSIENT_BASE_S, False
+    return "error", COOLDOWN_TRANSIENT_BASE_S, False
+
+
+def record_failure(
+    label: str,
+    error_text: str,
+    *,
+    status_code: int | None = None,
+    kind: str | None = None,
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+    now: float | None = None,
+) -> None:
+    prov = provider_from_label(label)
+    reason, base_cd, provider_level = _classify_failure(error_text, status_code, kind)
+    with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
+        failures = state.setdefault("model_failures", {})
+        streak = int(failures.get(label, 0)) + 1
+        failures[label] = streak
+
+        if reason == "http_429_daily":
+            cd_s = base_cd
+        elif reason == "http_429":
+            cd_s = COOLDOWN_RATE_LIMIT_S
+        elif reason == "http_413":
+            cd_s = COOLDOWN_PAYLOAD_S
+        elif reason == "http_404":
+            cd_s = COOLDOWN_NOT_FOUND_S
+        elif reason.startswith("http_40"):
+            cd_s = COOLDOWN_FORBIDDEN_S
+        else:
+            cd_s = min(COOLDOWN_TRANSIENT_MAX_S, base_cd * (2 ** min(streak - 1, 2)))
+
+        state.setdefault("model_cooldowns", {})[label] = {
+            "until": round(ts + cd_s, 1),
+            "reason": reason,
+            "streak": streak,
+        }
+        if provider_level and (
+            (reason == "http_429" and prov in CAPPED_RPM_PROVIDERS)
+            or reason in ("http_401", "http_429_daily")
+            or (
+                reason == "http_402"
+                and (
+                    prov in ("openrouter_paid", "opencode-go")
+                    or any(
+                        tok in (error_text or "").lower()
+                        for tok in ("insufficient credits", "spending limit", "account balance", "out of credits")
+                    )
+                )
+            )
+        ):
+            if reason == "http_429_daily":
+                prov_cd = cd_s
+            elif reason in ("http_401", "http_402"):
+                prov_cd = COOLDOWN_FORBIDDEN_S
+            else:
+                prov_cd = COOLDOWN_PROVIDER_429_S
+            state.setdefault("provider_cooldowns", {})[prov] = {
+                "until": round(ts + prov_cd, 1),
+                "reason": reason,
+            }
+
+        stats = state.setdefault("stats", {}).setdefault(
+            label,
+            {"ok": 0, "err": 0, "avg_s": 0.0, "last_ok": 0.0},
+        )
+        stats["err"] = int(stats.get("err", 0)) + 1
+        stats["last_err"] = round(ts, 1)
+        stats["last_err_reason"] = reason
+
+        should_auto_sync = False
+        if (
+            (reason == "http_404" or (reason == "http_402" and prov != "openrouter_paid"))
+            and prov in ("infron", "openrouter", "routeway", "apinex", "groq", "tokenlab", "cheapllm", "opencode")
+            and state_path == STATE_PATH
+            and AUTO_SYNC_BIN.exists()
+        ):
+            last_sync = float(state.get("last_auto_sync", 0.0) or 0.0)
+            if ts - last_sync >= AUTO_SYNC_DEBOUNCE_S:
+                state["last_auto_sync"] = round(ts, 1)
+                should_auto_sync = True
+
+    if should_auto_sync:
+        try:
+            subprocess.Popen(
+                [str(AUTO_SYNC_BIN), "maintain", "--sync"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        except Exception:
+            pass
+
+
+def reset_cooldowns(*, state_path: Path = STATE_PATH, lock_path: Path = LOCK_PATH) -> None:
+    with _locked_state(state_path=state_path, lock_path=lock_path) as (state, _ts):
+        state["model_cooldowns"] = {}
+        state["provider_cooldowns"] = {}
+        state["model_failures"] = {}
+
+
+def get_status_snapshot(
+    cfg: dict[str, Any] | None = None,
+    *,
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+) -> dict[str, Any]:
+    with _locked_state(state_path=state_path, lock_path=lock_path) as (state, ts):
+        today = _today_str(ts)
+        rpm_caps = _rpm_caps(cfg)
+        rpd_caps = _primary_rpd_caps(cfg)
+        hard_rpd_caps = _hard_rpd_caps(cfg)
+        providers: dict[str, Any] = {}
+        all_provs = (
+            set(state.get("provider_rpm", {}).keys())
+            | set(state.get("provider_daily", {}).keys())
+            | set(rpm_caps.keys())
+            | set(rpd_caps.keys())
+            | set(hard_rpd_caps.keys())
+        )
+        for prov in sorted(all_provs):
+            p_cd = (state.get("provider_cooldowns") or {}).get(prov)
+            providers[prov] = {
+                "rpm_60s": _provider_rpm_count(state, prov),
+                "rpm_cap": rpm_caps.get(prov),
+                "today": _provider_daily_count(state, prov, today),
+                "primary_rpd_cap": rpd_caps.get(prov),
+                "hard_rpd_cap": hard_rpd_caps.get(prov),
+                "cooldown_s": round(max(0.0, float(p_cd["until"]) - ts), 1) if p_cd else 0.0,
+            }
+        cooldowns = {
+            lbl: {
+                "remaining_s": round(max(0.0, float(info["until"]) - ts), 1),
+                "reason": info.get("reason", ""),
+            }
+            for lbl, info in sorted((state.get("model_cooldowns") or {}).items())
+        }
+        return {
+            "today": today,
+            "providers": providers,
+            "cooldowns": cooldowns,
+            "stats": dict(sorted((state.get("stats") or {}).items())),
+        }

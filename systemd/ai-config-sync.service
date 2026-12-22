@@ -1,0 +1,11 @@
+[Unit]
+Description=Sanitize, leak-scan, and sync local AI config to ai-config Git repo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/ai-config-sync --quiet
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=120

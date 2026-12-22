@@ -1,0 +1,125 @@
+// Desktop notifications for OpenCode on Linux (KDE/GNOME via notify-send).
+//
+// - session.idle          -> top-level session finished a turn
+// - permission.asked      -> OpenCode waits for your approval (sticky notification)
+// - session.execution.failed -> a top-level turn failed
+//
+// Subagent sessions stay silent: only top-level sessions (no parentID) notify.
+import { execFile } from "node:child_process"
+import { basename } from "node:path"
+import { promisify } from "node:util"
+
+const run = promisify(execFile)
+
+const clip = (text: string, max = 160) => {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim()
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
+}
+
+export default {
+  id: "desktop-notify",
+  setup(ctx: any) {
+    const dir: string | undefined = ctx.location?.directory
+    const recent = new Map<string, number>()
+    let unavailable = false
+
+    async function notify(
+      title: string,
+      body: string,
+      urgency: "low" | "normal" | "critical" = "normal",
+      expire = 8000,
+    ) {
+      if (unavailable) return
+      try {
+        await run("notify-send", [
+          "-a",
+          "OpenCode",
+          "-u",
+          urgency,
+          "-t",
+          String(expire),
+          "-i",
+          "utilities-terminal",
+          title,
+          body,
+        ])
+      } catch (error) {
+        unavailable = true
+        console.error("[desktop-notify] notify-send unavailable:", error)
+      }
+    }
+
+    async function sessionInfo(sessionID: string) {
+      try {
+        const result = await ctx.session.get({ sessionID })
+        return result?.data ?? result
+      } catch {
+        return undefined
+      }
+    }
+
+    // Drop duplicate events for the same key inside a short window.
+    function once(key: string, window = 3000) {
+      const now = Date.now()
+      if (now - (recent.get(key) ?? 0) < window) return false
+      recent.set(key, now)
+      if (recent.size > 200) {
+        for (const [k, t] of recent) if (now - t > 60_000) recent.delete(k)
+      }
+      return true
+    }
+
+    const controller = new AbortController()
+
+    void (async () => {
+      try {
+        for await (const event of ctx.event.subscribe({
+          types: ["session.idle", "permission.asked", "session.execution.failed"],
+          signal: controller.signal,
+        })) {
+          // One plugin instance runs per location; ignore other locations' sessions.
+          if (dir && event.location?.directory && event.location.directory !== dir) continue
+
+          if (event.type === "session.idle") {
+            const session = await sessionInfo(event.data.sessionID)
+            if (!session || session.parentID) continue
+            if (!once(`idle:${event.data.sessionID}`)) continue
+            await notify(
+              "OpenCode — tâche terminée",
+              clip(`${session.title ?? event.data.sessionID}${dir ? ` · ${basename(dir)}` : ""}`),
+            )
+            continue
+          }
+
+          if (event.type === "permission.asked") {
+            const session = await sessionInfo(event.data.sessionID)
+            if (!once(`ask:${event.data.id}`)) continue
+            const what = [event.data.action, ...(event.data.resources ?? [])].filter(Boolean).join(" ")
+            await notify(
+              "OpenCode — approbation requise",
+              clip(`${session?.title ?? "Session"} : ${what || "action en attente"}`),
+              "critical",
+              0,
+            )
+            continue
+          }
+
+          if (event.type === "session.execution.failed") {
+            const session = await sessionInfo(event.data.sessionID)
+            if (session?.parentID) continue
+            if (!once(`fail:${event.data.sessionID}`)) continue
+            await notify(
+              "OpenCode — échec",
+              clip(`${session?.title ?? event.data.sessionID} : ${event.data.error?.message ?? "erreur"}`),
+              "critical",
+            )
+          }
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) console.error("[desktop-notify] event stream ended:", error)
+      }
+    })()
+
+    return () => controller.abort()
+  },
+}

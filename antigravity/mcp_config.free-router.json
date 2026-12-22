@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "free-router": {
+      "command": "python3",
+      "args": [
+        "$HOME/.gemini/config/free-router/server.py"
+      ]
+    }
+  }
+}

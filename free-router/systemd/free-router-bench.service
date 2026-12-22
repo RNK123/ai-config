@@ -1,0 +1,11 @@
+[Unit]
+Description=Twice-weekly live benchmark & dynamic rolling optimization for free-router ($0)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -lc 'LOG=$HOME/.gemini/config/free-router/bench.log; $HOME/.local/bin/free-router maintain --full --max-qualify 6 --notify >> "$LOG" 2>&1 || true; tail -n 2500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; chmod 600 "$LOG"'
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=1800

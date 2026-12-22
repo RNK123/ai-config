@@ -1,0 +1,47 @@
+// Shared runtime state for the refusal-fallback plugin.
+//
+// OpenCode can load a local plugin several times per process (once per
+// location / reload). All instances share this one state object via
+// globalThis so that duplicate instances never double-trigger and always
+// observe the same in-flight / pending / processed markers.
+
+const KEY = Symbol.for("opencode.refusal-fallback")
+
+function freshState() {
+  return {
+    // assistant message ids already handled (bounded, oldest dropped first)
+    processed: new Set(),
+    // session ids currently being processed by an instance (in-flight guard)
+    busy: new Set(),
+    // sessionID -> { originalModel, currentIndex, attempted, sentMessageID, ... }
+    pending: new Map(),
+    // debug switch injected by the active plugin instance
+    debug: false,
+  }
+}
+
+export function sharedState() {
+  let state = globalThis[KEY]
+  if (!state || typeof state !== "object") {
+    state = freshState()
+    globalThis[KEY] = state
+  }
+  // Repair shape if an older/foreign object was installed.
+  if (!(state.processed instanceof Set)) state.processed = new Set()
+  if (!(state.busy instanceof Set)) state.busy = new Set()
+  if (!(state.pending instanceof Map)) state.pending = new Map()
+  return state
+}
+
+export function markProcessed(state, messageID, cap = 500) {
+  if (!messageID) return
+  state.processed.add(messageID)
+  while (state.processed.size > cap) {
+    const first = state.processed.values().next().value
+    state.processed.delete(first)
+  }
+}
+
+export function isProcessed(state, messageID) {
+  return Boolean(messageID && state.processed.has(messageID))
+}

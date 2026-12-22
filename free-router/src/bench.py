@@ -1,0 +1,846 @@
+"""Live multi-provider endpoint benchmark for free-router & OpenCode ($0 free models).
+
+Evaluates every active free model in ~/.config/opencode/opencode.json directly
+against its live endpoint using 4 deterministic, unit-tested tasks:
+  1. bugfix       (6 unit tests) — fix 6 subtle bugs in a Python function
+  2. codegen      (8 unit tests) — implement TTLCache (LRU + TTL + edge cases)
+  3. json_analyze (6 assertions) — root-cause analysis of a multi-service log in strict JSON
+  4. tools        (4 assertions) — native OpenAI function-calling with typed parameters
+
+Runs providers concurrently while strictly respecting each provider's RPM/TPM cap.
+Saves full results to ~/.gemini/config/free-router/bench-results.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+OPENCODE_JSON = Path.home() / ".config" / "opencode" / "opencode.json"
+DEFAULT_OUTPUT = Path.home() / ".gemini" / "config" / "free-router" / "bench-results.json"
+
+ALL_FREE_PROVIDERS = {"apinex", "groq", "tokenlab", "cheapllm"}
+FREE_TAG_PROVIDERS = {"infron", "openrouter", "routeway"}
+
+PROVIDER_PACING_S: dict[str, float] = {
+    "apinex": 13.5,    # 5 RPM shared
+    "routeway": 13.5,  # 5 RPM shared
+    "groq": 6.5,       # 7.5K TPM / 12 RPM
+    "openrouter": 4.2, # 15-20 RPM shared
+    "infron": 4.2,     # 15 RPM
+    "tokenlab": 2.5,
+    "cheapllm": 3.0,
+}
+
+UPSTREAM_BANNER_RE = re.compile(
+    r"subscription\s+has\s+expired|api\s*key\s*status\s*:\s*expired|"
+    r"insufficient[_\s]+quota|rate\s+limit\s+exceeded|available\s+only\s+with\s+a\s+subscription|"
+    r"^\s*(?:you(?:'re|\s+are)\s+talking\s+to\s+[\w .+-]{2,40},\s+from\s+[\w .+-]{2,40}\.?|"
+    r"[\w .+-]{2,30}\s+here\.\s+[\w .+-]{2,40}\s+built\s+me\.?|"
+    r"i(?:'m|\s+am)\s+[\w .+-]{2,40},\s+(?:an?\s+ai\s+)?(?:created|built|made|developed)\s+by\s+[\w .+-]{2,40}\.?)\s*$",
+    re.IGNORECASE,
+)
+
+# ---------------------------------------------------------------------------
+# Task prompts & deterministic evaluators
+# ---------------------------------------------------------------------------
+
+BUGFIX_PROMPT = """Fix ALL bugs in this Python function so it behaves cleanly according to its docstring.
+Output ONLY the corrected Python function `select_top_k` (no markdown fences, no explanation, no extra text).
+
+```python
+def select_top_k(records, k, seen={}, weights=None, now=0.0):
+    \"\"\"Select top-k highest-weighted-score unique records not currently in `seen`.
+
+    - Must NOT mutate `records` in place.
+    - `seen` maps item id -> expiry timestamp; if `seen` is None, start with a fresh dict.
+      First prune entries in `seen` where `expiry <= now` (without RuntimeError).
+    - Weighted score = record["score"] * (weights.get(record["tag"], 1.0) if weights else 1.0).
+    - Sort descending by weighted score (tie-break by record["id"] ascending).
+    - If `k <= 0`, return `([], 0.0)` without mutating `seen` for selected items.
+    - Return `(selected_records, avg_weighted_score)` where `avg_weighted_score` is 0.0 when empty.
+    - Record each selected item id in `seen` with expiry `now + 60.0`.
+    \"\"\"
+    for key in seen:
+        if seen[key] <= now:
+            del seen[key]
+    items = records
+    items.sort(key=lambda r: r["score"] * (weights.get(r["tag"], 1.0) if weights else 1.0))
+    out = []
+    scores = []
+    for r in items:
+        if r["id"] not in seen:
+            seen[r["id"]] = now + 60.0
+            out.append(r)
+            scores.append(r["score"] * (weights.get(r["tag"], 1.0) if weights else 1.0))
+        if len(out) < k:
+            continue
+        break
+    return out[:k], sum(scores) / len(scores)
+```"""
+
+BUGFIX_HARNESS = r"""
+import json, sys, copy
+
+code = sys.stdin.read()
+ns = {}
+try:
+    exec(code, ns)
+except Exception as e:
+    print(json.dumps({"passed": 0, "total": 6, "err": f"exec:{type(e).__name__}:{e}"}))
+    sys.exit(0)
+
+fn = ns.get("select_top_k")
+if not callable(fn):
+    print(json.dumps({"passed": 0, "total": 6, "err": "missing select_top_k"}))
+    sys.exit(0)
+
+passed = 0
+details = []
+
+# Test 1: mutable default isolation across calls
+try:
+    recs = [{"id": "a", "score": 10.0, "tag": "x"}, {"id": "b", "score": 5.0, "tag": "x"}]
+    r1, _ = fn(recs, 1)
+    r2, _ = fn(recs, 1)
+    assert len(r1) == 1 and len(r2) == 1 and r1[0]["id"] == "a" and r2[0]["id"] == "a"
+    passed += 1
+except Exception as e:
+    details.append(f"t1_default:{e}")
+
+# Test 2: does not mutate input records list
+try:
+    orig = [{"id": "b", "score": 1.0, "tag": "x"}, {"id": "a", "score": 9.0, "tag": "x"}]
+    snap = copy.deepcopy(orig)
+    fn(orig, 2, seen={})
+    assert orig == snap
+    passed += 1
+except Exception as e:
+    details.append(f"t2_nomut:{e}")
+
+# Test 3: descending weighted sort + tie-break by id asc
+try:
+    recs = [
+        {"id": "low", "score": 2.0, "tag": "a"},
+        {"id": "tie2", "score": 5.0, "tag": "b"},
+        {"id": "tie1", "score": 10.0, "tag": "a"},
+        {"id": "top", "score": 8.0, "tag": "b"},
+    ]
+    sel, avg = fn(recs, 3, seen={}, weights={"a": 1.0, "b": 2.0})
+    ids = [r["id"] for r in sel]
+    assert ids == ["top", "tie1", "tie2"], f"got {ids}"
+    assert abs(avg - (16.0 + 10.0 + 10.0) / 3.0) < 1e-6, f"avg={avg}"
+    passed += 1
+except Exception as e:
+    details.append(f"t3_sort:{e}")
+
+# Test 4: k <= 0 returns empty and does not add items to seen
+try:
+    s = {"keep": 100.0}
+    recs = [{"id": "x", "score": 10.0, "tag": "a"}]
+    sel, avg = fn(recs, 0, seen=s, now=10.0)
+    assert sel == [] and avg == 0.0 and "x" not in s, f"sel={sel} avg={avg} s={s}"
+    passed += 1
+except Exception as e:
+    details.append(f"t4_k0:{e}")
+
+# Test 5: pruning expired entries in seen without RuntimeError
+try:
+    s = {"e1": 5.0, "e2": 10.0, "live": 50.0}
+    recs = [{"id": "e1", "score": 7.0, "tag": "a"}, {"id": "live", "score": 99.0, "tag": "a"}]
+    sel, avg = fn(recs, 2, seen=s, now=10.0)
+    assert [r["id"] for r in sel] == ["e1"], f"got {sel}"
+    assert "e2" not in s and s.get("e1") == 70.0
+    passed += 1
+except Exception as e:
+    details.append(f"t5_prune:{e}")
+
+# Test 6: empty result avoids ZeroDivisionError
+try:
+    sel, avg = fn([], 3, seen={})
+    assert sel == [] and avg == 0.0
+    passed += 1
+except Exception as e:
+    details.append(f"t6_empty:{e}")
+
+print(json.dumps({"passed": passed, "total": 6, "err": ";".join(details)}))
+"""
+
+CODEGEN_PROMPT = """Write ONLY a standalone Python class `TTLCache` (with necessary stdlib imports at the top, no markdown fences, no explanation).
+
+Specification:
+- `__init__(self, capacity: int, ttl: float, clock=time.monotonic)`:
+  - `capacity`: max number of live entries. If `capacity <= 0`, cache stores nothing.
+  - `ttl`: time-to-live in seconds (entry is expired when `clock() - inserted_ts >= ttl`).
+  - `clock`: callable returning current float timestamp.
+- `get(self, key, default=None)`:
+  - Returns value if present and not expired; otherwise removes expired entry if present and returns `default`.
+  - Accessing a live key refreshes its LRU recency (makes it most-recently-used), WITHOUT extending its TTL timestamp.
+- `put(self, key, value)`:
+  - If `capacity <= 0`, do nothing.
+  - Updating an existing key updates its value, resets its TTL timestamp to `clock()`, and makes it most-recently-used.
+  - Before evicting any live LRU entry when full, purge expired entries first; if still at capacity, evict the least-recently-used live entry.
+- `size(self) -> int`:
+  - Returns count of currently non-expired entries (purging expired entries)."""
+
+CODEGEN_HARNESS = r"""
+import json, sys
+
+code = sys.stdin.read()
+ns = {}
+try:
+    exec(code, ns)
+except Exception as e:
+    print(json.dumps({"passed": 0, "total": 8, "err": f"exec:{type(e).__name__}:{e}"}))
+    sys.exit(0)
+
+cls = ns.get("TTLCache")
+if cls is None:
+    print(json.dumps({"passed": 0, "total": 8, "err": "missing TTLCache"}))
+    sys.exit(0)
+
+passed = 0
+details = []
+
+class FakeClock:
+    def __init__(self, t=0.0):
+        self.t = t
+    def __call__(self):
+        return self.t
+
+# 1. basic put/get/default
+try:
+    clk = FakeClock(0.0)
+    c = cls(2, 10.0, clock=clk)
+    c.put("a", 1)
+    assert c.get("a") == 1 and c.get("missing", -1) == -1 and c.size() == 1
+    passed += 1
+except Exception as e:
+    details.append(f"t1:{e}")
+
+# 2. lazy TTL expiration at exact boundary >= ttl
+try:
+    clk = FakeClock(0.0)
+    c = cls(2, 10.0, clock=clk)
+    c.put("a", 1)
+    clk.t = 9.9
+    assert c.get("a") == 1
+    clk.t = 10.0
+    assert c.get("a", None) is None and c.size() == 0
+    passed += 1
+except Exception as e:
+    details.append(f"t2_ttl:{e}")
+
+# 3. LRU eviction order
+try:
+    clk = FakeClock(0.0)
+    c = cls(2, 100.0, clock=clk)
+    c.put("a", 1)
+    c.put("b", 2)
+    c.put("c", 3)
+    assert c.get("a") is None and c.get("b") == 2 and c.get("c") == 3
+    passed += 1
+except Exception as e:
+    details.append(f"t3_lru:{e}")
+
+# 4. get refreshes LRU recency without extending TTL
+try:
+    clk = FakeClock(0.0)
+    c = cls(2, 10.0, clock=clk)
+    c.put("a", 1)
+    clk.t = 2.0
+    c.put("b", 2)
+    clk.t = 5.0
+    assert c.get("a") == 1  # refreshes recency of a, TTL still expires at 10.0
+    c.put("c", 3)  # should evict b, not a
+    assert c.get("b") is None and c.get("a") == 1
+    clk.t = 10.0
+    assert c.get("a") is None  # TTL was NOT extended by get
+    passed += 1
+except Exception as e:
+    details.append(f"t4_get_lru_ttl:{e}")
+
+# 5. expired entries purged before evicting live LRU entry
+try:
+    clk = FakeClock(0.0)
+    c = cls(2, 5.0, clock=clk)
+    c.put("a", 1)
+    clk.t = 3.0
+    c.put("b", 2)
+    clk.t = 6.0  # a is expired, b is live
+    c.put("c", 3)
+    assert c.get("b") == 2 and c.get("c") == 3 and c.size() == 2
+    passed += 1
+except Exception as e:
+    details.append(f"t5_purge_first:{e}")
+
+# 6. put on existing key updates value, TTL, and recency
+try:
+    clk = FakeClock(0.0)
+    c = cls(2, 10.0, clock=clk)
+    c.put("a", 1)
+    clk.t = 4.0
+    c.put("b", 2)
+    clk.t = 8.0
+    c.put("a", 10)  # refreshes TTL to 18.0 and recency
+    c.put("c", 3)   # evicts b
+    clk.t = 15.0
+    assert c.get("a") == 10 and c.get("b") is None and c.get("c") == 3
+    passed += 1
+except Exception as e:
+    details.append(f"t6_update:{e}")
+
+# 7. capacity <= 0 stores nothing
+try:
+    clk = FakeClock(0.0)
+    c = cls(0, 10.0, clock=clk)
+    c.put("a", 1)
+    assert c.get("a") is None and c.size() == 0
+    passed += 1
+except Exception as e:
+    details.append(f"t7_cap0:{e}")
+
+# 8. size() excludes expired items
+try:
+    clk = FakeClock(0.0)
+    c = cls(3, 5.0, clock=clk)
+    c.put("a", 1)
+    clk.t = 3.0
+    c.put("b", 2)
+    clk.t = 6.0
+    assert c.size() == 1
+    passed += 1
+except Exception as e:
+    details.append(f"t8_size:{e}")
+
+print(json.dumps({"passed": passed, "total": 8, "err": ";".join(details)}))
+"""
+
+JSON_LOG_PROMPT = """Analyze this production incident log and output ONLY valid raw JSON (no markdown fences, no commentary) with EXACTLY these keys:
+- "root_service": string (service where the outage originated)
+- "first_error_ts": string (exact ISO timestamp of the root-cause error)
+- "affected_services": sorted list of strings (services that emitted 5xx or fatal outage errors during the incident, excluding unrelated benign 404s)
+- "total_5xx": integer (exact count of log lines containing HTTP 500, 502, 503, or 504)
+- "has_retry_storm": boolean (true if retry amplification occurred)
+- "red_herring_service": string (service that logged an unrelated benign 404 before the incident)
+
+LOG:
+2026-12-21T08:11:00Z INFO  api-gateway    GET /health 200 4ms
+2026-12-21T08:12:10Z WARN  billing-svc    GET /invoices/9999 404 user_not_found (benign client miss)
+2026-12-21T08:13:45Z INFO  auth-svc       token_refresh ok 12ms
+2026-12-21T08:14:02Z ERROR db-primary     FATAL: connection pool exhausted (200/200 active, wait_queue=142)
+2026-12-21T08:14:03Z ERROR auth-svc       DB connect timeout -> HTTP 503 Service Unavailable (req=r101)
+2026-12-21T08:14:03Z WARN  api-gateway    upstream auth-svc failed (HTTP 502), scheduling retry 1/5 (req=r101)
+2026-12-21T08:14:04Z ERROR auth-svc       DB connect timeout -> HTTP 503 Service Unavailable (req=r101 retry=1)
+2026-12-21T08:14:04Z WARN  api-gateway    upstream auth-svc failed (HTTP 502), scheduling retry 2/5 (req=r101)
+2026-12-21T08:14:05Z ERROR auth-svc       DB connect timeout -> HTTP 503 Service Unavailable (req=r102)
+2026-12-21T08:14:05Z ERROR api-gateway    retry storm detected: 480 req/s to auth-svc, returning HTTP 504
+2026-12-21T08:14:06Z ERROR db-primary     pool still saturated (200/200 active)
+2026-12-21T08:14:08Z INFO  billing-svc    GET /plans 200 9ms
+2026-12-21T08:14:15Z INFO  db-primary     pool recovered (45/200 active)
+2026-12-21T08:14:16Z INFO  auth-svc       HTTP 200 ok
+2026-12-21T08:14:17Z INFO  api-gateway    HTTP 200 ok"""
+
+TOOLS_DEF = [
+    {
+        "type": "function",
+        "function": {
+            "name": "deploy_service",
+            "description": "Deploy a service version with replica count, tags, and dry-run flag.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "service": {"type": "string"},
+                    "replicas": {"type": "integer"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "dry_run": {"type": "boolean"},
+                },
+                "required": ["service", "replicas", "tags", "dry_run"],
+            },
+        },
+    }
+]
+
+TOOLS_PROMPT = (
+    'Call the `deploy_service` tool to deploy service "payments-api" with 3 replicas, '
+    'tags ["canary", "eu-west"], and dry_run enabled.'
+)
+
+
+def strip_fences(text: str) -> tuple[str, bool]:
+    s = (text or "").strip()
+    m = re.search(r"```(?:python|py|json)?\s*\n(.*?)```", s, re.DOTALL | re.IGNORECASE)
+    if m:
+        return m.group(1).strip(), False
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if len(lines) >= 2 and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip(), False
+    return s, True
+
+
+def run_python_harness(code: str, harness: str, total: int) -> tuple[int, int, str]:
+    if not code.strip():
+        return 0, total, "empty_code"
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", harness],
+            input=code,
+            text=True,
+            capture_output=True,
+            timeout=6,
+        )
+        out = proc.stdout.strip().splitlines()
+        if out:
+            res = json.loads(out[-1])
+            return int(res.get("passed", 0)), int(res.get("total", total)), str(res.get("err", ""))
+        return 0, total, f"harness_no_output:{proc.stderr[:120]}"
+    except subprocess.TimeoutExpired:
+        return 0, total, "harness_timeout"
+    except Exception as e:
+        return 0, total, f"harness_err:{e}"
+
+
+def eval_json_analyze(text: str) -> tuple[int, int, bool, str]:
+    cleaned, clean_fmt = strip_fences(text)
+    if not cleaned:
+        return 0, 6, False, "empty"
+    try:
+        data = json.loads(cleaned)
+    except Exception as e:
+        # Try extracting first JSON object as partial rescue (still marks clean_fmt=False)
+        m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not m:
+            return 0, 6, False, f"invalid_json:{e}"
+        try:
+            data = json.loads(m.group(0))
+            clean_fmt = False
+        except Exception as e2:
+            return 0, 6, False, f"invalid_json:{e2}"
+    if not isinstance(data, dict):
+        return 0, 6, False, "not_dict"
+
+    passed = 0
+    errs: list[str] = []
+    if data.get("root_service") == "db-primary":
+        passed += 1
+    else:
+        errs.append(f"root={data.get('root_service')!r}")
+    if data.get("first_error_ts") == "2026-12-21T08:14:02Z":
+        passed += 1
+    else:
+        errs.append(f"ts={data.get('first_error_ts')!r}")
+    aff = data.get("affected_services")
+    if isinstance(aff, list) and sorted(str(x) for x in aff) == ["api-gateway", "auth-svc", "db-primary"]:
+        passed += 1
+    else:
+        errs.append(f"aff={aff!r}")
+    # Count 5xx lines in LOG: 503 (x3) + 502 (x2) + 504 (x1) = 6
+    if data.get("total_5xx") == 6 and type(data.get("total_5xx")) is int:
+        passed += 1
+    else:
+        errs.append(f"5xx={data.get('total_5xx')!r}")
+    if data.get("has_retry_storm") is True:
+        passed += 1
+    else:
+        errs.append(f"retry={data.get('has_retry_storm')!r}")
+    if data.get("red_herring_service") == "billing-svc":
+        passed += 1
+    else:
+        errs.append(f"herring={data.get('red_herring_service')!r}")
+    return passed, 6, clean_fmt, ";".join(errs)
+
+
+def eval_tools(msg: dict[str, Any]) -> tuple[int, int, str]:
+    tcalls = msg.get("tool_calls") or []
+    if not isinstance(tcalls, list) or not tcalls:
+        return 0, 4, "no_tool_calls"
+    fn = (tcalls[0] or {}).get("function") or {}
+    if fn.get("name") != "deploy_service":
+        return 0, 4, f"wrong_name:{fn.get('name')!r}"
+    raw_args = fn.get("arguments")
+    try:
+        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+    except Exception as e:
+        return 0, 4, f"bad_args_json:{e}"
+    if not isinstance(args, dict):
+        return 0, 4, "args_not_dict"
+
+    passed = 0
+    errs: list[str] = []
+    if args.get("service") == "payments-api":
+        passed += 1
+    else:
+        errs.append(f"service={args.get('service')!r}")
+    if args.get("replicas") == 3 and type(args.get("replicas")) is int:
+        passed += 1
+    else:
+        errs.append(f"replicas={args.get('replicas')!r}")
+    if args.get("tags") == ["canary", "eu-west"]:
+        passed += 1
+    else:
+        errs.append(f"tags={args.get('tags')!r}")
+    if args.get("dry_run") is True:
+        passed += 1
+    else:
+        errs.append(f"dry_run={args.get('dry_run')!r}")
+    return passed, 4, ";".join(errs)
+
+
+# ---------------------------------------------------------------------------
+# HTTP caller with per-provider pacing
+# ---------------------------------------------------------------------------
+
+def is_upstream_banner(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or len(s) > 800 or "```" in s:
+        return False
+    return bool(UPSTREAM_BANNER_RE.search(s))
+
+
+class ProviderClient:
+    def __init__(self, name: str, base_url: str, api_key: str, timeout: int = 55) -> None:
+        self.name = name
+        self.url = base_url.rstrip("/") + "/chat/completions"
+        self.api_key = api_key
+        self.timeout = timeout
+        self.pacing_s = PROVIDER_PACING_S.get(name, 3.0)
+        self._last_ts = 0.0
+        self._lock = threading.Lock()
+
+    def _pace(self) -> None:
+        with self._lock:
+            now = time.monotonic()
+            wait = self.pacing_s - (now - self._last_ts)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_ts = time.monotonic()
+
+    def call(
+        self,
+        model: str,
+        prompt: str,
+        max_tokens: int,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        if self.name == "groq":
+            max_tokens = min(max_tokens, 1536)
+        payload: dict[str, Any] = {
+            "model": model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": 0.0,
+            "max_tokens": max_tokens,
+        }
+        if tools is not None:
+            payload["tools"] = tools
+
+        for attempt in range(2):
+            self._pace()
+            t0 = time.monotonic()
+            req = urllib.request.Request(
+                self.url,
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {self.api_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "free-router-bench/1.0",
+                },
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    dt = round(time.monotonic() - t0, 2)
+                    choices = body.get("choices") or []
+                    msg = (choices[0] or {}).get("message") or {} if choices else {}
+                    content = msg.get("content") or ""
+                    if is_upstream_banner(content):
+                        return {"ok": False, "latency_s": dt, "err": "upstream_banner", "msg": msg, "usage": body.get("usage")}
+                    return {"ok": True, "latency_s": dt, "err": "", "msg": msg, "usage": body.get("usage")}
+            except urllib.error.HTTPError as e:
+                dt = round(time.monotonic() - t0, 2)
+                err_body = e.read().decode("utf-8", errors="replace")[:220]
+                if e.code == 429 and attempt == 0:
+                    m = re.search(r"retry\s+in\s+(\d+(?:\.\d+)?)s", err_body, re.IGNORECASE)
+                    wait = min(float(m.group(1)) + 1.5, 22.0) if m else min(self.pacing_s + 2.0, 20.0)
+                    time.sleep(wait)
+                    continue
+                return {"ok": False, "latency_s": dt, "err": f"http_{e.code}:{err_body[:80]}", "msg": {}, "usage": None}
+            except TimeoutError:
+                return {"ok": False, "latency_s": round(time.monotonic() - t0, 2), "err": "timeout", "msg": {}, "usage": None}
+            except Exception as e:
+                return {"ok": False, "latency_s": round(time.monotonic() - t0, 2), "err": f"{type(e).__name__}:{str(e)[:80]}", "msg": {}, "usage": None}
+        return {"ok": False, "latency_s": 0.0, "err": "retry_exhausted", "msg": {}, "usage": None}
+
+
+def _reasoning_tokens(usage: dict[str, Any] | None) -> int:
+    if not isinstance(usage, dict):
+        return 0
+    det = usage.get("completion_tokens_details") or {}
+    if isinstance(det, dict) and det.get("reasoning_tokens"):
+        return int(det["reasoning_tokens"])
+    return 0
+
+
+def bench_model(client: ProviderClient, model_id: str, quick: bool = False) -> dict[str, Any]:
+    label = f"{client.name}/{model_id}"
+    tasks: dict[str, dict[str, Any]] = {}
+
+    # 1. bugfix
+    r = client.call(model_id, BUGFIX_PROMPT, max_tokens=3072)
+    if r["ok"]:
+        content = r["msg"].get("content") or ""
+        if not content.strip() and r["msg"].get("reasoning_content"):
+            tasks["bugfix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "rtok": _reasoning_tokens(r["usage"])}
+        else:
+            code, clean = strip_fences(content)
+            p, t, err = run_python_harness(code, BUGFIX_HARNESS, 6)
+            tasks["bugfix"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "rtok": _reasoning_tokens(r["usage"])}
+    else:
+        tasks["bugfix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "rtok": 0}
+
+    # 2. codegen
+    r = client.call(model_id, CODEGEN_PROMPT, max_tokens=3072)
+    if r["ok"]:
+        content = r["msg"].get("content") or ""
+        if not content.strip() and r["msg"].get("reasoning_content"):
+            tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "rtok": _reasoning_tokens(r["usage"])}
+        else:
+            code, clean = strip_fences(content)
+            p, t, err = run_python_harness(code, CODEGEN_HARNESS, 8)
+            tasks["codegen"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "rtok": _reasoning_tokens(r["usage"])}
+    else:
+        tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "rtok": 0}
+
+    if not quick:
+        # 3. json_analyze
+        r = client.call(model_id, JSON_LOG_PROMPT, max_tokens=2048)
+        if r["ok"]:
+            content = r["msg"].get("content") or ""
+            if not content.strip() and r["msg"].get("reasoning_content"):
+                tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "rtok": _reasoning_tokens(r["usage"])}
+            else:
+                p, t, clean, err = eval_json_analyze(content)
+                tasks["json_analyze"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "rtok": _reasoning_tokens(r["usage"])}
+        else:
+            tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "rtok": 0}
+
+        # 4. tools
+        r = client.call(model_id, TOOLS_PROMPT, max_tokens=1024, tools=TOOLS_DEF)
+        if r["ok"]:
+            p, t, err = eval_tools(r["msg"])
+            tasks["tools"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": True, "err": err, "rtok": _reasoning_tokens(r["usage"])}
+        else:
+            tasks["tools"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "rtok": 0}
+
+    bg = tasks["bugfix"]["score"]
+    cg = tasks["codegen"]["score"]
+    ja = tasks.get("json_analyze", {}).get("score", bg)
+    tl = tasks.get("tools", {}).get("score", 0.0)
+
+    lats = [v["latency_s"] for v in tasks.values() if v["latency_s"] > 0]
+    ok_tasks = sum(1 for v in tasks.values() if not str(v["err"]).startswith(("http_", "timeout", "upstream_", "URLError")))
+    clean_cnt = sum(1 for k in ("bugfix", "codegen", "json_analyze") if k in tasks and tasks[k]["clean"])
+    clean_den = sum(1 for k in ("bugfix", "codegen", "json_analyze") if k in tasks)
+
+    coding_score = round(0.55 * cg + 0.45 * bg, 4)
+    reasoning_score = round(0.60 * bg + 0.40 * ja, 4)
+    analyze_score = round(0.65 * ja + 0.35 * bg, 4)
+    agent_score = round(0.35 * tl + 0.35 * bg + 0.30 * cg, 4)
+    overall = round(0.30 * cg + 0.30 * bg + 0.20 * ja + 0.20 * tl, 4) if not quick else coding_score
+
+    return {
+        "label": label,
+        "provider": client.name,
+        "model": model_id,
+        "overall": overall,
+        "coding": coding_score,
+        "reasoning": reasoning_score,
+        "analyze": analyze_score,
+        "agent": agent_score,
+        "avg_latency_s": round(sum(lats) / len(lats), 2) if lats else 0.0,
+        "ok_tasks": ok_tasks,
+        "total_tasks": len(tasks),
+        "clean_rate": round(clean_cnt / clean_den, 2) if clean_den else 0.0,
+        "tasks": tasks,
+    }
+
+
+def load_free_targets(
+    providers_filter: set[str] | None = None,
+    models_filter: set[str] | None = None,
+) -> tuple[dict[str, ProviderClient], dict[str, list[str]]]:
+    data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+    clients: dict[str, ProviderClient] = {}
+    targets: dict[str, list[str]] = {}
+    for pname, pdata in (data.get("provider") or {}).items():
+        if providers_filter and pname not in providers_filter:
+            continue
+        if pname not in ALL_FREE_PROVIDERS and pname not in FREE_TAG_PROVIDERS:
+            continue
+        opts = pdata.get("options") or {}
+        base_url = opts.get("baseURL") or ""
+        api_key = opts.get("apiKey") or ""
+        if not base_url or not api_key:
+            continue
+        mids: list[str] = []
+        for mid, mdata in (pdata.get("models") or {}).items():
+            if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
+                continue
+            if pname in FREE_TAG_PROVIDERS and not mid.endswith(":free"):
+                continue
+            lbl = f"{pname}/{mid}"
+            if models_filter and lbl not in models_filter and mid not in models_filter:
+                continue
+            mids.append(mid)
+        if mids:
+            clients[pname] = ProviderClient(pname, base_url, api_key)
+            targets[pname] = mids
+    return clients, targets
+
+
+def print_leaderboard(results: list[dict[str, Any]]) -> None:
+    if not results:
+        print("No benchmark results.")
+        return
+    ordered = sorted(results, key=lambda r: (r["overall"], r["coding"], -r["avg_latency_s"]), reverse=True)
+    print("\n=== LIVE FREE-MODEL BENCHMARK LEADERBOARD ===")
+    hdr = f"{'Model':<54} {'All':>5} {'Bug':>5} {'Code':>5} {'JSON':>5} {'Tool':>5} {'Lat':>6} {'Clean':>5}"
+    print(hdr)
+    print("-" * len(hdr))
+    for r in ordered:
+        t = r["tasks"]
+        bg = f"{t['bugfix']['passed']}/{t['bugfix']['total']}"
+        cg = f"{t['codegen']['passed']}/{t['codegen']['total']}"
+        ja = f"{t['json_analyze']['passed']}/{t['json_analyze']['total']}" if "json_analyze" in t else "-"
+        tl = f"{t['tools']['passed']}/{t['tools']['total']}" if "tools" in t else "-"
+        print(
+            f"{r['label']:<54} {r['overall']*100:5.1f} {bg:>5} {cg:>5} {ja:>5} {tl:>5} "
+            f"{r['avg_latency_s']:5.1f}s {int(r['clean_rate']*100):4d}%"
+        )
+
+    for cat, key in [
+        ("TOP CODING / DRAFT", "coding"),
+        ("TOP REASONING / ASK", "reasoning"),
+        ("TOP ANALYZE / JSON", "analyze"),
+        ("TOP AGENT / TOOLS", "agent"),
+    ]:
+        top = sorted(results, key=lambda r: (r[key], -r["avg_latency_s"]), reverse=True)[:10]
+        print(f"\n--- {cat} ---")
+        for i, r in enumerate(top, 1):
+            print(f"  {i:2d}. {r['label']:<52} {r[key]*100:5.1f}%  ({r['avg_latency_s']:.1f}s)")
+
+
+def run_bench(
+    providers: str | None = None,
+    models: str | None = None,
+    timeout: int = 55,
+    output: str | None = None,
+    quick: bool = False,
+    include_opencode: bool = False,
+) -> int:
+    p_flt = {p.strip() for p in providers.split(",") if p.strip()} if providers else None
+    m_flt = {m.strip() for m in models.split(",") if m.strip()} if models else None
+    clients, targets = load_free_targets(p_flt, m_flt)
+    for c in clients.values():
+        c.timeout = timeout
+
+    want_opencode = include_opencode or bool(p_flt and "opencode" in p_flt) or bool(
+        m_flt and any(m.startswith("opencode/") for m in m_flt)
+    )
+    total_models = sum(len(v) for v in targets.values())
+    print(
+        f"Benchmarking {total_models} active $0 HTTP models across {len(targets)} providers"
+        + (" + OpenCode Zen free models" if want_opencode else "")
+        + f" ({'2-task quick' if quick else '4-task full'}, per-provider rate pacing enabled)...",
+        flush=True,
+    )
+
+    results: list[dict[str, Any]] = []
+    res_lock = threading.Lock()
+
+    def _run_provider(pname: str) -> None:
+        client = clients[pname]
+        for mid in targets[pname]:
+            res = bench_model(client, mid, quick=quick)
+            with res_lock:
+                results.append(res)
+                t = res["tasks"]
+                errs = [f"{k}:{v['err']}" for k, v in t.items() if v["err"]]
+                err_str = f"  [{', '.join(errs)[:90]}]" if errs else ""
+                print(
+                    f"  done {res['label']:<52} all={res['overall']*100:5.1f}% "
+                    f"bug={t['bugfix']['passed']}/6 code={t['codegen']['passed']}/8 "
+                    f"json={t.get('json_analyze',{}).get('passed','-')}/6 "
+                    f"tool={t.get('tools',{}).get('passed','-')}/4 "
+                    f"lat={res['avg_latency_s']:4.1f}s{err_str}",
+                    flush=True,
+                )
+
+    def _run_opencode() -> None:
+        import qualify as ds_qualify  # lazy import to avoid circularity
+
+        oc_models = ds_qualify.list_opencode_free_models()
+        if m_flt:
+            oc_models = [m for m in oc_models if m in m_flt or m.split("/", 1)[-1] in m_flt]
+        for lbl in oc_models:
+            res = ds_qualify.bench_opencode_model(lbl, timeout=timeout)
+            with res_lock:
+                results.append(res)
+                t = res["tasks"]
+                errs = [f"{k}:{v['err']}" for k, v in t.items() if v["err"]]
+                err_str = f"  [{', '.join(errs)[:90]}]" if errs else ""
+                print(
+                    f"  done {res['label']:<52} all={res['overall']*100:5.1f}% "
+                    f"bug={t['bugfix']['passed']}/6 code={t['codegen']['passed']}/8 "
+                    f"lat={res['avg_latency_s']:4.1f}s{err_str}",
+                    flush=True,
+                )
+
+    worker_count = len(targets) + (1 if want_opencode else 0)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, worker_count))) as ex:
+        futs = [ex.submit(_run_provider, pname) for pname in targets]
+        if want_opencode:
+            futs.append(ex.submit(_run_opencode))
+        for f in concurrent.futures.as_completed(futs):
+            f.result()
+
+    out_path = Path(output).expanduser() if output else DEFAULT_OUTPUT
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "quick": quick,
+        "include_opencode": want_opencode,
+        "count": len(results),
+        "results": sorted(results, key=lambda r: (r["overall"], r["coding"], -r["avg_latency_s"]), reverse=True),
+    }
+    out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    print_leaderboard(results)
+    print(f"\nSaved full results -> {out_path}")
+    return 0
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Live multi-provider $0 endpoint benchmark for free-router")
+    ap.add_argument("--providers", help="Comma-separated provider filter (e.g. infron,apinex,openrouter,opencode)")
+    ap.add_argument("--models", help="Comma-separated model filter (e.g. apinex/free/glm-5.3)")
+    ap.add_argument("--timeout", type=int, default=55, help="Per-request HTTP timeout in seconds (default: 55)")
+    ap.add_argument("--output", help=f"Output JSON path (default: {DEFAULT_OUTPUT})")
+    ap.add_argument("--quick", action="store_true", help="Run only bugfix + codegen (2 tasks instead of 4)")
+    ap.add_argument("--include-opencode", action="store_true", help="Also benchmark OpenCode Zen opencode/*-free models")
+    ns = ap.parse_args()
+    sys.exit(run_bench(ns.providers, ns.models, ns.timeout, ns.output, ns.quick, ns.include_opencode))
+
+
+if __name__ == "__main__":
+    main()

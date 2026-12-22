@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Serialize benchmarks across concurrent conversations, subagents, and heavy builds
+# using an OS-level flock (coordinated with bg-build), and isolate them at low
+# CPU/IO weight + nice 10 (without a hard CPUQuota cap) so the desktop stays
+# responsive while idle benchmarks still run at full native speed.
+# Set BENCH_RUN_NO_LOCK=1 to bypass locking, or override BENCH_RUN_NICE (default 10).
+set -euo pipefail
+
+if [[ $# -eq 0 ]]; then
+    echo "Usage: bench-run <command> [args...]" >&2
+    exit 2
+fi
+
+NICE_LEVEL="${BENCH_RUN_NICE:-10}"
+
+if [[ "${1:-}" == "--bench-run-inner" ]]; then
+    shift
+    export BENCH_RUN_ACTIVE=1
+    renice -n "$NICE_LEVEL" -p "$$" >/dev/null 2>&1 || true
+    ionice -c 2 -n 7 -p "$$" >/dev/null 2>&1 || true
+    exec "$@"
+fi
+
+if [[ "${BENCH_RUN_ACTIVE:-0}" == "1" ]]; then
+    exec "$@"
+fi
+
+# Acquire exclusive lock before spawning the scope so concurrent benchmarks and
+# bg-build jobs never overlap across sessions.
+if [[ "${BENCH_RUN_NO_LOCK:-0}" != "1" && "${BENCH_RUN_LOCKED:-0}" != "1" && "${BG_BUILD_ACTIVE:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
+    RUNTIME_DIR="/run/user/$(id -u)"
+    if [[ -d "$RUNTIME_DIR" && -w "$RUNTIME_DIR" ]]; then
+        LOCK_FILE="${AGY_PERF_LOCK:-${RUNTIME_DIR}/agy-perf.lock}"
+    else
+        LOCK_FILE="${AGY_PERF_LOCK:-/tmp/agy-perf-$(id -u).lock}"
+    fi
+    if ! flock -n -x "$LOCK_FILE" true 2>/dev/null; then
+        echo "[bench-run] Another benchmark or heavy build is active; waiting for turn..." >&2
+    fi
+    export BENCH_RUN_LOCKED=1
+    exec flock -o -x -- "$LOCK_FILE" "$0" "$@"
+fi
+
+# Run in a low-weight systemd user scope (no CPUQuota cap) so desktop/UI/audio
+# always preempt the benchmark when active, while idle benchmarks get 100% CPU.
+if [[ "${BG_BUILD_ACTIVE:-0}" != "1" ]] && command -v systemd-run >/dev/null 2>&1 && [[ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then
+    escaped=()
+    for arg in "$@"; do
+        escaped+=("${arg//\$/\$\$}")
+    done
+    exec systemd-run --user --scope --quiet \
+        -p "CPUWeight=20" \
+        -p "IOWeight=20" \
+        -- "$0" --bench-run-inner "${escaped[@]}"
+fi
+
+exec "$0" --bench-run-inner "$@"

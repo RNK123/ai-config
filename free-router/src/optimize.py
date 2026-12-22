@@ -1,0 +1,965 @@
+"""Rolling health history, dynamic chain optimizer, and maintenance orchestrator.
+
+Keeps free-router, OpenCode, and dsh continuously fresh without quality drops or
+paid-budget violations:
+- Stores rolling benchmark history (`bench-history.json`, last 8 runs)
+- Computes hysteresis-smoothed scores so a single transient 429 never thrashes
+  configs, while persistent degradation (2+ consecutive failures) auto-demotes
+  or swaps out broken primaries/agents and auto-restores them once recovered
+- Strictly enforces budget/role guardrails (never touches paid allowlists or
+  paid OpenRouter tails, never assigns Groq to OpenCode agents, enforces 1M
+  context for MEGA/boss/worker, preserves 0600 permissions)
+- Validates JSON/YAML + `opencode debug config` after edits with auto-rollback
+- Serializes all maintenance jobs via `flock` (`maintenance.lock`)
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+try:
+    import yaml  # type: ignore
+except ImportError:  # pragma: no cover
+    yaml = None
+
+STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
+HISTORY_PATH = STATE_DIR / "bench-history.json"
+BENCH_RESULTS_PATH = STATE_DIR / "bench-results.json"
+BENCH_ZEN_RESULTS_PATH = STATE_DIR / "bench-zen-results.json"
+MAINT_LOCK_PATH = STATE_DIR / "maintenance.lock"
+MAINT_STATE_PATH = STATE_DIR / "maintenance-state.json"
+OPENCODE_JSON = Path.home() / ".config" / "opencode" / "opencode.json"
+CORDIS_YML = Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
+ENV_FILE = Path.home() / ".gemini" / "config" / "free-router.env"
+OPENCODE_BIN = Path.home() / ".local" / "bin" / "opencode"
+
+MAX_HISTORY_RUNS = 8
+ROLLING_WEIGHTS = (0.55, 0.30, 0.15)
+HARD_DEAD_ERRS = ("http_400", "http_401", "http_402", "http_404", "upstream_banner")
+UNCENSORED_TOKENS = ("uncensored", "abliterated", "darksoul", "chimerax")
+
+# Known context windows & vision flags for OpenCode Zen models (not in opencode.json provider dict)
+ZEN_META_HINTS: dict[str, dict[str, Any]] = {
+    "opencode/muse-ember-1.1-free": {"ctx": 1000000, "vision": True},
+    "opencode/deepseek-v4.1-flash-free": {"ctx": 1048576, "vision": True},
+    "opencode/hy4-flash-free": {"ctx": 262144, "vision": False},
+    "opencode/mimo-v2.6-flash-free": {"ctx": 262144, "vision": False},
+    "opencode/nemotron-3.5-super-vl-free": {"ctx": 1000000, "vision": True},
+    "opencode/nemotron-3.5-lightning-free": {"ctx": 1000000, "vision": False},
+    "opencode/flint-v1.1-free": {"ctx": 262144, "vision": False},
+}
+
+
+@contextmanager
+def maintenance_lock(timeout_s: float = 15.0) -> Iterator[bool]:
+    """Acquire non-overlapping exclusive flock across timers & runtime triggers."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(MAINT_LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    deadline = time.monotonic() + timeout_s
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.5)
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600, backup: bool = True) -> Path | None:
+    bak: Path | None = None
+    if backup and path.exists():
+        bak = path.with_name(f"{path.name}.bak")
+        shutil.copy2(path, bak)
+        os.chmod(bak, mode)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return bak
+
+
+def _compact_entry(res: dict[str, Any]) -> dict[str, Any]:
+    tasks = res.get("tasks") or {}
+    errs = [str(v.get("err") or "") for v in tasks.values() if v.get("err")]
+    return {
+        "overall": round(float(res.get("overall", 0.0)), 4),
+        "coding": round(float(res.get("coding", 0.0)), 4),
+        "reasoning": round(float(res.get("reasoning", 0.0)), 4),
+        "analyze": round(float(res.get("analyze", 0.0)), 4),
+        "agent": round(float(res.get("agent", 0.0)), 4),
+        "avg_latency_s": round(float(res.get("avg_latency_s", 0.0)), 2),
+        "ok_tasks": int(res.get("ok_tasks", 0)),
+        "total_tasks": int(res.get("total_tasks", 0)),
+        "clean_rate": round(float(res.get("clean_rate", 0.0)), 2),
+        "errors": errs[:4],
+    }
+
+
+def _seed_history_if_missing() -> dict[str, Any]:
+    """Bootstrap bench-history.json from existing bench-results.json + bench-zen-results.json."""
+    models: dict[str, dict[str, Any]] = {}
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    if BENCH_RESULTS_PATH.exists():
+        try:
+            raw = json.loads(BENCH_RESULTS_PATH.read_text(encoding="utf-8"))
+            ts = raw.get("timestamp") or ts
+            for item in raw.get("results") or []:
+                lbl = item.get("label")
+                if lbl:
+                    models[lbl] = _compact_entry(item)
+        except Exception:
+            pass
+    if BENCH_ZEN_RESULTS_PATH.exists():
+        try:
+            zen_raw = json.loads(BENCH_ZEN_RESULTS_PATH.read_text(encoding="utf-8"))
+            if isinstance(zen_raw, list):
+                for item in zen_raw:
+                    lbl = item.get("model")
+                    if not lbl or lbl in models:
+                        continue
+                    coding = round(float(item.get("coding_pct", 0.0)) / 100.0, 4)
+                    errs = [e for e in (item.get("bug_err"), item.get("code_err")) if e]
+                    ok_cnt = (0 if item.get("bug_err") else 1) + (0 if item.get("code_err") else 1)
+                    models[lbl] = {
+                        "overall": coding,
+                        "coding": coding,
+                        "reasoning": coding,
+                        "analyze": coding,
+                        "agent": coding,
+                        "avg_latency_s": round(float(item.get("avg_s", 0.0)), 2),
+                        "ok_tasks": ok_cnt,
+                        "total_tasks": 2,
+                        "clean_rate": 1.0 if coding > 0 else 0.0,
+                        "errors": errs,
+                    }
+        except Exception:
+            pass
+    runs = [{"timestamp": ts, "models": models}] if models else []
+    return {"version": 1, "runs": runs}
+
+
+def load_history(path: Path = HISTORY_PATH) -> dict[str, Any]:
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("runs"), list):
+                return data
+        except Exception:
+            pass
+    seeded = _seed_history_if_missing()
+    if seeded["runs"]:
+        save_history(seeded, path)
+    return seeded
+
+
+def save_history(history: dict[str, Any], path: Path = HISTORY_PATH) -> None:
+    history["runs"] = (history.get("runs") or [])[-MAX_HISTORY_RUNS:]
+    _atomic_write_text(path, json.dumps(history, indent=2, ensure_ascii=False) + "\n", mode=0o600, backup=False)
+
+
+def record_bench_run(results: list[dict[str, Any]], timestamp: str | None = None) -> dict[str, Any]:
+    history = load_history()
+    ts = timestamp or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    models = {r["label"]: _compact_entry(r) for r in results if r.get("label")}
+    if models:
+        history.setdefault("runs", []).append({"timestamp": ts, "models": models})
+        save_history(history)
+    return history
+
+
+def upsert_single_result(result: dict[str, Any]) -> None:
+    """Insert a newly qualified model's live score into the latest history snapshot."""
+    lbl = result.get("label")
+    if not lbl:
+        return
+    history = load_history()
+    runs = history.setdefault("runs", [])
+    if not runs:
+        runs.append({"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "models": {}})
+    runs[-1].setdefault("models", {})[lbl] = _compact_entry(result)
+    save_history(history)
+
+
+def _is_hard_dead_entry(entry: dict[str, Any]) -> bool:
+    if int(entry.get("ok_tasks", 0)) > 0:
+        return False
+    errs = entry.get("errors") or []
+    return bool(errs) and all(any(str(e).startswith(h) for h in HARD_DEAD_ERRS) for e in errs)
+
+
+def _is_failed_entry(entry: dict[str, Any]) -> bool:
+    return int(entry.get("ok_tasks", 0)) == 0 or float(entry.get("overall", 0.0)) < 0.25
+
+
+def compute_rolling_profiles(history: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Aggregate up to the last 3 runs per model with exponential weights + streak counters."""
+    runs = history.get("runs") or []
+    per_model: dict[str, list[dict[str, Any]]] = {}
+    for run in reversed(runs):
+        for lbl, entry in (run.get("models") or {}).items():
+            lst = per_model.setdefault(lbl, [])
+            if len(lst) < len(ROLLING_WEIGHTS):
+                lst.append(entry)
+
+    profiles: dict[str, dict[str, Any]] = {}
+    for lbl, samples in per_model.items():
+        w_raw = ROLLING_WEIGHTS[: len(samples)]
+        w_sum = sum(w_raw)
+        ws = [w / w_sum for w in w_raw]
+
+        def _wavg(field: str) -> float:
+            return round(sum(w * float(s.get(field, 0.0)) for w, s in zip(ws, samples)), 4)
+
+        consec_fail = 0
+        for s in samples:
+            if _is_failed_entry(s):
+                consec_fail += 1
+            else:
+                break
+
+        consec_hard_dead = 0
+        for s in samples:
+            if _is_hard_dead_entry(s):
+                consec_hard_dead += 1
+            else:
+                break
+
+        latest = samples[0]
+        r_overall = _wavg("overall")
+        r_coding = _wavg("coding")
+        r_reasoning = _wavg("reasoning")
+        r_analyze = _wavg("analyze")
+        r_agent = _wavg("agent")
+        r_lat = round(sum(w * float(s.get("avg_latency_s", 0.0)) for w, s in zip(ws, samples)), 2)
+        r_clean = _wavg("clean_rate")
+
+        if consec_hard_dead >= 2:
+            status = "hard_dead"
+        elif consec_fail >= 2:
+            status = "unhealthy"
+        elif consec_fail == 1 or r_overall < 0.70:
+            status = "degraded_temp"
+        elif r_overall >= 0.85:
+            status = "healthy"
+        else:
+            status = "ok"
+
+        profiles[lbl] = {
+            "overall": r_overall,
+            "coding": r_coding,
+            "reasoning": r_reasoning,
+            "analyze": r_analyze,
+            "agent": r_agent,
+            "avg_latency_s": r_lat,
+            "clean_rate": r_clean,
+            "latest_overall": float(latest.get("overall", 0.0)),
+            "latest_ok": int(latest.get("ok_tasks", 0)) > 0,
+            "latest_errors": latest.get("errors") or [],
+            "consecutive_failures": consec_fail,
+            "consecutive_hard_dead": consec_hard_dead,
+            "samples": len(samples),
+            "status": status,
+        }
+    return profiles
+
+
+def _is_paid_label(label: str) -> bool:
+    return (label.startswith("openrouter/") and not label.endswith(":free")) or label.startswith("opencode-go/")
+
+
+def _is_uncensored_label(label: str) -> bool:
+    low = label.lower()
+    return any(tok in low for tok in UNCENSORED_TOKENS)
+
+
+def _build_model_metadata(
+    opencode_data: dict[str, Any],
+    cordis_docs: list[dict[str, Any]],
+    zen_models: list[str],
+    *,
+    allowed_zen: set[str] | None = None,
+) -> dict[str, dict[str, Any]]:
+    meta: dict[str, dict[str, Any]] = {}
+
+    # Seed from cordis.patch.yml (has exact contextWindow + input modalities)
+    for entry in cordis_docs:
+        if not isinstance(entry, dict) or entry.get("id") != "llm-pi-ai":
+            continue
+        provs = (entry.get("config") or {}).get("providers") or {}
+        for pname, pdata in provs.items():
+            for m in pdata.get("models") or []:
+                mid = str(m.get("id") or "")
+                if not mid:
+                    continue
+                lbl = f"{pname}/{mid}"
+                inp = m.get("input") or ["text"]
+                meta[lbl] = {
+                    "provider": pname,
+                    "id": mid,
+                    "ctx": int(m.get("contextWindow") or 131072),
+                    "vision": "image" in inp or any(t in mid.lower() for t in ("-vl", "vision", "omni")),
+                    "uncensored": _is_uncensored_label(lbl),
+                    "paid": _is_paid_label(lbl),
+                }
+
+    # Ensure every active non-deprecated free model in opencode.json is represented
+    for pname, pdata in (opencode_data.get("provider") or {}).items():
+        for mid, mdata in (pdata.get("models") or {}).items():
+            if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
+                continue
+            lbl = f"{pname}/{mid}"
+            if _is_paid_label(lbl):
+                continue
+            if lbl not in meta:
+                low = mid.lower()
+                ctx = 1000000 if any(t in low for t in ("deepseek-v4", "nemotron-3", "glm-5.3", "qwen4-35b")) else 262144
+                if pname == "groq":
+                    ctx = 131072
+                elif pname == "routeway":
+                    ctx = 62000
+                meta[lbl] = {
+                    "provider": pname,
+                    "id": mid,
+                    "ctx": ctx,
+                    "vision": any(t in low for t in ("-vl", "vision", "omni", "gemma-4-31b", "minicpm")),
+                    "uncensored": _is_uncensored_label(lbl),
+                    "paid": False,
+                }
+
+    # Add only configured or qualified OpenCode Zen free models (never untested/rejected ones)
+    for lbl in zen_models:
+        if allowed_zen is not None and lbl not in allowed_zen:
+            continue
+        hint = ZEN_META_HINTS.get(lbl, {})
+        low = lbl.lower()
+        meta[lbl] = {
+            "provider": "opencode",
+            "id": lbl.split("/", 1)[1],
+            "ctx": int(hint.get("ctx", 262144)),
+            "vision": bool(hint.get("vision", any(t in low for t in ("-vl", "vision", "omni")))),
+            "uncensored": _is_uncensored_label(lbl),
+            "paid": False,
+        }
+
+    return meta
+
+
+HIGH_RPM_PROVIDERS = {"opencode", "infron", "tokenlab", "groq", "openrouter"}
+CAPPED_RPM_PROVIDERS = {"apinex", "routeway"}
+
+
+def _rank_candidates(
+    labels: list[str],
+    profiles: dict[str, dict[str, Any]],
+    score_fn,
+    *,
+    max_per_capped_in_top: int = 2,
+    top_window: int = 5,
+    prefer_high_rpm: bool = False,
+) -> list[str]:
+    """Sort candidates by composite quality + latency while spreading 4-RPM providers in top slots."""
+    def _key(lbl: str) -> tuple[int, int, int, float, float]:
+        p = profiles.get(lbl)
+        prov = lbl.split("/", 1)[0]
+        clean_tier = 0 if _is_uncensored_label(lbl) else 1
+        if not p:
+            return (0, clean_tier, 0, 0.50, -30.0)
+        healthy_tier = 2 if (p["consecutive_failures"] == 0 and p["latest_ok"]) else (1 if p["consecutive_failures"] <= 1 else 0)
+        sc = score_fn(p)
+        rpm_tier = 1 if (prefer_high_rpm and prov in HIGH_RPM_PROVIDERS and sc >= 0.90) else 0
+        # Slight headroom bonus for >=10 RPM providers vs 4-RPM providers when scores are near-tied (~96-100%)
+        rpm_bonus = 0.035 if prov in HIGH_RPM_PROVIDERS else 0.0
+        # Mild latency preference without letting fast low-quality models beat high-quality ones
+        lat_pen = min(float(p["avg_latency_s"]), 60.0) / 1000.0
+        return (healthy_tier, clean_tier, rpm_tier, round(sc + rpm_bonus - lat_pen, 5), -float(p["avg_latency_s"]))
+
+    ordered = sorted(labels, key=_key, reverse=True)
+    # Provider diversity pass for top_window: cap 4-RPM providers (apinex, routeway) so bursts fan out
+    top: list[str] = []
+    deferred: list[str] = []
+    counts: dict[str, int] = {}
+    for lbl in ordered:
+        prov = lbl.split("/", 1)[0]
+        if len(top) < top_window and prov in CAPPED_RPM_PROVIDERS:
+            if counts.get(prov, 0) >= max_per_capped_in_top:
+                deferred.append(lbl)
+                continue
+        if len(top) < top_window:
+            top.append(lbl)
+            counts[prov] = counts.get(prov, 0) + 1
+        else:
+            deferred.append(lbl)
+    return top + deferred
+
+
+def _select_primaries(
+    ranked: list[str],
+    profiles: dict[str, dict[str, Any]],
+    live_gate_fn,
+    *,
+    min_score: float = 0.88,
+    max_count: int = 10,
+    min_count: int = 4,
+    allow_uncensored: bool = False,
+) -> list[str]:
+    def _eligible(lbl: str, thresh: float) -> bool:
+        if not allow_uncensored and _is_uncensored_label(lbl):
+            return False
+        p = profiles.get(lbl)
+        if not p:
+            return False
+        return p["consecutive_failures"] == 0 and p["latest_ok"] and live_gate_fn(p) >= thresh
+
+    prim = [lbl for lbl in ranked if _eligible(lbl, min_score)][:max_count]
+    if len(prim) < min_count:
+        prim = [lbl for lbl in ranked if _eligible(lbl, 0.75)][:max_count]
+    if not prim:
+        prim = [lbl for lbl in ranked if not _is_uncensored_label(lbl)][:min_count] or ranked[:min_count]
+    return prim
+
+
+def _split_paid_tail(items: list[str]) -> tuple[list[str], list[str]]:
+    free_items = [x for x in items if not _is_paid_label(x)]
+    paid_items = [x for x in items if _is_paid_label(x)]
+    return free_items, paid_items
+
+
+def _validate_opencode_cli() -> tuple[bool, str]:
+    oc_bin = str(OPENCODE_BIN) if OPENCODE_BIN.exists() else "opencode"
+    try:
+        proc = subprocess.run(
+            [oc_bin, "debug", "config"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return False, (proc.stderr or proc.stdout or "opencode debug config failed")[:200]
+        return True, "ok"
+    except Exception as exc:
+        return False, str(exc)
+
+
+def _heal_opencode_agents(
+    opencode_data: dict[str, Any],
+    meta: dict[str, dict[str, Any]],
+    profiles: dict[str, dict[str, Any]],
+    zen_models: list[str],
+    dry_run: bool,
+    go_models: list[str] | None = None,
+) -> list[str]:
+    """Self-heal opencode.json default model & agents.* with hysteresis (preserves live opencode-go/* & paid reviewer)."""
+    changes: list[str] = []
+    agents = opencode_data.get("agents") or {}
+    valid_free = {lbl for lbl, m in meta.items() if not m["paid"] and m["provider"] != "groq"}
+    zen_set = set(zen_models)
+    go_set = set(go_models or [])
+
+    def _is_live_go(lbl: str) -> bool:
+        return lbl.startswith("opencode-go/") and (len(go_set) < 3 or lbl in go_set)
+
+    def _is_available(lbl: str) -> bool:
+        if lbl.startswith("opencode-go/"):
+            return _is_live_go(lbl)
+        if lbl.startswith("opencode/"):
+            return (not zen_set) or (lbl in zen_set)
+        return lbl in valid_free
+
+    def _needs_heal(lbl: str) -> tuple[bool, str]:
+        if not lbl or not _is_available(lbl):
+            return True, "retired_or_missing"
+        p = profiles.get(lbl)
+        if not p:
+            return False, "unbenchmarked_keep"
+        if p["consecutive_failures"] >= 2 or p["status"] in ("unhealthy", "hard_dead"):
+            return True, f"unhealthy(fail_streak={p['consecutive_failures']})"
+        if p["overall"] < 0.65 and not p["latest_ok"]:
+            return True, f"degraded({p['overall']*100:.0f}%)"
+        return False, "healthy"
+
+    def _pick_best(pool: list[str], score_fn) -> str | None:
+        if not pool:
+            return None
+        ranked = _rank_candidates(pool, profiles, score_fn, max_per_capped_in_top=1, top_window=4)
+        for lbl in ranked:
+            p = profiles.get(lbl)
+            if p and p["consecutive_failures"] == 0 and p["latest_ok"]:
+                return lbl
+        return ranked[0] if ranked else None
+
+    # Candidate pools respecting OpenCode policies (never groq; no routeway for standard coding)
+    non_groq_clean = [
+        lbl for lbl, m in meta.items()
+        if not m["paid"] and m["provider"] not in ("groq", "routeway") and not m["uncensored"] and _is_available(lbl)
+    ]
+    mega_pool = [lbl for lbl in non_groq_clean if meta[lbl]["ctx"] >= 900_000]
+    vision_pool = [lbl for lbl in non_groq_clean if meta[lbl]["vision"]]
+    fast_pool = [
+        lbl for lbl in non_groq_clean
+        if (profiles.get(lbl, {}).get("avg_latency_s") or 99.0) <= 15.0
+    ] or non_groq_clean
+    uncensored_pool = [
+        lbl for lbl, m in meta.items()
+        if not m["paid"] and m["provider"] != "groq" and m["uncensored"] and _is_available(lbl)
+    ]
+
+    role_specs: list[tuple[str, list[str], Any]] = [
+        ("boss", mega_pool or non_groq_clean, lambda p: 0.65 * (0.45 * p["agent"] + 0.35 * p["coding"] + 0.20 * p["overall"]) + 0.35 * p.get("pub_agent", 0.5)),
+        ("worker", mega_pool or non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.30 * p["agent"] + 0.20 * p["overall"]) + 0.35 * p.get("pub_coding", 0.5)),
+        ("general", mega_pool or non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.30 * p["agent"] + 0.20 * p["overall"]) + 0.35 * p.get("pub_coding", 0.5)),
+        ("mega", mega_pool or non_groq_clean, lambda p: 0.65 * (0.55 * p["analyze"] + 0.45 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
+        ("summarizer", mega_pool or non_groq_clean, lambda p: 0.65 * (0.60 * p["analyze"] + 0.40 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
+        ("architect", non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.35 * p["reasoning"] + 0.15 * p["overall"]) + 0.35 * p.get("pub_coding", 0.5)),
+        ("compaction", non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.50 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
+        ("explore", non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.50 * p["overall"]) + 0.35 * p.get("pub_coding", 0.5)),
+        ("fast", fast_pool, lambda p: 0.65 * (0.50 * p["overall"] + 0.50 * p["coding"]) + 0.35 * p.get("pub_general", 0.5)),
+        ("vision", vision_pool or non_groq_clean, lambda p: 0.65 * (0.55 * p["coding"] + 0.45 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
+        ("uncensored", uncensored_pool, lambda p: 0.65 * (0.50 * p["coding"] + 0.50 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
+    ]
+
+    # Top-level default `model` (preserve live opencode-go/* subscription defaults)
+    cur_top = str(opencode_data.get("model") or "")
+    if not _is_live_go(cur_top):
+        need_top, reason_top = _needs_heal(cur_top)
+        if need_top:
+            rep = _pick_best(non_groq_clean, lambda p: 0.50 * p["coding"] + 0.50 * p["overall"])
+            if rep and rep != cur_top:
+                changes.append(f"HEAL opencode.json model ({reason_top}): {cur_top} -> {rep}")
+                if not dry_run:
+                    opencode_data["model"] = rep
+
+    # Individual agents (NEVER touch paid `reviewer` or live `opencode-go/*` defaults)
+    for role, pool, score_fn in role_specs:
+        acfg = agents.get(role)
+        if not isinstance(acfg, dict):
+            continue
+        cur = str(acfg.get("model") or "")
+        if _is_paid_label(cur) and (not cur.startswith("opencode-go/") or _is_live_go(cur)):
+            continue
+        need, reason = _needs_heal(cur)
+        best = _pick_best(pool, score_fn)
+        if not best or best == cur:
+            continue
+        # Hysteresis: heal immediately if retired/unhealthy, OR upgrade only on decisive +0.20 margin
+        cur_p = profiles.get(cur)
+        best_p = profiles.get(best)
+        decisive_upgrade = (
+            not need
+            and cur_p is not None
+            and best_p is not None
+            and best_p["consecutive_failures"] == 0
+            and best_p["latest_ok"]
+            and (score_fn(best_p) - score_fn(cur_p)) >= 0.20
+            and best_p["samples"] >= 2
+        )
+        if need or decisive_upgrade:
+            tag = reason if need else f"upgrade({score_fn(cur_p)*100:.0f}%->{score_fn(best_p)*100:.0f}%)"
+            changes.append(f"HEAL opencode.json agents.{role} ({tag}): {cur} -> {best}")
+            if not dry_run:
+                acfg["model"] = best
+
+    return changes
+
+
+def optimize_configs(
+    *,
+    dry_run: bool = False,
+    zen_models: list[str] | None = None,
+    refresh_public: bool = False,
+) -> list[str]:
+    """Dynamically re-rank free-router.env chains & self-heal opencode.json using hybrid live + public benchmarks."""
+    import benchmarks as ds_benchmarks
+    import qualify as ds_qualify
+
+    if not OPENCODE_JSON.exists() or not ENV_FILE.exists():
+        return []
+
+    history = load_history()
+    profiles = compute_rolling_profiles(history)
+    if not profiles:
+        return []
+
+    opencode_data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+    cordis_docs = yaml.safe_load(CORDIS_YML.read_text(encoding="utf-8")) if (yaml and CORDIS_YML.exists()) else []
+    live_zen = zen_models if zen_models is not None else ds_qualify.list_opencode_free_models()
+    # Allow Zen models that are already configured in env/opencode.json OR passed live qualification (>=75%)
+    env_text = ENV_FILE.read_text(encoding="utf-8")
+    allowed_zen: set[str] = set()
+    for lbl in live_zen:
+        p = profiles.get(lbl)
+        if lbl in env_text or (p and p["overall"] >= 0.75 and p["latest_ok"]):
+            allowed_zen.add(lbl)
+    meta = _build_model_metadata(opencode_data, cordis_docs or [], live_zen, allowed_zen=allowed_zen)
+
+    # Enrich rolling live profiles with normalized public benchmarks (Artificial Analysis + SWE-bench + Aider)
+    try:
+        pub_cache = ds_benchmarks.refresh_public_benchmarks(force=refresh_public)
+        pub_scores = ds_benchmarks.lookup_public_scores(list(meta.keys()), cache=pub_cache)
+    except Exception:
+        pub_scores = {}
+
+    for lbl, prof in profiles.items():
+        ps = pub_scores.get(lbl) or {}
+        prof["pub_general"] = float(ps.get("pub_general", 0.50))
+        prof["pub_coding"] = float(ps.get("pub_coding", 0.50))
+        prof["pub_agent"] = float(ps.get("pub_agent", 0.50))
+        prof["pub_matched"] = bool(ps.get("matched", False))
+
+    http_free = [lbl for lbl, m in meta.items() if not m["paid"] and m["provider"] != "opencode"]
+    mega_free = [lbl for lbl in http_free if meta[lbl]["ctx"] >= 900_000]
+    oc_agent_pool = [
+        lbl for lbl, m in meta.items()
+        if not m["paid"] and m["provider"] not in ("groq", "routeway")
+    ]
+
+    # Live quality gates (ensure ONLY proven reliable live endpoints enter *_PRIMARY)
+    ask_live = lambda p: 0.45 * p["reasoning"] + 0.35 * p["overall"] + 0.20 * p["coding"]
+    draft_live = lambda p: 0.60 * p["coding"] + 0.25 * p["overall"] + 0.15 * p["clean_rate"]
+    analyze_live = lambda p: 0.55 * p["analyze"] + 0.25 * p["overall"] + 0.20 * p["coding"]
+    agent_live = lambda p: 0.45 * p["agent"] + 0.40 * p["coding"] + 0.15 * p["overall"]
+
+    # Hybrid ranking scores: 65% live rolling endpoint quality + 35% public benchmark strength (AA + SWE + Aider)
+    ask_score = lambda p: 0.65 * ask_live(p) + 0.35 * p.get("pub_general", 0.50)
+    draft_score = lambda p: 0.65 * draft_live(p) + 0.35 * p.get("pub_coding", 0.50)
+    analyze_score = lambda p: 0.65 * analyze_live(p) + 0.35 * p.get("pub_general", 0.50)
+    agent_score = lambda p: 0.65 * agent_live(p) + 0.35 * p.get("pub_agent", 0.50)
+    fallback_score = lambda p: 0.65 * p["overall"] + 0.35 * p.get("pub_general", 0.50)
+
+    ask_ranked = _rank_candidates(http_free, profiles, ask_score, max_per_capped_in_top=2, top_window=5)
+    draft_ranked = _rank_candidates(http_free, profiles, draft_score, max_per_capped_in_top=1, top_window=5)
+    analyze_ranked = _rank_candidates(http_free, profiles, analyze_score, max_per_capped_in_top=1, top_window=5)
+    mega_ranked = _rank_candidates(mega_free, profiles, analyze_score, max_per_capped_in_top=2, top_window=5, prefer_high_rpm=True)
+    fallback_ranked = _rank_candidates(http_free, profiles, fallback_score, max_per_capped_in_top=2, top_window=6)
+    oc_ranked = _rank_candidates(oc_agent_pool, profiles, agent_score, max_per_capped_in_top=0, top_window=6, prefer_high_rpm=True)
+
+    ask_primary = _select_primaries(ask_ranked, profiles, ask_live, max_count=10)
+    draft_primary = _select_primaries(draft_ranked, profiles, draft_live, max_count=11)
+    analyze_primary = _select_primaries(analyze_ranked, profiles, analyze_live, max_count=11)
+    mega_primary = _select_primaries(mega_ranked, profiles, analyze_live, max_count=6, min_count=3)
+    oc_primary = _select_primaries(oc_ranked, profiles, agent_live, max_count=6, min_count=3)
+    oc_fallback_free = [lbl for lbl in oc_ranked if lbl not in oc_primary]
+
+    desired_free: dict[str, list[str]] = {
+        "DEEPSEEK_ASK_PRIMARY": ask_primary,
+        "DEEPSEEK_ASK_MODELS": ask_ranked,
+        "DEEPSEEK_DRAFT_PRIMARY": draft_primary,
+        "DEEPSEEK_DRAFT_MODELS": draft_ranked,
+        "DEEPSEEK_ANALYZE_PRIMARY": analyze_primary,
+        "DEEPSEEK_ANALYZE_MODELS": analyze_ranked,
+        "DEEPSEEK_ANALYZE_MEGA_PRIMARY": mega_primary,
+        "DEEPSEEK_ANALYZE_MEGA_MODELS": mega_ranked,
+        "DEEPSEEK_FALLBACKS": fallback_ranked[:16],
+        "OPENCODE_MODEL": oc_primary[:1],
+        "OPENCODE_PRIMARY_MODELS": oc_primary,
+        "OPENCODE_FALLBACK_MODELS": oc_fallback_free,
+    }
+
+    changes: list[str] = []
+    new_env_lines: list[str] = []
+    env_changed = False
+
+    for raw_line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or "=" not in stripped:
+            new_env_lines.append(raw_line)
+            continue
+        k, v = raw_line.split("=", 1)
+        key = k.strip()
+        if key not in desired_free:
+            new_env_lines.append(raw_line)
+            continue
+
+        orig_items = [x.strip() for x in v.strip().split(",") if x.strip()]
+        _, paid_tail = _split_paid_tail(orig_items)
+        # Preserve paid tails verbatim ONLY on fallback/models lists (never on *_PRIMARY or OPENCODE_MODEL)
+        keep_paid = key.endswith("_MODELS") and not key.endswith("_PRIMARY_MODELS")
+        if key in ("DEEPSEEK_FALLBACKS", "OPENCODE_FALLBACK_MODELS"):
+            keep_paid = True
+        new_items = list(desired_free[key])
+        if keep_paid:
+            for p_lbl in paid_tail:
+                if p_lbl not in new_items:
+                    new_items.append(p_lbl)
+
+        if new_items and new_items != orig_items:
+            env_changed = True
+            head_old = ",".join(orig_items[:3])
+            head_new = ",".join(new_items[:3])
+            changes.append(f"REORDER free-router.env {key} (top3: {head_old} -> {head_new})")
+            new_env_lines.append(f"{key}={','.join(new_items)}")
+        else:
+            new_env_lines.append(raw_line)
+
+    live_go = ds_qualify.list_opencode_go_models()
+    oc_changes = _heal_opencode_agents(opencode_data, meta, profiles, live_zen, dry_run=dry_run, go_models=live_go)
+    changes.extend(oc_changes)
+
+    if not changes or dry_run:
+        return changes
+
+    # Persist atomically with backup + live validation + automatic rollback
+    env_bak: Path | None = None
+    oc_bak: Path | None = None
+    try:
+        if env_changed:
+            env_bak = _atomic_write_text(ENV_FILE, "\n".join(new_env_lines) + "\n", mode=0o600, backup=True)
+        if oc_changes:
+            oc_text = json.dumps(opencode_data, indent=2, ensure_ascii=False) + "\n"
+            json.loads(oc_text)
+            oc_bak = _atomic_write_text(OPENCODE_JSON, oc_text, mode=0o600, backup=True)
+            ok_cli, msg = _validate_opencode_cli()
+            if not ok_cli:
+                raise RuntimeError(f"opencode debug config failed: {msg}")
+    except Exception as exc:
+        if env_bak and env_bak.exists():
+            shutil.copy2(env_bak, ENV_FILE)
+            os.chmod(ENV_FILE, 0o600)
+        if oc_bak and oc_bak.exists():
+            shutil.copy2(oc_bak, OPENCODE_JSON)
+            os.chmod(OPENCODE_JSON, 0o600)
+        raise RuntimeError(f"Optimization validation failed; rolled back cleanly ({exc})") from exc
+
+    return changes
+
+
+def _save_maint_state(patch: dict[str, Any]) -> None:
+    cur: dict[str, Any] = {}
+    if MAINT_STATE_PATH.exists():
+        try:
+            cur = json.loads(MAINT_STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            cur = {}
+    cur.update(patch)
+    _atomic_write_text(MAINT_STATE_PATH, json.dumps(cur, indent=2) + "\n", mode=0o600, backup=False)
+
+
+def _send_desktop_notification(title: str, body: str) -> None:
+    if not shutil.which("notify-send"):
+        return
+    env = os.environ.copy()
+    if "DBUS_SESSION_BUS_ADDRESS" not in env:
+        bus = f"/run/user/{os.getuid()}/bus"
+        if os.path.exists(bus):
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus}"
+        else:
+            return
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "free-router", "-u", "low", title, body[:400]],
+            env=env,
+            timeout=5,
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def run_maintain(
+    *,
+    mode: str = "sync",
+    dry_run: bool = False,
+    recheck_rejected: bool = False,
+    max_qualify: int = 6,
+    notify: bool = False,
+) -> int:
+    """Unified safe maintenance pipeline: sync + qualify + public benchmarks + (optional full bench) + optimize."""
+    import bench as ds_bench
+    import benchmarks as ds_benchmarks
+    import catalog as ds_catalog
+    import qualify as ds_qualify
+    import router as ds_router
+
+    with maintenance_lock(timeout_s=20.0) as locked:
+        if not locked:
+            print("free-router maintain: another maintenance run is already in progress; skipping.")
+            return 0
+
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        print(f"=== free-router maintain ({mode}{', dry-run' if dry_run else ''}) @ {now_iso} ===")
+        all_changes: list[str] = []
+
+        # 0. Refresh public benchmarks cache (24h TTL on sync, forced on full)
+        prev_pub_ts = ""
+        if ds_benchmarks.CACHE_PATH.exists():
+            try:
+                prev_pub_ts = str(json.loads(ds_benchmarks.CACHE_PATH.read_text(encoding="utf-8")).get("fetched_at") or "")
+            except Exception:
+                pass
+        pub_cache = ds_benchmarks.refresh_public_benchmarks(force=(mode == "full"))
+        pub_refreshed = str(pub_cache.get("fetched_at") or "") != prev_pub_ts
+        aa_meta = pub_cache.get("aa_meta") or {}
+        print(
+            f"Public benchmarks: AA v{aa_meta.get('version', '?')} ({aa_meta.get('scored_count', 0)} scored), "
+            f"SWE-bench ({len(pub_cache.get('swebench') or {})}), Aider ({len(pub_cache.get('aider') or {})})"
+            + (" [refreshed]" if pub_refreshed else " [cached]")
+        )
+
+        # 1. Live catalog discovery, retirement cleanup, hard-dead pruning & new-model qualification
+        sync_changes = ds_catalog.run_check(
+            sync_free=True,
+            dry_run=dry_run,
+            qualify_new=True,
+            recheck_rejected=recheck_rejected,
+            max_qualify=max_qualify,
+            return_changes=True,
+        )
+        if isinstance(sync_changes, list):
+            all_changes.extend(sync_changes)
+
+        zen_live = ds_qualify.list_opencode_free_models()
+
+        # 2. Optional full live benchmark (HTTP + OpenCode Zen)
+        if mode == "full":
+            print("\nRunning full live benchmark (HTTP + OpenCode Zen)...", flush=True)
+            ds_bench.run_bench(timeout=55, include_opencode=True)
+            if BENCH_RESULTS_PATH.exists():
+                raw = json.loads(BENCH_RESULTS_PATH.read_text(encoding="utf-8"))
+                record_bench_run(raw.get("results") or [], raw.get("timestamp"))
+            if not dry_run:
+                ds_router.reset_cooldowns()
+                _save_maint_state({"last_full_bench": now_iso})
+
+        # 3. Dynamic hybrid optimization (on full bench, public-benchmark refresh, OR whenever sync changed models)
+        if mode == "full" or pub_refreshed or all_changes:
+            opt_changes = optimize_configs(dry_run=dry_run, zen_models=zen_live)
+            print(f"\nDynamic hybrid optimizer ({'DRY-RUN' if dry_run else 'APPLIED'}):")
+            if opt_changes:
+                for c in opt_changes:
+                    print(f"  * {c}")
+                all_changes.extend(opt_changes)
+            else:
+                print("  (chains & OpenCode agents already optimal)")
+
+        if not dry_run:
+            _save_maint_state({"last_sync": now_iso, "last_changes": all_changes[-20:]})
+            if notify and all_changes:
+                summary = "\n".join(all_changes[:6])
+                if len(all_changes) > 6:
+                    summary += f"\n... (+{len(all_changes) - 6} more)"
+                _send_desktop_notification(
+                    f"free-router updated ({len(all_changes)} changes)",
+                    summary,
+                )
+
+        return 0
+
+
+def run_health() -> int:
+    """Print concise freshness & model-health dashboard."""
+    import qualify as ds_qualify
+
+    mstate: dict[str, Any] = {}
+    if MAINT_STATE_PATH.exists():
+        try:
+            mstate = json.loads(MAINT_STATE_PATH.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+
+    history = load_history()
+    profiles = compute_rolling_profiles(history)
+    cache = ds_qualify.load_candidate_cache()
+    now = time.time()
+
+    print("=== free-router freshness & health ===")
+    print(f"  Last sync       : {mstate.get('last_sync', 'never')}")
+    print(f"  Last full bench : {mstate.get('last_full_bench', (history.get('runs') or [{}])[-1].get('timestamp', 'never'))}")
+    print(f"  History runs    : {len(history.get('runs') or [])}/{MAX_HISTORY_RUNS}")
+    try:
+        import benchmarks as ds_benchmarks
+        if ds_benchmarks.CACHE_PATH.exists():
+            pc = json.loads(ds_benchmarks.CACHE_PATH.read_text(encoding="utf-8"))
+            am = pc.get("aa_meta") or {}
+            print(
+                f"  Public benchs   : {pc.get('fetched_at', 'unknown')} "
+                f"(AA v{am.get('version', '?')}: {am.get('scored_count', 0)}, "
+                f"SWE: {len(pc.get('swebench') or {})}, Aider: {len(pc.get('aider') or {})})"
+            )
+    except Exception:
+        pass
+
+    by_status: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for lbl, p in sorted(profiles.items()):
+        by_status.setdefault(p["status"], []).append((lbl, p))
+
+    print(
+        f"  Benchmarked     : {len(profiles)} models "
+        f"(healthy={len(by_status.get('healthy', []))}, "
+        f"ok={len(by_status.get('ok', []))}, "
+        f"temp_degraded={len(by_status.get('degraded_temp', []))}, "
+        f"unhealthy={len(by_status.get('unhealthy', []))}, "
+        f"hard_dead={len(by_status.get('hard_dead', []))})"
+    )
+
+    for st_name, title in [
+        ("degraded_temp", "Temporarily degraded (kept in fallback for auto-recovery)"),
+        ("unhealthy", "Consecutively failing (auto-demoted / healed)"),
+        ("hard_dead", "Hard dead (402/404 across runs — queued for pruning)"),
+    ]:
+        rows = by_status.get(st_name) or []
+        if rows:
+            print(f"\n{title} ({len(rows)}):")
+            for lbl, p in rows:
+                errs = ",".join(p["latest_errors"][:2]) or "low_score"
+                print(
+                    f"  - {lbl:<52} roll={p['overall']*100:4.0f}% "
+                    f"fails={p['consecutive_failures']} [{errs[:40]}]"
+                )
+
+    if cache:
+        c_counts: dict[str, int] = {}
+        active_ttl = 0
+        for entry in cache.values():
+            v = str(entry.get("status") or "unknown")
+            c_counts[v] = c_counts.get(v, 0) + 1
+            if float(entry.get("retry_after") or 0) > now:
+                active_ttl += 1
+        summary = ", ".join(f"{k}={v}" for k, v in sorted(c_counts.items()))
+        print(f"\nCandidate qualification cache: {len(cache)} tracked ({summary}; {active_ttl} within TTL)")
+
+    # Show systemd timers if available
+    if shutil.which("systemctl"):
+        proc = subprocess.run(
+            ["systemctl", "--user", "list-timers", "free-router-*", "--all", "--no-pager", "--no-legend"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+        if lines:
+            print("\nSystemd timers:")
+            for ln in lines:
+                print(f"  {ln}")
+    return 0

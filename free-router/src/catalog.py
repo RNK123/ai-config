@@ -1,0 +1,946 @@
+"""Live provider catalog checker & safe :free rotation synchronizer for free-router.
+
+Queries /models across all configured HTTP providers ($0 metadata GET) + `opencode models`
+(OpenCode Zen $0 pool) to detect:
+- Retired / removed models across ALL 8 free pools in opencode.json, cordis.patch.yml, free-router.env
+- Permanently dead models (HTTP 402/404 across consecutive benchmark runs)
+- New free models across all 8 pools (Infron, OpenRouter :free, Routeway :free, APInex free/,
+  TokenLab, Groq, CheapLLM, OpenCode Zen *-free)
+- Fresh high-value paid OpenRouter models for manual review
+
+With --sync-free (and optional --qualify-new), safely removes retired/dead free models,
+live-qualifies newly discovered candidates via unit-tested coding/tool checks (>= 75% bar)
+with a persistent TTL cache, adds qualified winners across all configs with full parity and
+0600 permissions, and auto-heals any broken default/agent model — never touching paid/budget guardrails.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import Any
+
+try:
+    import yaml  # type: ignore
+except ImportError:  # pragma: no cover
+    yaml = None
+
+OPENCODE_JSON = Path.home() / ".config" / "opencode" / "opencode.json"
+CORDIS_YML = Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
+ENV_FILE = Path.home() / ".gemini" / "config" / "free-router.env"
+
+FREE_TAG_PROVIDERS = {"infron", "openrouter", "routeway"}
+ALL_FREE_PROVIDERS = {"groq", "apinex", "tokenlab", "cheapllm"}
+# Paid multimodal escalation intentionally present only in opencode.json (never auto chains)
+INTENTIONAL_OC_ONLY = {("openrouter", "meta/muse-glimmer-1.5")}
+
+ENV_MODEL_KEYS = (
+    "DEEPSEEK_ASK_PRIMARY",
+    "DEEPSEEK_ASK_MODELS",
+    "DEEPSEEK_DRAFT_PRIMARY",
+    "DEEPSEEK_DRAFT_MODELS",
+    "DEEPSEEK_ANALYZE_PRIMARY",
+    "DEEPSEEK_ANALYZE_MODELS",
+    "DEEPSEEK_ANALYZE_MEGA_PRIMARY",
+    "DEEPSEEK_ANALYZE_MEGA_MODELS",
+    "DEEPSEEK_FALLBACKS",
+    "OPENCODE_MODEL",
+    "OPENCODE_PRIMARY_MODELS",
+    "OPENCODE_FALLBACK_MODELS",
+)
+ENV_HTTP_ADD_KEYS = (
+    "DEEPSEEK_ASK_MODELS",
+    "DEEPSEEK_DRAFT_MODELS",
+    "DEEPSEEK_ANALYZE_MODELS",
+    "DEEPSEEK_FALLBACKS",
+)
+NOISE_SUBSTRINGS = (
+    "whisper",
+    "guard",
+    "tts",
+    "audio-transcri",
+    "embed",
+    "moderation",
+    "safeguard",
+    "orpheus",
+    "playai",
+    "prompt-guard",
+)
+PAID_SKIP_SUFFIXES = (":free", ":batch", ":tee", ":exacto", ":extended", ":thinking", ":nitro", ":floor")
+USER_AGENT = "free-router-check/2.0"
+
+
+def _http_get_json(url: str, api_key: str = "", timeout: float = 10.0) -> Any:
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def fetch_provider_models(
+    provider_name: str,
+    base_url: str,
+    api_key: str,
+    timeout: float = 10.0,
+) -> tuple[dict[str, dict[str, Any]], str | None]:
+    if not base_url:
+        return {}, "missing baseURL"
+    url = base_url.rstrip("/") + "/models"
+    try:
+        payload = _http_get_json(url, api_key=api_key, timeout=timeout)
+    except Exception as exc:
+        return {}, f"{type(exc).__name__}: {str(exc)[:100]}"
+    items = payload.get("data", payload) if isinstance(payload, dict) else payload
+    if not isinstance(items, list):
+        return {}, f"unexpected /models response type: {type(items).__name__}"
+    by_id: dict[str, dict[str, Any]] = {}
+    for item in items:
+        if isinstance(item, dict) and item.get("id"):
+            by_id[str(item["id"])] = item
+    return by_id, None
+
+
+def fetch_openrouter_key_info(api_key: str, timeout: float = 8.0) -> dict[str, Any] | None:
+    if not api_key:
+        return None
+    try:
+        payload = _http_get_json("https://openrouter.ai/api/v1/key", api_key=api_key, timeout=timeout)
+        if isinstance(payload, dict):
+            return payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    except Exception:
+        return None
+    return None
+
+
+def fetch_all_catalogs(
+    opencode_data: dict[str, Any],
+    timeout: float = 10.0,
+) -> tuple[dict[str, dict[str, dict[str, Any]]], dict[str, str], dict[str, Any] | None]:
+    providers = opencode_data.get("provider") or {}
+    catalogs: dict[str, dict[str, dict[str, Any]]] = {}
+    errors: dict[str, str] = {}
+    or_key_info: dict[str, Any] | None = None
+
+    with ThreadPoolExecutor(max_workers=9) as pool:
+        futs = {}
+        for pname, pdata in providers.items():
+            opts = pdata.get("options") or {}
+            base_url = str(opts.get("baseURL") or "")
+            api_key = str(opts.get("apiKey") or "")
+            futs[pool.submit(fetch_provider_models, pname, base_url, api_key, timeout)] = ("prov", pname)
+            if pname == "openrouter" and api_key:
+                futs[pool.submit(fetch_openrouter_key_info, api_key, 8.0)] = ("or_key", pname)
+
+        for fut in as_completed(futs):
+            kind, pname = futs[fut]
+            if kind == "or_key":
+                or_key_info = fut.result()
+            else:
+                by_id, err = fut.result()
+                if err:
+                    errors[pname] = err
+                else:
+                    catalogs[pname] = by_id
+    return catalogs, errors, or_key_info
+
+
+def _extract_model_meta(raw: dict[str, Any], provider: str) -> dict[str, Any]:
+    mid = str(raw.get("id") or "")
+    ctx = int(
+        raw.get("context_length")
+        or raw.get("context_window")
+        or raw.get("max_context_length")
+        or (62000 if provider == "routeway" else 262144 if provider == "apinex" else 131072)
+    )
+    tp = raw.get("top_provider") or {}
+    max_out_raw = tp.get("max_completion_tokens") or raw.get("max_output_tokens") or (32768 if provider == "apinex" else 65536)
+    try:
+        max_out = min(65536, max(4096, int(max_out_raw)))
+    except Exception:
+        max_out = 32768 if provider == "apinex" else 65536
+
+    sp = raw.get("supported_parameters")
+    tools = True if sp is None else ("tools" in sp)
+    reasoning = False if sp is None else ("reasoning" in sp or "include_reasoning" in sp)
+
+    arch = raw.get("architecture") or {}
+    in_mods = [str(x).lower() for x in (arch.get("input_modalities") or [])]
+    vision = "image" in in_mods or any(tok in mid.lower() for tok in ("-vl", "vision", "omni"))
+
+    pricing = raw.get("pricing") or {}
+    try:
+        pin = float(pricing.get("prompt", 0) or 0) * 1e6
+        pout = float(pricing.get("completion", 0) or 0) * 1e6
+    except Exception:
+        pin, pout = 0.0, 0.0
+
+    try:
+        created = int(raw.get("created") or 0)
+    except Exception:
+        created = 0
+
+    pretty = str(raw.get("name") or "").strip()
+    if not pretty:
+        base = mid.split("/")[-1].removesuffix(":free")
+        pretty = base.replace("-", " ").title()
+    if (mid.endswith(":free") or mid.startswith("free/")) and "free" not in pretty.lower():
+        ctx_label = f"{ctx // 1000000}M" if ctx >= 1_000_000 else f"{ctx // 1000}K"
+        vis_tag = " Vision" if vision else ""
+        pretty = f"{pretty} (Free {ctx_label}{vis_tag})"
+
+    return {
+        "id": mid,
+        "provider": provider,
+        "name": pretty,
+        "ctx": ctx,
+        "max_out": max_out,
+        "tools": tools,
+        "vision": vision,
+        "reasoning": reasoning,
+        "pin": pin,
+        "pout": pout,
+        "created": created,
+    }
+
+
+def _parse_env_models(env_path: Path) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    if not env_path.exists():
+        return out
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        if k in ENV_MODEL_KEYS:
+            items = [x.strip() for x in v.strip().split(",") if x.strip()]
+            out[k] = items
+    return out
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600, backup: bool = True) -> None:
+    if backup and path.exists():
+        bak = path.with_name(f"{path.name}.bak")
+        shutil.copy2(path, bak)
+        os.chmod(bak, mode)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _load_cordis_with_header(path: Path) -> tuple[str, list[dict[str, Any]]]:
+    raw_text = path.read_text(encoding="utf-8")
+    header_lines: list[str] = []
+    for line in raw_text.splitlines(keepends=True):
+        if line.startswith("#") or not line.strip():
+            header_lines.append(line)
+        else:
+            break
+    if yaml is None:
+        raise RuntimeError("PyYAML is required to inspect/sync cordis.patch.yml")
+    docs = yaml.safe_load(raw_text) or []
+    return "".join(header_lines), docs
+
+
+def _cordis_sections(docs: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+    providers_cfg: dict[str, Any] = {}
+    default_entry: dict[str, Any] | None = None
+    subagent_entry: dict[str, Any] | None = None
+    for entry in docs:
+        if not isinstance(entry, dict):
+            continue
+        eid = entry.get("id")
+        if eid == "llm-pi-ai":
+            providers_cfg = (entry.get("config") or {}).get("providers") or {}
+        elif eid == "agent-default-model":
+            default_entry = entry
+        elif eid == "subagent-model-selection-settings":
+            subagent_entry = entry
+    return providers_cfg, default_entry, subagent_entry
+
+
+def _pick_replacement_default(infron_live_free: list[str], zen_live: list[str] | None = None) -> tuple[str, str]:
+    clean = [
+        mid for mid in infron_live_free
+        if not any(tok in mid.lower() for tok in ("uncensored", "abliterated", "darksoul", "chimerax"))
+    ]
+    for pref in ("deepseek", "qwen", "glm", "nemotron"):
+        for mid in clean:
+            if pref in mid.lower():
+                return "infron", mid
+    if clean:
+        return "infron", clean[0]
+    if zen_live:
+        for pref in ("muse-ember", "deepseek", "hy4"):
+            for lbl in zen_live:
+                if pref in lbl.lower():
+                    p, m = lbl.split("/", 1)
+                    return p, m
+    return "tokenlab", "DeepSeek-V4.1-Flash"
+
+
+def _is_free_entry(pname: str, mid: str, raw: dict[str, Any]) -> bool:
+    if pname in FREE_TAG_PROVIDERS:
+        if not mid.endswith(":free") or mid == "openrouter/free" or mid.startswith("~"):
+            return False
+        meta = _extract_model_meta(raw, pname)
+        return meta["pin"] == 0.0 and meta["pout"] == 0.0
+    if pname == "apinex":
+        return mid.startswith("free/")
+    return pname in ALL_FREE_PROVIDERS
+
+
+def _qualify_new_candidates(
+    *,
+    opencode_data: dict[str, Any],
+    catalogs: dict[str, dict[str, dict[str, Any]]],
+    errors: dict[str, str],
+    zen_live: list[str],
+    env_models: dict[str, list[str]],
+    recheck_rejected: bool = False,
+    max_qualify: int = 6,
+    dry_run: bool = False,
+) -> tuple[list[tuple[str, str, dict[str, Any], dict[str, Any]]], list[tuple[str, dict[str, Any]]], list[str]]:
+    """Live-qualify newly discovered (or cache-TTL-expired) free candidates across all 8 pools."""
+    import bench as ds_bench
+    import qualify as ds_qualify
+
+    cache = ds_qualify.load_candidate_cache()
+    now = time.time()
+    oc_providers = opencode_data.get("provider") or {}
+
+    # Gather configured Zen models from env + opencode.json
+    configured_zen: set[str] = set()
+    for items in env_models.values():
+        for lbl in items:
+            if lbl.startswith("opencode/"):
+                configured_zen.add(lbl)
+    if str(opencode_data.get("model") or "").startswith("opencode/"):
+        configured_zen.add(str(opencode_data["model"]))
+    for acfg in (opencode_data.get("agents") or {}).values():
+        if isinstance(acfg, dict) and str(acfg.get("model") or "").startswith("opencode/"):
+            configured_zen.add(str(acfg["model"]))
+
+    http_queue: list[tuple[str, str, dict[str, Any]]] = []
+    zen_queue: list[str] = []
+
+    # Priority order: Infron -> OpenRouter :free -> TokenLab -> APInex free/ -> Groq -> Routeway -> CheapLLM
+    for pname in ("infron", "openrouter", "tokenlab", "apinex", "groq", "routeway", "cheapllm"):
+        if pname in errors or pname not in catalogs:
+            continue
+        pdata = oc_providers.get(pname) or {}
+        configured = set((pdata.get("models") or {}).keys())
+        active_configured = {
+            mid for mid, md in (pdata.get("models") or {}).items()
+            if not (isinstance(md, dict) and md.get("status") == "deprecated")
+        }
+        for mid, raw in sorted(catalogs[pname].items()):
+            if mid in configured or not _is_free_entry(pname, mid, raw):
+                continue
+            if ds_qualify.should_skip_candidate(pname, mid, active_configured):
+                continue
+            lbl = f"{pname}/{mid}"
+            if not recheck_rejected and ds_qualify.is_cache_fresh(cache.get(lbl), now):
+                continue
+            http_queue.append((pname, mid, raw))
+
+    for lbl in zen_live:
+        if lbl in configured_zen:
+            continue
+        if ds_qualify.should_skip_candidate("opencode", lbl.split("/", 1)[1]):
+            continue
+        if not recheck_rejected and ds_qualify.is_cache_fresh(cache.get(lbl), now):
+            continue
+        zen_queue.append(lbl)
+
+    total_due = len(http_queue) + len(zen_queue)
+    if total_due == 0:
+        return [], [], []
+
+    notes: list[str] = []
+    if dry_run:
+        planned = [f"{p}/{m}" for p, m, _ in http_queue[:max_qualify]]
+        rem = max(0, max_qualify - len(planned))
+        planned.extend(zen_queue[:rem])
+        for lbl in planned:
+            notes.append(f"WOULD QUALIFY candidate {lbl}")
+        if total_due > len(planned):
+            notes.append(f"({total_due - len(planned)} additional candidates queued for next sync cycle)")
+        return [], [], notes
+
+    qualified_http: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+    qualified_zen: list[tuple[str, dict[str, Any]]] = []
+    clients: dict[str, ds_bench.ProviderClient] = {}
+    tested = 0
+
+    print(f"\nLive-qualifying up to {min(max_qualify, total_due)}/{total_due} new free candidates...", flush=True)
+
+    # Interleave Zen & HTTP so a single provider never starves others
+    for lbl in zen_queue:
+        if tested >= max_qualify:
+            break
+        tested += 1
+        verdict, reason, res = ds_qualify.qualify_opencode_candidate(lbl, timeout=55)
+        ttl = ds_qualify.cache_ttl_for_verdict(verdict)
+        cache[lbl] = {
+            "status": verdict,
+            "reason": reason,
+            "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "retry_after": round(now + ttl, 1) if verdict != "qualified" else 0.0,
+            "overall": res["overall"] if res else 0.0,
+        }
+        print(f"  qualify {lbl:<52} -> {verdict} ({reason})", flush=True)
+        if verdict == "qualified" and res is not None:
+            qualified_zen.append((lbl, res))
+            notes.append(f"QUALIFIED new Zen model {lbl} ({reason})")
+
+    for pname, mid, raw in http_queue:
+        if tested >= max_qualify:
+            break
+        opts = (oc_providers.get(pname) or {}).get("options") or {}
+        base_url = str(opts.get("baseURL") or "")
+        api_key = str(opts.get("apiKey") or "")
+        if not base_url or not api_key:
+            continue
+        if pname not in clients:
+            clients[pname] = ds_bench.ProviderClient(pname, base_url, api_key, timeout=45)
+        tested += 1
+        lbl = f"{pname}/{mid}"
+        verdict, reason, res = ds_qualify.qualify_http_candidate(clients[pname], mid)
+        ttl = ds_qualify.cache_ttl_for_verdict(verdict)
+        cache[lbl] = {
+            "status": verdict,
+            "reason": reason,
+            "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "retry_after": round(now + ttl, 1) if verdict != "qualified" else 0.0,
+            "overall": res["overall"] if res else 0.0,
+        }
+        print(f"  qualify {lbl:<52} -> {verdict} ({reason})", flush=True)
+        if verdict == "qualified" and res is not None:
+            qualified_http.append((pname, mid, raw, res))
+            notes.append(f"QUALIFIED new HTTP model {lbl} ({reason})")
+
+    ds_qualify.save_candidate_cache(cache)
+    return qualified_http, qualified_zen, notes
+
+
+def _insert_before_paid_tail(items: list[str], lbl: str) -> None:
+    if lbl in items:
+        return
+    insert_at = len(items)
+    for idx, existing in enumerate(items):
+        if existing.startswith("openrouter/") and not existing.endswith(":free"):
+            insert_at = idx
+            break
+    items.insert(insert_at, lbl)
+
+
+def _sync_free_configs(
+    *,
+    opencode_data: dict[str, Any],
+    cordis_header: str,
+    cordis_docs: list[dict[str, Any]],
+    catalogs: dict[str, dict[str, dict[str, Any]]],
+    errors: dict[str, str],
+    zen_live: list[str],
+    env_models: dict[str, list[str]],
+    dry_run: bool = False,
+    qualify_new: bool = False,
+    recheck_rejected: bool = False,
+    max_qualify: int = 6,
+) -> list[str]:
+    """Safely synchronize retired, hard-dead, and newly qualified free models across ALL 8 pools."""
+    import optimize as ds_opt
+    import qualify as ds_qualify
+
+    changes: list[str] = []
+    oc_providers = opencode_data.get("provider") or {}
+    c_providers, default_entry, subagent_entry = _cordis_sections(cordis_docs)
+    allowed_models: list[dict[str, str]] = (
+        (subagent_entry.get("config") or {}).get("allowedModels") if subagent_entry else []
+    ) or []
+
+    retired_labels: set[str] = set()
+    hard_dead_labels: set[str] = set()
+
+    # Check rolling history for models that failed hard (402/404/400/banner) across >=2 consecutive full runs
+    profiles = ds_opt.compute_rolling_profiles(ds_opt.load_history())
+    for lbl, prof in profiles.items():
+        if prof.get("status") == "hard_dead" and not (lbl.startswith("openrouter/") and not lbl.endswith(":free")):
+            hard_dead_labels.add(lbl)
+
+    # 1) Detect & remove retired models across ALL 7 HTTP providers (never touches paid models)
+    for pname in sorted(FREE_TAG_PROVIDERS | ALL_FREE_PROVIDERS):
+        if pname in errors or pname not in catalogs:
+            continue
+        live_all = catalogs[pname]
+        if pname in FREE_TAG_PROVIDERS:
+            live_pool = {mid: raw for mid, raw in live_all.items() if mid.endswith(":free") and mid != "openrouter/free"}
+        elif pname == "apinex":
+            live_pool = {mid: raw for mid, raw in live_all.items() if mid.startswith("free/")}
+        else:
+            live_pool = live_all
+
+        if not live_pool:
+            # Safety guardrail: never wipe a provider if API returned 0 live entries
+            continue
+
+        oc_models = (oc_providers.get(pname) or {}).get("models") or {}
+        for mid, mdata in list(oc_models.items()):
+            if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
+                continue
+            if pname in FREE_TAG_PROVIDERS and not mid.endswith(":free"):
+                continue
+            if pname == "apinex" and not mid.startswith("free/"):
+                continue
+            lbl = f"{pname}/{mid}"
+            if mid not in live_pool:
+                retired_labels.add(lbl)
+                changes.append(f"REMOVE retired {lbl} from opencode.json")
+                if not dry_run:
+                    oc_models.pop(mid, None)
+            elif lbl in hard_dead_labels:
+                retired_labels.add(lbl)
+                changes.append(f"DEPRECATE hard-dead (402/404x2) {lbl} in opencode.json")
+                if not dry_run:
+                    if pname in ALL_FREE_PROVIDERS:
+                        oc_models[mid] = {"status": "deprecated"}
+                    else:
+                        oc_models.pop(mid, None)
+
+        cp_models = (c_providers.get(pname) or {}).get("models") or []
+        kept_cp = []
+        for item in cp_models:
+            mid = str(item.get("id") or "")
+            lbl = f"{pname}/{mid}"
+            is_free_target = (
+                (pname in FREE_TAG_PROVIDERS and mid.endswith(":free"))
+                or (pname == "apinex" and mid.startswith("free/"))
+                or (pname in (ALL_FREE_PROVIDERS - {"apinex"}))
+            )
+            if is_free_target and (mid not in live_pool or lbl in hard_dead_labels):
+                retired_labels.add(lbl)
+                changes.append(f"REMOVE {'hard-dead' if lbl in hard_dead_labels else 'retired'} {lbl} from cordis.patch.yml")
+            else:
+                kept_cp.append(item)
+        if not dry_run and pname in c_providers:
+            c_providers[pname]["models"] = kept_cp
+
+    # Record newly hard-dead models in candidate-cache with 14d TTL so they auto-recover if provider unlocks them
+    if hard_dead_labels and not dry_run:
+        cache = ds_qualify.load_candidate_cache()
+        now = time.time()
+        for lbl in hard_dead_labels & retired_labels:
+            cache[lbl] = {
+                "status": "rejected_http",
+                "reason": "hard_dead_consecutive_bench",
+                "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "retry_after": round(now + ds_qualify.TTL_REJECTED_HTTP_S, 1),
+                "overall": 0.0,
+            }
+        ds_qualify.save_candidate_cache(cache)
+
+    # 2) Detect retired OpenCode Zen `opencode/*-free` models (guardrail: require >=3 live models)
+    if len(zen_live) >= 3:
+        zen_set = set(zen_live)
+        referenced_zen: set[str] = set()
+        for items in env_models.values():
+            for lbl in items:
+                if lbl.startswith("opencode/") and lbl.endswith("-free"):
+                    referenced_zen.add(lbl)
+        if str(opencode_data.get("model") or "").startswith("opencode/"):
+            referenced_zen.add(str(opencode_data["model"]))
+        for acfg in (opencode_data.get("agents") or {}).values():
+            if isinstance(acfg, dict) and str(acfg.get("model") or "").startswith("opencode/"):
+                referenced_zen.add(str(acfg["model"]))
+        for lbl in sorted(referenced_zen):
+            if lbl.endswith("-free") and lbl not in zen_set:
+                retired_labels.add(lbl)
+                changes.append(f"REMOVE retired OpenCode Zen model {lbl}")
+
+    # 3) Live-qualify new free candidates across ALL 8 pools (when enabled)
+    added_http: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
+    added_zen: list[tuple[str, dict[str, Any]]] = []
+    if qualify_new:
+        added_http, added_zen, qual_notes = _qualify_new_candidates(
+            opencode_data=opencode_data,
+            catalogs=catalogs,
+            errors=errors,
+            zen_live=zen_live,
+            env_models=env_models,
+            recheck_rejected=recheck_rejected,
+            max_qualify=max_qualify,
+            dry_run=dry_run,
+        )
+        changes.extend(qual_notes)
+
+    added_http_labels: list[str] = []
+    added_zen_labels: list[str] = []
+
+    for pname, mid, raw, bench_res in added_http:
+        meta = _extract_model_meta(raw, pname)
+        lbl = f"{pname}/{mid}"
+        oc_models = (oc_providers.get(pname) or {}).get("models") or {}
+        if mid not in oc_models or (isinstance(oc_models.get(mid), dict) and oc_models[mid].get("status") == "deprecated"):
+            changes.append(f"ADD qualified {lbl} -> opencode.json")
+            if not dry_run:
+                oc_models[mid] = {"name": meta["name"]}
+        existing_cp = {str(x.get("id") or "") for x in (c_providers.get(pname, {}).get("models") or [])}
+        if mid not in existing_cp and pname in c_providers:
+            changes.append(f"ADD qualified {lbl} -> cordis.patch.yml")
+            if not dry_run:
+                c_providers[pname]["models"].append(
+                    {
+                        "id": mid,
+                        "name": meta["name"],
+                        "contextWindow": meta["ctx"],
+                        "maxTokens": meta["max_out"],
+                        "input": ["text", "image"] if meta["vision"] else ["text"],
+                    }
+                )
+        added_http_labels.append(lbl)
+        if not dry_run:
+            ds_opt.upsert_single_result(bench_res)
+
+    for lbl, bench_res in added_zen:
+        added_zen_labels.append(lbl)
+        if not dry_run:
+            ds_opt.upsert_single_result(bench_res)
+
+    # 4) Keep cordis.patch.yml allowedModels in 100% parity
+    if subagent_entry is not None and (retired_labels or added_http_labels):
+        new_allowed = [
+            row for row in allowed_models
+            if f"{row.get('provider')}/{row.get('model')}" not in retired_labels
+        ]
+        existing_pairs = {(row.get("provider"), row.get("model")) for row in new_allowed}
+        for lbl in added_http_labels:
+            p, m = lbl.split("/", 1)
+            if (p, m) not in existing_pairs:
+                new_allowed.append({"provider": p, "model": m})
+                existing_pairs.add((p, m))
+        if not dry_run:
+            subagent_entry["config"]["allowedModels"] = new_allowed
+
+    # 5) Auto-heal retired dsh default, opencode.json model, and opencode.json agents.*
+    infron_live_free_ids = sorted(
+        mid for mid in (catalogs.get("infron") or {}) if mid.endswith(":free")
+    )
+    rep_p, rep_m = _pick_replacement_default(infron_live_free_ids, zen_live)
+    rep_lbl = f"{rep_p}/{rep_m}"
+
+    if default_entry is not None:
+        dcfg = default_entry.get("config") or {}
+        cur_def = f"{dcfg.get('provider')}/{dcfg.get('model')}"
+        if cur_def in retired_labels:
+            changes.append(f"SWITCH dsh agent-default-model {cur_def} -> {rep_lbl}")
+            if not dry_run:
+                dcfg["provider"] = rep_p
+                dcfg["model"] = rep_m
+
+    if str(opencode_data.get("model") or "") in retired_labels:
+        changes.append(f"SWITCH opencode.json model {opencode_data['model']} -> {rep_lbl}")
+        if not dry_run:
+            opencode_data["model"] = rep_lbl
+    for role, acfg in (opencode_data.get("agents") or {}).items():
+        if isinstance(acfg, dict) and str(acfg.get("model") or "") in retired_labels:
+            old_m = str(acfg["model"])
+            changes.append(f"SWITCH opencode.json agents.{role} {old_m} -> {rep_lbl}")
+            if not dry_run:
+                acfg["model"] = rep_lbl
+
+    # 6) Update free-router.env in-place (preserving comments, paid tails, and guardrails)
+    env_changed = False
+    new_env_lines: list[str] = []
+    if ENV_FILE.exists() and (retired_labels or added_http_labels or added_zen_labels):
+        for raw_line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                new_env_lines.append(raw_line)
+                continue
+            k, v = raw_line.split("=", 1)
+            key = k.strip()
+            if key not in ENV_MODEL_KEYS:
+                new_env_lines.append(raw_line)
+                continue
+            items = [x.strip() for x in v.strip().split(",") if x.strip()]
+            orig = list(items)
+            items = [x for x in items if x not in retired_labels]
+            if key == "OPENCODE_MODEL" and not items:
+                items = [rep_lbl]
+                changes.append(f"SWITCH free-router.env OPENCODE_MODEL -> {rep_lbl}")
+            if key in ENV_HTTP_ADD_KEYS:
+                for lbl in added_http_labels:
+                    _insert_before_paid_tail(items, lbl)
+            if key == "OPENCODE_FALLBACK_MODELS":
+                for lbl in added_http_labels:
+                    if not lbl.startswith(("groq/", "routeway/")):
+                        _insert_before_paid_tail(items, lbl)
+                for lbl in added_zen_labels:
+                    _insert_before_paid_tail(items, lbl)
+            if items != orig:
+                env_changed = True
+                changes.append(f"UPDATE free-router.env {key}")
+                new_env_lines.append(f"{key}={','.join(items)}")
+            else:
+                new_env_lines.append(raw_line)
+
+    if not changes or dry_run:
+        return changes
+
+    # Validate & atomically persist modified files
+    oc_text = json.dumps(opencode_data, indent=2, ensure_ascii=False) + "\n"
+    json.loads(oc_text)
+    _atomic_write_text(OPENCODE_JSON, oc_text, mode=0o600)
+
+    yml_body = yaml.safe_dump(cordis_docs, sort_keys=False, allow_unicode=True, width=140)
+    # Preserve YAML 1.1 unquoted `off: none` key under reasoningEfforts
+    yml_body = re.sub(r"^(\s+)false:\s+none$", r"\1off: none", yml_body, flags=re.MULTILINE)
+    yml_text = cordis_header + yml_body
+    yaml.safe_load(yml_text)
+    _atomic_write_text(CORDIS_YML, yml_text, mode=0o600)
+
+    if env_changed:
+        _atomic_write_text(ENV_FILE, "\n".join(new_env_lines) + "\n", mode=0o600)
+
+    return changes
+
+
+def run_check(
+    *,
+    days: int = 14,
+    max_in: float = 2.0,
+    max_out: float = 10.0,
+    sync_free: bool = False,
+    dry_run: bool = False,
+    qualify_new: bool = False,
+    recheck_rejected: bool = False,
+    max_qualify: int = 6,
+    return_changes: bool = False,
+) -> int | list[str]:
+    import qualify as ds_qualify
+
+    if not OPENCODE_JSON.exists():
+        print(f"ERROR: missing {OPENCODE_JSON}")
+        return [] if return_changes else 1
+
+    opencode_data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+    cordis_header, cordis_docs = _load_cordis_with_header(CORDIS_YML) if CORDIS_YML.exists() else ("", [])
+    env_models = _parse_env_models(ENV_FILE)
+
+    catalogs, errors, or_key_info = fetch_all_catalogs(opencode_data)
+    zen_live = ds_qualify.list_opencode_free_models()
+    go_live = ds_qualify.list_opencode_go_models()
+
+    # 1. Reachability + OpenRouter key summary
+    print("Providers (/models live check, $0):")
+    for pname in opencode_data.get("provider", {}):
+        if pname in errors:
+            print(f"  - {pname:<12} ERROR ({errors[pname]})")
+            continue
+        live = catalogs.get(pname, {})
+        free_cnt = sum(1 for mid in live if mid.endswith(":free"))
+        extra = f" ({free_cnt} :free)" if pname in FREE_TAG_PROVIDERS else ""
+        print(f"  - {pname:<12} OK  {len(live):4d} models{extra}")
+    print(f"  - {'opencode':<12} {'OK' if zen_live else 'WARN':<3} {len(zen_live):4d} Zen *-free models")
+    if go_live:
+        print(f"  - {'opencode-go':<12} OK  {len(go_live):4d} Go subscription models")
+
+    if or_key_info:
+        rem = or_key_info.get("limit_remaining")
+        lim = or_key_info.get("limit")
+        usage = or_key_info.get("usage")
+        parts = []
+        if rem is not None and lim is not None:
+            parts.append(f"budget remaining=${float(rem):.2f}/${float(lim):.2f}")
+        if usage is not None:
+            parts.append(f"used=${float(usage):.4f}")
+        if parts:
+            print(f"OpenRouter key: {', '.join(parts)}")
+
+    # 2. Retired / Missing models check
+    retired: list[tuple[str, str]] = []
+    oc_pairs: set[tuple[str, str]] = set()
+    for pname, pdata in (opencode_data.get("provider") or {}).items():
+        for mid, mdata in (pdata.get("models") or {}).items():
+            if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
+                continue
+            oc_pairs.add((pname, mid))
+            if pname in catalogs and mid not in catalogs[pname] and mid != "openrouter/free":
+                retired.append(("opencode.json", f"{pname}/{mid}"))
+
+    c_providers, default_entry, subagent_entry = _cordis_sections(cordis_docs)
+    cp_pairs: set[tuple[str, str]] = set()
+    for pname, pdata in c_providers.items():
+        for item in pdata.get("models") or []:
+            mid = str(item.get("id") or "")
+            cp_pairs.add((pname, mid))
+            if pname in catalogs and mid not in catalogs[pname] and mid != "openrouter/free":
+                retired.append(("cordis.patch.yml", f"{pname}/{mid}"))
+
+    allowed_pairs: set[tuple[str, str]] = set()
+    if subagent_entry is not None:
+        for row in (subagent_entry.get("config") or {}).get("allowedModels") or []:
+            allowed_pairs.add((str(row.get("provider") or ""), str(row.get("model") or "")))
+
+    zen_set = set(zen_live)
+    go_set = set(go_live)
+    env_retired: set[str] = set()
+    for key, items in env_models.items():
+        for lbl in items:
+            if "/" not in lbl:
+                continue
+            pname, mid = lbl.split("/", 1)
+            if pname == "opencode" and len(zen_live) >= 3 and lbl.endswith("-free") and lbl not in zen_set:
+                env_retired.add(f"{lbl} ({key})")
+            elif pname == "opencode-go" and len(go_live) >= 3 and lbl not in go_set:
+                env_retired.add(f"{lbl} ({key})")
+            elif pname in catalogs and mid not in catalogs[pname] and mid != "openrouter/free":
+                env_retired.add(f"{lbl} ({key})")
+    for item in sorted(env_retired):
+        retired.append(("free-router.env", item))
+
+    print("\nHealth & Parity:")
+    if retired:
+        print(f"  [!] RETIRED / MISSING MODELS ({len(retired)}):")
+        for src, lbl in retired:
+            print(f"      - {src:<17} {lbl}")
+    else:
+        print("  [OK] 0 retired/missing models across opencode.json, cordis.patch.yml, free-router.env")
+
+    parity_issues = []
+    oc_parity_pairs = oc_pairs - INTENTIONAL_OC_ONLY
+    if oc_parity_pairs != cp_pairs:
+        only_oc = sorted(f"{p}/{m}" for p, m in oc_parity_pairs - cp_pairs)
+        only_cp = sorted(f"{p}/{m}" for p, m in cp_pairs - oc_parity_pairs)
+        if only_oc:
+            parity_issues.append(f"only in opencode.json: {', '.join(only_oc)}")
+        if only_cp:
+            parity_issues.append(f"only in cordis.patch.yml: {', '.join(only_cp)}")
+    if cp_pairs != allowed_pairs:
+        diff = sorted(f"{p}/{m}" for p, m in (cp_pairs ^ allowed_pairs))
+        parity_issues.append(f"cordis providers vs allowedModels mismatch: {', '.join(diff)}")
+    if parity_issues:
+        for issue in parity_issues:
+            print(f"  [!] PARITY: {issue}")
+    else:
+        print(f"  [OK] Full parity: {len(cp_pairs)} models synced across opencode.json & dsh (+{len(oc_pairs & INTENTIONAL_OC_ONLY)} explicit escalation)")
+
+    # 3. New :free models on FREE_TAG_PROVIDERS + Zen
+    new_free_rows: list[str] = []
+    for pname in ("infron", "openrouter", "routeway"):
+        live = catalogs.get(pname) or {}
+        configured = set(((opencode_data.get("provider") or {}).get(pname) or {}).get("models") or {})
+        for mid, raw in sorted(live.items()):
+            if not mid.endswith(":free") or mid == "openrouter/free" or mid.startswith("~") or mid in configured:
+                continue
+            meta = _extract_model_meta(raw, pname)
+            flags = [f for f, ok in (("tools", meta["tools"]), ("vision", meta["vision"]), ("reas", meta["reasoning"])) if ok]
+            ctx_k = f"{meta['ctx'] // 1000}K"
+            new_free_rows.append(f"  - {pname}/{mid:<46} ctx={ctx_k:<5} {' '.join(flags)}")
+
+    configured_zen = {lbl for items in env_models.values() for lbl in items if lbl.startswith("opencode/")}
+    if str(opencode_data.get("model") or "").startswith("opencode/"):
+        configured_zen.add(str(opencode_data["model"]))
+    for acfg in (opencode_data.get("agents") or {}).values():
+        if isinstance(acfg, dict) and str(acfg.get("model") or "").startswith("opencode/"):
+            configured_zen.add(str(acfg["model"]))
+    for lbl in zen_live:
+        if lbl not in configured_zen:
+            new_free_rows.append(f"  - {lbl:<54} Zen free pool")
+
+    if new_free_rows:
+        print(f"\nNew unconfigured :free / Zen models ({len(new_free_rows)}):")
+        for row in new_free_rows:
+            print(row)
+    else:
+        print("\nNew unconfigured :free / Zen models: none")
+
+    # 4. New models on ALL_FREE_PROVIDERS
+    new_other_rows: list[str] = []
+    for pname in ("groq", "tokenlab", "cheapllm", "apinex"):
+        live = catalogs.get(pname) or {}
+        configured = set(((opencode_data.get("provider") or {}).get(pname) or {}).get("models") or {})
+        for mid in sorted(live):
+            if mid in configured:
+                continue
+            low = mid.lower()
+            if any(tok in low for tok in NOISE_SUBSTRINGS):
+                continue
+            if pname == "apinex" and not mid.startswith("free/"):
+                continue
+            new_other_rows.append(f"  - {pname}/{mid}")
+    if new_other_rows:
+        print(f"\nNew unconfigured models on free providers ({len(new_other_rows)}):")
+        for row in new_other_rows:
+            print(row)
+
+    # 5. Fresh high-value paid OpenRouter models (manual watch list)
+    or_live = catalogs.get("openrouter") or {}
+    or_cfg = set(((opencode_data.get("provider") or {}).get("openrouter") or {}).get("models") or {})
+    cutoff = int(time.time()) - days * 86400
+    fresh_paid: list[dict[str, Any]] = []
+    for mid, raw in or_live.items():
+        if mid in or_cfg or mid.startswith("~") or any(s in mid for s in PAID_SKIP_SUFFIXES):
+            continue
+        meta = _extract_model_meta(raw, "openrouter")
+        if not meta["tools"] or meta["created"] < cutoff:
+            continue
+        if not (0 < meta["pin"] <= max_in and meta["pout"] <= max_out):
+            continue
+        fresh_paid.append(meta)
+    fresh_paid.sort(key=lambda m: (m["created"], -m["pin"]), reverse=True)
+
+    print(f"\nFresh OpenRouter paid candidates (last {days}d, <= ${max_in:.2f}/${max_out:.2f}, tools=1):")
+    if fresh_paid:
+        for m in fresh_paid[:12]:
+            tags = [t for t, ok in (("vision", m["vision"]), ("reas", m["reasoning"])) if ok]
+            print(f"  - {m['id']:<42} ${m['pin']:4.2f}/${m['pout']:5.2f}  ctx={m['ctx'] // 1000:4d}K  {' '.join(tags)}")
+    else:
+        print("  (none)")
+
+    # 6. Optional safe :free sync (+ live qualification)
+    if sync_free:
+        mode_lbl = "DRY-RUN" if dry_run else "APPLIED"
+        changes = _sync_free_configs(
+            opencode_data=opencode_data,
+            cordis_header=cordis_header,
+            cordis_docs=cordis_docs,
+            catalogs=catalogs,
+            errors=errors,
+            zen_live=zen_live,
+            env_models=env_models,
+            dry_run=dry_run,
+            qualify_new=qualify_new,
+            recheck_rejected=recheck_rejected,
+            max_qualify=max_qualify,
+        )
+        print(f"\nSync :free ({mode_lbl}):")
+        if changes:
+            for c in changes:
+                print(f"  * {c}")
+        else:
+            print("  (already up to date — no changes needed)")
+        return changes if return_changes else 0
+
+    return [] if return_changes else (2 if retired else 0)

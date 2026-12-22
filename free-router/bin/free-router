@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""CLI wrapper for the local multi-provider free-router Tier 0 router (server.py).
+
+Allows /swarm workers and shell scripts (which do not have call_mcp_tool)
+to invoke the exact same Tier 0 model chains via run_command.
+"""
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+MCP_DIR = Path.home() / ".gemini" / "config" / "free-router"
+if str(MCP_DIR) not in sys.path:
+    sys.path.insert(0, str(MCP_DIR))
+
+import server as ds_server  # noqa: E402
+import router as ds_router  # noqa: E402
+import catalog as ds_catalog  # noqa: E402
+import bench as ds_bench  # noqa: E402
+import optimize as ds_optimize  # noqa: E402
+import benchmarks as ds_benchmarks  # noqa: E402
+
+
+def resolve_path(p: str) -> str:
+    return os.path.abspath(os.path.expanduser(p))
+
+
+def resolve_text(direct: str | None, file_path: str | None, label: str) -> str:
+    if file_path:
+        text = Path(file_path).expanduser().read_text(encoding="utf-8")
+    elif direct is not None and direct != "-":
+        text = direct
+    elif not sys.stdin.isatty():
+        text = sys.stdin.read()
+    else:
+        text = ""
+    text = text.strip()
+    if not text:
+        sys.stderr.write(f"free-router: missing or empty {label} (pass via flag, file, or stdin)\n")
+        sys.exit(2)
+    return text
+
+
+def dispatch(tool_name: str, tool_args: dict) -> None:
+    result = ds_server.handle_tool_call(tool_name, tool_args)
+    parts = [
+        item.get("text", "")
+        for item in result.get("content", [])
+        if isinstance(item, dict) and item.get("type") == "text"
+    ]
+    output = "\n".join(parts)
+    if output and not output.endswith("\n"):
+        output += "\n"
+    if result.get("isError"):
+        sys.stderr.write(output or "free-router: unknown error\n")
+        sys.exit(1)
+    sys.stdout.write(output)
+    sys.exit(0)
+
+
+def cmd_analyze(ns: argparse.Namespace) -> None:
+    instruction = resolve_text(ns.instruction, ns.instruction_file, "instruction")
+    paths = [resolve_path(p) for p in ns.paths]
+    dispatch(
+        "free_analyze_files",
+        {"paths": paths, "instruction": instruction, "max_tokens": ns.max_tokens},
+    )
+
+
+def cmd_draft(ns: argparse.Namespace) -> None:
+    instruction = resolve_text(ns.instruction, ns.instruction_file, "instruction")
+    context_paths = [resolve_path(p) for p in (ns.context or [])]
+    args = {
+        "output_path": resolve_path(ns.output),
+        "instruction": instruction,
+        "max_tokens": ns.max_tokens,
+    }
+    if context_paths:
+        args["context_paths"] = context_paths
+    dispatch("free_write_draft", args)
+
+
+def cmd_agent(ns: argparse.Namespace) -> None:
+    direct = ns.task if ns.task is not None else ns.task_pos
+    task = resolve_text(direct, ns.task_file, "task")
+    dispatch(
+        "free_agent_task",
+        {
+            "workspace_dir": resolve_path(ns.workspace),
+            "task": task,
+            "timeout_seconds": ns.timeout,
+        },
+    )
+
+
+def cmd_ask(ns: argparse.Namespace) -> None:
+    prompt = resolve_text(ns.prompt, ns.prompt_file, "prompt")
+    args = {"prompt": prompt, "max_tokens": ns.max_tokens}
+    if ns.system:
+        args["system"] = ns.system
+    dispatch("free_ask", args)
+
+
+def cmd_status(_ns: argparse.Namespace) -> None:
+    cfg = ds_server.load_config()
+    snap = ds_router.get_status_snapshot(cfg)
+    print(f"Smart routing: {cfg.get('DEEPSEEK_SMART_ROUTING', '1')}  (date: {snap['today']})")
+    print("\nProviders:")
+    for prov, info in snap["providers"].items():
+        rpm_cap = f"/{info['rpm_cap']}" if info["rpm_cap"] is not None else ""
+        rpd_parts = []
+        if info["primary_rpd_cap"] is not None:
+            rpd_parts.append(f"/{info['primary_rpd_cap']} primary")
+        if info.get("hard_rpd_cap") is not None:
+            rpd_parts.append(f"/{info['hard_rpd_cap']} hard")
+        rpd_cap = "".join(rpd_parts)
+        cd = f"  [COOLDOWN {info['cooldown_s']}s]" if info["cooldown_s"] > 0 else ""
+        print(f"  - {prov:<18} 60s={info['rpm_60s']}{rpm_cap:<4}  today={info['today']}{rpd_cap}{cd}")
+    if snap["cooldowns"]:
+        print("\nActive model cooldowns:")
+        for lbl, info in snap["cooldowns"].items():
+            print(f"  - {lbl}: {info['remaining_s']}s ({info['reason']})")
+    if snap["stats"]:
+        print("\nModel stats:")
+        for lbl, st in snap["stats"].items():
+            print(f"  - {lbl:<56} ok={st.get('ok', 0):<4} err={st.get('err', 0):<3} avg={st.get('avg_s', 0.0)}s")
+
+
+def cmd_reset(_ns: argparse.Namespace) -> None:
+    ds_router.reset_cooldowns()
+    print("free-router: cooldowns reset.")
+
+
+def cmd_check(ns: argparse.Namespace) -> None:
+    rc = ds_catalog.run_check(
+        days=ns.days,
+        max_in=ns.max_in,
+        max_out=ns.max_out,
+        sync_free=ns.sync_free,
+        dry_run=ns.dry_run,
+        qualify_new=ns.qualify_new,
+        recheck_rejected=ns.recheck_rejected,
+        max_qualify=ns.max_qualify,
+    )
+    sys.exit(rc if isinstance(rc, int) else 0)
+
+
+def cmd_bench(ns: argparse.Namespace) -> None:
+    rc = ds_bench.run_bench(
+        providers=ns.providers,
+        models=ns.models,
+        timeout=ns.timeout,
+        output=ns.output,
+        quick=ns.quick,
+        include_opencode=ns.include_opencode,
+    )
+    if rc == 0 and ns.record_history:
+        import json
+        out_path = Path(ns.output).expanduser() if ns.output else ds_bench.DEFAULT_OUTPUT
+        if out_path.exists():
+            raw = json.loads(out_path.read_text(encoding="utf-8"))
+            ds_optimize.record_bench_run(raw.get("results") or [], raw.get("timestamp"))
+    sys.exit(rc)
+
+
+def cmd_optimize(ns: argparse.Namespace) -> None:
+    changes = ds_optimize.optimize_configs(dry_run=not ns.apply, refresh_public=ns.refresh_public)
+    mode = "APPLIED" if ns.apply else "DRY-RUN"
+    print(f"Dynamic hybrid chain & agent optimizer ({mode}):")
+    if changes:
+        for c in changes:
+            print(f"  * {c}")
+    else:
+        print("  (already optimal — no changes needed)")
+    sys.exit(0)
+
+
+def cmd_benchmarks(ns: argparse.Namespace) -> None:
+    sys.exit(ds_benchmarks.run_benchmarks_report(force=ns.refresh))
+
+
+def cmd_maintain(ns: argparse.Namespace) -> None:
+    mode = "full" if ns.full else "sync"
+    rc = ds_optimize.run_maintain(
+        mode=mode,
+        dry_run=ns.dry_run,
+        recheck_rejected=ns.recheck_rejected,
+        max_qualify=ns.max_qualify,
+        notify=ns.notify,
+    )
+    sys.exit(rc)
+
+
+def cmd_health(_ns: argparse.Namespace) -> None:
+    sys.exit(ds_optimize.run_health())
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="free-router",
+        description="CLI bridge to the local multi-provider free-router Tier 0 router ($0 AGY quota).",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_analyze = sub.add_parser("analyze", help="Summarize/map files (>300 lines or multiple >200 lines)")
+    p_analyze.add_argument("-i", "--instruction", help="Analysis instruction (or '-' / stdin)")
+    p_analyze.add_argument("--instruction-file", help="Read instruction from file")
+    p_analyze.add_argument("--max-tokens", type=int, default=2048)
+    p_analyze.add_argument("paths", nargs="+", help="File paths to analyze")
+    p_analyze.set_defaults(func=cmd_analyze)
+
+    p_draft = sub.add_parser("draft", help="Generate a standalone file (>60 lines) directly to disk")
+    p_draft.add_argument("-o", "--output", required=True, help="Output file path")
+    p_draft.add_argument("-c", "--context", action="extend", nargs="+", help="Reference/context file paths")
+    p_draft.add_argument("-i", "--instruction", help="Generation instruction (or '-' / stdin)")
+    p_draft.add_argument("--instruction-file", help="Read instruction from file")
+    p_draft.add_argument("--max-tokens", type=int, default=4096)
+    p_draft.set_defaults(func=cmd_draft)
+
+    p_agent = sub.add_parser("agent", help="Run an autonomous multi-file edit task via OpenCode CLI")
+    p_agent.add_argument("-w", "--workspace", default=".", help="Workspace directory (default: .)")
+    p_agent.add_argument("-t", "--timeout", type=int, default=300, help="Timeout seconds (30-600)")
+    p_agent.add_argument("-T", "--task", help="Task description (or '-' / stdin)")
+    p_agent.add_argument("--task-file", help="Read task from file")
+    p_agent.add_argument("task_pos", nargs="?", help="Optional positional task description")
+    p_agent.set_defaults(func=cmd_agent)
+
+    p_ask = sub.add_parser("ask", help="Long-form drafting or independent second opinion")
+    p_ask.add_argument("-s", "--system", help="Optional system prompt")
+    p_ask.add_argument("--max-tokens", type=int, default=2048)
+    p_ask.add_argument("--prompt-file", help="Read prompt from file")
+    p_ask.add_argument("prompt", nargs="?", help="Prompt text (or '-' / stdin)")
+    p_ask.set_defaults(func=cmd_ask)
+
+    p_status = sub.add_parser("status", help="Show smart router provider distribution, quotas, and cooldowns")
+    p_status.set_defaults(func=cmd_status)
+
+    p_reset = sub.add_parser("reset-cooldowns", help="Clear all active model/provider cooldowns")
+    p_reset.set_defaults(func=cmd_reset)
+
+    p_check = sub.add_parser(
+        "check",
+        help="Check live provider /models + OpenCode Zen ($0) for retired models, new free models, and fresh OpenRouter models",
+    )
+    p_check.add_argument("--days", type=int, default=14, help="Lookback window in days for fresh paid OpenRouter models (default: 14)")
+    p_check.add_argument("--max-in", type=float, default=2.0, help="Max input $/1M for fresh paid OpenRouter watch list (default: 2.0)")
+    p_check.add_argument("--max-out", type=float, default=10.0, help="Max output $/1M for fresh paid OpenRouter watch list (default: 10.0)")
+    p_check.add_argument("--sync-free", action="store_true", help="Safely remove retired/dead free models and sync configs across all 8 pools")
+    p_check.add_argument("--qualify-new", action="store_true", help="With --sync-free, live-benchmark & auto-add high-quality (>=75%%) new free models")
+    p_check.add_argument("--recheck-rejected", action="store_true", help="Ignore candidate-cache TTL and re-probe previously rejected candidates")
+    p_check.add_argument("--max-qualify", type=int, default=6, help="Max new candidates to live-qualify per run (default: 6)")
+    p_check.add_argument("--dry-run", action="store_true", help="With --sync-free, preview planned changes without writing files")
+    p_check.set_defaults(func=cmd_check)
+
+    p_bench = sub.add_parser(
+        "bench",
+        help="Run deterministic live $0 endpoint benchmark (bugfix, codegen, JSON analyze, tool calling)",
+    )
+    p_bench.add_argument("--providers", help="Comma-separated provider filter (e.g. infron,apinex,openrouter,opencode)")
+    p_bench.add_argument("--models", help="Comma-separated model filter")
+    p_bench.add_argument("--timeout", type=int, default=55, help="Per-request HTTP timeout in seconds (default: 55)")
+    p_bench.add_argument("--output", help="Output JSON path (default: ~/.gemini/config/free-router/bench-results.json)")
+    p_bench.add_argument("--quick", action="store_true", help="Run 2-task quick mode (bugfix + codegen)")
+    p_bench.add_argument("--include-opencode", action="store_true", help="Also benchmark OpenCode Zen opencode/*-free models")
+    p_bench.add_argument("--record-history", action="store_true", help="Append results into rolling bench-history.json")
+    p_bench.set_defaults(func=cmd_bench)
+
+    p_opt = sub.add_parser(
+        "optimize",
+        help="Re-rank free-router.env chains & self-heal opencode.json agents using hybrid live + public benchmarks",
+    )
+    p_opt.add_argument("--apply", action="store_true", help="Apply changes atomically (default is dry-run preview)")
+    p_opt.add_argument("--refresh-public", action="store_true", help="Force refresh of Artificial Analysis / SWE-bench / Aider cache")
+    p_opt.set_defaults(func=cmd_optimize)
+
+    p_pub = sub.add_parser(
+        "benchmarks",
+        help="Show or refresh public benchmark matches (Artificial Analysis + SWE-bench + Aider) for active free models",
+    )
+    p_pub.add_argument("--refresh", action="store_true", help="Force refresh from live APIs ignoring 24h cache TTL")
+    p_pub.set_defaults(func=cmd_benchmarks)
+
+    p_maint = sub.add_parser(
+        "maintain",
+        help="Automated freshness pipeline: catalog sync + live qualification + optional full benchmark + dynamic re-ranking",
+    )
+    g_mode = p_maint.add_mutually_exclusive_group()
+    g_mode.add_argument("--sync", action="store_true", help="Fast mode (default): sync retired/dead models, qualify new candidates, optimize if changed")
+    g_mode.add_argument("--full", action="store_true", help="Full mode: sync + qualify + full live benchmark (HTTP + Zen) + rolling chain optimization")
+    p_maint.add_argument("--dry-run", action="store_true", help="Preview changes without modifying config files")
+    p_maint.add_argument("--recheck-rejected", action="store_true", help="Ignore candidate-cache TTL and re-probe previously rejected candidates")
+    p_maint.add_argument("--max-qualify", type=int, default=6, help="Max new candidates to live-qualify per run (default: 6)")
+    p_maint.add_argument("--notify", action="store_true", help="Send desktop notification when models/chains change")
+    p_maint.set_defaults(func=cmd_maintain)
+
+    p_health = sub.add_parser("health", help="Show freshness dashboard, model health, candidate cache, and timer schedule")
+    p_health.set_defaults(func=cmd_health)
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    ns = parser.parse_args()
+    ns.func(ns)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,24 @@
+# Never commit local secrets, runtime state, caches, or backups
+*.env
+!*.env.template
+.env*
+!*.env.template
+*service.json
+*.bak
+*.log
+*.lock
+__pycache__/
+*.pyc
+node_modules/
+.DS_Store
+bench-history.json
+bench-results.json
+bench-zen-results.json
+candidate-cache.json
+maintenance-state.json
+public-benchmarks.json
+router-state.json
+agy-guard-stats.json
+GEMINI.md.local
+/GEMINI.md
+HANDOFF.md
