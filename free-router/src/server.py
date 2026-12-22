@@ -655,6 +655,28 @@ def _raise_for_http_error(exc: urllib.error.HTTPError, eff_prov: str, model: str
     ) from exc
 
 
+def _extract_usage_tokens(data: dict) -> tuple[int, int]:
+    """Extract (input_tokens, output_tokens) from OpenAI or Anthropic response payloads."""
+    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(usage, dict):
+        return 0, 0
+    in_raw = usage.get("prompt_tokens")
+    if in_raw is None:
+        in_raw = usage.get("input_tokens")
+    out_raw = usage.get("completion_tokens")
+    if out_raw is None:
+        out_raw = usage.get("output_tokens")
+    try:
+        in_tok = max(0, int(in_raw or 0))
+    except (TypeError, ValueError):
+        in_tok = 0
+    try:
+        out_tok = max(0, int(out_raw or 0))
+    except (TypeError, ValueError):
+        out_tok = 0
+    return in_tok, out_tok
+
+
 def _call_anthropic_once(
     base: str,
     api_key: str,
@@ -665,6 +687,7 @@ def _call_anthropic_once(
     allow_reasoning_fallback: bool = True,
     cfg: dict | None = None,
     provider_name: str | None = None,
+    usage_out: dict | None = None,
 ) -> str:
     if not ds_autoconfig._is_local_url(base) and _is_placeholder_key(api_key):
         raise RuntimeError(
@@ -747,6 +770,11 @@ def _call_anthropic_once(
         kind = "timeout" if "timed out" in str(exc).lower() else "network"
         raise LLMCallError(f"Erreur réseau vers {url} ({model}): {exc}", kind=kind) from exc
 
+    if usage_out is not None:
+        in_tok, out_tok = _extract_usage_tokens(data)
+        usage_out["in"] = in_tok
+        usage_out["out"] = out_tok
+
     blocks = data.get("content") or []
     texts = [
         str(b.get("text") or "")
@@ -791,6 +819,7 @@ def _call_openai_once(
     allow_reasoning_fallback: bool = True,
     cfg: dict | None = None,
     provider_name: str | None = None,
+    usage_out: dict | None = None,
 ) -> str:
     is_local = ds_autoconfig._is_local_url(base)
     if not is_local and _is_placeholder_key(api_key):
@@ -850,6 +879,11 @@ def _call_openai_once(
     except Exception as exc:
         kind = "timeout" if "timed out" in str(exc).lower() else "network"
         raise LLMCallError(f"Erreur réseau vers {url} ({model}): {exc}", kind=kind) from exc
+
+    if usage_out is not None:
+        in_tok, out_tok = _extract_usage_tokens(data)
+        usage_out["in"] = in_tok
+        usage_out["out"] = out_tok
 
     choices = data.get("choices") or []
     if not choices:
@@ -937,6 +971,7 @@ def call_openai_http(
         prov_name = label.split("/", 1)[0] if "/" in label else None
         caller = _call_anthropic_once if _is_anthropic_target(base, prov_name, oc_providers) else _call_openai_once
         t0 = time.monotonic()
+        usage_out: dict[str, int] = {}
         try:
             text = caller(
                 base,
@@ -948,9 +983,15 @@ def call_openai_http(
                 allow_reasoning_fallback=allow_reasoning_fallback,
                 cfg=cfg,
                 provider_name=prov_name,
+                usage_out=usage_out,
             )
             if use_smart:
-                smart_router.record_success(label, time.monotonic() - t0)
+                smart_router.record_success(
+                    label,
+                    time.monotonic() - t0,
+                    input_tokens=usage_out.get("in", 0),
+                    output_tokens=usage_out.get("out", 0),
+                )
             return text, label
         except LLMCallError as exc:
             if use_smart:

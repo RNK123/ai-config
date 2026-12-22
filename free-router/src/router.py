@@ -51,11 +51,19 @@ AUTO_SYNC_DEBOUNCE_S = 1800.0
 AUTO_SYNC_BIN = Path.home() / ".local" / "bin" / "free-router"
 COOLDOWN_TRANSIENT_BASE_S = 90.0
 COOLDOWN_TRANSIENT_MAX_S = 300.0
+HISTORY_DAYS = 14
 
 
 def _today_str(now: float | None = None) -> str:
     return _dt.datetime.fromtimestamp(
         now if now is not None else time.time(),
+        tz=_dt.timezone.utc,
+    ).strftime("%Y-%m-%d")
+
+
+def _day_offset_str(now: float, days_ago: int) -> str:
+    return _dt.datetime.fromtimestamp(
+        now - (days_ago * 86400.0),
         tz=_dt.timezone.utc,
     ).strftime("%Y-%m-%d")
 
@@ -77,12 +85,41 @@ def _empty_state() -> dict[str, Any]:
         "version": 1,
         "provider_rpm": {},
         "provider_daily": {},
+        "provider_history": {},
         "provider_cooldowns": {},
         "model_cooldowns": {},
         "model_failures": {},
         "last_used": {},
         "stats": {},
     }
+
+
+def _bump_history(
+    state: dict[str, Any],
+    day: str,
+    prov: str,
+    *,
+    req: int = 0,
+    ok: int = 0,
+    err: int = 0,
+    in_tok: int = 0,
+    out_tok: int = 0,
+) -> None:
+    if not day or not prov:
+        return
+    hist = state.setdefault("provider_history", {})
+    day_bucket = hist.setdefault(day, {})
+    row = day_bucket.setdefault(prov, {"req": 0, "ok": 0, "err": 0, "in_tok": 0, "out_tok": 0})
+    if req:
+        row["req"] = int(row.get("req", 0)) + int(req)
+    if ok:
+        row["ok"] = int(row.get("ok", 0)) + int(ok)
+    if err:
+        row["err"] = int(row.get("err", 0)) + int(err)
+    if in_tok > 0:
+        row["in_tok"] = int(row.get("in_tok", 0)) + int(in_tok)
+    if out_tok > 0:
+        row["out_tok"] = int(row.get("out_tok", 0)) + int(out_tok)
 
 
 def _prune_state(state: dict[str, Any], now: float) -> None:
@@ -101,6 +138,21 @@ def _prune_state(state: dict[str, Any], now: float) -> None:
         entry = daily[prov]
         if not isinstance(entry, dict) or entry.get("day") != today:
             del daily[prov]
+
+    cutoff_day = _day_offset_str(now, HISTORY_DAYS - 1)
+    hist = state.setdefault("provider_history", {})
+    for day_key in list(hist.keys()):
+        if not isinstance(day_key, str) or day_key < cutoff_day or not isinstance(hist[day_key], dict):
+            del hist[day_key]
+    for prov, entry in daily.items():
+        if isinstance(entry, dict) and entry.get("day") == today:
+            cnt = int(entry.get("count", 0))
+            if cnt > 0:
+                row = hist.setdefault(today, {}).setdefault(
+                    prov, {"req": 0, "ok": 0, "err": 0, "in_tok": 0, "out_tok": 0}
+                )
+                if int(row.get("req", 0)) < cnt:
+                    row["req"] = cnt
 
     for key in ("provider_cooldowns", "model_cooldowns"):
         cd = state.setdefault(key, {})
@@ -275,6 +327,7 @@ def _stamp_claim(state: dict[str, Any], label: str, prov: str, now: float, today
         daily[prov] = {"day": today, "count": 1}
     else:
         entry["count"] = int(entry.get("count", 0)) + 1
+    _bump_history(state, today, prov, req=1)
     state.setdefault("last_used", {})[label] = now
 
 
@@ -452,10 +505,14 @@ def record_success(
     label: str,
     latency_s: float,
     *,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
     state_path: Path = STATE_PATH,
     lock_path: Path = LOCK_PATH,
     now: float | None = None,
 ) -> None:
+    in_tok = max(0, int(input_tokens or 0))
+    out_tok = max(0, int(output_tokens or 0))
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         state.setdefault("model_cooldowns", {}).pop(label, None)
         state.setdefault("model_failures", {}).pop(label, None)
@@ -468,6 +525,11 @@ def record_success(
         stats["ok"] = ok_count
         stats["avg_s"] = round(latency_s if ok_count == 1 else (0.7 * prev_avg + 0.3 * latency_s), 2)
         stats["last_ok"] = round(ts, 1)
+        if in_tok:
+            stats["in_tok"] = int(stats.get("in_tok", 0)) + in_tok
+        if out_tok:
+            stats["out_tok"] = int(stats.get("out_tok", 0)) + out_tok
+        _bump_history(state, _today_str(ts), provider_from_label(label), ok=1, in_tok=in_tok, out_tok=out_tok)
 
 
 COOLDOWN_DAILY_429_FALLBACK_S = 3600.0
@@ -595,6 +657,7 @@ def record_failure(
         stats["err"] = int(stats.get("err", 0)) + 1
         stats["last_err"] = round(ts, 1)
         stats["last_err_reason"] = reason
+        _bump_history(state, _today_str(ts), prov, err=1)
 
         should_auto_sync = False
         if (
@@ -677,5 +740,6 @@ def get_status_snapshot(
         "providers": providers,
         "cooldowns": cooldowns,
         "stats": dict(sorted((state.get("stats") or {}).items())),
+        "history": dict(sorted((state.get("provider_history") or {}).items())),
         "quota": q_snap,
     }
