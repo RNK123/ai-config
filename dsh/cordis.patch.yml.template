@@ -16,7 +16,7 @@
         - id: openai/gpt-oss-120b
           name: GPT-OSS 120B (Groq Fast Reasoning)
           contextWindow: 131072
-          maxTokens: 65536
+          maxTokens: 16384
           input:
           - text
         - id: qwen/qwen3.8-27b
@@ -28,7 +28,7 @@
         - id: openai/gpt-oss-20b
           name: GPT-OSS 20B (Groq Ultra-Fast)
           contextWindow: 131072
-          maxTokens: 65536
+          maxTokens: 16384
           input:
           - text
       tokenlab:
@@ -193,44 +193,44 @@
         - id: nvidia/nemotron-3-ultra-550b-a55b:free
           name: Nemotron 3 Ultra 550B (Free 1M)
           contextWindow: 1000000
-          maxTokens: 65536
+          maxTokens: 32768
           input:
           - text
         - id: prime-intellect/intellect-4:free
           name: INTELLECT-4 284B (Free 1M Agentic)
           contextWindow: 1048576
-          maxTokens: 65536
+          maxTokens: 32768
           input:
           - text
         - id: z-ai/glm-5.3:free
           name: GLM 5.3 (Free 1M)
           contextWindow: 1048576
-          maxTokens: 65536
+          maxTokens: 32768
           input:
           - text
         - id: recursive/flint-v1.1:free
           name: Flint 1.1 (Free 262K Coding Agent)
           contextWindow: 262144
-          maxTokens: 65536
+          maxTokens: 32768
           input:
           - text
         - id: nvidia/nemotron-3.5-super-vl:free
           name: Nemotron 3.5 Super VL (Free 1M Vision)
           contextWindow: 1000000
-          maxTokens: 65536
+          maxTokens: 32768
           input:
           - text
           - image
         - id: nvidia/nemotron-3.5-lightning:free
           name: Nemotron 3.5 Lightning (Free 1M)
           contextWindow: 1000000
-          maxTokens: 65536
+          maxTokens: 32768
           input:
           - text
         - id: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
           name: Nemotron 3 Nano Omni 30B (Free 256K Omni)
           contextWindow: 256000
-          maxTokens: 65536
+          maxTokens: 32768
           input:
           - text
           - image
@@ -347,8 +347,8 @@
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
-    provider: infron
-    model: qwen/qwen4-35b-a3b-uncensored:free
+    provider: tokenlab
+    model: DeepSeek-V4.1-Flash
 - id: subagent-model-selection-settings
   name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
   config:
@@ -357,12 +357,6 @@
       provider: tokenlab
       model: DeepSeek-V4.1-Flash
     allowedModels:
-    - provider: groq
-      model: openai/gpt-oss-120b
-    - provider: groq
-      model: qwen/qwen3.8-27b
-    - provider: groq
-      model: openai/gpt-oss-20b
     - provider: tokenlab
       model: DeepSeek-V4.1-Flash
     - provider: tokenlab
@@ -391,6 +385,8 @@
       model: free/minimax-m3.1-flash
     - provider: apinex
       model: free/kimi-k3
+    - provider: apinex
+      model: free/qwen4-35B-A3B
     - provider: cheapllm
       model: qwen4-35b-a3b
     - provider: routeway
@@ -413,26 +409,6 @@
       model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
     - provider: openrouter
       model: google/gemma-4-31b-it:free
-    - provider: openrouter
-      model: deepseek/deepseek-v4.1-flash-1214
-    - provider: openrouter
-      model: anthropic/claude-haiku-5.5
-    - provider: openrouter
-      model: openai/gpt-6-luna
-    - provider: openrouter
-      model: mistralai/mistral-5-flash
-    - provider: openrouter
-      model: mistralai/mistral-5-nano
-    - provider: openrouter
-      model: meta/muse-ember-1.1
-    - provider: openrouter
-      model: reflection/beam-1.0-501b-a23b
-    - provider: openrouter
-      model: xiaomi/mimo-v2.6-pro
-    - provider: openrouter
-      model: minimax/minimax-m4
-    - provider: openrouter
-      model: amazon/ergo-1.0
     - provider: infron
       model: deepseek/deepseek-v4.1-flash-1017:free
     - provider: infron
@@ -441,8 +417,6 @@
       model: z-ai/glm-5.3-flash-abliterated:free
     - provider: infron
       model: qwen/qwen4-35b-a3b-uncensored:free
-    - provider: apinex
-      model: free/qwen4-35B-A3B
 - id: ui-settings-account
   name: '@deepseek-ai/dsh-client-ui-settings-account'
   config:
@@ -479,7 +453,7 @@
       danger-full-access:
         sandbox: danger-full-access
         approval: never
-    defaultPreset: danger-full-access
+    defaultPreset: workspace-write
 - id: plugin-market
   name: '@deepseek-ai/dsh-plugin-market'
   config:
