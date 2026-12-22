@@ -1,0 +1,26 @@
+{
+  "compact-reminder": {
+    "enabled": false,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "./hooks/compact_reminder.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "quota-safety-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "./hooks/safety_guard.py",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

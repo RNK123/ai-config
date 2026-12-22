@@ -1,0 +1,326 @@
+#!/usr/bin/env bash
+# Unified Palier 1A workspace delegation wrapper (v2.1 — zero-hang + circuit-breaker):
+#   auto/scan/edit : dsh -> codex -> gemini-with-env
+#   review         : codex -> dsh -> gemini-with-env
+#   huge           : gemini-with-env (1M ctx) -> dsh -> codex
+# Includes hard-kill timeout (-k 5), adaptive per-mode timeouts, and local cooldown cache.
+set -uo pipefail
+
+export PATH="$HOME/.local/share/fnm/aliases/default/bin:$HOME/.local/bin:$PATH"
+
+CACHE_FILE="$HOME/.cache/dev-delegate/cooldown.json"
+COOLDOWN_SEC=180
+
+MODE="read"
+TOOL="auto"
+PROFILE="auto"
+VERIFY=0
+MAX_LINES=120
+TIMEOUT="${DEV_DELEGATE_TIMEOUT:-}"
+NO_CACHE=0
+SHOW_STATUS=0
+PROMPT=""
+FROM_STDIN=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --read)
+      MODE="read"
+      shift
+      ;;
+    --write)
+      MODE="write"
+      shift
+      ;;
+    --verify)
+      VERIFY=1
+      shift
+      ;;
+    --no-cache)
+      NO_CACHE=1
+      shift
+      ;;
+    --status)
+      SHOW_STATUS=1
+      shift
+      ;;
+    --profile)
+      PROFILE="${2:-auto}"
+      shift 2
+      ;;
+    --profile=*)
+      PROFILE="${1#*=}"
+      shift
+      ;;
+    --max-lines)
+      MAX_LINES="${2:-120}"
+      shift 2
+      ;;
+    --max-lines=*)
+      MAX_LINES="${1#*=}"
+      shift
+      ;;
+    --timeout)
+      TIMEOUT="${2:-}"
+      shift 2
+      ;;
+    --timeout=*)
+      TIMEOUT="${1#*=}"
+      shift
+      ;;
+    --tool)
+      TOOL="${2:-auto}"
+      shift 2
+      ;;
+    --tool=*)
+      TOOL="${1#*=}"
+      shift
+      ;;
+    -)
+      FROM_STDIN=1
+      shift
+      ;;
+    -h|--help)
+      cat <<'EOF'
+Usage: dev-delegate [--read|--write] [--verify] [--profile auto|scan|edit|review|huge]
+                    [--max-lines N] [--timeout SEC] [--no-cache] [--status]
+                    [--tool auto|dsh|codex|gemini] [PROMPT | -]
+Role-aware zero-hang routing across dsh headless, codex exec, and gemini-with-env.
+Adaptive default timeout: 35s (--read), 120s (--write). Cooldown cache: ~/.cache/dev-delegate/cooldown.json.
+EOF
+      exit 0
+      ;;
+    *)
+      if [[ -z "$PROMPT" ]]; then
+        PROMPT="$1"
+      else
+        PROMPT="$PROMPT $1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+cd_helper() {
+  python3 - "$CACHE_FILE" "$@" <<'PY'
+import json, os, sys, time
+
+cache_file = sys.argv[1]
+action = sys.argv[2]
+now = time.time()
+
+def load():
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        return {k: v for k, v in raw.items() if isinstance(v, (int, float)) and v > now}
+    except Exception:
+        return {}
+
+def save(data):
+    try:
+        os.makedirs(os.path.dirname(cache_file), exist_ok=True)
+        with open(cache_file, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+if action == "status":
+    data = load()
+    if data:
+        print("cooldowns: " + ", ".join(f"{k} ({int(v - now)}s left)" for k, v in sorted(data.items())))
+    else:
+        print("cooldowns: none")
+elif action == "order":
+    items = sys.argv[3:]
+    data = load()
+    fresh = [x for x in items if data.get(x, 0) <= now]
+    cooled = [x for x in items if data.get(x, 0) > now]
+    print(" ".join(fresh + cooled))
+elif action == "set":
+    name = sys.argv[3]
+    secs = int(sys.argv[4])
+    data = load()
+    data[name] = now + secs
+    save(data)
+elif action == "clear":
+    name = sys.argv[3]
+    data = load()
+    if name in data:
+        data.pop(name, None)
+        save(data)
+PY
+}
+
+if [[ "$SHOW_STATUS" -eq 1 ]]; then
+  echo "dev-delegate v2.1 — Palier 1A zero-hang router"
+  for cli in dsh codex gemini-with-env; do
+    if command -v "$cli" >/dev/null 2>&1; then
+      echo "  $(printf '%-16s' "$cli") : OK"
+    else
+      echo "  $(printf '%-16s' "$cli") : MISSING"
+    fi
+  done
+  cd_helper status
+  exit 0
+fi
+
+if [[ "$FROM_STDIN" -eq 1 || ( -z "$PROMPT" && ! -t 0 ) ]]; then
+  STDIN_TEXT="$(cat)"
+  if [[ -n "$PROMPT" && -n "$STDIN_TEXT" ]]; then
+    PROMPT="$PROMPT"$'\n\n'"$STDIN_TEXT"
+  elif [[ -z "$PROMPT" ]]; then
+    PROMPT="$STDIN_TEXT"
+  fi
+fi
+
+if [[ -z "$PROMPT" ]]; then
+  echo "dev-delegate: empty prompt" >&2
+  exit 2
+fi
+
+if [[ "$PROFILE" == "edit" ]]; then
+  MODE="write"
+fi
+
+if [[ -z "$TIMEOUT" ]]; then
+  if [[ "$MODE" == "write" ]]; then
+    TIMEOUT=120
+  else
+    TIMEOUT=35
+  fi
+fi
+
+emit_capped() {
+  local infile="$1"
+  if [[ "$MAX_LINES" -eq 0 ]]; then
+    cat "$infile"
+    return
+  fi
+  local total
+  total="$(wc -l < "$infile" | tr -d ' ')"
+  if [[ "$total" -gt "$MAX_LINES" ]]; then
+    head -n "$MAX_LINES" "$infile"
+    echo "[dev-delegate: truncated to ${MAX_LINES} lines (total ${total})]"
+  else
+    cat "$infile"
+  fi
+}
+
+append_verify() {
+  if [[ "$VERIFY" -eq 1 && "$MODE" == "write" ]]; then
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      echo ""
+      echo "--- VERIFY ---"
+      git status -s
+      git diff --stat
+    fi
+  fi
+}
+
+run_with_timeout() {
+  if [[ "$TIMEOUT" -gt 0 ]]; then
+    timeout -k 5 "$TIMEOUT" "$@"
+  else
+    "$@"
+  fi
+}
+
+run_dsh() {
+  command -v dsh >/dev/null 2>&1 || return 127
+  local perm="read-only"
+  [[ "$MODE" == "write" ]] && perm="workspace-write"
+  echo "[dev-delegate] using dsh ($perm, profile=$PROFILE, timeout=${TIMEOUT}s)" >&2
+  printf '%s' "$PROMPT" | run_with_timeout dsh headless --permission-mode "$perm" --approval-policy never -
+}
+
+run_codex() {
+  command -v codex >/dev/null 2>&1 || return 127
+  local sandbox="read-only"
+  [[ "$MODE" == "write" ]] && sandbox="workspace-write"
+  echo "[dev-delegate] using codex ($sandbox, profile=$PROFILE, timeout=${TIMEOUT}s)" >&2
+  run_with_timeout codex exec -s "$sandbox" --skip-git-repo-check --ephemeral "$PROMPT"
+}
+
+run_gemini() {
+  command -v gemini-with-env >/dev/null 2>&1 || return 127
+  local amode="plan"
+  [[ "$MODE" == "write" ]] && amode="auto_edit"
+  echo "[dev-delegate] using gemini-with-env gemini-helium ($amode, profile=$PROFILE, timeout=${TIMEOUT}s)" >&2
+  local err_file rc
+  err_file="$(mktemp)"
+  if TERM=xterm-256color run_with_timeout gemini-with-env -m gemini-helium -p "$PROMPT" --approval-mode "$amode" --skip-trust -o text </dev/null 2>"$err_file"; then
+    rm -f "$err_file"
+    return 0
+  fi
+  rc=$?
+  # On timeout (124/137), do NOT double-hang retrying gemini-3.8-flash; fail over immediately!
+  if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+    echo "[dev-delegate] gemini-helium timed out (${TIMEOUT}s); failing over without retry" >&2
+    rm -f "$err_file"
+    return 124
+  fi
+  # On 429/quota (CLI responsive, model rate-limited), retry immediately with gemini-3.8-flash
+  if grep -qiE "429|quota|rate.?limit|RESOURCE_EXHAUSTED" "$err_file"; then
+    echo "[dev-delegate] gemini-helium hit 429; falling back to gemini-3.8-flash" >&2
+    rm -f "$err_file"
+    TERM=xterm-256color run_with_timeout gemini-with-env -m gemini-3.8-flash -p "$PROMPT" --approval-mode "$amode" --skip-trust -o text </dev/null
+    return $?
+  fi
+  cat "$err_file" >&2
+  rm -f "$err_file"
+  return "$rc"
+}
+
+case "$TOOL" in
+  dsh)    ORDER=(dsh) ;;
+  codex)  ORDER=(codex) ;;
+  gemini) ORDER=(gemini) ;;
+  auto)
+    case "$PROFILE" in
+      auto|scan|edit) ORDER=(dsh codex gemini) ;;
+      review)         ORDER=(codex dsh gemini) ;;
+      huge)           ORDER=(gemini dsh codex) ;;
+      *)
+        echo "dev-delegate: unknown --profile '$PROFILE'" >&2
+        exit 2
+        ;;
+    esac
+    ;;
+  *)
+    echo "dev-delegate: unknown --tool '$TOOL'" >&2
+    exit 2
+    ;;
+esac
+
+if [[ "$NO_CACHE" -eq 0 && "$TOOL" == "auto" ]]; then
+  read -r -a ORDER <<< "$(cd_helper order "${ORDER[@]}")"
+fi
+
+out_file="$(mktemp)"
+err_tmp="$(mktemp)"
+trap 'rm -f "$out_file" "$err_tmp"' EXIT
+
+for name in "${ORDER[@]}"; do
+  : >"$out_file"
+  : >"$err_tmp"
+  if "run_${name}" >"$out_file" 2>"$err_tmp"; then
+    cat "$err_tmp" >&2
+    cd_helper clear "$name"
+    emit_capped "$out_file"
+    append_verify
+    exit 0
+  else
+    rc=$?
+    cat "$err_tmp" >&2
+    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]] || grep -qiE "429|quota|rate.?limit|RESOURCE_EXHAUSTED" "$err_tmp"; then
+      cd_helper set "$name" "$COOLDOWN_SEC"
+      echo "[dev-delegate] $name cooled down for ${COOLDOWN_SEC}s (exit $rc), failing over..." >&2
+    else
+      echo "[dev-delegate] $name failed (exit $rc), trying next..." >&2
+    fi
+  fi
+done
+
+echo "dev-delegate: all workspace CLIs failed" >&2
+exit 1

@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Compact dashboard for Antigravity quota optimization stack (never prints API keys)."""
+
+import argparse
+import concurrent.futures
+import json
+import os
+import shutil
+import subprocess
+import time
+import urllib.error
+import urllib.request
+
+HOME = os.path.expanduser("~")
+ENV_PATH = os.path.join(HOME, ".gemini", ".env")
+CONFIG_PATH = os.path.join(HOME, ".gemini", "config", "config.json")
+BYOK_PATH = os.path.join(HOME, ".config", "antigravity", "byok-secrets.json")
+RULE_PATH = os.path.join(HOME, ".gemini", "config", "rules", "quota-optimizer.md")
+MCP_PATH = os.path.join(HOME, ".gemini", "config", "mcp_config.json")
+HOOKS_PATH = os.path.join(HOME, ".gemini", "config", "hooks.json")
+AGY_GUARD_DIR = os.path.join(HOME, ".gemini", "config", "plugins", "antigravity-quota-guard")
+AGY_GUARD_CFG = os.path.join(HOME, ".gemini", "config", "agy-guard.json")
+CACHE_PATH = os.path.join(HOME, ".cache", "llm-free", "cooldown.json")
+DEV_CACHE_PATH = os.path.join(HOME, ".cache", "dev-delegate", "cooldown.json")
+FNM_BIN = os.path.join(HOME, ".local", "share", "fnm", "aliases", "default", "bin")
+LOCAL_BIN = os.path.join(HOME, ".local", "bin")
+
+
+def load_env(path: str) -> dict:
+    env = dict(os.environ)
+    if os.path.isfile(path):
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#") and "=" in s:
+                    k, v = s.split("=", 1)
+                    env.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    return env
+
+
+def read_json(path: str):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def check_openrouter_budget(api_key: str) -> str:
+    if not api_key:
+        return "MISSING key"
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/auth/key",
+        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "quota-status/1.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace")).get("data") or {}
+        usage = data.get("usage")
+        limit = data.get("limit")
+        rem = data.get("limit_remaining")
+        is_free_tier = data.get("is_free_tier")
+        rate_limit = data.get("rate_limit") or {}
+        parts = []
+        if usage is not None:
+            parts.append(f"spend_usd={float(usage):.4f}")
+        if rem is not None:
+            parts.append(f"limit_remaining={float(rem):.2f}")
+        elif limit is not None:
+            parts.append(f"limit={float(limit):.2f}")
+        if is_free_tier is not None:
+            parts.append(f"free_tier={is_free_tier}")
+        if rate_limit.get("requests") is not None:
+            parts.append(f"rl={rate_limit.get('requests')}/{rate_limit.get('interval', '?')}")
+        return ", ".join(parts) or "OK"
+    except urllib.error.HTTPError as e:
+        return f"HTTP {e.code}"
+    except Exception as e:
+        return f"ERR ({e})"
+
+
+def bench_provider(prov: str) -> tuple:
+    t0 = time.monotonic()
+    try:
+        res = subprocess.run(
+            ["llm-free", "-p", prov, "--timeout", "20", "--max-tokens", "64", "Réponds uniquement par: OK"],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        dt = time.monotonic() - t0
+        if res.returncode == 0:
+            out = res.stdout.strip().replace("\n", " ")[:40]
+            return prov, True, dt, out
+        err = (res.stderr or res.stdout).strip().replace("\n", " ")[:80]
+        return prov, False, dt, err
+    except Exception as e:
+        return prov, False, time.monotonic() - t0, str(e)[:80]
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(description="Quota optimization stack dashboard (0 secrets printed).")
+    p.add_argument("--bench", action="store_true", help="Ping all 5 free API providers in parallel")
+    args = p.parse_args()
+
+    search_path = os.pathsep.join([LOCAL_BIN, FNM_BIN, os.environ.get("PATH", "")])
+    env = load_env(ENV_PATH)
+
+    print("=== Antigravity Guards ===")
+    cfg = read_json(CONFIG_PATH) or {}
+    use_ai_credits = (cfg.get("userSettings") or {}).get("useAiCredits")
+    print(f"  useAiCredits     : {use_ai_credits} ({'OK ($0 overage)' if use_ai_credits is False else 'CHECK!'})")
+
+    if os.path.isfile(BYOK_PATH):
+        byok_size = os.path.getsize(BYOK_PATH)
+        byok_obj = read_json(BYOK_PATH)
+        byok_empty = byok_size <= 2 or byok_obj in ({}, [], None)
+        print(f"  byok-secrets     : {'EMPTY (OK, plan quota used)' if byok_empty else f'ACTIVE ({byok_size} B)'}")
+    else:
+        print("  byok-secrets     : absent (OK)")
+
+    if os.path.isfile(RULE_PATH):
+        rb = os.path.getsize(RULE_PATH)
+        print(f"  quota-optimizer  : {rb} B (~{rb // 4} tokens/turn)")
+    else:
+        print("  quota-optimizer  : MISSING")
+
+    mcp = read_json(MCP_PATH) or {}
+    mcp_servers = list((mcp.get("mcpServers") or {}).keys())
+    print(f"  global MCP       : {len(mcp_servers)} server(s){' (' + ', '.join(mcp_servers) + ')' if mcp_servers else ' (clean)'}")
+
+    hooks = read_json(HOOKS_PATH) or {}
+    active_hooks = [k for k, v in hooks.items() if isinstance(v, dict) and v.get("enabled", True)]
+    disabled_hooks = [k for k, v in hooks.items() if isinstance(v, dict) and not v.get("enabled", True)]
+    hook_desc = ", ".join(active_hooks) or "none"
+    if disabled_hooks:
+        hook_desc += f" (disabled: {', '.join(disabled_hooks)})"
+    print(f"  global hooks     : {len(active_hooks)} ({hook_desc})")
+
+    ag_plugin = os.path.isfile(os.path.join(AGY_GUARD_DIR, "plugin.json"))
+    ag_cfg = read_json(AGY_GUARD_CFG) is not None
+    print(f"  agy-guard        : {'OK' if (ag_plugin and ag_cfg) else 'CHECK'} (plugin={'OK' if ag_plugin else 'MISSING'}, cfg={'OK' if ag_cfg else 'INVALID/MISSING'})")
+
+    bg_ok = bool(shutil.which("bg-build", path=search_path))
+    br_ok = bool(shutil.which("bench-run", path=search_path))
+    print(f"  build/bench      : bg-build={'OK' if bg_ok else 'MISSING'}, bench-run={'OK' if br_ok else 'MISSING'}")
+
+    print("\n=== Palier 1A — Workspace CLIs ===")
+    for cli in ("dsh", "codex", "gemini-with-env", "dev-delegate"):
+        found = shutil.which(cli, path=search_path)
+        print(f"  {cli:16s} : {'OK' if found else 'MISSING'}")
+    dev_cd = read_json(DEV_CACHE_PATH) or {}
+    now = time.time()
+    active_dev_cd = {k: int(v - now) for k, v in dev_cd.items() if isinstance(v, (int, float)) and v > now}
+    if active_dev_cd:
+        print("  cooldowns        : " + ", ".join(f"{k} ({s}s)" for k, s in sorted(active_dev_cd.items())))
+    else:
+        print("  cooldowns        : none")
+
+    print("\n=== Palier 1B — llm-free (6 APIs) ===")
+    for label, env_key in (
+        ("gemini", "GEMINI_API_KEY"),
+        ("nvidia", "NVIDIA_API_KEY"),
+        ("openrouter", "OPENROUTER_API_KEY"),
+        ("infron", "INFRON_API_KEY"),
+        ("groq", "GROQ_API_KEY"),
+        ("opencode", "OPENCODE_GO_API_KEY"),
+    ):
+        print(f"  {label:12s} : {'OK' if env.get(env_key) else 'MISSING'}")
+
+    cd = read_json(CACHE_PATH) or {}
+    now = time.time()
+    active_cd = {k: int(v - now) for k, v in cd.items() if isinstance(v, (int, float)) and v > now}
+    if active_cd:
+        print("  cooldowns    : " + ", ".join(f"{k} ({s}s)" for k, s in sorted(active_cd.items())))
+    else:
+        print("  cooldowns    : none")
+
+    print("\n=== OpenRouter Budget Audit ===")
+    print("  " + check_openrouter_budget(env.get("OPENROUTER_API_KEY", "")))
+
+    if args.bench:
+        print("\n=== Live Provider Benchmark ===")
+        provs = ["gemini", "nvidia", "openrouter", "infron", "groq", "opencode"]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+            for prov, ok, dt, msg in ex.map(bench_provider, provs):
+                status = "OK" if ok else "FAIL"
+                print(f"  {prov:12s} : {status:4s} ({dt:.2f}s) -> {msg}")
+
+
+if __name__ == "__main__":
+    main()

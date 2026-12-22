@@ -1,0 +1,690 @@
+#!/usr/bin/env python3
+"""Smart zero-dependency router CLI for 5 free LLM APIs:
+  - Google AI Studio (gemini-helium, gemini-3.8-flash, gemini-3.1-flash-lite) [native REST]
+  - NVIDIA NIM (nemotron-3-ultra-550b, nemotron-3.5-super-vl, qwen4-35b)
+  - OpenRouter (:free ONLY, 1,000 req/day) [hard $0 spend guard]
+  - Infron AI (:free ONLY, 1,000 req/day) [hard $0 spend guard]
+  - Groq (gpt-oss-120b, qwen3.8-27b, >300 tok/s)
+
+Reads keys from ~/.gemini/.env (never prints keys).
+Includes local cooldown circuit-breaker (~/.cache/llm-free/cooldown.json) to skip
+temporarily rate-limited (429) or failing upstreams without wasting latency."""
+
+import argparse
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+ENV_PATH = os.path.expanduser("~/.gemini/.env")
+CACHE_PATH = os.path.expanduser("~/.cache/llm-free/cooldown.json")
+COOLDOWN_429_SEC = 180
+COOLDOWN_ERR_SEC = 120
+LONG_PROMPT_CHAR_THRESHOLD = 100_000  # ~25k+ tokens -> auto-promote to 1M-ctx chain
+PIPELINE_LONG_THRESHOLD = 80_000
+SHORT_PROMPT_CHAR_THRESHOLD = 350
+DIFF_CHAR_CAP = 120_000
+
+CODE_SIGNAL_RE = re.compile(
+    r"(?:```|Traceback\b|diff --git|\bdef\s+\w+\s*\(|\bclass\s+\w+|\bfunction\s+\w+\s*\()"
+)
+REASON_KEYWORDS_RE = re.compile(
+    r"(?:architect|compar|audit|optimi|pourquoi|analyse|debug|plan|preuve|design|sécurité|security|refactor)",
+    re.IGNORECASE,
+)
+ADAPTIVE_MAX_TOKENS = {
+    "fast": 1024,
+    "auto": 2048,
+    "code": 4096,
+    "reason": 4096,
+    "long": 4096,
+}
+ADAPTIVE_TIMEOUTS = {
+    "fast": 20,
+    "auto": 30,
+    "code": 30,
+    "reason": 30,
+    "long": 45,
+}
+
+GEMINI_ALLOWED_FREE = {
+    "gemini-helium",
+    "gemini-4-helium",
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-3.1-pro-preview",
+}
+
+PROVIDERS = {
+    "gemini": {
+        "kind": "gemini",
+        "url": "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        "key_env": "GEMINI_API_KEY",
+        "default_model": "gemini-helium",
+        "fast_model": "gemini-3.1-flash-lite",
+        "fallback_model": "gemini-3.8-flash",
+    },
+    "nvidia": {
+        "kind": "openai",
+        "url": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "key_env": "NVIDIA_API_KEY",
+        "default_model": "nvidia/nemotron-3-ultra-550b-a55b",
+        "fast_model": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "fallback_model": "qwen/qwen4-35b-a3b",
+    },
+    "openrouter": {
+        "kind": "openai",
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "key_env": "OPENROUTER_API_KEY",
+        "default_model": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "fast_model": "nvidia/nemotron-3.5-lightning:free",
+        "fallback_model": "openrouter/free",
+    },
+    "infron": {
+        "kind": "openai",
+        "url": "https://llm.onerouter.pro/v1/chat/completions",
+        "key_env": "INFRON_API_KEY",
+        "default_model": "deepseek/deepseek-v4.1-flash-1017:free",
+        "fast_model": "qwen/qwen3.8-27b:free",
+        "fallback_model": "qwen/qwen3.8-27b:free",
+    },
+    "groq": {
+        "kind": "openai",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "key_env": "GROQ_API_KEY",
+        "default_model": "openai/gpt-oss-120b",
+        "fast_model": "openai/gpt-oss-120b",
+        "fallback_model": "qwen/qwen3.8-27b",
+    },
+    "opencode": {
+        "kind": "openai",
+        "url": "https://opencode.ai/inference/go/v1/chat/completions",
+        "key_env": "OPENCODE_GO_API_KEY",
+        "default_model": "mimo-v2.6-pro",
+        "fast_model": "mimo-v2.6-flash",
+        "fallback_model": "deepseek-v4.1-flash",
+    },
+}
+
+# Empirically tuned symbiotic chains (v3.4):
+# - Free APIs absorb trivial/draft traffic.
+# - OpenCode Go uses ONLY Eco/Pro models automatically (20%/5h, 50%/week shared pool).
+#   Heavy Go models (gpt-6-luna, gemini-4-argon, kimi-k3*, grok-4.7, *-fast) require explicit -p opencode -m.
+TASK_CHAINS = {
+    "auto": [
+        ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
+        ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        ("opencode", "mimo-v2.6-pro"),
+        ("infron", "deepseek/deepseek-v4.1-flash-1017:free"),
+        ("opencode", "deepseek-v4.1-flash"),
+        ("gemini", "gemini-helium"),
+        ("groq", "openai/gpt-oss-120b"),
+    ],
+    "code": [
+        ("infron", "deepseek/deepseek-v4.1-flash-1017:free"),
+        ("opencode", "deepseek-v4.1-flash"),
+        ("opencode", "mimo-v2.6-pro"),
+        ("gemini", "gemini-helium"),
+        ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        ("nvidia", "qwen/qwen4-35b-a3b"),
+    ],
+    "reason": [
+        ("opencode", "mimo-v2.6-pro"),
+        ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
+        ("gemini", "gemini-helium"),
+        ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        ("opencode", "deepseek-v4.1-flash"),
+        ("infron", "deepseek/deepseek-v4.1-flash-1017:free"),
+    ],
+    "long": [
+        ("gemini", "gemini-helium"),
+        ("infron", "deepseek/deepseek-v4.1-flash-1017:free"),
+        ("openrouter", "nvidia/nemotron-3-ultra-550b-a55b:free"),
+        ("opencode", "deepseek-v4.1-flash"),
+        ("opencode", "mimo-v2.6-pro"),
+        ("opencode", "mimo-v2.6-flash"),
+    ],
+    "fast": [
+        ("groq", "openai/gpt-oss-120b"),
+        ("groq", "qwen/qwen3.8-27b"),
+        ("infron", "qwen/qwen3.8-27b:free"),
+        ("opencode", "mimo-v2.6-flash"),
+        ("nvidia", "nvidia/nemotron-3.5-lightning-30b-a3b"),
+    ],
+}
+
+
+def load_env(path: str) -> dict:
+    env = dict(os.environ)
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s and not s.startswith("#") and "=" in s:
+                    k, v = s.split("=", 1)
+                    env.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+    return env
+
+
+def ensure_free_model(prov: str, model: str) -> None:
+    """Hard $0 spend guard: blocks any paid model before network I/O."""
+    if prov == "openrouter" and not (model.endswith(":free") or model == "openrouter/free"):
+        raise ValueError(
+            f"BLOCKED paid OpenRouter model '{model}' ($0 guard: only ':free' or 'openrouter/free' allowed)"
+        )
+    if prov == "infron" and not model.endswith(":free"):
+        raise ValueError(
+            f"BLOCKED paid Infron model '{model}' ($0 guard: only ':free' models allowed)"
+        )
+    if prov == "gemini" and model not in GEMINI_ALLOWED_FREE:
+        raise ValueError(
+            f"BLOCKED unapproved Gemini model '{model}' (allowed: {', '.join(sorted(GEMINI_ALLOWED_FREE))})"
+        )
+    if prov == "opencode" and model == "deepseek-v4-pro":
+        raise ValueError(
+            "BLOCKED OpenCode Go model 'deepseek-v4-pro' (blocked by Europe/US hosting policy)"
+        )
+
+
+def load_cooldowns() -> dict:
+    try:
+        with open(CACHE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        now = time.time()
+        return {k: v for k, v in data.items() if isinstance(v, (int, float)) and v > now}
+    except Exception:
+        return {}
+
+
+def save_cooldowns(data: dict) -> None:
+    try:
+        os.makedirs(os.path.dirname(CACHE_PATH), exist_ok=True)
+        with open(CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+    except Exception:
+        pass
+
+
+def call_openai(url: str, api_key: str, model: str, system: str, user: str, max_tokens: int, timeout: int, prov: str = ""):
+    messages = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": user})
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "User-Agent": "llm-free/3.4",
+    }
+    if prov == "opencode":
+        headers["User-Agent"] = "opencode/1.0"
+        headers["x-opencode-session"] = f"ses_{uuid.uuid4().hex[:16]}"
+        headers["x-opencode-request"] = f"req_{uuid.uuid4().hex[:12]}"
+    payload = {"model": model, "messages": messages, "max_tokens": max_tokens}
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")[:220]
+        return False, e.code, f"HTTP {e.code}: {body}", None
+    except Exception as e:
+        return False, 0, str(e), None
+
+    choices = data.get("choices") or []
+    if not choices:
+        return False, 0, f"empty choices: {str(data)[:180]}", None
+    msg = choices[0].get("message") or {}
+    content = (msg.get("content") or "").strip()
+    if not content:
+        return False, 0, "empty content (increase --max-tokens)", None
+    return True, 200, content, data.get("model") or model
+
+
+def call_gemini(url_tmpl: str, api_key: str, model: str, system: str, user: str, max_tokens: int, timeout: int):
+    url = url_tmpl.format(model=model)
+    headers = {
+        "x-goog-api-key": api_key,
+        "Content-Type": "application/json",
+        "User-Agent": "llm-free/3.4",
+    }
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": user}]}],
+        "generationConfig": {"maxOutputTokens": max_tokens},
+    }
+    if system:
+        payload["systemInstruction"] = {"parts": [{"text": system}]}
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")[:220]
+        return False, e.code, f"HTTP {e.code}: {body}", None
+    except Exception as e:
+        return False, 0, str(e), None
+
+    cands = data.get("candidates") or []
+    if not cands:
+        return False, 0, f"empty candidates: {str(data)[:180]}", None
+    parts = (cands[0].get("content") or {}).get("parts") or []
+    text = "\n".join(p.get("text", "") for p in parts if not p.get("thought") and p.get("text")).strip()
+    if not text:
+        return False, 0, "empty text (increase --max-tokens)", None
+    return True, 200, text, model
+
+
+def resolve_task(args, user_content: str) -> str:
+    if args.fast:
+        return "fast"
+    if args.task != "auto":
+        return args.task
+    if len(user_content) >= LONG_PROMPT_CHAR_THRESHOLD:
+        return "long"
+    if args.diff or CODE_SIGNAL_RE.search(user_content):
+        return "code"
+    if len(user_content) < SHORT_PROMPT_CHAR_THRESHOLD and not REASON_KEYWORDS_RE.search(user_content):
+        return "fast"
+    return "auto"
+
+
+def build_plan(args, user_content: str):
+    resolved_task = resolve_task(args, user_content)
+    if args.provider != "auto":
+        prov = args.provider
+        cfg = PROVIDERS[prov]
+        if args.model:
+            ensure_free_model(prov, args.model)
+            return [(prov, args.model)], resolved_task
+        models = [cfg["fast_model"] if (args.fast or resolved_task == "fast") else cfg["default_model"]]
+        if "fallback_model" in cfg and cfg["fallback_model"] not in models:
+            models.append(cfg["fallback_model"])
+        return [(prov, m) for m in models], resolved_task
+
+    if args.model:
+        sys.stderr.write("llm-free: specify -p <provider> when using -m <model>\n")
+        sys.exit(2)
+
+    return list(TASK_CHAINS[resolved_task]), resolved_task
+
+
+def order_with_cooldown(plan, cooldowns: dict):
+    now = time.time()
+    fresh = [(pr, mo) for pr, mo in plan if cooldowns.get(f"{pr}/{mo}", 0) <= now]
+    cooled = [(pr, mo) for pr, mo in plan if cooldowns.get(f"{pr}/{mo}", 0) > now]
+    return fresh + cooled
+
+
+def run_pipeline(ordered, env: dict, cooldowns: dict, args, user_content: str, max_tokens: int) -> int:
+    # Stage 1: Fast specialist from the resolved task chain
+    dirty_cd = False
+    errors = []
+    stage1 = None
+    for prov, model in ordered:
+        prov, model, ok, code, out, used_model, elapsed = call_one(
+            prov, model, env, args.system, user_content, max_tokens, args.timeout
+        )
+        if code == -1:
+            errors.append(f"stage1 {prov}/{model}: {out}")
+            continue
+        if ok:
+            if f"{prov}/{model}" in cooldowns:
+                cooldowns.pop(f"{prov}/{model}", None)
+                dirty_cd = True
+            stage1 = (prov, used_model, elapsed, out)
+            break
+        if code == 429:
+            cooldowns[f"{prov}/{model}"] = time.time() + COOLDOWN_429_SEC
+            dirty_cd = True
+        elif code == 0 or code >= 500:
+            cooldowns[f"{prov}/{model}"] = time.time() + COOLDOWN_ERR_SEC
+            dirty_cd = True
+        errors.append(f"stage1 {prov}/{model}: {out}")
+
+    if not stage1:
+        if dirty_cd:
+            save_cooldowns(cooldowns)
+        sys.stderr.write("llm-free --pipeline failed at stage 1:\n  " + "\n  ".join(errors) + "\n")
+        return 1
+
+    s1_prov, s1_model, s1_elapsed, s1_out = stage1
+
+    # Stage 2: Complementary critic from a DIFFERENT provider family
+    critic_chain_name = "long" if len(user_content) >= PIPELINE_LONG_THRESHOLD else "reason"
+    base_critic = list(TASK_CHAINS[critic_chain_name])
+    if s1_prov != "opencode":
+        preferred_first = [
+            ("opencode", "mimo-v2.6-pro"),
+            ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
+            ("gemini", "gemini-helium"),
+        ]
+    else:
+        preferred_first = [
+            ("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
+            ("gemini", "gemini-helium"),
+        ]
+
+    critic_plan = []
+    seen = set()
+    for pair in preferred_first + base_critic:
+        if pair[0] == s1_prov or pair in seen:
+            continue
+        seen.add(pair)
+        critic_plan.append(pair)
+    critic_ordered = order_with_cooldown(critic_plan, cooldowns)
+
+    audit_system = (
+        "Tu es un auditeur technique exigeant. Corrige tout bug, oubli, imprécision ou "
+        "inefficacité du brouillon ci-dessous. Retourne UNIQUEMENT la réponse finale "
+        "vérifiée, concise et directement exploitable (sans méta-commentaire ni comparaison)."
+    )
+    audit_prompt = (
+        f"--- TÂCHE ORIGINALE ---\n{user_content}\n\n"
+        f"--- BROUILLON ({s1_prov}:{s1_model}) ---\n{s1_out}"
+    )
+
+    stage2 = None
+    for prov, model in critic_ordered:
+        prov, model, ok, code, out, used_model, elapsed = call_one(
+            prov, model, env, audit_system, audit_prompt, max_tokens, args.timeout
+        )
+        if code == -1:
+            errors.append(f"stage2 {prov}/{model}: {out}")
+            continue
+        if ok:
+            if f"{prov}/{model}" in cooldowns:
+                cooldowns.pop(f"{prov}/{model}", None)
+                dirty_cd = True
+            stage2 = (prov, used_model, elapsed, out)
+            break
+        if code == 429:
+            cooldowns[f"{prov}/{model}"] = time.time() + COOLDOWN_429_SEC
+            dirty_cd = True
+        elif code == 0 or code >= 500:
+            cooldowns[f"{prov}/{model}"] = time.time() + COOLDOWN_ERR_SEC
+            dirty_cd = True
+        errors.append(f"stage2 {prov}/{model}: {out}")
+
+    if dirty_cd:
+        save_cooldowns(cooldowns)
+
+    if stage2:
+        s2_prov, s2_model, s2_elapsed, s2_out = stage2
+        if args.verbose:
+            sys.stderr.write(
+                f"[llm-free pipeline] draft={s1_prov}:{s1_model} ({s1_elapsed:.2f}s) "
+                f"-> audit={s2_prov}:{s2_model} ({s2_elapsed:.2f}s)\n"
+            )
+        print(s2_out)
+        return 0
+
+    if args.verbose:
+        sys.stderr.write(f"[llm-free pipeline] draft={s1_prov}:{s1_model} ({s1_elapsed:.2f}s) -> audit=FAILED\n")
+    sys.stderr.write("llm-free --pipeline warning: audit stage failed, returning stage 1 draft\n")
+    print(s1_out)
+    return 0
+
+
+def call_one(prov: str, model: str, env: dict, system: str, user: str, max_tokens: int, timeout: int):
+    cfg = PROVIDERS[prov]
+    try:
+        ensure_free_model(prov, model)
+    except ValueError as e:
+        return prov, model, False, -1, str(e), model, 0.0
+
+    key = env.get(cfg["key_env"])
+    if not key:
+        return prov, model, False, -1, f"missing {cfg['key_env']}", model, 0.0
+
+    t0 = time.monotonic()
+    if cfg["kind"] == "gemini":
+        ok, code, out, used_model = call_gemini(
+            cfg["url"], key, model, system, user, max_tokens, timeout
+        )
+    else:
+        ok, code, out, used_model = call_openai(
+            cfg["url"], key, model, system, user, max_tokens, timeout, prov=prov
+        )
+    elapsed = time.monotonic() - t0
+    return prov, model, ok, code, out, (used_model or model), elapsed
+
+
+def read_git_diff() -> str:
+    for cmd in (["git", "diff"], ["git", "diff", "--cached"]):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+            if res.returncode == 0 and res.stdout.strip():
+                diff = res.stdout.strip()
+                if len(diff) > DIFF_CHAR_CAP:
+                    diff = diff[:DIFF_CHAR_CAP] + f"\n... [truncated to {DIFF_CHAR_CAP} chars]"
+                return diff
+        except Exception:
+            continue
+    return ""
+
+
+def run_consensus(ordered, env: dict, cooldowns: dict, args, user_content: str) -> int:
+    # Pick top 2 distinct providers from ordered candidates (skipping missing keys)
+    picked = []
+    seen_provs = set()
+    for prov, model in ordered:
+        if prov in seen_provs:
+            continue
+        if not env.get(PROVIDERS[prov]["key_env"]):
+            continue
+        picked.append((prov, model))
+        seen_provs.add(prov)
+        if len(picked) == 2:
+            break
+
+    if not picked:
+        sys.stderr.write("llm-free --consensus: no configured providers available\n")
+        return 1
+
+    # Also keep backups per provider slot if one fails
+    results = []
+    dirty_cd = False
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        futs = [
+            ex.submit(
+                call_one, prov, model, env, args.system, user_content, args.max_tokens, args.timeout
+            )
+            for prov, model in picked
+        ]
+        for fut in concurrent.futures.as_completed(futs):
+            results.append(fut.result())
+
+    used_models = {(p, m) for p, m, *_ in results}
+    ok_results = []
+    errors = []
+    for prov, model, ok, code, out, used_model, elapsed in results:
+        if ok:
+            if f"{prov}/{model}" in cooldowns:
+                cooldowns.pop(f"{prov}/{model}", None)
+                dirty_cd = True
+            ok_results.append((prov, used_model, elapsed, out))
+        else:
+            if code == 429:
+                cooldowns[f"{prov}/{model}"] = time.time() + COOLDOWN_429_SEC
+                dirty_cd = True
+            elif code == 0 or code >= 500:
+                cooldowns[f"{prov}/{model}"] = time.time() + COOLDOWN_ERR_SEC
+                dirty_cd = True
+            errors.append(f"{prov}/{model}: {out}")
+
+    # Fill up to 2 successful outputs from remaining distinct providers
+    if len(ok_results) < 2:
+        ok_provs = {p for p, *_ in ok_results}
+        for prov, model in ordered:
+            if len(ok_results) >= 2:
+                break
+            if (prov, model) in used_models or prov in ok_provs:
+                continue
+            p, m, ok, code, out, used_model, elapsed = call_one(
+                prov, model, env, args.system, user_content, args.max_tokens, args.timeout
+            )
+            used_models.add((p, m))
+            if ok:
+                if f"{p}/{m}" in cooldowns:
+                    cooldowns.pop(f"{p}/{m}", None)
+                    dirty_cd = True
+                ok_results.append((p, used_model, elapsed, out))
+                ok_provs.add(p)
+            else:
+                if code == 429:
+                    cooldowns[f"{p}/{m}"] = time.time() + COOLDOWN_429_SEC
+                    dirty_cd = True
+                elif code == 0 or code >= 500:
+                    cooldowns[f"{p}/{m}"] = time.time() + COOLDOWN_ERR_SEC
+                    dirty_cd = True
+                errors.append(f"{p}/{m}: {out}")
+
+    if dirty_cd:
+        save_cooldowns(cooldowns)
+
+    if not ok_results:
+        sys.stderr.write("llm-free --consensus failed:\n  " + "\n  ".join(errors) + "\n")
+        return 1
+
+    if args.verbose:
+        labels = ", ".join(f"{p}:{m} ({dt:.2f}s)" for p, m, dt, _ in ok_results)
+        sys.stderr.write(f"[llm-free consensus] {labels}\n")
+
+    for i, (prov, used_model, elapsed, out) in enumerate(ok_results, 1):
+        print(f"=== [{i}/{len(ok_results)}] {prov}:{used_model} ({elapsed:.2f}s) ===")
+        print(out)
+        if i < len(ok_results):
+            print()
+
+    if len(ok_results) < 2 and errors:
+        sys.stderr.write("llm-free --consensus warning (only 1 response): " + "; ".join(errors) + "\n")
+    return 0
+
+
+def print_status(env: dict) -> None:
+    cd = load_cooldowns()
+    now = time.time()
+    print("llm-free v3.4 — 6 providers ($0 extra spend guard ON, Eco/Pro symbiotic router)")
+    for prov, cfg in PROVIDERS.items():
+        present = "OK" if env.get(cfg["key_env"]) else "MISSING"
+        print(f"  {prov:10s} : key={present:7s} default={cfg['default_model']}")
+    if cd:
+        print("Active cooldowns:")
+        for k, until in sorted(cd.items()):
+            print(f"  {k} ({int(until - now)}s left)")
+    else:
+        print("Active cooldowns: none")
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Smart 5-provider router for free LLM APIs (Gemini Helium, NVIDIA, OpenRouter :free, Infron :free, Groq)."
+    )
+    p.add_argument("prompt", nargs="?", help="Prompt text (or omit / pass '-' to read stdin)")
+    p.add_argument("-t", "--task", choices=["auto", "code", "reason", "long", "fast"], default="auto")
+    p.add_argument("-p", "--provider", choices=["auto", "gemini", "nvidia", "openrouter", "infron", "groq", "opencode"], default="auto")
+    p.add_argument("-m", "--model", help="Explicit model override (requires -p; $0 guard active)")
+    p.add_argument("--fast", action="store_true", help="Alias for --task fast")
+    p.add_argument("-s", "--system", default="Réponds de manière concise, précise et directement exploitable.")
+    p.add_argument("-f", "--file", action="append", default=[], help="Attach file content (repeatable)")
+    p.add_argument("--diff", action="store_true", help="Attach current git diff (or git diff --cached, capped at 120k chars)")
+    p.add_argument("--consensus", action="store_true", help="Query 2 distinct top free providers in parallel")
+    p.add_argument("--pipeline", action="store_true", help="Symbiotic draft -> complementary audit -> 1 verified output")
+    p.add_argument("--max-tokens", type=int, default=None, help="Override adaptive max output tokens (1024/2048/4096)")
+    p.add_argument("--timeout", type=int, default=None, help="Override adaptive timeout (20s fast, 30s auto/code/reason, 45s long)")
+    p.add_argument("--no-cache", action="store_true", help="Ignore temporary rate-limit cooldown cache")
+    p.add_argument("--status", action="store_true", help="Show provider key status and active cooldowns")
+    p.add_argument("-v", "--verbose", action="store_true", help="Print selected provider/model on stderr")
+    args = p.parse_args()
+
+    env = load_env(ENV_PATH)
+    if args.status:
+        print_status(env)
+        return
+
+    parts = []
+    if args.prompt and args.prompt != "-":
+        parts.append(args.prompt)
+    if args.prompt == "-" or (not args.prompt and not sys.stdin.isatty()):
+        stdin_text = sys.stdin.read().strip()
+        if stdin_text:
+            parts.append(stdin_text)
+    for fp in args.file:
+        with open(fp, "r", encoding="utf-8", errors="replace") as fh:
+            parts.append(f"--- FILE: {fp} ---\n{fh.read()}")
+    if args.diff:
+        diff_text = read_git_diff()
+        if diff_text:
+            parts.append(f"--- GIT DIFF ---\n{diff_text}")
+        else:
+            sys.stderr.write("llm-free: --diff found no unstaged or staged git changes\n")
+
+    user_content = "\n\n".join(parts).strip()
+    if not user_content:
+        sys.stderr.write("llm-free: empty prompt\n")
+        sys.exit(2)
+
+    try:
+        plan, resolved_task = build_plan(args, user_content)
+    except ValueError as e:
+        sys.stderr.write(f"llm-free: {e}\n")
+        sys.exit(3)
+
+    if args.max_tokens is None:
+        args.max_tokens = ADAPTIVE_MAX_TOKENS.get(resolved_task, 2048)
+    if args.timeout is None:
+        args.timeout = ADAPTIVE_TIMEOUTS.get(resolved_task, 30)
+
+    cooldowns = {} if (args.no_cache or args.provider != "auto") else load_cooldowns()
+    ordered = order_with_cooldown(plan, cooldowns)
+
+    if args.pipeline:
+        sys.exit(run_pipeline(ordered, env, cooldowns, args, user_content, args.max_tokens))
+
+    if args.consensus:
+        sys.exit(run_consensus(ordered, env, cooldowns, args, user_content))
+
+    errors = []
+    dirty_cd = False
+    for prov, model in ordered:
+        prov, model, ok, code, out, used_model, elapsed = call_one(
+            prov, model, env, args.system, user_content, args.max_tokens, args.timeout
+        )
+        if code == -1:
+            errors.append(f"{prov}/{model}: {out}")
+            continue
+
+        if ok:
+            if f"{prov}/{model}" in cooldowns:
+                cooldowns.pop(f"{prov}/{model}", None)
+                dirty_cd = True
+            if dirty_cd:
+                save_cooldowns(cooldowns)
+            if args.verbose:
+                sys.stderr.write(f"[llm-free] {prov}:{used_model} ({elapsed:.2f}s)\n")
+            print(out)
+            return
+
+        # Record short cooldown on 429, 5xx, or network/timeout errors
+        if code == 429:
+            cooldowns[f"{prov}/{model}"] = time.time() + COOLDOWN_429_SEC
+            dirty_cd = True
+        elif code == 0 or code >= 500:
+            cooldowns[f"{prov}/{model}"] = time.time() + COOLDOWN_ERR_SEC
+            dirty_cd = True
+        errors.append(f"{prov}/{model}: {out}")
+
+    if dirty_cd:
+        save_cooldowns(cooldowns)
+    sys.stderr.write("llm-free failed:\n  " + "\n  ".join(errors) + "\n")
+    sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
