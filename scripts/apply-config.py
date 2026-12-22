@@ -72,7 +72,193 @@ def expand_home(text: str) -> str:
 
 
 def is_placeholder(value: str) -> bool:
-    return bool(PLACEHOLDER_RE.match(value.strip().strip('"').strip("'")))
+    s = value.strip().strip('"').strip("'")
+    return (
+        bool(PLACEHOLDER_RE.match(s))
+        or s in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY")
+        or s.startswith("dsh:")
+    )
+
+
+def _is_usable_secret(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    s = value.strip().strip('"').strip("'")
+    return bool(s) and not is_placeholder(s)
+
+
+_PROVIDER_ALIASES: dict[str, tuple[str, ...]] = {
+    "opencode-go": ("opencode-go", "opencode_go", "opencode", "opencode.ai/zen/go"),
+    "openrouter": ("openrouter", "openrouter.ai"),
+    "infron": ("infron", "infron.ai"),
+    "groq": ("groq", "api.groq.com"),
+    "tokenlab": ("tokenlab", "tokenlab.amd.com", "deepseek"),
+    "apinex": ("apinex",),
+    "routeway": ("routeway",),
+    "cheapllm": ("cheapllm",),
+    "artificial-analysis": ("artificial-analysis", "artificial_analysis", "artificialanalysis"),
+}
+
+_PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
+    "opencode-go": ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "infron": ("INFRON_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+    "tokenlab": ("TOKENLAB_API_KEY", "DEEPSEEK_API_KEY"),
+    "apinex": ("APINEX_API_KEY",),
+    "routeway": ("ROUTEWAY_API_KEY",),
+    "cheapllm": ("CHEAPLLM_API_KEY",),
+    "artificial-analysis": ("ARTIFICIAL_ANALYSIS_API_KEY",),
+}
+
+_ENV_KEY_TO_PROVIDER: dict[str, str] = {
+    "OPENCODE_GO_API_KEY": "opencode-go",
+    "DEEPSEEK_API_KEY": "tokenlab",
+    "ARTIFICIAL_ANALYSIS_API_KEY": "artificial-analysis",
+}
+
+_KEY_FIELD_NAMES = ("apiKey", "api_key", "key", "token", "access", "secret")
+
+
+def _match_provider_hint(hint: str) -> str | None:
+    low = hint.strip().lower()
+    if not low:
+        return None
+    for canonical, aliases in _PROVIDER_ALIASES.items():
+        for alias in aliases:
+            if low == alias or alias in low:
+                return canonical
+    return None
+
+
+def _extract_byok_keys(obj: Any, found: dict[str, str], hint: str = "") -> None:
+    """Recursively scan arbitrary BYOK JSON structures without ever logging secret values."""
+    if isinstance(obj, dict):
+        # Identify provider from explicit id/name/provider/baseUrl fields on this object
+        obj_hint_parts = [
+            str(obj.get(k) or "")
+            for k in ("provider", "providerId", "provider_id", "id", "name", "baseUrl", "baseURL", "base_url", "url", "endpoint")
+            if isinstance(obj.get(k), str)
+        ]
+        matched = _match_provider_hint(" ".join(obj_hint_parts)) or _match_provider_hint(hint)
+        if matched and matched not in found:
+            for kf in _KEY_FIELD_NAMES:
+                val = obj.get(kf)
+                if _is_usable_secret(val):
+                    found[matched] = val.strip()
+                    break
+        for k, v in obj.items():
+            if isinstance(v, str):
+                prov = _match_provider_hint(str(k))
+                if prov and prov not in found and _is_usable_secret(v):
+                    # Avoid mistaking URLs or short labels for API keys
+                    vs = v.strip()
+                    if not vs.startswith(("http://", "https://")) and len(vs) >= 12:
+                        found[prov] = vs
+            elif isinstance(v, (dict, list)):
+                _extract_byok_keys(v, found, hint=f"{hint} {k}".strip())
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_byok_keys(item, found, hint=hint)
+
+
+def discover_local_api_keys() -> dict[str, str]:
+    """Auto-discover existing user API keys across local tools (never prints or logs values).
+
+    Returns a mapping of canonical provider name -> API key.
+    """
+    found: dict[str, str] = {}
+
+    def _put(provider: str, value: Any) -> None:
+        if provider in found or not _is_usable_secret(value):
+            return
+        found[provider] = value.strip().strip('"').strip("'")
+
+    # 1) Process environment variables
+    for prov, env_names in _PROVIDER_ENV_VARS.items():
+        for ename in env_names:
+            _put(prov, os.environ.get(ename, ""))
+
+    # 2) Existing ~/.config/opencode/opencode.json
+    oc_path = HOME / ".config/opencode/opencode.json"
+    if oc_path.is_file():
+        raw = read_text_safe(oc_path)
+        if raw:
+            try:
+                data = json.loads(raw)
+                providers = data.get("provider") if isinstance(data, dict) else None
+                if isinstance(providers, dict):
+                    for pname, pcfg in providers.items():
+                        if not isinstance(pcfg, dict):
+                            continue
+                        opts = pcfg.get("options") if isinstance(pcfg.get("options"), dict) else {}
+                        canonical = _match_provider_hint(f"{pname} {opts.get('baseURL', '')}")
+                        if canonical:
+                            _put(canonical, opts.get("apiKey", ""))
+            except json.JSONDecodeError:
+                pass
+
+    # 3) OpenCode CLI auth store (~/.local/share/opencode/auth.json)
+    auth_path = HOME / ".local/share/opencode/auth.json"
+    if auth_path.is_file():
+        raw = read_text_safe(auth_path)
+        if raw:
+            try:
+                auth = json.loads(raw)
+                if isinstance(auth, dict):
+                    for pname, entry in auth.items():
+                        canonical = _match_provider_hint(str(pname))
+                        if not canonical:
+                            continue
+                        if isinstance(entry, dict):
+                            for kf in _KEY_FIELD_NAMES:
+                                _put(canonical, entry.get(kf, ""))
+                        elif isinstance(entry, str):
+                            _put(canonical, entry)
+            except json.JSONDecodeError:
+                pass
+
+    # 4) Existing ~/.gemini/config/free-router.env
+    env_path = HOME / ".gemini/config/free-router.env"
+    if env_path.is_file():
+        raw = read_text_safe(env_path)
+        if raw:
+            for line in raw.splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                k, v = s.split("=", 1)
+                k = k.strip()
+                for prov, env_names in _PROVIDER_ENV_VARS.items():
+                    if k in env_names:
+                        _put(prov, v)
+
+    # 5) ~/.dsh/.credentials.yaml
+    cred_path = HOME / ".dsh/.credentials.yaml"
+    if cred_path.is_file():
+        raw = read_text_safe(cred_path)
+        if raw:
+            for line in raw.splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or ":" not in s:
+                    continue
+                k, v = s.split(":", 1)
+                k = k.strip()
+                for prov, env_names in _PROVIDER_ENV_VARS.items():
+                    if k in env_names:
+                        _put(prov, v)
+
+    # 6) Antigravity BYOK secrets (~/.config/antigravity/byok-secrets.json)
+    byok_path = HOME / ".config/antigravity/byok-secrets.json"
+    if byok_path.is_file():
+        raw = read_text_safe(byok_path)
+        if raw:
+            try:
+                _extract_byok_keys(json.loads(raw), found)
+            except json.JSONDecodeError:
+                pass
+
+    return found
 
 
 def read_text_safe(path: Path) -> str | None:
@@ -631,7 +817,8 @@ def apply_free_router(tr: Tracker) -> None:
     if fr_bin.is_file():
         tr.copy(fr_bin, HOME / ".local/bin/free-router", executable=True)
 
-    # Merge env template
+    # Merge env template (with automatic local key discovery across OpenCode / dsh / BYOK / env)
+    discovered_keys = discover_local_api_keys()
     template_path = src_dir / "free-router.env.template"
     env_dst = HOME / ".gemini/config/free-router.env"
     if template_path.is_file():
@@ -672,8 +859,12 @@ def apply_free_router(tr: Tracker) -> None:
 
             if is_placeholder(val):
                 local_val = local_values.get(key, "")
+                prov = _ENV_KEY_TO_PROVIDER.get(key)
+                auto_val = discovered_keys.get(prov, "") if prov else ""
                 if local_val and not is_placeholder(local_val):
                     out_lines.append(f"{key}={local_val}")
+                elif auto_val and not is_placeholder(auto_val):
+                    out_lines.append(f"{key}={auto_val}")
                 else:
                     out_lines.append(f"{key}={val}")
                     tr.note_missing(f"free-router.env:{key}")
@@ -715,6 +906,7 @@ def _merge_dict(
     prefix: str = "opencode.json",
     preserve_extra_local: bool = False,
     preserve_all_extra: bool = False,
+    discovered_keys: dict[str, str] | None = None,
     _parts: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Recursively merge template dict into local, preserving secrets and tracking placeholders."""
@@ -737,13 +929,21 @@ def _merge_dict(
                 prefix=path,
                 preserve_extra_local=child_preserve,
                 preserve_all_extra=preserve_all_extra,
+                discovered_keys=discovered_keys,
                 _parts=child_parts,
             )
         elif isinstance(tval, list):
             result[key] = tval
         elif isinstance(tval, str) and is_placeholder(tval):
+            auto_val = ""
+            if discovered_keys and len(_parts) >= 2 and _parts[0] == "provider" and key == "apiKey":
+                canonical = _match_provider_hint(_parts[1])
+                if canonical:
+                    auto_val = discovered_keys.get(canonical, "")
             if isinstance(lval, str) and lval and not is_placeholder(lval):
                 result[key] = lval
+            elif auto_val and not is_placeholder(auto_val):
+                result[key] = auto_val
             else:
                 result[key] = tval
                 tr.note_missing(path)
@@ -818,7 +1018,7 @@ def apply_opencode(tr: Tracker) -> None:
                             local = None
 
             if local is not None:
-                merged = _merge_dict(template, local, tr)
+                merged = _merge_dict(template, local, tr, discovered_keys=discover_local_api_keys())
                 content = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
                 tr.write(dst_json, content, mode=0o600)
 

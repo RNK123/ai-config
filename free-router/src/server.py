@@ -40,6 +40,130 @@ MAX_CONTEXT_BYTES_MEGA = 1_600_000
 MAX_CONTEXT_BYTES_CLI = 250_000
 
 
+def _is_placeholder_key(val: str) -> bool:
+    s = (val or "").strip().strip('"').strip("'")
+    return (
+        not s
+        or s.startswith("__YOUR_")
+        or s in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY")
+        or s.startswith("dsh:")
+    )
+
+
+_PROVIDER_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "opencode-go": ("opencode-go", "opencode_go", "opencode", "opencode.ai/zen/go"),
+    "openrouter": ("openrouter", "openrouter.ai"),
+    "infron": ("infron", "infron.ai"),
+    "groq": ("groq", "api.groq.com"),
+    "tokenlab": ("tokenlab", "tokenlab.amd.com", "deepseek"),
+    "apinex": ("apinex",),
+    "routeway": ("routeway",),
+    "cheapllm": ("cheapllm",),
+}
+
+_PROVIDER_ENV_NAMES: dict[str, tuple[str, ...]] = {
+    "opencode-go": ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"),
+    "openrouter": ("OPENROUTER_API_KEY",),
+    "infron": ("INFRON_API_KEY",),
+    "groq": ("GROQ_API_KEY",),
+    "tokenlab": ("TOKENLAB_API_KEY", "DEEPSEEK_API_KEY"),
+    "apinex": ("APINEX_API_KEY",),
+    "routeway": ("ROUTEWAY_API_KEY",),
+    "cheapllm": ("CHEAPLLM_API_KEY",),
+}
+
+_KEY_FIELD_NAMES = ("apiKey", "api_key", "key", "token", "access", "secret")
+
+
+def _match_provider_alias(hint: str) -> str | None:
+    low = hint.strip().lower()
+    if not low:
+        return None
+    for canonical, aliases in _PROVIDER_KEY_ALIASES.items():
+        for alias in aliases:
+            if low == alias or alias in low:
+                return canonical
+    return None
+
+
+def _scan_byok_object(obj: object, found: dict[str, str], hint: str = "") -> None:
+    if isinstance(obj, dict):
+        parts = [
+            str(obj.get(k) or "")
+            for k in ("provider", "providerId", "provider_id", "id", "name", "baseUrl", "baseURL", "base_url", "url", "endpoint")
+            if isinstance(obj.get(k), str)
+        ]
+        matched = _match_provider_alias(" ".join(parts)) or _match_provider_alias(hint)
+        if matched and matched not in found:
+            for kf in _KEY_FIELD_NAMES:
+                val = obj.get(kf)
+                if isinstance(val, str) and not _is_placeholder_key(val):
+                    found[matched] = val.strip()
+                    break
+        for k, v in obj.items():
+            if isinstance(v, str):
+                prov = _match_provider_alias(str(k))
+                if prov and prov not in found and not _is_placeholder_key(v):
+                    vs = v.strip()
+                    if not vs.startswith(("http://", "https://")) and len(vs) >= 12:
+                        found[prov] = vs
+            elif isinstance(v, (dict, list)):
+                _scan_byok_object(v, found, hint=f"{hint} {k}".strip())
+    elif isinstance(obj, list):
+        for item in obj:
+            _scan_byok_object(item, found, hint=hint)
+
+
+def discover_local_provider_keys() -> dict[str, str]:
+    """Auto-discover local API keys across env, OpenCode auth.json, dsh credentials, and Antigravity BYOK."""
+    found: dict[str, str] = {}
+
+    def _put(provider: str, value: object) -> None:
+        if provider in found or not isinstance(value, str):
+            return
+        v = value.strip().strip('"').strip("'")
+        if not _is_placeholder_key(v):
+            found[provider] = v
+
+    for prov, env_names in _PROVIDER_ENV_NAMES.items():
+        for ename in env_names:
+            _put(prov, os.environ.get(ename, ""))
+
+    auth_path = Path.home() / ".local" / "share" / "opencode" / "auth.json"
+    if auth_path.is_file():
+        try:
+            auth = json.loads(auth_path.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(auth, dict):
+                for pname, entry in auth.items():
+                    canonical = _match_provider_alias(str(pname))
+                    if not canonical:
+                        continue
+                    if isinstance(entry, dict):
+                        for kf in _KEY_FIELD_NAMES:
+                            _put(canonical, entry.get(kf, ""))
+                    elif isinstance(entry, str):
+                        _put(canonical, entry)
+        except Exception:
+            pass
+
+    for prov, env_names in _PROVIDER_ENV_NAMES.items():
+        if prov in found:
+            continue
+        for ename in env_names:
+            val = resolve_dsh_credential(ename)
+            if val:
+                _put(prov, val)
+
+    byok_path = Path.home() / ".config" / "antigravity" / "byok-secrets.json"
+    if byok_path.is_file():
+        try:
+            _scan_byok_object(json.loads(byok_path.read_text(encoding="utf-8", errors="replace")), found)
+        except Exception:
+            pass
+
+    return found
+
+
 def resolve_dsh_credential(ref_name: str) -> str:
     cred_path = Path.home() / ".dsh" / ".credentials.yaml"
     if not cred_path.is_file():
@@ -163,13 +287,16 @@ def load_config() -> dict:
             if key in cfg and val:
                 cfg[key] = val
     api_key = cfg["DEEPSEEK_API_KEY"]
+    discovered = discover_local_provider_keys()
     if api_key.startswith("dsh:"):
         cfg["DEEPSEEK_API_KEY"] = resolve_dsh_credential(api_key[4:].strip())
-    elif not api_key and "tokenlab.amd.com" in cfg["DEEPSEEK_API_BASE"]:
-        cfg["DEEPSEEK_API_KEY"] = resolve_dsh_credential("TOKENLAB_API_KEY")
+    elif _is_placeholder_key(api_key) and "tokenlab.amd.com" in cfg["DEEPSEEK_API_BASE"]:
+        cfg["DEEPSEEK_API_KEY"] = discovered.get("tokenlab", "") or resolve_dsh_credential("TOKENLAB_API_KEY")
     go_key = cfg.get("OPENCODE_GO_API_KEY", "")
     if go_key.startswith("dsh:"):
         cfg["OPENCODE_GO_API_KEY"] = resolve_dsh_credential(go_key[4:].strip())
+    elif _is_placeholder_key(go_key):
+        cfg["OPENCODE_GO_API_KEY"] = discovered.get("opencode-go", "")
     return cfg
 
 
@@ -374,14 +501,18 @@ def _resolve_spec_list(raw_specs: str, cfg: dict, providers: dict) -> list[tuple
             opts = prov.get("options") or {}
             base = str(opts.get("baseURL") or "").rstrip("/")
             key = str(opts.get("apiKey") or "")
+            if _is_placeholder_key(key):
+                key = str(opts.get("_auto_apiKey") or "")
             if not (_is_zero_cost_allowed(prov_name, model_id, cfg=cfg) and _is_zero_cost_allowed(base, model_id, cfg=cfg)):
                 continue
-            if not (base and key):
-                sys.stderr.write(f"free-router: skipping incomplete provider '{prov_name}' for spec '{spec}'\n")
+            if not base or _is_placeholder_key(key):
+                sys.stderr.write(f"free-router: skipping unconfigured provider '{prov_name}' for spec '{spec}'\n")
                 continue
             resolved.append((base, key, model_id, f"{prov_name}/{model_id}"))
             continue
         # Otherwise treat as another model on the primary base URL
+        if _is_placeholder_key(cfg.get("DEEPSEEK_API_KEY", "")):
+            continue
         resolved.append((cfg["DEEPSEEK_API_BASE"].rstrip("/"), cfg["DEEPSEEK_API_KEY"], spec, spec))
     return resolved
 
@@ -402,11 +533,26 @@ def _resolve_http_pools(
     chain_key: str | None = None,
     primary_key: str | None = None,
 ) -> tuple[list[tuple[str, str, str, str]], list[tuple[str, str, str, str]]]:
-    providers = dict(load_opencode_providers())
+    providers = {
+        k: (dict(v) if isinstance(v, dict) else v)
+        for k, v in load_opencode_providers().items()
+    }
+    discovered = discover_local_provider_keys()
+    for pname, pcfg in providers.items():
+        if not isinstance(pcfg, dict):
+            continue
+        opts = dict(pcfg.get("options") or {})
+        if _is_placeholder_key(str(opts.get("apiKey") or "")):
+            canonical = _match_provider_alias(f"{pname} {opts.get('baseURL', '')}")
+            if canonical and discovered.get(canonical):
+                opts["_auto_apiKey"] = discovered[canonical]
+        pcfg["options"] = opts
     if "opencode-go" not in providers:
         go_key = (cfg.get("OPENCODE_GO_API_KEY") or "").strip()
+        if _is_placeholder_key(go_key):
+            go_key = discovered.get("opencode-go", "")
         go_base = (cfg.get("OPENCODE_GO_API_BASE") or "https://opencode.ai/zen/go/v1").strip().rstrip("/")
-        if go_key and go_base and go_key not in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY") and not go_key.startswith("__YOUR_"):
+        if go_base and not _is_placeholder_key(go_key):
             providers["opencode-go"] = {"options": {"baseURL": go_base, "apiKey": go_key}}
     primaries: list[tuple[str, str, str, str]] = []
     fallbacks: list[tuple[str, str, str, str]] = []
