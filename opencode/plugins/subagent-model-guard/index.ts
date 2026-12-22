@@ -75,6 +75,7 @@ const DEFAULT_ACTIVE_TTL_MS = 600_000
 const DEFAULT_MAX_PER_PROVIDER = 2
 const DEFAULT_OPENROUTER_PER_MINUTE = 20
 const DEFAULT_OPENROUTER_WINDOW_MS = 60_000
+const DEFAULT_MAX_FOLLOW_UPS_PER_CHILD = 1
 const FALLBACK_ROUTE = "tokenlab/DeepSeek-V4.1-Flash"
 const MAX_TRACKED_SESSIONS = 500
 const MAX_ACTIVE_ENTRIES = 500
@@ -89,6 +90,8 @@ type SharedRegistryState = {
   activeByParent: Map<string, string[]>
   spawnHistory: Record<string, number[]>
   recentlyEndedChildren: Map<string, number>
+  followUpCounts: Map<string, number>
+  callToFollowUp: Map<string, string>
 }
 
 function createRegistryState(): SharedRegistryState {
@@ -100,6 +103,8 @@ function createRegistryState(): SharedRegistryState {
     activeByParent: new Map(),
     spawnHistory: {},
     recentlyEndedChildren: new Map(),
+    followUpCounts: new Map(),
+    callToFollowUp: new Map(),
   }
 }
 
@@ -115,6 +120,8 @@ function getRegistryState(shared: boolean): SharedRegistryState {
   if (!(state.callToActive instanceof Map)) state.callToActive = new Map()
   if (!(state.activeByParent instanceof Map)) state.activeByParent = new Map()
   if (!(state.recentlyEndedChildren instanceof Map)) state.recentlyEndedChildren = new Map()
+  if (!(state.followUpCounts instanceof Map)) state.followUpCounts = new Map()
+  if (!(state.callToFollowUp instanceof Map)) state.callToFollowUp = new Map()
   if (!state.spawnHistory || typeof state.spawnHistory !== "object") state.spawnHistory = {}
   return state
 }
@@ -439,6 +446,10 @@ function positiveInt(value: unknown, fallback: number) {
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback
 }
 
+function nonNegativeInt(value: unknown, fallback: number) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : fallback
+}
+
 function toolName(event: any) {
   const raw = event?.tool ?? event?.name ?? event?.info?.name ?? event?.info?.id
   return typeof raw === "string" && raw ? raw.toLowerCase() : ""
@@ -559,6 +570,7 @@ export default {
     const activeTtlMs = positiveInt(options.activeTtlMs, DEFAULT_ACTIVE_TTL_MS)
     const maxOpenRouterPerMinute = positiveInt(options.maxOpenRouterPerMinute, DEFAULT_OPENROUTER_PER_MINUTE)
     const openRouterWindowMs = positiveInt(options.openRouterWindowMs, DEFAULT_OPENROUTER_WINDOW_MS)
+    const maxFollowUpsPerChild = nonNegativeInt(options.maxFollowUpsPerChild, DEFAULT_MAX_FOLLOW_UPS_PER_CHILD)
     const allowPaidP2 = options.allowPaidP2 === true
     const allowPaidP1ForAll = options.allowPaidP1ForAll === true
     const allowUnknownRoutes = options.allowUnknownRoutes === true
@@ -591,6 +603,7 @@ export default {
       `apinex=${capFor("apinex")}`,
       `routeway=${capFor("routeway")}`,
       `openrouter=${maxOpenRouterPerMinute}/${openRouterWindowMs}ms`,
+      `maxFollowUps=${maxFollowUpsPerChild}`,
       `allowPaidP2=${allowPaidP2}`,
       `allowUnknownRoutes=${allowUnknownRoutes}`,
       `configPath=${configPath}`,
@@ -618,6 +631,8 @@ export default {
     const spawnHistory = reg.spawnHistory
     const activeByParent = reg.activeByParent
     const recentlyEndedChildren = reg.recentlyEndedChildren
+    const followUpCounts = reg.followUpCounts
+    const callToFollowUp = reg.callToFollowUp
     // sessionID -> parentSessionID observed on the session object
     const parentSessionOf = new Map<string, string>()
 
@@ -1067,7 +1082,8 @@ export default {
 
       // Follow-up to an existing subagent session: not a new spawn. Consumes
       // no concurrency slot and refreshes the TTL of the matching active entry,
-      // but still validates an explicitly provided model against route policy.
+      // but still validates an explicitly provided model against route policy
+      // and caps cumulative follow-ups per child so step caps cannot be bypassed.
       const followUpSessionID = stringOrEmpty(input.sessionID ?? input.sessionId)
       if (followUpSessionID) {
         const now = Date.now()
@@ -1081,8 +1097,32 @@ export default {
           }
           enforceRoutePolicy(agent, followRoute)
         }
+        const usedFollowUps = followUpCounts.get(followUpSessionID) ?? 0
+        if (usedFollowUps >= maxFollowUpsPerChild) {
+          logInfo("blocked", `session=${sessionKey}`, `agent=${agent}`, "follow-up-cap", `childSession=${followUpSessionID}`, `${usedFollowUps}/${maxFollowUpsPerChild}`)
+          throw new Error(
+            `[subagent-model-guard] Limite de reprises atteinte pour le sous-agent ${followUpSessionID} (${usedFollowUps}/${maxFollowUpsPerChild}) : ` +
+              `empiler des follow-ups via \`sessionID\` contourne le plafond d'étapes (AGENTS.md §1) et provoque des compactions internes. ` +
+              `Résume ce qu'il a trouvé et lance un NOUVEAU sous-agent frais et borné (sans \`sessionID\`), ou escalade une fois à \`architect\`.`,
+          )
+        }
+        if (followUpCounts.size >= MAX_TRACKED_SESSIONS && !followUpCounts.has(followUpSessionID)) {
+          const oldest = followUpCounts.keys().next().value as string | undefined
+          if (oldest !== undefined) followUpCounts.delete(oldest)
+        }
+        followUpCounts.set(followUpSessionID, usedFollowUps + 1)
+        const followCallID = callIDOf(event)
+        if (followCallID) callToFollowUp.set(followCallID, followUpSessionID)
         const refreshed = refreshFollowUp(sessionKey, followRoute, followUpSessionID, now)
-        logInfo("allow", `session=${sessionKey}`, `agent=${agent}`, "follow-up", `childSession=${followUpSessionID}`, refreshed ? "ttl-refreshed" : "no-active-match")
+        logInfo(
+          "allow",
+          `session=${sessionKey}`,
+          `agent=${agent}`,
+          "follow-up",
+          `childSession=${followUpSessionID}`,
+          `count=${usedFollowUps + 1}/${maxFollowUpsPerChild}`,
+          refreshed ? "ttl-refreshed" : "no-active-match",
+        )
         return
       }
 
@@ -1167,7 +1207,20 @@ export default {
         if (!GUARDED_TOOLS.has(name)) return
         const callID = callIDOf(event)
         const input = inputOf(event)
-        const isFollowUp = Boolean(stringOrEmpty(input.sessionID ?? input.sessionId))
+        const followUpSessionID = stringOrEmpty(input.sessionID ?? input.sessionId)
+        const isFollowUp = Boolean(followUpSessionID)
+        if (isFollowUp) {
+          const trackedChild = callID ? callToFollowUp.get(callID) : undefined
+          if (callID) callToFollowUp.delete(callID)
+          if (event?.status === "error") {
+            const targetChild = trackedChild || followUpSessionID
+            const prev = followUpCounts.get(targetChild) ?? 0
+            if (prev <= 1) followUpCounts.delete(targetChild)
+            else followUpCounts.set(targetChild, prev - 1)
+            logInfo("rollback", `followUpChild=${targetChild}`, `remaining=${Math.max(0, prev - 1)}/${maxFollowUpsPerChild}`)
+          }
+          return
+        }
         if (event?.status === "error") {
           if (callID) rollbackFailedSpawn(callID)
           return
@@ -1340,6 +1393,8 @@ export default {
           childToActive.clear()
           callToActive.clear()
           recentlyEndedChildren.clear()
+          followUpCounts.clear()
+          callToFollowUp.clear()
         }
         for (const r of registrations) {
           try {

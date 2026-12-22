@@ -7,8 +7,8 @@
 // - tool hook "execute.before" counts direct tool calls per session:
 //     * delegation (subagent/task)                 -> always allowed (resets on execute.after if not errored)
 //     * exempt (skill/question/todowrite/...)      -> always allowed, not counted
-//     * recon (read/grep/glob/webfetch/websearch)  -> counted vs maxRecon
-//     * stateful (shell/edit/write/execute/...)    -> counted vs maxStateful
+//     * recon (read/grep/glob/webfetch/websearch/codegraph*) -> counted vs maxRecon & maxTotal
+//     * stateful (shell/edit/write/execute/...)    -> counted vs maxStateful & maxTotal
 //     * unknown tools                              -> treated as stateful
 // - tool hook "execute.after" resets counters after a delegation call succeeds
 //   (never when blocked by another plugin or returning status="error").
@@ -17,14 +17,19 @@
 // Subagent sessions (parentID set) are never guarded.
 
 const LOG_PREFIX = "[delegation-guard]"
-const DEFAULT_MAX_STATEFUL = 3
-const DEFAULT_MAX_RECON = 4
+const DEFAULT_MAX_STATEFUL = 2
+const DEFAULT_MAX_RECON = 3
+const DEFAULT_MAX_TOTAL = 4
 const MAX_TRACKED_SESSIONS = 500
 
 const DELEGATION_TOOLS = new Set(["subagent", "task"])
 const EXEMPT_TOOLS = new Set(["skill", "question", "todowrite", "todoread", "list"])
 const RECON_TOOLS = new Set(["read", "grep", "glob", "webfetch", "websearch"])
 const STATEFUL_TOOLS = new Set(["shell", "edit", "write", "execute", "apply_patch", "patch", "bash"])
+
+function isReconTool(name: string) {
+  return RECON_TOOLS.has(name) || name.includes("codegraph")
+}
 
 function logInfo(...args: any[]) {
   console.log(LOG_PREFIX, ...args)
@@ -67,8 +72,9 @@ export default {
 
     const maxStateful = positiveInt(options.maxStateful, DEFAULT_MAX_STATEFUL)
     const maxRecon = positiveInt(options.maxRecon, DEFAULT_MAX_RECON)
+    const maxTotal = positiveInt(options.maxTotal, DEFAULT_MAX_TOTAL)
 
-    logInfo("loaded", `maxStateful=${maxStateful}`, `maxRecon=${maxRecon}`)
+    logInfo("loaded", `maxStateful=${maxStateful}`, `maxRecon=${maxRecon}`, `maxTotal=${maxTotal}`)
 
     // sessionID -> { stateful, recon } counters for the current delegation cycle.
     const counters = new Map<string, { stateful: number; recon: number }>()
@@ -134,25 +140,27 @@ export default {
       if (EXEMPT_TOOLS.has(name)) return
       if (!(await isPrimarySession(sessionID))) return
 
-      const kind = RECON_TOOLS.has(name) ? "recon" : "stateful"
+      const kind = isReconTool(name) ? "recon" : "stateful"
       const limit = kind === "recon" ? maxRecon : maxStateful
       const entry = getCounters(sessionID)
       const used = entry[kind]
       const total = entry.stateful + entry.recon
 
-      if (used >= limit) {
-        logInfo("blocked", `session=${sessionID}`, `tool=${name || "(unknown)"}`, `${kind}=${used}/${limit}`)
+      if (used >= limit || total >= maxTotal) {
+        const reason = used >= limit ? `${kind}=${used}/${limit}` : `total=${total}/${maxTotal}`
+        logInfo("blocked", `session=${sessionID}`, `tool=${name || "(unknown)"}`, reason)
         throw new Error(
-          `[delegation-guard] Délégation obligatoire (AGENTS.md) : tu as déjà fait ${total} appels directs ` +
+          `[delegation-guard] Délégation obligatoire (AGENTS.md) : tu as déjà fait ${total}/${maxTotal} appels directs ` +
             `(${kind}: ${used}/${limit}) dans cette session primaire sans déléguer. ` +
-            `Tu ne dois pas faire le travail en solo. Appelle immédiatement l'outil subagent pour déléguer ` +
-            `le travail restant à un worker (ou architect/vision/mega/fast/etc.), puis reprends. ` +
-            `Les compteurs seront remis à zéro après l'appel subagent.`,
+            `Ne fais pas le travail en solo. Appelle immédiatement \`subagent\` avec le bon spécialiste : ` +
+            `\`explore\` (lecture/vérif/recon, 15 étapes), \`vision\` (images/captures/PDF/UI), ` +
+            `\`worker\` (shell/édition), \`architect\` (architecture/déblocage), ou \`mega\` (gros logs). ` +
+            `Les compteurs seront remis à zéro après l'appel \`subagent\`.`,
         )
       }
 
       entry[kind] = used + 1
-      logInfo("counted", `session=${sessionID}`, `tool=${name || "(unknown)"}`, `${kind}=${used + 1}/${limit}`)
+      logInfo("counted", `session=${sessionID}`, `tool=${name || "(unknown)"}`, `${kind}=${used + 1}/${limit}`, `total=${total + 1}/${maxTotal}`)
     }
 
     function afterTool(event: any) {

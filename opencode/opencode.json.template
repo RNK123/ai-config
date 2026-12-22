@@ -25,13 +25,16 @@
     {
       "package": "$HOME/.config/opencode/plugins/delegation-guard",
       "options": {
-        "maxStateful": 3,
-        "maxRecon": 4
+        "maxStateful": 2,
+        "maxRecon": 3,
+        "maxTotal": 4
       }
     },
     {
       "package": "$HOME/.config/opencode/plugins/subagent-model-guard",
-      "options": {}
+      "options": {
+        "maxFollowUpsPerChild": 1
+      }
     }
   ],
   "compaction": {
