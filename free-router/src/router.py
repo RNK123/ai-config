@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import common
+import quota as quota_tracker
 
 STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
 STATE_PATH = STATE_DIR / "router-state.json"
@@ -229,8 +230,12 @@ def _check_eligibility(
     primary_rpd_caps: dict[str, int],
     is_primary: bool,
     hard_rpd_caps: dict[str, int] | None = None,
+    pacing: dict[str, Any] | None = None,
 ) -> tuple[str, float]:
     """Return (status, retry_at_ts): 'eligible', 'rpd_demoted', 'hard_rpd_exceeded', or 'deferred'."""
+    if pacing and pacing.get("hard_block"):
+        return "hard_rpd_exceeded", 0.0
+
     if hard_rpd_caps is not None:
         hard_cap = hard_rpd_caps.get(prov)
         if hard_cap is not None and hard_cap > 0 and _provider_daily_count(state, prov, today) >= hard_cap:
@@ -240,6 +245,10 @@ def _check_eligibility(
     if cd > now:
         return "deferred", cd
 
+    defer_until = float((pacing or {}).get("defer_until") or 0.0)
+    if defer_until > now:
+        return "deferred", defer_until
+
     rpm_cap = rpm_caps.get(prov)
     if rpm_cap is not None and rpm_cap > 0:
         timestamps = (state.get("provider_rpm") or {}).get(prov) or []
@@ -248,9 +257,12 @@ def _check_eligibility(
             return "deferred", oldest + 60.0
 
     if is_primary:
-        rpd_cap = primary_rpd_caps.get(prov)
-        if rpd_cap is not None and _provider_daily_count(state, prov, today) >= rpd_cap:
+        if pacing and pacing.get("demote_primary"):
             return "rpd_demoted", 0.0
+        if not (pacing and pacing.get("lift_primary_rpd")):
+            rpd_cap = primary_rpd_caps.get(prov)
+            if rpd_cap is not None and _provider_daily_count(state, prov, today) >= rpd_cap:
+                return "rpd_demoted", 0.0
 
     return "eligible", 0.0
 
@@ -274,15 +286,17 @@ def plan_and_claim_first(
     state_path: Path = STATE_PATH,
     lock_path: Path = LOCK_PATH,
     now: float | None = None,
+    quota_snapshot: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[str, bool, bool]], str | None]:
     """Build the ordered candidate plan and atomically claim the first candidate.
 
     Returns (plan, claimed_first_label), where each item in `plan` is:
       (label, is_primary_slot, is_deferred_slot)
     - Eligible primary models are ranked by:
-        (provider_calls_last_60s, last_used_timestamp, configured_index)
-      so burst/parallel requests spread across distinct providers while calm
-      requests rotate evenly through every S-tier model in the primary pool.
+        (fail_penalty, pacing_rank, provider_calls_last_60s, last_used_timestamp, configured_index)
+      so healthy burn-mode providers lead ahead of normal and conserve providers,
+      burst/parallel requests spread across distinct providers, and calm requests
+      rotate evenly through every S-tier model in the primary pool.
     - Primary models that hit only their daily primary RPD soft cap (e.g.
       OpenRouter 12/day) are demoted cleanly to the front of fallback (ahead
       of weaker models) so quality stays high if all other primaries fail.
@@ -308,25 +322,40 @@ def plan_and_claim_first(
     rpm_caps = _rpm_caps(cfg)
     rpd_caps = _primary_rpd_caps(cfg)
     hard_rpd_caps = _hard_rpd_caps(cfg)
+    if quota_snapshot is None and state_path == STATE_PATH:
+        q_snap = quota_tracker.get_quota_snapshot(cfg, refresh_async=True)
+    else:
+        q_snap = quota_snapshot
 
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         today = _today_str(ts)
         last_used = state.get("last_used") or {}
         model_failures = state.get("model_failures") or {}
 
-        eligible_primary: list[tuple[tuple[int, int, float, int], str]] = []
+        eligible_primary: list[tuple[tuple[int, int, int, float, int], str]] = []
         rpd_demoted_primary: list[str] = []
         deferred_primary: list[tuple[tuple[float, int], str]] = []
         for idx, lbl in enumerate(primaries):
             prov = provider_from_label(lbl)
+            pacing = quota_tracker.get_provider_pacing(q_snap, prov, lbl, now=ts)
             status, retry_at = _check_eligibility(
-                state, lbl, prov, ts, today, rpm_caps, rpd_caps, is_primary=True, hard_rpd_caps=hard_rpd_caps
+                state,
+                lbl,
+                prov,
+                ts,
+                today,
+                rpm_caps,
+                rpd_caps,
+                is_primary=True,
+                hard_rpd_caps=hard_rpd_caps,
+                pacing=pacing,
             )
             if status == "hard_rpd_exceeded":
                 continue
             if status == "eligible":
                 fail_penalty = 1 if int(model_failures.get(lbl, 0)) >= 2 else 0
-                score = (fail_penalty, _provider_rpm_count(state, prov), float(last_used.get(lbl, 0.0)), idx)
+                pacing_rank = int(pacing.get("rank", 0))
+                score = (fail_penalty, pacing_rank, _provider_rpm_count(state, prov), float(last_used.get(lbl, 0.0)), idx)
                 eligible_primary.append((score, lbl))
             elif status == "rpd_demoted":
                 rpd_demoted_primary.append(lbl)
@@ -340,8 +369,18 @@ def plan_and_claim_first(
         deferred_fallback: list[tuple[tuple[float, int], str]] = []
         for idx, lbl in enumerate(fallbacks):
             prov = provider_from_label(lbl)
+            pacing = quota_tracker.get_provider_pacing(q_snap, prov, lbl, now=ts)
             status, retry_at = _check_eligibility(
-                state, lbl, prov, ts, today, rpm_caps, rpd_caps, is_primary=False, hard_rpd_caps=hard_rpd_caps
+                state,
+                lbl,
+                prov,
+                ts,
+                today,
+                rpm_caps,
+                rpd_caps,
+                is_primary=False,
+                hard_rpd_caps=hard_rpd_caps,
+                pacing=pacing,
             )
             if status == "hard_rpd_exceeded":
                 continue
@@ -375,16 +414,31 @@ def try_claim_candidate(
     state_path: Path = STATE_PATH,
     lock_path: Path = LOCK_PATH,
     now: float | None = None,
+    quota_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically verify eligibility (unless allow_deferred) and claim a subsequent attempt."""
     rpm_caps = _rpm_caps(cfg)
     rpd_caps = _primary_rpd_caps(cfg)
     hard_rpd_caps = _hard_rpd_caps(cfg)
     prov = provider_from_label(label)
+    if quota_snapshot is None and state_path == STATE_PATH:
+        q_snap = quota_tracker.get_quota_snapshot(cfg, refresh_async=False)
+    else:
+        q_snap = quota_snapshot
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         today = _today_str(ts)
+        pacing = quota_tracker.get_provider_pacing(q_snap, prov, label, now=ts)
         status, _ = _check_eligibility(
-            state, label, prov, ts, today, rpm_caps, rpd_caps, is_primary=is_primary, hard_rpd_caps=hard_rpd_caps
+            state,
+            label,
+            prov,
+            ts,
+            today,
+            rpm_caps,
+            rpd_caps,
+            is_primary=is_primary,
+            hard_rpd_caps=hard_rpd_caps,
+            pacing=pacing,
         )
         if status == "hard_rpd_exceeded":
             return False
@@ -579,6 +633,8 @@ def get_status_snapshot(
     *,
     state_path: Path = STATE_PATH,
     lock_path: Path = LOCK_PATH,
+    refresh_quota: bool = False,
+    quota_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     with _locked_state(state_path=state_path, lock_path=lock_path) as (state, ts):
         today = _today_str(ts)
@@ -610,9 +666,16 @@ def get_status_snapshot(
             }
             for lbl, info in sorted((state.get("model_cooldowns") or {}).items())
         }
-        return {
-            "today": today,
-            "providers": providers,
-            "cooldowns": cooldowns,
-            "stats": dict(sorted((state.get("stats") or {}).items())),
-        }
+    if quota_snapshot is not None:
+        q_snap = quota_snapshot
+    elif state_path == STATE_PATH:
+        q_snap = quota_tracker.get_quota_snapshot(cfg, refresh=refresh_quota, refresh_async=not refresh_quota)
+    else:
+        q_snap = None
+    return {
+        "today": today,
+        "providers": providers,
+        "cooldowns": cooldowns,
+        "stats": dict(sorted((state.get("stats") or {}).items())),
+        "quota": q_snap,
+    }

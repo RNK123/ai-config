@@ -157,8 +157,15 @@ def cmd_status(_ns: argparse.Namespace) -> None:
     import server as ds_server
 
     cfg = ds_server.load_config()
-    snap = ds_router.get_status_snapshot(cfg)
+    import quota as ds_quota
+
+    snap = ds_router.get_status_snapshot(cfg, refresh_quota=bool(getattr(_ns, "refresh", False)))
     print(f"Smart routing: {cfg.get('DEEPSEEK_SMART_ROUTING', '1')}  (date: {snap['today']})")
+    q_lines = ds_quota.format_quota_lines(snap.get("quota"))
+    if q_lines:
+        print("\nDynamic quota pacing:")
+        for line in q_lines:
+            print(line)
     print("\nProviders:")
     for prov, info in snap["providers"].items():
         rpm_cap = f"/{info['rpm_cap']}" if info["rpm_cap"] is not None else ""
@@ -178,6 +185,21 @@ def cmd_status(_ns: argparse.Namespace) -> None:
         print("\nModel stats:")
         for lbl, st in snap["stats"].items():
             print(f"  - {lbl:<56} ok={st.get('ok', 0):<4} err={st.get('err', 0):<3} avg={st.get('avg_s', 0.0)}s")
+
+
+def cmd_quota(ns: argparse.Namespace) -> None:
+    import json
+    import quota as ds_quota
+    import server as ds_server
+
+    cfg = ds_server.load_config()
+    snap = ds_quota.get_quota_snapshot(cfg, refresh=bool(ns.refresh), refresh_async=False)
+    if ns.json:
+        print(json.dumps(snap, indent=2, sort_keys=True))
+        return
+    print("Dynamic quota pacing:")
+    for line in ds_quota.format_quota_lines(snap):
+        print(line)
 
 
 def cmd_reset(_ns: argparse.Namespace) -> None:
@@ -307,7 +329,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.set_defaults(func=cmd_ask)
 
     p_status = sub.add_parser("status", help="Show smart router provider distribution, quotas, and cooldowns")
+    p_status.add_argument("--refresh", action="store_true", help="Force live quota API refresh before showing status")
     p_status.set_defaults(func=cmd_status)
+
+    p_quota = sub.add_parser("quota", help="Show or refresh live dynamic quota pacing (OpenCode Go, OpenRouter, rate-limit headers)")
+    p_quota.add_argument("--refresh", action="store_true", help="Force live quota API refresh (bypassing cache TTL)")
+    p_quota.add_argument("--json", action="store_true", help="Output raw quota state as JSON")
+    p_quota.set_defaults(func=cmd_quota)
 
     p_reset = sub.add_parser("reset-cooldowns", help="Clear all active model/provider cooldowns")
     p_reset.set_defaults(func=cmd_reset)

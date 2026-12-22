@@ -23,6 +23,7 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 import common  # noqa: E402
+import quota as quota_tracker  # noqa: E402
 import router as smart_router  # noqa: E402
 
 
@@ -57,6 +58,46 @@ def load_opencode_providers() -> dict:
         return data.get("provider") or {}
     except Exception:
         return {}
+
+
+ZERO_COST_FREE_ONLY_PROVIDERS = {"infron"}
+ZERO_COST_FREE_ONLY_HOSTS = ("infron.ai",)
+OPENROUTER_DEFAULT_PAID_ALLOWLIST = frozenset({
+    "deepseek/deepseek-v4.1-flash-1214",
+    "anthropic/claude-haiku-5.5",
+    "openai/gpt-6-luna",
+    "mistralai/mistral-5-flash",
+})
+OPENCODE_GO_DEFAULT_ALLOWLIST = frozenset({
+    # Free-on-Go ($0, off-quota)
+    "subq-savant-1.4-free",
+    "beam-contributor",
+    "iceman-contributor-free",
+    # Go Eco (>= 1,000 turns / 5h window)
+    "hy4-flash",
+    "muse-ember-1.1",
+    "deepseek-v4.1-flash",
+    "mimo-v2.6-flash",
+    "glm-5.3-flash",
+    "longcat-2.5",
+    "qwen3.8-flash",
+    "minimax-m3",
+    "qwen3.7-plus",
+    "claude-haiku-5-5",
+    "gpt-6-luna",
+    "minimax-m3.1-flash",
+    "glm-5.3",
+    "hy4",
+    # Go Pro (~195-950 turns / 5h window)
+    "deepseek-v4.1-flash-fast",
+    "mimo-v2.6-pro",
+    "kimi-k3.2-flash",
+    "gpt-5.6-luna",
+    "deepseek-v4-pro",
+    "kimi-k3.1-pro",
+    "minimax-m4",
+    "step-5",
+})
 
 
 def load_config() -> dict:
@@ -96,7 +137,7 @@ def load_config() -> dict:
         "DEEPSEEK_OPENCODE_GO_RPD": os.environ.get("DEEPSEEK_OPENCODE_GO_RPD", str(common.DEFAULT_PROVIDER_HARD_RPD_CAPS.get("opencode-go", 0))),
         "DEEPSEEK_OPENCODE_GO_ALLOWLIST": os.environ.get(
             "DEEPSEEK_OPENCODE_GO_ALLOWLIST",
-            "deepseek-v4.1-flash,muse-ember-1.1,hy4-flash,mimo-v2.6-flash,gpt-6-luna,claude-haiku-5-5,qwen3.8-flash,glm-5.3-flash,minimax-m3.1-flash,subq-savant-1.4-free,mimo-v2.6-pro,deepseek-v4-pro,minimax-m4",
+            ",".join(sorted(OPENCODE_GO_DEFAULT_ALLOWLIST)),
         ),
         "DEEPSEEK_OPENROUTER_RPM": os.environ.get("DEEPSEEK_OPENROUTER_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["openrouter"])),
         "DEEPSEEK_OPENROUTER_PRIMARY_RPD": os.environ.get("DEEPSEEK_OPENROUTER_PRIMARY_RPD", str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["openrouter"])),
@@ -130,44 +171,6 @@ def load_config() -> dict:
     if go_key.startswith("dsh:"):
         cfg["OPENCODE_GO_API_KEY"] = resolve_dsh_credential(go_key[4:].strip())
     return cfg
-
-
-ZERO_COST_FREE_ONLY_PROVIDERS = {"infron"}
-ZERO_COST_FREE_ONLY_HOSTS = ("infron.ai",)
-OPENROUTER_DEFAULT_PAID_ALLOWLIST = frozenset({
-    "deepseek/deepseek-v4.1-flash-1214",
-    "anthropic/claude-haiku-5.5",
-    "openai/gpt-6-luna",
-    "mistralai/mistral-5-flash",
-})
-OPENCODE_GO_DEFAULT_ALLOWLIST = frozenset({
-    # Free-on-Go (ZDR, no training)
-    "subq-savant-1.4-free",
-    # Go Eco (>= 1,000 turns / 5h window)
-    "hy4-flash",
-    "muse-ember-1.1",
-    "deepseek-v4.1-flash",
-    "mimo-v2.6-flash",
-    "glm-5.3-flash",
-    "longcat-2.5",
-    "qwen3.8-flash",
-    "minimax-m3",
-    "qwen3.7-plus",
-    "claude-haiku-5-5",
-    "gpt-6-luna",
-    "minimax-m3.1-flash",
-    "glm-5.3",
-    "hy4",
-    # Go Pro (~195-950 turns / 5h window)
-    "deepseek-v4.1-flash-fast",
-    "mimo-v2.6-pro",
-    "kimi-k3.2-flash",
-    "gpt-5.6-luna",
-    "deepseek-v4-pro",
-    "kimi-k3.1-pro",
-    "minimax-m4",
-    "step-5",
-})
 
 
 def _openrouter_paid_allowlist(cfg: dict | None = None) -> set[str]:
@@ -559,6 +562,19 @@ def _call_openai_once(
     if provider_name == "opencode-go" or "opencode.ai/" in base:
         headers["x-opencode-session"] = _opencode_session_id()
 
+    eff_prov = smart_router.provider_from_label(f"{provider_name}/{model}") if provider_name else ""
+    if not eff_prov:
+        if "openrouter.ai" in base:
+            eff_prov = "openrouter" if model.lower().endswith(":free") else "openrouter_paid"
+        elif "api.groq.com" in base:
+            eff_prov = "groq"
+        elif "infron.ai" in base:
+            eff_prov = "infron"
+        elif "tokenlab.amd.com" in base:
+            eff_prov = "tokenlab"
+        elif "opencode.ai" in base:
+            eff_prov = "opencode-go"
+
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -568,6 +584,11 @@ def _call_openai_once(
     req_deadline = time.monotonic() + max(5, int(timeout))
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if eff_prov:
+                try:
+                    quota_tracker.record_response_headers(eff_prov, resp.headers, status_code=getattr(resp, "status", 200))
+                except Exception:
+                    pass
             chunks: list[bytes] = []
             while True:
                 rem = req_deadline - time.monotonic()
@@ -585,6 +606,11 @@ def _call_openai_once(
                 chunks.append(chunk)
             data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
+        if eff_prov:
+            try:
+                quota_tracker.record_response_headers(eff_prov, exc.headers, status_code=exc.code)
+            except Exception:
+                pass
         body = exc.read().decode("utf-8", errors="replace")[:400]
         if exc.code == 413:
             raise LLMCallError(

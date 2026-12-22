@@ -73,12 +73,15 @@ import {
   CAPPED_PROVIDERS,
   FREE_KEYS,
   FREE_UNION_ROUTES,
+  GO_OFF_QUOTA_KEYS,
+  GO_PRO_KEYS,
   PAID_P1_KEYS,
   PAID_P1_ROUTES,
   PAID_P2_KEYS,
   PROVIDER_CAPS_DEFAULT,
   SUGGESTION_POOLS,
 } from "./routes.ts"
+import { NORMAL_PACING, readQuotaPacing } from "./quota.ts"
 
 const LOG_PREFIX = "[subagent-model-guard]"
 const DEFAULT_CONFIG_PATH = `${process.env.HOME ?? ""}/.config/opencode/opencode.json`
@@ -294,7 +297,13 @@ export default {
     const allowPaidP2 = options.allowPaidP2 === true
     const allowPaidP1ForAll = options.allowPaidP1ForAll === true
     const allowUnknownRoutes = options.allowUnknownRoutes === true
+    const dynamicQuota = options.dynamicQuota !== false
+    const quotaStatePath = typeof options.quotaStatePath === "string" && options.quotaStatePath ? options.quotaStatePath : undefined
     const configPath = typeof options.configPath === "string" && options.configPath ? options.configPath : DEFAULT_CONFIG_PATH
+
+    function currentPacing() {
+      return dynamicQuota ? readQuotaPacing(quotaStatePath) : NORMAL_PACING
+    }
 
     const providerCaps: Record<string, number> = { ...PROVIDER_CAPS_DEFAULT }
     if (typeof options.maxPerProvider === "number") {
@@ -611,10 +620,32 @@ export default {
     }
 
     // --- suggestions -------------------------------------------------------
-    function freeAlternatives(agent: string, opts: { excludeKeys?: Set<string>; excludeProviders?: Set<string>; fresh?: boolean; limit?: number } = {}): string[] {
+    function freeAlternatives(
+      agent: string,
+      opts: { excludeKeys?: Set<string>; excludeProviders?: Set<string>; fresh?: boolean; limit?: number; skipGoQuota?: boolean } = {},
+    ): string[] {
       const excludeKeys = opts.excludeKeys ?? new Set<string>()
       const excludeProviders = opts.excludeProviders ?? new Set<string>()
-      const pool = SUGGESTION_POOLS[agent] ?? FREE_UNION_ROUTES
+      const rawPool = SUGGESTION_POOLS[agent] ?? FREE_UNION_ROUTES
+      const pacing = currentPacing()
+      const pool =
+        pacing.mode === "burn" || pacing.mode === "burn_heavy"
+          ? [...rawPool].sort((a, b) => {
+              const pa = parseRoute(a)
+              const pb = parseRoute(b)
+              const ra = pa && pa.provider === "opencode-go" && !GO_OFF_QUOTA_KEYS.has(pa.key) ? 0 : 1
+              const rb = pb && pb.provider === "opencode-go" && !GO_OFF_QUOTA_KEYS.has(pb.key) ? 0 : 1
+              return ra - rb
+            })
+          : pacing.mode === "conserve"
+            ? [...rawPool].sort((a, b) => {
+                const pa = parseRoute(a)
+                const pb = parseRoute(b)
+                const ra = pa && pa.provider === "opencode-go" && !GO_OFF_QUOTA_KEYS.has(pa.key) ? 1 : 0
+                const rb = pb && pb.provider === "opencode-go" && !GO_OFF_QUOTA_KEYS.has(pb.key) ? 1 : 0
+                return ra - rb
+              })
+            : rawPool
       const seen = new Set<string>()
       const out: string[] = []
       for (const candidate of pool) {
@@ -622,11 +653,15 @@ export default {
         if (!parsed) continue
         if (excludeKeys.has(parsed.key)) continue
         if (excludeProviders.has(parsed.provider)) continue
-        if (seen.has(parsed.provider)) continue
+        const isGoQuota = parsed.provider === "opencode-go" && !GO_OFF_QUOTA_KEYS.has(parsed.key)
+        if (opts.skipGoQuota && isGoQuota) continue
+        if (pacing.mode === "conserve" && isGoQuota && (pacing.rateLimited || GO_PRO_KEYS.has(parsed.key))) continue
+        const dedupKey = parsed.provider === "opencode-go" && GO_OFF_QUOTA_KEYS.has(parsed.key) ? "opencode-go-free" : parsed.provider
+        if (seen.has(dedupKey)) continue
         const allowedKeys = AGENT_FREE_KEYS[agent]
         if (allowedKeys && !allowedKeys.has(parsed.key)) continue
         if (!opts.fresh && classifyRoute(parsed).kind !== "free-known") continue
-        seen.add(parsed.provider)
+        seen.add(dedupKey)
         out.push(parsed.display)
         if (out.length >= (opts.limit ?? 4)) break
       }
@@ -641,18 +676,23 @@ export default {
     // Throws on violation, returns a short classification string otherwise.
     function enforceRoutePolicy(agent: string, route: ParsedRoute): string {
       const cls = classifyRoute(route)
+      const pacing = currentPacing()
       if (cls.kind === "forbidden") {
         logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "forbidden-provider-or-paid-infron")
         throw new Error(`[subagent-model-guard] Route "${route.display}" INTERDITE pour l'agent ${agent} : ${cls.reason}`)
       }
       if (cls.kind === "paid-p2") {
         if (!allowPaidP2) {
+          if (route.provider === "opencode-go" && pacing.unlockHeavy && (agent === "architect" || agent === "reviewer")) {
+            logInfo("allowed", `agent=${agent}`, `route=${route.display}`, `go-heavy-burn (${pacing.reason})`)
+            return "go-heavy-burn-allowed"
+          }
           logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "paid-p2-or-go-heavy-denied")
           const isGoHeavy = route.provider === "opencode-go"
           throw new Error(
             isGoHeavy
               ? `[subagent-model-guard] Route OpenCode Go lourde "${route.display}" (< 90 tours/5 h) refusée en auto-spawn : ` +
-                  `réservée à une demande explicite utilisateur pour protéger la fenêtre 5 h Go (20 %/5 h). ` +
+                  `réservée à une demande explicite utilisateur (ou mode BURN_HEAVY proche du reset Go). ` +
                   `Utilise une route gratuite ou Go Eco/Pro autorisée pour ${agent} : ${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`
               : `[subagent-model-guard] Route Tier P2 payante "${route.display}" refusée : Tier P2 = "EXPLICIT USER REQUEST ONLY" ` +
                   `(AGENTS.md §2) — demande explicite utilisateur requise, jamais d'auto-spawn en boucle subagent. ` +
@@ -662,8 +702,29 @@ export default {
         return "paid-p2-allowed"
       }
       if (cls.kind === "paid-p1") {
+        if (route.provider === "openrouter" && pacing.openrouterPaidBlocked) {
+          logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "openrouter-paid-cap-low")
+          throw new Error(
+            `[subagent-model-guard] Crédit OpenRouter payant proche du plafond ($5) : route "${route.display}" bloquée. ` +
+              `Utilise une route gratuite ou Go autorisée pour ${agent} : ${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,
+          )
+        }
+        if (route.provider === "opencode-go" && pacing.mode === "conserve") {
+          const alts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), skipGoQuota: true })
+          if (alts.length > 0) {
+            logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `go-conserve-p1 (${pacing.reason})`)
+            throw new Error(
+              `[subagent-model-guard] Mode CONSERVE OpenCode Go actif (${pacing.reason}) : évite la route Go haut-coût "${route.display}". ` +
+                `Utilise une route $0 ou hors-quota Go pour ${agent} : ${altText(alts)}.`,
+            )
+          }
+        }
         const isReviewer = agent === "reviewer"
         if (!isReviewer && !allowPaidP1ForAll) {
+          if (route.provider === "opencode-go" && pacing.unlockReviewer && agent === "architect") {
+            logInfo("allowed", `agent=${agent}`, `route=${route.display}`, `go-reviewer-burn (${pacing.reason})`)
+            return "go-reviewer-burn-allowed"
+          }
           logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "paid-p1-non-reviewer")
           throw new Error(
             `[subagent-model-guard] Route d'escalade "${route.display}" (Go haut-coût / Tier P1) réservée à l'agent \`reviewer\` (AGENTS.md §2 : escalation chirurgicale). ` +
@@ -703,6 +764,18 @@ export default {
             `cet agent doit utiliser une route de sa propre ligne. Routes autorisées pour ${agent} : ` +
             `${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,
         )
+      }
+      if (route.provider === "opencode-go" && pacing.mode === "conserve" && !GO_OFF_QUOTA_KEYS.has(route.key)) {
+        if (pacing.rateLimited || GO_PRO_KEYS.has(route.key)) {
+          const alts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), skipGoQuota: true })
+          if (alts.length > 0) {
+            logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `go-conserve (${pacing.reason})`)
+            throw new Error(
+              `[subagent-model-guard] Mode CONSERVE OpenCode Go actif (${pacing.reason}) : évite "${route.display}" pour protéger le quota Go. ` +
+                `Utilise une route $0 ou hors-quota Go pour ${agent} : ${altText(alts)}.`,
+            )
+          }
+        }
       }
       return "free-allowed"
     }

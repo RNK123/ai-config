@@ -1,0 +1,846 @@
+#!/usr/bin/env python3
+"""Dynamic quota & burn-rate pacing tracker for free-router and OpenCode.
+
+Tracks live remaining quota across configured providers without blocking hot
+request paths:
+- OpenCode Go: GET https://opencode.ai/inference/go/v1/usage (rolling 5h,
+  weekly, monthly percentages + exact resetsAt timestamps), cached 5 min.
+- OpenRouter: GET https://openrouter.ai/api/v1/key (daily :free usage and
+  paid key limit_remaining), cached 10 min. Paid credits NEVER enter burn
+  mode; only expiring/resetting quotas do.
+- Groq & OpenAI-compatible providers: passive capture of HTTP response
+  headers (x-ratelimit-remaining-requests/tokens, reset, retry-after).
+
+Persists an atomic, 0600-protected JSON snapshot at
+`~/.gemini/config/free-router/quota-state.json` shared with OpenCode's
+`subagent-model-guard` plugin.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as _dt
+import fcntl
+import json
+import os
+import re
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any, Iterator
+
+import common
+
+STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
+QUOTA_STATE_PATH = STATE_DIR / "quota-state.json"
+QUOTA_LOCK_PATH = STATE_DIR / ".quota-state.lock"
+
+OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
+OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
+OPENCODE_JSON_PATH = Path.home() / ".config" / "opencode" / "opencode.json"
+OPENCODE_AUTH_PATH = Path.home() / ".local" / "share" / "opencode" / "auth.json"
+ENV_PATH = Path.home() / ".gemini" / "config" / "free-router.env"
+
+OPENCODE_GO_OFF_QUOTA_MODELS = frozenset({
+    "subq-savant-1.4-free",
+    "beam-contributor",
+    "iceman-contributor-free",
+})
+
+OPENCODE_GO_TTL_S = 300.0
+OPENROUTER_TTL_S = 600.0
+FAILURE_BACKOFF_S = 120.0
+HEADER_STALE_S = 3600.0
+OPENROUTER_PAID_MIN_REMAINING_USD = 0.25
+
+_REFRESH_LOCK = threading.Lock()
+_REFRESH_IN_FLIGHT = False
+
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)", re.IGNORECASE)
+
+
+def _is_placeholder_key(val: str) -> bool:
+    s = (val or "").strip()
+    return (
+        not s
+        or s.startswith("__YOUR_")
+        or s in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY")
+        or s.startswith("dsh:")
+    )
+
+
+def _empty_quota_state() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "updated_at": 0.0,
+        "opencode_go": {},
+        "openrouter": {},
+        "headers": {},
+    }
+
+
+def parse_iso_ts(raw: str | None) -> float | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = _dt.datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def parse_reset_duration_s(raw: str | None, now: float) -> float | None:
+    """Parse reset header values like '2m59.5s', '450ms', '120', or unix epoch."""
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    # Pure number: seconds, epoch seconds, or epoch ms
+    try:
+        num = float(s)
+        if num > 1e12:  # epoch milliseconds
+            return max(0.0, (num / 1000.0) - now)
+        if num > 1e9:  # epoch seconds
+            return max(0.0, num - now)
+        return max(0.0, num)
+    except ValueError:
+        pass
+    # Go-style composite duration (Groq): e.g. "2m59.56s", "1h3m", "450ms"
+    matches = _DURATION_PART_RE.findall(s)
+    if matches:
+        total = 0.0
+        for val_s, unit in matches:
+            val = float(val_s)
+            u = unit.lower()
+            if u == "ms":
+                total += val / 1000.0
+            elif u == "s":
+                total += val
+            elif u == "m":
+                total += val * 60.0
+            elif u == "h":
+                total += val * 3600.0
+            elif u == "d":
+                total += val * 86400.0
+        return max(0.0, total)
+    # ISO timestamp fallback
+    ts = parse_iso_ts(s)
+    if ts is not None:
+        return max(0.0, ts - now)
+    return None
+
+
+def _hours_to_utc_midnight(now: float) -> float:
+    dt = _dt.datetime.fromtimestamp(now, tz=_dt.timezone.utc)
+    next_day = (dt + _dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return max(0.0, (next_day.timestamp() - now) / 3600.0)
+
+
+def _window_summary(raw_win: Any, now: float) -> dict[str, Any]:
+    if not isinstance(raw_win, dict):
+        return {"status": "unknown", "percent": 0.0, "resets_at": None, "hours_left": None}
+    status = str(raw_win.get("status") or "ok").strip().lower()
+    try:
+        pct = max(0.0, min(100.0, float(raw_win.get("percent", 0.0))))
+    except (TypeError, ValueError):
+        pct = 0.0
+    resets_at = raw_win.get("resetsAt") or raw_win.get("resets_at")
+    reset_ts = parse_iso_ts(resets_at)
+    hours_left = round(max(0.0, (reset_ts - now) / 3600.0), 2) if reset_ts is not None else None
+    return {
+        "status": status,
+        "percent": round(pct, 2),
+        "resets_at": resets_at,
+        "reset_ts": round(reset_ts, 1) if reset_ts is not None else None,
+        "hours_left": hours_left,
+    }
+
+
+def compute_opencode_go_pacing(usage_payload: dict[str, Any], now: float) -> dict[str, Any]:
+    """Derive burn_heavy / burn / normal / conserve pacing from OpenCode Go /usage."""
+    usage = usage_payload.get("usage") if isinstance(usage_payload.get("usage"), dict) else usage_payload
+    rolling = _window_summary(usage.get("rolling"), now)
+    weekly = _window_summary(usage.get("weekly"), now)
+    monthly = _window_summary(usage.get("monthly"), now)
+
+    r_pct, w_pct, m_pct = rolling["percent"], weekly["percent"], monthly["percent"]
+    r_rem, w_rem, m_rem = 100.0 - r_pct, 100.0 - w_pct, 100.0 - m_pct
+    r_h, w_h, m_h = rolling["hours_left"], weekly["hours_left"], monthly["hours_left"]
+
+    mode = "normal"
+    reason = "balanced"
+    unlock_reviewer = False
+    unlock_heavy = False
+    rate_limited = False
+
+    # 1. Hard rate-limit / high-pressure CONSERVE checks
+    for wname, win in (("rolling", rolling), ("weekly", weekly), ("monthly", monthly)):
+        if win["status"] == "rate-limited" or win["percent"] >= 98.0:
+            mode = "conserve"
+            rate_limited = True
+            reason = f"{wname} {win['status']} ({win['percent']:.0f}%)"
+            break
+
+    if mode == "normal":
+        if r_pct >= 80.0 and (r_h is None or r_h > 1.0):
+            mode = "conserve"
+            reason = f"rolling 5h high ({r_pct:.0f}%, {r_h or '?'}h left)"
+        elif w_pct >= 88.0 and (w_h is None or w_h > 24.0):
+            mode = "conserve"
+            reason = f"weekly high ({w_pct:.0f}%, {w_h or '?'}h left)"
+        elif m_pct >= 92.0 and (m_h is None or m_h > 48.0):
+            mode = "conserve"
+            reason = f"monthly high ({m_pct:.0f}%, {m_h or '?'}h left)"
+
+    # 2. Deep surplus -> BURN_HEAVY (unlocks Go Reviewer + Go Heavy on architect/reviewer)
+    if mode == "normal" and r_pct < 60.0:
+        if m_h is not None and m_h <= 36.0 and m_rem >= 12.0:
+            mode = "burn_heavy"
+            unlock_reviewer = True
+            unlock_heavy = True
+            reason = f"monthly resets in {m_h:.1f}h with {m_rem:.0f}% left"
+        elif m_h is not None and m_h <= 72.0 and m_rem >= 35.0:
+            mode = "burn_heavy"
+            unlock_reviewer = True
+            unlock_heavy = True
+            reason = f"monthly resets in {m_h:.1f}h with {m_rem:.0f}% surplus"
+        elif w_h is not None and w_h <= 12.0 and w_rem >= 20.0 and m_rem >= 15.0:
+            mode = "burn_heavy"
+            unlock_reviewer = True
+            unlock_heavy = True
+            reason = f"weekly resets in {w_h:.1f}h with {w_rem:.0f}% left"
+
+    # 3. Moderate surplus -> BURN (boosts Go priority + unlocks Go Reviewer)
+    if mode == "normal" and r_pct < 75.0:
+        if m_h is not None and m_h <= 72.0 and m_rem >= 15.0:
+            mode = "burn"
+            unlock_reviewer = True
+            reason = f"monthly resets in {m_h:.1f}h with {m_rem:.0f}% left"
+        elif m_h is not None and m_h <= 168.0 and m_rem >= 45.0:
+            mode = "burn"
+            unlock_reviewer = True
+            reason = f"last week of cycle ({m_h:.0f}h left) with {m_rem:.0f}% remaining"
+        elif w_h is not None and w_h <= 24.0 and w_rem >= 20.0 and m_rem >= 10.0:
+            mode = "burn"
+            unlock_reviewer = True
+            reason = f"weekly resets in {w_h:.1f}h with {w_rem:.0f}% left"
+        elif r_h is not None and 0.0 < r_h <= 1.0 and r_rem >= 30.0 and w_pct < 75.0 and m_pct < 80.0:
+            mode = "burn"
+            unlock_reviewer = True
+            reason = f"rolling 5h resets in {r_h * 60:.0f}m with {r_rem:.0f}% left"
+
+    return {
+        "fetched_at": round(now, 1),
+        "mode": mode,
+        "reason": reason,
+        "rate_limited": rate_limited,
+        "unlock_reviewer": unlock_reviewer,
+        "unlock_heavy": unlock_heavy,
+        "rolling": rolling,
+        "weekly": weekly,
+        "monthly": monthly,
+    }
+
+
+def compute_openrouter_pacing(key_payload: dict[str, Any], now: float) -> dict[str, Any]:
+    """Derive free-tier pacing and paid-cap guardrail from OpenRouter /api/v1/key."""
+    data = key_payload.get("data") if isinstance(key_payload.get("data"), dict) else key_payload
+
+    def _f(name: str) -> float | None:
+        v = data.get(name)
+        if v is None:
+            return None
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    limit = _f("limit")
+    limit_remaining = _f("limit_remaining")
+    usage = _f("usage")
+    usage_daily = _f("usage_daily")
+    is_free_tier = data.get("is_free_tier")
+
+    # Paid cap safety: NEVER burn paid credits; block paid auto-routing if low.
+    paid_blocked = limit_remaining is not None and limit_remaining <= OPENROUTER_PAID_MIN_REMAINING_USD
+
+    free_limit: int | None = None
+    free_used: int | None = None
+    free_remaining: int | None = None
+    fdr = data.get("free_model_daily_requests")
+    if isinstance(fdr, dict):
+        if fdr.get("limit") is not None:
+            free_limit = int(fdr["limit"])
+        if fdr.get("used") is not None:
+            free_used = int(fdr["used"])
+        if fdr.get("remaining") is not None:
+            free_remaining = int(fdr["remaining"])
+        elif free_limit is not None and free_used is not None:
+            free_remaining = max(0, free_limit - free_used)
+    elif isinstance(fdr, (int, float)):
+        free_used = int(fdr)
+        free_limit = 50 if is_free_tier is True else 1000
+        free_remaining = max(0, free_limit - free_used)
+
+    free_mode = "normal"
+    free_reason = "balanced"
+    if free_limit and free_remaining is not None:
+        hours_left = _hours_to_utc_midnight(now)
+        if free_remaining <= max(10, int(0.05 * free_limit)):
+            free_mode = "conserve"
+            free_reason = f"free daily low ({free_remaining}/{free_limit})"
+        elif hours_left <= 6.0 and free_remaining >= int(0.40 * free_limit):
+            free_mode = "burn"
+            free_reason = f"UTC reset in {hours_left:.1f}h with {free_remaining}/{free_limit} free left"
+
+    return {
+        "fetched_at": round(now, 1),
+        "free_mode": free_mode,
+        "free_reason": free_reason,
+        "paid_blocked": paid_blocked,
+        "limit": limit,
+        "limit_remaining": limit_remaining,
+        "usage": usage,
+        "usage_daily": usage_daily,
+        "is_free_tier": is_free_tier,
+        "free_daily_limit": free_limit,
+        "free_daily_used": free_used,
+        "free_daily_remaining": free_remaining,
+    }
+
+
+def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
+    """Derive mode & defer_until from captured x-ratelimit-* HTTP headers."""
+    updated = float(entry.get("updated_at") or 0.0)
+    if updated <= 0.0 or (now - updated) > HEADER_STALE_S:
+        return {"mode": "normal", "reason": "stale", "defer_until": 0.0}
+
+    lim_req = entry.get("limit_requests")
+    rem_req = entry.get("remaining_requests")
+    reset_req_at = float(entry.get("reset_requests_at") or 0.0)
+    lim_tok = entry.get("limit_tokens")
+    rem_tok = entry.get("remaining_tokens")
+    reset_tok_at = float(entry.get("reset_tokens_at") or 0.0)
+
+    # Ignore already-reset request/token buckets
+    if reset_req_at > 0.0 and reset_req_at <= now:
+        rem_req = None
+    if reset_tok_at > 0.0 and reset_tok_at <= now:
+        rem_tok = None
+
+    defer_until = 0.0
+    if rem_req is not None and rem_req <= 0 and reset_req_at > now:
+        return {"mode": "conserve", "reason": "0 requests remaining", "defer_until": reset_req_at}
+    if rem_tok is not None and rem_tok <= 0 and reset_tok_at > now:
+        return {"mode": "conserve", "reason": "0 tokens remaining", "defer_until": reset_tok_at}
+
+    if rem_req is not None and lim_req and lim_req > 0:
+        if rem_req <= max(2, int(0.08 * lim_req)):
+            return {"mode": "conserve", "reason": f"requests low ({rem_req}/{lim_req})", "defer_until": defer_until}
+        rem_reset_s = (reset_req_at - now) if reset_req_at > now else None
+        if rem_reset_s is not None and 0.0 < rem_reset_s <= 6.0 * 3600.0 and (rem_req / lim_req) >= 0.50:
+            return {
+                "mode": "burn",
+                "reason": f"resets in {rem_reset_s / 3600.0:.1f}h with {rem_req}/{lim_req} left",
+                "defer_until": 0.0,
+            }
+
+    if rem_tok is not None and lim_tok and lim_tok > 0 and (rem_tok / lim_tok) <= 0.15:
+        return {"mode": "conserve", "reason": f"tokens low ({rem_tok}/{lim_tok})", "defer_until": defer_until}
+
+    return {"mode": "normal", "reason": "ok", "defer_until": 0.0}
+
+
+@contextlib.contextmanager
+def _locked_quota_state(
+    state_path: Path = QUOTA_STATE_PATH,
+    lock_path: Path = QUOTA_LOCK_PATH,
+) -> Iterator[dict[str, Any]]:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            data = _read_quota_unlocked(state_path)
+            yield data
+            common.atomic_write_json(state_path, data, mode=0o600, sort_keys=True)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+
+def _read_quota_unlocked(state_path: Path = QUOTA_STATE_PATH) -> dict[str, Any]:
+    if not state_path.is_file():
+        return _empty_quota_state()
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict):
+            data.setdefault("version", 1)
+            data.setdefault("opencode_go", {})
+            data.setdefault("openrouter", {})
+            data.setdefault("headers", {})
+            return data
+    except Exception:
+        pass
+    return _empty_quota_state()
+
+
+def _resolve_opencode_go_key(cfg: dict[str, Any] | None = None) -> str:
+    """Resolve OpenCode Go API key without ever logging or exposing it."""
+    for candidate in (
+        (cfg or {}).get("OPENCODE_GO_API_KEY", ""),
+        os.environ.get("OPENCODE_GO_API_KEY", ""),
+        os.environ.get("OPENCODE_API_KEY", ""),
+    ):
+        if not _is_placeholder_key(str(candidate)):
+            return str(candidate).strip()
+
+    if OPENCODE_JSON_PATH.is_file():
+        try:
+            oc = json.loads(OPENCODE_JSON_PATH.read_text(encoding="utf-8"))
+            for pname in ("opencode-go", "opencode"):
+                key = str(((oc.get("provider") or {}).get(pname) or {}).get("options", {}).get("apiKey") or "").strip()
+                if not _is_placeholder_key(key):
+                    return key
+        except Exception:
+            pass
+
+    if OPENCODE_AUTH_PATH.is_file():
+        try:
+            auth = json.loads(OPENCODE_AUTH_PATH.read_text(encoding="utf-8"))
+            for pname in ("opencode-go", "opencode"):
+                entry = auth.get(pname)
+                if isinstance(entry, dict):
+                    key = str(entry.get("key") or entry.get("apiKey") or entry.get("access") or "").strip()
+                    if not _is_placeholder_key(key):
+                        return key
+        except Exception:
+            pass
+    return ""
+
+
+def _resolve_openrouter_key(cfg: dict[str, Any] | None = None) -> str:
+    """Resolve OpenRouter API key without ever logging or exposing it."""
+    for candidate in (
+        (cfg or {}).get("OPENROUTER_API_KEY", ""),
+        os.environ.get("OPENROUTER_API_KEY", ""),
+    ):
+        if not _is_placeholder_key(str(candidate)):
+            return str(candidate).strip()
+
+    if OPENCODE_JSON_PATH.is_file():
+        try:
+            oc = json.loads(OPENCODE_JSON_PATH.read_text(encoding="utf-8"))
+            key = str(((oc.get("provider") or {}).get("openrouter") or {}).get("options", {}).get("apiKey") or "").strip()
+            if not _is_placeholder_key(key):
+                return key
+        except Exception:
+            pass
+
+    if ENV_PATH.is_file():
+        try:
+            for line in ENV_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if s.startswith("OPENROUTER_API_KEY="):
+                    val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    if not _is_placeholder_key(val):
+                        return val
+        except Exception:
+            pass
+    return ""
+
+
+def _http_get_json(url: str, bearer_key: str, *, timeout: float = 6.0) -> dict[str, Any]:
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {bearer_key}",
+            "Accept": "application/json",
+            "User-Agent": "opencode/2.5",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def refresh_quota_sync(
+    cfg: dict[str, Any] | None = None,
+    *,
+    force: bool = False,
+    state_path: Path = QUOTA_STATE_PATH,
+    lock_path: Path = QUOTA_LOCK_PATH,
+    timeout: float = 6.0,
+) -> dict[str, Any]:
+    """Poll stale OpenCode Go & OpenRouter usage endpoints and persist snapshot."""
+    now = time.time()
+    snap = _read_quota_unlocked(state_path)
+
+    def _is_stale(section: dict[str, Any], ttl: float) -> bool:
+        if force:
+            return True
+        fetched = float(section.get("fetched_at") or 0.0)
+        last_err = float(section.get("last_error_at") or 0.0)
+        if last_err > fetched and (now - last_err) < FAILURE_BACKOFF_S:
+            return False
+        return (now - fetched) >= ttl
+
+    updates_go: dict[str, Any] | None = None
+    updates_or: dict[str, Any] | None = None
+
+    if _is_stale(snap.get("opencode_go") or {}, OPENCODE_GO_TTL_S):
+        go_key = _resolve_opencode_go_key(cfg)
+        if go_key:
+            try:
+                raw = _http_get_json(OPENCODE_GO_USAGE_URL, go_key, timeout=timeout)
+                updates_go = compute_opencode_go_pacing(raw, time.time())
+            except Exception as exc:
+                prev = dict(snap.get("opencode_go") or {})
+                prev["last_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+                prev["last_error_at"] = round(time.time(), 1)
+                updates_go = prev
+
+    if _is_stale(snap.get("openrouter") or {}, OPENROUTER_TTL_S):
+        or_key = _resolve_openrouter_key(cfg)
+        if or_key:
+            try:
+                raw = _http_get_json(OPENROUTER_KEY_URL, or_key, timeout=timeout)
+                updates_or = compute_openrouter_pacing(raw, time.time())
+            except Exception as exc:
+                prev = dict(snap.get("openrouter") or {})
+                prev["last_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+                prev["last_error_at"] = round(time.time(), 1)
+                updates_or = prev
+
+    if updates_go is not None or updates_or is not None:
+        with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
+            if updates_go is not None:
+                data["opencode_go"] = updates_go
+            if updates_or is not None:
+                data["openrouter"] = updates_or
+            data["updated_at"] = round(time.time(), 1)
+            return dict(data)
+    return snap
+
+
+def _trigger_async_refresh(
+    cfg: dict[str, Any] | None,
+    state_path: Path,
+    lock_path: Path,
+) -> None:
+    global _REFRESH_IN_FLIGHT
+    with _REFRESH_LOCK:
+        if _REFRESH_IN_FLIGHT:
+            return
+        _REFRESH_IN_FLIGHT = True
+
+    def _worker() -> None:
+        global _REFRESH_IN_FLIGHT
+        try:
+            refresh_quota_sync(cfg, force=False, state_path=state_path, lock_path=lock_path, timeout=5.0)
+        except Exception:
+            pass
+        finally:
+            with _REFRESH_LOCK:
+                _REFRESH_IN_FLIGHT = False
+
+    t = threading.Thread(target=_worker, name="free-router-quota-refresh", daemon=True)
+    t.start()
+
+
+def get_quota_snapshot(
+    cfg: dict[str, Any] | None = None,
+    *,
+    refresh: bool = False,
+    refresh_async: bool = True,
+    force: bool = False,
+    state_path: Path = QUOTA_STATE_PATH,
+    lock_path: Path = QUOTA_LOCK_PATH,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Return current quota snapshot; never blocks hot path unless refresh=True."""
+    if refresh:
+        return refresh_quota_sync(cfg, force=force, state_path=state_path, lock_path=lock_path)
+    snap = _read_quota_unlocked(state_path)
+    if refresh_async and state_path == QUOTA_STATE_PATH:
+        ts = time.time() if now is None else now
+        go = snap.get("opencode_go") or {}
+        orr = snap.get("openrouter") or {}
+        go_stale = (ts - float(go.get("fetched_at") or 0.0)) >= OPENCODE_GO_TTL_S and (
+            ts - float(go.get("last_error_at") or 0.0)
+        ) >= FAILURE_BACKOFF_S
+        or_stale = (ts - float(orr.get("fetched_at") or 0.0)) >= OPENROUTER_TTL_S and (
+            ts - float(orr.get("last_error_at") or 0.0)
+        ) >= FAILURE_BACKOFF_S
+        if go_stale or or_stale:
+            _trigger_async_refresh(cfg, state_path, lock_path)
+    return snap
+
+
+def record_response_headers(
+    prov: str,
+    headers: Any,
+    *,
+    status_code: int = 200,
+    state_path: Path = QUOTA_STATE_PATH,
+    lock_path: Path = QUOTA_LOCK_PATH,
+    now: float | None = None,
+) -> None:
+    """Passively record x-ratelimit-* / retry-after headers from any HTTP response."""
+    if not prov or headers is None:
+        return
+    try:
+        items = headers.items() if hasattr(headers, "items") else list(headers)
+    except Exception:
+        return
+    low = {str(k).lower(): str(v).strip() for k, v in items if k is not None and v is not None}
+
+    def _int_hdr(*names: str) -> int | None:
+        for n in names:
+            raw = low.get(n)
+            if raw is not None:
+                try:
+                    return int(float(raw))
+                except ValueError:
+                    pass
+        return None
+
+    lim_req = _int_hdr("x-ratelimit-limit-requests", "x-ratelimit-limit-rpm", "ratelimit-limit")
+    rem_req = _int_hdr("x-ratelimit-remaining-requests", "ratelimit-remaining")
+    lim_tok = _int_hdr("x-ratelimit-limit-tokens", "x-ratelimit-limit-tpm")
+    rem_tok = _int_hdr("x-ratelimit-remaining-tokens")
+    raw_reset_req = low.get("x-ratelimit-reset-requests") or low.get("ratelimit-reset")
+    raw_reset_tok = low.get("x-ratelimit-reset-tokens")
+    raw_retry_after = low.get("retry-after")
+
+    if all(x is None for x in (lim_req, rem_req, lim_tok, rem_tok, raw_reset_req, raw_reset_tok, raw_retry_after)):
+        return
+
+    ts = time.time() if now is None else now
+    reset_req_s = parse_reset_duration_s(raw_reset_req, ts)
+    reset_tok_s = parse_reset_duration_s(raw_reset_tok, ts)
+    retry_after_s = parse_reset_duration_s(raw_retry_after, ts)
+
+    entry: dict[str, Any] = {
+        "updated_at": round(ts, 1),
+        "status_code": int(status_code),
+    }
+    if lim_req is not None:
+        entry["limit_requests"] = lim_req
+    if rem_req is not None:
+        entry["remaining_requests"] = rem_req
+    if reset_req_s is not None:
+        entry["reset_requests_s"] = round(reset_req_s, 1)
+        entry["reset_requests_at"] = round(ts + reset_req_s, 1)
+    if lim_tok is not None:
+        entry["limit_tokens"] = lim_tok
+    if rem_tok is not None:
+        entry["remaining_tokens"] = rem_tok
+    if reset_tok_s is not None:
+        entry["reset_tokens_s"] = round(reset_tok_s, 1)
+        entry["reset_tokens_at"] = round(ts + reset_tok_s, 1)
+    if retry_after_s is not None:
+        entry["retry_after_s"] = round(retry_after_s, 1)
+        entry["retry_after_at"] = round(ts + retry_after_s, 1)
+        if status_code == 429 and rem_req is None:
+            entry["remaining_requests"] = 0
+            entry["reset_requests_at"] = round(ts + retry_after_s, 1)
+
+    pacing = compute_header_pacing(entry, ts)
+    entry["mode"] = pacing["mode"]
+    entry["reason"] = pacing["reason"]
+
+    with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
+        data.setdefault("headers", {})[prov] = entry
+        data["updated_at"] = round(ts, 1)
+
+
+def is_opencode_go_off_quota(label: str) -> bool:
+    if "/" not in label:
+        return False
+    prov, mid = label.split("/", 1)
+    return prov.strip().lower() == "opencode-go" and mid.strip().lower() in OPENCODE_GO_OFF_QUOTA_MODELS
+
+
+def get_provider_pacing(
+    snapshot: dict[str, Any] | None,
+    prov: str,
+    label: str = "",
+    *,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """Resolve effective dynamic pacing directives for a provider/model label."""
+    default = {
+        "mode": "normal",
+        "rank": 0,
+        "lift_primary_rpd": False,
+        "demote_primary": False,
+        "hard_block": False,
+        "defer_until": 0.0,
+        "unlock_reviewer": False,
+        "unlock_heavy": False,
+        "reason": "",
+    }
+    if not snapshot or not isinstance(snapshot, dict):
+        return default
+    ts = time.time() if now is None else now
+
+    # Off-quota $0 OpenCode Go models (beam-contributor, iceman-contributor-free, subq-savant-1.4-free)
+    if prov == "opencode-go" and is_opencode_go_off_quota(label):
+        return {**default, "mode": "normal", "rank": 0, "lift_primary_rpd": True, "reason": "off-quota $0"}
+
+    if prov == "opencode-go":
+        go = snapshot.get("opencode_go") or {}
+        fetched = float(go.get("fetched_at") or 0.0)
+        if fetched > 0.0 and (ts - fetched) <= 7200.0:
+            mode = str(go.get("mode") or "normal")
+            reason = str(go.get("reason") or "")
+            rate_limited = bool(go.get("rate_limited"))
+            if mode == "burn_heavy":
+                return {
+                    **default,
+                    "mode": mode,
+                    "rank": -1,
+                    "lift_primary_rpd": True,
+                    "unlock_reviewer": True,
+                    "unlock_heavy": True,
+                    "reason": reason,
+                }
+            if mode == "burn":
+                return {
+                    **default,
+                    "mode": mode,
+                    "rank": -1,
+                    "lift_primary_rpd": True,
+                    "unlock_reviewer": True,
+                    "reason": reason,
+                }
+            if mode == "conserve":
+                return {
+                    **default,
+                    "mode": mode,
+                    "rank": 1,
+                    "demote_primary": rate_limited,
+                    "reason": reason,
+                }
+            return {**default, "reason": reason}
+        return default
+
+    if prov == "openrouter_paid":
+        orr = snapshot.get("openrouter") or {}
+        fetched = float(orr.get("fetched_at") or 0.0)
+        if fetched > 0.0 and (ts - fetched) <= 7200.0 and bool(orr.get("paid_blocked")):
+            rem = orr.get("limit_remaining")
+            return {
+                **default,
+                "mode": "conserve",
+                "rank": 1,
+                "hard_block": True,
+                "reason": f"paid cap low (${rem:.2f})" if isinstance(rem, (int, float)) else "paid cap low",
+            }
+        return default
+
+    if prov == "openrouter":
+        orr = snapshot.get("openrouter") or {}
+        fetched = float(orr.get("fetched_at") or 0.0)
+        if fetched > 0.0 and (ts - fetched) <= 7200.0:
+            mode = str(orr.get("free_mode") or "normal")
+            reason = str(orr.get("free_reason") or "")
+            if mode == "burn":
+                return {**default, "mode": "burn", "rank": -1, "lift_primary_rpd": True, "reason": reason}
+            if mode == "conserve":
+                return {**default, "mode": "conserve", "rank": 1, "demote_primary": True, "reason": reason}
+            return {**default, "reason": reason}
+        return default
+
+    # Header-driven providers (groq, infron, tokenlab, routeway, apinex, ...)
+    hdrs = (snapshot.get("headers") or {}).get(prov)
+    if isinstance(hdrs, dict):
+        hp = compute_header_pacing(hdrs, ts)
+        mode = hp["mode"]
+        defer_until = float(hp.get("defer_until") or 0.0)
+        if mode == "burn":
+            return {**default, "mode": "burn", "rank": -1, "lift_primary_rpd": True, "reason": hp["reason"]}
+        if mode == "conserve":
+            return {
+                **default,
+                "mode": "conserve",
+                "rank": 1,
+                "defer_until": defer_until,
+                "reason": hp["reason"],
+            }
+    return default
+
+
+def format_quota_lines(snapshot: dict[str, Any] | None, *, now: float | None = None) -> list[str]:
+    """Format concise human-readable quota pacing lines for `free-router status` / `quota`."""
+    if not snapshot:
+        return ["  (no quota data cached yet)"]
+    ts = time.time() if now is None else now
+    lines: list[str] = []
+
+    go = snapshot.get("opencode_go") or {}
+    if go.get("fetched_at"):
+        age_m = max(0, int((ts - float(go["fetched_at"])) // 60))
+        r = go.get("rolling") or {}
+        w = go.get("weekly") or {}
+        m = go.get("monthly") or {}
+        flags = []
+        if go.get("unlock_reviewer"):
+            flags.append("+reviewer")
+        if go.get("unlock_heavy"):
+            flags.append("+heavy")
+        flag_s = f" [{' '.join(flags)}]" if flags else ""
+        lines.append(
+            f"  - opencode-go   mode={str(go.get('mode', 'normal')).upper():<10}{flag_s} "
+            f"5h={r.get('percent', '?')}% ({r.get('hours_left', '?')}h) | "
+            f"wk={w.get('percent', '?')}% ({w.get('hours_left', '?')}h) | "
+            f"mo={m.get('percent', '?')}% ({m.get('hours_left', '?')}h)  "
+            f"[{go.get('reason', '')}, {age_m}m ago]"
+        )
+    elif go.get("last_error"):
+        lines.append(f"  - opencode-go   fetch_error={go['last_error']}")
+
+    orr = snapshot.get("openrouter") or {}
+    if orr.get("fetched_at"):
+        age_m = max(0, int((ts - float(orr["fetched_at"])) // 60))
+        parts = [f"free_mode={str(orr.get('free_mode', 'normal')).upper()}"]
+        if orr.get("free_daily_remaining") is not None:
+            parts.append(f"free_rem={orr['free_daily_remaining']}/{orr.get('free_daily_limit', '?')}")
+        if orr.get("limit_remaining") is not None:
+            parts.append(f"paid_rem=${float(orr['limit_remaining']):.2f}/${float(orr.get('limit') or 0.0):.2f}")
+        if orr.get("paid_blocked"):
+            parts.append("PAID_BLOCKED")
+        lines.append(f"  - openrouter    {' | '.join(parts)}  [{age_m}m ago]")
+    elif orr.get("last_error"):
+        lines.append(f"  - openrouter    fetch_error={orr['last_error']}")
+
+    hdrs = snapshot.get("headers") or {}
+    for prov in sorted(hdrs.keys()):
+        entry = hdrs[prov]
+        if not isinstance(entry, dict):
+            continue
+        hp = compute_header_pacing(entry, ts)
+        if hp["reason"] == "stale":
+            continue
+        parts = [f"mode={hp['mode'].upper()}"]
+        if entry.get("remaining_requests") is not None:
+            lim = entry.get("limit_requests", "?")
+            parts.append(f"req={entry['remaining_requests']}/{lim}")
+        if entry.get("remaining_tokens") is not None:
+            lim = entry.get("limit_tokens", "?")
+            parts.append(f"tok={entry['remaining_tokens']}/{lim}")
+        lines.append(f"  - {prov:<13} {' | '.join(parts)}  [{hp['reason']}]")
+
+    if not lines:
+        lines.append("  (no live quota snapshots yet — run `free-router quota --refresh`)")
+    return lines

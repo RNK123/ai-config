@@ -2,6 +2,12 @@
 // Derived from AGENTS.md section 2 (free + OpenCode Go Eco/Pro routes,
 // plus Tier P1/Go-reviewer and Tier P2/Go-heavy). Exact ids, case-insensitive.
 
+export const GO_OFF_QUOTA_ROUTES = [
+  "opencode-go/subq-savant-1.4-free",
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
+]
+
 export const GO_ECO_ROUTES = [
   "opencode-go/hy4-flash",
   "opencode-go/muse-ember-1.1",
@@ -17,7 +23,7 @@ export const GO_ECO_ROUTES = [
   "opencode-go/minimax-m3.1-flash",
   "opencode-go/glm-5.3",
   "opencode-go/hy4",
-  "opencode-go/subq-savant-1.4-free",
+  ...GO_OFF_QUOTA_ROUTES,
 ]
 
 export const GO_PRO_ROUTES = [
@@ -68,6 +74,8 @@ export const ZEN_FREE_ROUTES = [
 
 export const CODING_WORKER_ROUTES = [
   "tokenlab/DeepSeek-V4.1-Flash",
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/glm-5.3",
@@ -103,6 +111,8 @@ export const SECONDARY_FREE_ROUTES = [
 ]
 
 export const ARCHITECT_ROUTES = [
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
   "opencode-go/glm-5.3",
   "opencode-go/kimi-k3.1-pro",
   "opencode-go/muse-ember-1.1",
@@ -153,6 +163,8 @@ export const VISION_ROUTES = [
 export const MEGA_ROUTES = [
   "infron/deepseek/deepseek-v4.1-flash-1017:free",
   "tokenlab/DeepSeek-V4.1-Flash",
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/hy4-flash",
@@ -232,6 +244,8 @@ export const PAID_P2_ROUTES = [
 ]
 
 export const REVIEWER_FREE_ROUTES = [
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
   "opencode-go/mimo-v2.6-pro",
   "opencode-go/kimi-k3.1-pro",
   "opencode-go/glm-5.3",
@@ -285,6 +299,8 @@ export const SUGGESTION_POOLS: Record<string, string[]> = {
 }
 
 export const FREE_KEYS = new Set(FREE_UNION_ROUTES.map((r) => r.toLowerCase()))
+export const GO_OFF_QUOTA_KEYS = new Set(GO_OFF_QUOTA_ROUTES.map((r) => r.toLowerCase()))
+export const GO_PRO_KEYS = new Set(GO_PRO_ROUTES.map((r) => r.toLowerCase()))
 export const PAID_P1_KEYS = new Set(PAID_P1_ROUTES.map((r) => r.toLowerCase()))
 export const PAID_P2_KEYS = new Set(PAID_P2_ROUTES.map((r) => r.toLowerCase()))
 export const AGENT_FREE_KEYS: Record<string, Set<string>> = Object.fromEntries(
