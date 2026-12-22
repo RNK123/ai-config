@@ -332,6 +332,159 @@ class ServerStreamingTests(unittest.TestCase):
         self.assertEqual(attempted, ["m1"])
         self.assertIn("Budget global (145s) atteint avant local/m2", str(ctx.exception))
 
+    def test_runaway_reasoning_models_clamp_low_to_none_and_send_none(self) -> None:
+        seen_payloads: list[dict] = []
+
+        def fake_urlopen(req, timeout=0):
+            seen_payloads.append(json.loads(req.data.decode("utf-8")))
+            return FakeResp(
+                [json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")],
+                content_type="application/json",
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            out1 = server._call_openai_once(
+                "https://opencode.ai/zen/go/v1",
+                "real-key",
+                "hy4-flash",
+                [{"role": "user", "content": "hi"}],
+                2048,
+                30,
+                allow_reasoning_fallback=False,
+                cfg={"DEEPSEEK_STREAM": "0"},
+                provider_name="opencode-go",
+                reasoning_effort="low",
+            )
+            out2 = server._call_openai_once(
+                "https://opencode.ai/zen/go/v1",
+                "real-key",
+                "mimo-v2.6-flash",
+                [{"role": "user", "content": "hi"}],
+                2048,
+                30,
+                allow_reasoning_fallback=False,
+                cfg={"DEEPSEEK_STREAM": "0"},
+                provider_name="opencode-go",
+                reasoning_effort="low",
+            )
+            out3 = server._call_openai_once(
+                "https://opencode.ai/zen/go/v1",
+                "real-key",
+                "deepseek-v4.1-flash",
+                [{"role": "user", "content": "hi"}],
+                2048,
+                30,
+                allow_reasoning_fallback=False,
+                cfg={"DEEPSEEK_STREAM": "0"},
+                provider_name="opencode-go",
+                reasoning_effort="none",
+            )
+            out4 = server._call_openai_once(
+                "https://opencode.ai/zen/go/v1",
+                "real-key",
+                "deepseek-v4.1-flash",
+                [{"role": "user", "content": "hi"}],
+                2048,
+                30,
+                allow_reasoning_fallback=False,
+                cfg={"DEEPSEEK_STREAM": "0"},
+                provider_name="opencode-go",
+                reasoning_effort="off",
+            )
+        self.assertEqual((out1, out2, out3, out4), ("ok", "ok", "ok", "ok"))
+        self.assertEqual(seen_payloads[0].get("reasoning_effort"), "none")
+        self.assertEqual(seen_payloads[1].get("reasoning_effort"), "none")
+        self.assertEqual(seen_payloads[2].get("reasoning_effort"), "none")
+        self.assertNotIn("reasoning_effort", seen_payloads[3])
+
+    def test_empty_reasoning_retries_with_none_and_downgrades_400_to_minimal(self) -> None:
+        seen_payloads: list[dict] = []
+
+        def fake_urlopen(req, timeout=0):
+            body = json.loads(req.data.decode("utf-8"))
+            seen_payloads.append(body)
+            eff = body.get("reasoning_effort")
+            if eff == "low":
+                return FakeResp(
+                    [json.dumps({
+                        "choices": [{"message": {"content": "", "reasoning_content": "long thought..."}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 2048},
+                    }).encode("utf-8")],
+                    content_type="application/json",
+                )
+            if eff == "none":
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    400,
+                    "Bad Request",
+                    {},
+                    io.BytesIO(b'{"error":{"message":"reasoning_effort \'none\' is not supported. Supported values: [minimal, low, medium]"}}'),
+                )
+            return FakeResp(
+                [json.dumps({
+                    "choices": [{"message": {"content": "final answer"}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+                }).encode("utf-8")],
+                content_type="application/json",
+            )
+
+        usage: dict[str, int] = {}
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            out = server._call_openai_once(
+                "https://opencode.ai/zen/go/v1",
+                "real-key",
+                "muse-ember-1.1",
+                [{"role": "user", "content": "hi"}],
+                2048,
+                50,
+                allow_reasoning_fallback=False,
+                cfg={"DEEPSEEK_STREAM": "0"},
+                provider_name="opencode-go",
+                usage_out=usage,
+                reasoning_effort="low",
+            )
+        self.assertEqual(out, "final answer")
+        self.assertEqual([p.get("reasoning_effort") for p in seen_payloads], ["low", "none", "minimal"])
+        self.assertEqual(usage, {"in": 200, "out": 2098})
+
+    def test_empty_reasoning_does_not_loop_back_to_low_when_only_low_supported(self) -> None:
+        seen_payloads: list[dict] = []
+
+        def fake_urlopen(req, timeout=0):
+            body = json.loads(req.data.decode("utf-8"))
+            seen_payloads.append(body)
+            if body.get("reasoning_effort") == "low":
+                return FakeResp(
+                    [json.dumps({
+                        "choices": [{"message": {"content": "", "reasoning_content": "exhausted thinking"}}],
+                    }).encode("utf-8")],
+                    content_type="application/json",
+                )
+            raise urllib.error.HTTPError(
+                req.full_url,
+                400,
+                "Bad Request",
+                {},
+                io.BytesIO(b'{"error":{"message":"does not support reasoning_effort=\'none\'; supported values: low, medium, high."}}'),
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(server.LLMCallError) as ctx:
+                server._call_openai_once(
+                    "https://opencode.ai/zen/go/v1",
+                    "real-key",
+                    "iceman-contributor-free",
+                    [{"role": "user", "content": "hi"}],
+                    2048,
+                    50,
+                    allow_reasoning_fallback=False,
+                    cfg={"DEEPSEEK_STREAM": "0"},
+                    provider_name="opencode-go",
+                    reasoning_effort="low",
+                )
+        self.assertEqual(ctx.exception.kind, "empty")
+        self.assertEqual([p.get("reasoning_effort") for p in seen_payloads], ["low", "none"])
+
 
 if __name__ == "__main__":
     unittest.main()

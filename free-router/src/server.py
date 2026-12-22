@@ -934,6 +934,28 @@ def _call_anthropic_once(
     raise LLMCallError(f"Réponse Anthropic vide ({model}): {json.dumps(data)[:300]}", kind="empty")
 
 
+# Models that routinely exhaust max_tokens inside reasoning_content under
+# reasoning_effort="low" (producing empty visible content or TTFT timeouts),
+# while accepting reasoning_effort="none" cleanly and fast.
+_RUNAWAY_LOW_REASONING_MODELS = frozenset({
+    "hy4-flash",
+    "mimo-v2.6-flash",
+})
+
+
+def _normalize_reasoning_effort(model: str, reasoning_effort: str | None) -> str:
+    effort = (reasoning_effort or "").strip().lower()
+    if not effort or effort == "off":
+        return ""
+    model_tail = (model or "").strip().lower().rsplit("/", 1)[-1]
+    if effort == "low" and (
+        model_tail in _RUNAWAY_LOW_REASONING_MODELS
+        or model_tail.removesuffix("-free") in _RUNAWAY_LOW_REASONING_MODELS
+    ):
+        return "none"
+    return effort
+
+
 def _call_openai_once(
     base: str,
     api_key: str,
@@ -974,8 +996,8 @@ def _call_openai_once(
     }
     if use_stream:
         payload["stream"] = True
-    effort = (reasoning_effort or "").strip().lower()
-    if effort and effort not in ("none", "off"):
+    effort = _normalize_reasoning_effort(model, reasoning_effort)
+    if effort:
         payload["reasoning_effort"] = effort
 
     headers = {
@@ -999,8 +1021,13 @@ def _call_openai_once(
         else None
     )
 
-    data: dict | None = None
-    for _retry in range(3):
+    tried_efforts: set[str] = set()
+    if effort:
+        tried_efforts.add(effort)
+    retried_empty_reasoning = False
+    pending_empty_err: LLMCallError | None = None
+
+    for _retry in range(5):
         rem = req_deadline - time.monotonic()
         if rem <= 1.0:
             raise LLMCallError(f"Timeout réseau vers {url} ({model}): Wall-clock timeout ({timeout}s)", kind="timeout")
@@ -1011,6 +1038,7 @@ def _call_openai_once(
             method="POST",
         )
         open_timeout = min(rem, float(eff_ttft)) if payload.get("stream") else min(rem, float(timeout))
+        data: dict | None = None
         try:
             with urllib.request.urlopen(req, timeout=max(2.0, open_timeout)) as resp:
                 if eff_prov:
@@ -1035,7 +1063,6 @@ def _call_openai_once(
                     )
                 else:
                     data = _read_http_json_with_deadline(resp, req_deadline, timeout)
-            break
         except urllib.error.HTTPError as exc:
             if exc.code == 400 and ("reasoning_effort" in payload or payload.get("stream")):
                 if eff_prov:
@@ -1046,8 +1073,35 @@ def _call_openai_once(
                 body = exc.read().decode("utf-8", errors="replace")[:500]
                 body_l = body.lower()
                 if "reasoning_effort" in payload and any(
-                    tok in body_l for tok in ("reasoning_effort", "reasoning", "unknown", "extra", "unrecognized", "unsupported")
+                    tok in body_l
+                    for tok in (
+                        "reasoning_effort",
+                        "reasoning",
+                        "unknown",
+                        "extra",
+                        "unrecognized",
+                        "unsupported",
+                        "not supported",
+                        "must be one of",
+                    )
                 ):
+                    cur_effort = str(payload.get("reasoning_effort") or "").lower()
+                    tried_efforts.add(cur_effort)
+                    if cur_effort == "none" and "minimal" in body_l and "minimal" not in tried_efforts:
+                        payload["reasoning_effort"] = "minimal"
+                        tried_efforts.add("minimal")
+                        continue
+                    if (
+                        cur_effort in ("none", "minimal")
+                        and not retried_empty_reasoning
+                        and "low" in body_l
+                        and "low" not in tried_efforts
+                    ):
+                        payload["reasoning_effort"] = "low"
+                        tried_efforts.add("low")
+                        continue
+                    if retried_empty_reasoning and pending_empty_err is not None:
+                        raise pending_empty_err from exc
                     payload.pop("reasoning_effort", None)
                     continue
                 if payload.get("stream") and "stream" in body_l:
@@ -1063,32 +1117,31 @@ def _call_openai_once(
             kind = "timeout" if "timed out" in str(exc).lower() else "network"
             raise LLMCallError(f"Erreur réseau vers {url} ({model}): {exc}", kind=kind) from exc
 
-    if data is None:
-        raise LLMCallError(f"Réponse API vide ({model})", kind="empty")
+        if data is None:
+            raise LLMCallError(f"Réponse API vide ({model})", kind="empty")
 
-    if usage_out is not None:
-        in_tok, out_tok = _extract_usage_tokens(data)
-        usage_out["in"] = in_tok
-        usage_out["out"] = out_tok
+        if usage_out is not None:
+            in_tok, out_tok = _extract_usage_tokens(data)
+            usage_out["in"] = int(usage_out.get("in", 0)) + in_tok
+            usage_out["out"] = int(usage_out.get("out", 0)) + out_tok
 
-    choices = data.get("choices") or []
-    if not choices:
-        raise LLMCallError(f"Réponse API vide ({model}): {json.dumps(data)[:300]}", kind="empty")
-    msg = choices[0].get("message") or {}
-    content = (msg.get("content") or "").strip()
-    if content:
-        banner = _is_upstream_error_banner(content)
-        if banner:
-            raise LLMCallError(
-                f"Erreur upstream en HTTP 200 ({banner}) sur {model}: {content[:160]}",
-                kind="upstream_error",
-            )
-        if _is_degenerate_repetition(content):
-            raise LLMCallError(f"Sortie dégénérée (boucle de répétition) sur {model}", kind="degenerate")
-        return content
-    if allow_reasoning_fallback:
+        choices = data.get("choices") or []
+        if not choices:
+            raise LLMCallError(f"Réponse API vide ({model}): {json.dumps(data)[:300]}", kind="empty")
+        msg = choices[0].get("message") or {}
+        content = (msg.get("content") or "").strip()
+        if content:
+            banner = _is_upstream_error_banner(content)
+            if banner:
+                raise LLMCallError(
+                    f"Erreur upstream en HTTP 200 ({banner}) sur {model}: {content[:160]}",
+                    kind="upstream_error",
+                )
+            if _is_degenerate_repetition(content):
+                raise LLMCallError(f"Sortie dégénérée (boucle de répétition) sur {model}", kind="degenerate")
+            return content
         reasoning = (msg.get("reasoning_content") or msg.get("reasoning") or "").strip()
-        if reasoning:
+        if allow_reasoning_fallback and reasoning:
             banner = _is_upstream_error_banner(reasoning)
             if banner:
                 raise LLMCallError(
@@ -1096,7 +1149,21 @@ def _call_openai_once(
                     kind="upstream_error",
                 )
             return reasoning
-    raise LLMCallError(f"Réponse texte vide ({model}): {json.dumps(msg)[:300]}", kind="empty")
+        if reasoning and not allow_reasoning_fallback and not retried_empty_reasoning:
+            cur_effort = str(payload.get("reasoning_effort") or "").lower()
+            rem_after = req_deadline - time.monotonic()
+            if cur_effort != "none" and "none" not in tried_efforts and rem_after >= 15.0:
+                tried_efforts.add(cur_effort)
+                tried_efforts.add("none")
+                retried_empty_reasoning = True
+                pending_empty_err = LLMCallError(f"Réponse texte vide ({model}): {json.dumps(msg)[:300]}", kind="empty")
+                payload["reasoning_effort"] = "none"
+                continue
+        raise LLMCallError(f"Réponse texte vide ({model}): {json.dumps(msg)[:300]}", kind="empty")
+
+    if pending_empty_err is not None:
+        raise pending_empty_err
+    raise LLMCallError(f"Réponse API vide ({model})", kind="empty")
 
 
 def call_openai_http(
@@ -1423,7 +1490,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 messages.append({"role": "system", "content": str(args["system"])})
             messages.append({"role": "user", "content": str(args["prompt"])})
             ask_effort_raw = (cfg.get("DEEPSEEK_ASK_REASONING_EFFORT", "low") or "low").strip().lower()
-            ask_effort = None if ask_effort_raw in ("", "none", "off") else ask_effort_raw
+            ask_effort = None if ask_effort_raw in ("", "off") else ask_effort_raw
             reply, model_used = call_llm(
                 messages,
                 max_tokens=max(2048, int(args.get("max_tokens") or 4096)),
@@ -1459,7 +1526,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
             ]
             analyze_max_tokens = max(4096, int(args.get("max_tokens") or 6144))
             analyze_effort_raw = (cfg.get("DEEPSEEK_ANALYZE_REASONING_EFFORT", "low") or "low").strip().lower()
-            analyze_effort = None if analyze_effort_raw in ("", "none", "off") else analyze_effort_raw
+            analyze_effort = None if analyze_effort_raw in ("", "off") else analyze_effort_raw
             reply, model_used = call_llm(
                 messages,
                 max_tokens=analyze_max_tokens,
@@ -1495,7 +1562,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
             ]
             draft_max_tokens = max(4096, int(args.get("max_tokens") or 8192))
             draft_effort_raw = (cfg.get("DEEPSEEK_DRAFT_REASONING_EFFORT", "low") or "low").strip().lower()
-            draft_effort = None if draft_effort_raw in ("", "none", "off") else draft_effort_raw
+            draft_effort = None if draft_effort_raw in ("", "off") else draft_effort_raw
             raw_content, model_used = call_llm(
                 messages,
                 max_tokens=draft_max_tokens,
