@@ -51,11 +51,11 @@ def _is_placeholder_key(val: str) -> bool:
 
 
 _PROVIDER_KEY_ALIASES: dict[str, tuple[str, ...]] = {
-    "opencode-go": ("opencode-go", "opencode_go", "opencode", "opencode.ai/zen/go"),
+    "opencode-go": ("opencode-go", "opencode_go", "opencode.ai/zen/go", "opencode.ai/inference/go"),
     "openrouter": ("openrouter", "openrouter.ai"),
     "infron": ("infron", "infron.ai"),
     "groq": ("groq", "api.groq.com"),
-    "tokenlab": ("tokenlab", "tokenlab.amd.com", "deepseek"),
+    "tokenlab": ("tokenlab", "tokenlab.amd.com"),
     "apinex": ("apinex",),
     "routeway": ("routeway",),
     "cheapllm": ("cheapllm",),
@@ -66,7 +66,7 @@ _PROVIDER_ENV_NAMES: dict[str, tuple[str, ...]] = {
     "openrouter": ("OPENROUTER_API_KEY",),
     "infron": ("INFRON_API_KEY",),
     "groq": ("GROQ_API_KEY",),
-    "tokenlab": ("TOKENLAB_API_KEY", "DEEPSEEK_API_KEY"),
+    "tokenlab": ("TOKENLAB_API_KEY",),
     "apinex": ("APINEX_API_KEY",),
     "routeway": ("ROUTEWAY_API_KEY",),
     "cheapllm": ("CHEAPLLM_API_KEY",),
@@ -80,8 +80,11 @@ def _match_provider_alias(hint: str) -> str | None:
     if not low:
         return None
     for canonical, aliases in _PROVIDER_KEY_ALIASES.items():
+        if low == canonical or low in aliases:
+            return canonical
+    for canonical, aliases in _PROVIDER_KEY_ALIASES.items():
         for alias in aliases:
-            if low == alias or alias in low:
+            if alias in low:
                 return canonical
     return None
 
@@ -128,21 +131,27 @@ def discover_local_provider_keys() -> dict[str, str]:
     for prov, env_names in _PROVIDER_ENV_NAMES.items():
         for ename in env_names:
             _put(prov, os.environ.get(ename, ""))
+    if "tokenlab.amd.com" in os.environ.get("DEEPSEEK_API_BASE", "").lower():
+        _put("tokenlab", os.environ.get("DEEPSEEK_API_KEY", ""))
 
     auth_path = Path.home() / ".local" / "share" / "opencode" / "auth.json"
     if auth_path.is_file():
         try:
             auth = json.loads(auth_path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(auth, dict):
-                for pname, entry in auth.items():
-                    canonical = _match_provider_alias(str(pname))
-                    if not canonical:
-                        continue
+                def _put_auth_entry(canonical: str, entry: object) -> None:
                     if isinstance(entry, dict):
                         for kf in _KEY_FIELD_NAMES:
                             _put(canonical, entry.get(kf, ""))
                     elif isinstance(entry, str):
                         _put(canonical, entry)
+
+                for pname, entry in auth.items():
+                    canonical = _match_provider_alias(str(pname))
+                    if canonical:
+                        _put_auth_entry(canonical, entry)
+                if "opencode-go" not in found and "opencode" in auth:
+                    _put_auth_entry("opencode-go", auth["opencode"])
         except Exception:
             pass
 

@@ -73,26 +73,22 @@ def expand_home(text: str) -> str:
 
 def is_placeholder(value: str) -> bool:
     s = value.strip().strip('"').strip("'")
-    return (
-        bool(PLACEHOLDER_RE.match(s))
-        or s in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY")
-        or s.startswith("dsh:")
-    )
+    return bool(PLACEHOLDER_RE.match(s)) or s in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY")
 
 
 def _is_usable_secret(value: Any) -> bool:
     if not isinstance(value, str):
         return False
     s = value.strip().strip('"').strip("'")
-    return bool(s) and not is_placeholder(s)
+    return bool(s) and not is_placeholder(s) and not s.startswith("dsh:")
 
 
 _PROVIDER_ALIASES: dict[str, tuple[str, ...]] = {
-    "opencode-go": ("opencode-go", "opencode_go", "opencode", "opencode.ai/zen/go"),
+    "opencode-go": ("opencode-go", "opencode_go", "opencode.ai/zen/go", "opencode.ai/inference/go"),
     "openrouter": ("openrouter", "openrouter.ai"),
     "infron": ("infron", "infron.ai"),
     "groq": ("groq", "api.groq.com"),
-    "tokenlab": ("tokenlab", "tokenlab.amd.com", "deepseek"),
+    "tokenlab": ("tokenlab", "tokenlab.amd.com"),
     "apinex": ("apinex",),
     "routeway": ("routeway",),
     "cheapllm": ("cheapllm",),
@@ -104,7 +100,7 @@ _PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
     "openrouter": ("OPENROUTER_API_KEY",),
     "infron": ("INFRON_API_KEY",),
     "groq": ("GROQ_API_KEY",),
-    "tokenlab": ("TOKENLAB_API_KEY", "DEEPSEEK_API_KEY"),
+    "tokenlab": ("TOKENLAB_API_KEY",),
     "apinex": ("APINEX_API_KEY",),
     "routeway": ("ROUTEWAY_API_KEY",),
     "cheapllm": ("CHEAPLLM_API_KEY",),
@@ -125,8 +121,11 @@ def _match_provider_hint(hint: str) -> str | None:
     if not low:
         return None
     for canonical, aliases in _PROVIDER_ALIASES.items():
+        if low == canonical or low in aliases:
+            return canonical
+    for canonical, aliases in _PROVIDER_ALIASES.items():
         for alias in aliases:
-            if low == alias or alias in low:
+            if alias in low:
                 return canonical
     return None
 
@@ -178,6 +177,8 @@ def discover_local_api_keys() -> dict[str, str]:
     for prov, env_names in _PROVIDER_ENV_VARS.items():
         for ename in env_names:
             _put(prov, os.environ.get(ename, ""))
+    if "tokenlab.amd.com" in os.environ.get("DEEPSEEK_API_BASE", "").lower():
+        _put("tokenlab", os.environ.get("DEEPSEEK_API_KEY", ""))
 
     # 2) Existing ~/.config/opencode/opencode.json
     oc_path = HOME / ".config/opencode/opencode.json"
@@ -206,15 +207,20 @@ def discover_local_api_keys() -> dict[str, str]:
             try:
                 auth = json.loads(raw)
                 if isinstance(auth, dict):
-                    for pname, entry in auth.items():
-                        canonical = _match_provider_hint(str(pname))
-                        if not canonical:
-                            continue
+                    def _put_auth_entry(canonical: str, entry: Any) -> None:
                         if isinstance(entry, dict):
                             for kf in _KEY_FIELD_NAMES:
                                 _put(canonical, entry.get(kf, ""))
                         elif isinstance(entry, str):
                             _put(canonical, entry)
+
+                    for pname, entry in auth.items():
+                        canonical = _match_provider_hint(str(pname))
+                        if canonical:
+                            _put_auth_entry(canonical, entry)
+                    # Fallback: OpenCode CLI stores shared Zen/Go key under exact "opencode"
+                    if "opencode-go" not in found and "opencode" in auth:
+                        _put_auth_entry("opencode-go", auth["opencode"])
             except json.JSONDecodeError:
                 pass
 
@@ -223,15 +229,19 @@ def discover_local_api_keys() -> dict[str, str]:
     if env_path.is_file():
         raw = read_text_safe(env_path)
         if raw:
+            env_map: dict[str, str] = {}
             for line in raw.splitlines():
                 s = line.strip()
                 if not s or s.startswith("#") or "=" not in s:
                     continue
                 k, v = s.split("=", 1)
                 k = k.strip()
+                env_map[k] = v.strip()
                 for prov, env_names in _PROVIDER_ENV_VARS.items():
                     if k in env_names:
                         _put(prov, v)
+            if "tokenlab.amd.com" in env_map.get("DEEPSEEK_API_BASE", "").lower():
+                _put("tokenlab", env_map.get("DEEPSEEK_API_KEY", ""))
 
     # 5) ~/.dsh/.credentials.yaml
     cred_path = HOME / ".dsh/.credentials.yaml"
