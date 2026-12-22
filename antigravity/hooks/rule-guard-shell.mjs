@@ -1,0 +1,1273 @@
+// Shell parsing, security inspection, and build-rewriting helpers for rule-guard.mjs.
+// Pure Node.js built-ins only, strictly fail-open (< 10 ms).
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+export const HOME_DIR = os.homedir();
+export const FREE_ROUTER_BIN = path.join(HOME_DIR, '.local', 'bin', 'free-router');
+
+export const ALLOWLIST_BASENAMES = new Set([
+  'SKILL.md',
+  'GEMINI.md',
+  'HANDOFF.md',
+  'AGENTS.md',
+  'CLAUDE.md',
+  'plan.json',
+]);
+
+export const WRITE_SKIP_PATH_RE = /(?:^|\/)(?:\.system_generated|\.git|antigravity\/brain)(?:\/|$)/;
+export const DRAFTABLE_FILE_RE =
+  /(?:^|\/)(?:tests?|__tests__|specs?|scripts?|docs?|fixtures?|mocks?)\/|\.(?:test|spec)\.[a-z0-9]+$|\.md$/i;
+
+export const BINARY_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.bmp', '.avif',
+  '.pdf', '.mp3', '.wav', '.ogg', '.mp4', '.webm', '.mov', '.mkv',
+  '.zip', '.tar', '.gz', '.zst', '.wasm', '.so', '.dylib', '.dll', '.exe',
+]);
+
+export const PROTECTED_SECRET_REL_PATHS = [
+  '.gemini/config/free-router.env',
+  '.gemini/.env',
+  '.config/opencode/service.json',
+  '.dsh/.credentials.yaml',
+  '.config/antigravity/byok-secrets.json',
+  '.netrc',
+];
+
+export function realpathSafe(p) {
+  if (!p) return '';
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    try {
+      const parent = fs.realpathSync(path.dirname(p));
+      return path.join(parent, path.basename(p));
+    } catch {
+      return path.normalize(p);
+    }
+  }
+}
+
+export function resolveCanonicalPath(rawPath, cwd) {
+  if (!rawPath || typeof rawPath !== 'string') return '';
+  const trimmed = rawPath.trim();
+  if (!trimmed) return '';
+  const expanded =
+    trimmed === '~'
+      ? HOME_DIR
+      : trimmed.startsWith('~/')
+        ? path.join(HOME_DIR, trimmed.slice(2))
+        : trimmed;
+  const resolved = path.isAbsolute(expanded)
+    ? path.normalize(expanded)
+    : path.resolve(cwd || process.cwd(), expanded);
+  return realpathSafe(resolved);
+}
+
+export const PROTECTED_SECRET_ABS_SET = new Set(
+  PROTECTED_SECRET_REL_PATHS.flatMap((rel) => {
+    const joined = path.join(HOME_DIR, rel);
+    return [path.normalize(joined), realpathSafe(joined)];
+  })
+);
+export const SSH_DIR_ABS = realpathSafe(path.join(HOME_DIR, '.ssh'));
+
+export function isProtectedSecretPath(rawPath, cwd) {
+  if (!rawPath || typeof rawPath !== 'string') return false;
+  const expanded =
+    rawPath === '~'
+      ? HOME_DIR
+      : rawPath.startsWith('~/')
+        ? path.join(HOME_DIR, rawPath.slice(2))
+        : rawPath;
+  const normalized = path.isAbsolute(expanded)
+    ? path.normalize(expanded)
+    : path.resolve(cwd || process.cwd(), expanded);
+  const canonical = realpathSafe(normalized);
+  for (const candidate of [normalized, canonical]) {
+    if (PROTECTED_SECRET_ABS_SET.has(candidate)) return true;
+    const dir = path.dirname(candidate);
+    const base = path.basename(candidate);
+    if (
+      (dir === SSH_DIR_ABS || dir === path.join(HOME_DIR, '.ssh')) &&
+      /^id_[A-Za-z0-9._-]+$/.test(base) &&
+      !base.endsWith('.pub')
+    ) {
+      return true;
+    }
+    if (/^\/proc\/(?:self|\d+)\/environ$/.test(candidate)) return true;
+  }
+  return false;
+}
+
+export function countLinesFast(filePath, maxCheckBytes = 2 * 1024 * 1024) {
+  try {
+    const st = fs.statSync(filePath);
+    if (!st.isFile() || st.size === 0) return 0;
+    const len = Math.min(st.size, maxCheckBytes);
+    const fd = fs.openSync(filePath, 'r');
+    try {
+      const buf = Buffer.allocUnsafe(len);
+      const bytesRead = fs.readSync(fd, buf, 0, len, 0);
+      if (bytesRead === 0) return 0;
+      let lines = 1;
+      for (let i = 0; i < bytesRead; i += 1) {
+        if (buf[i] === 0x0a) lines += 1;
+      }
+      if (buf[bytesRead - 1] === 0x0a && st.size <= maxCheckBytes) {
+        lines -= 1;
+      }
+      if (st.size > maxCheckBytes) {
+        lines = Math.round(lines * (st.size / maxCheckBytes));
+      }
+      return Math.max(1, lines);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return 0;
+  }
+}
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const HOME_PREFIX_PATTERN = `(?:~|\\x24HOME|\\x24\\{HOME\\}|${escapeRegExp(HOME_DIR)})`;
+const PROTECTED_SECRET_CMD_RE = new RegExp(
+  `(?:^|[\\s"'=:(<])(?:` +
+    `${HOME_PREFIX_PATTERN}\\/(?:` +
+    `\\.gemini\\/config\\/free-router\\.env|` +
+    `\\.gemini\\/config\\/free-router\\.e[*?\\[]|` +
+    `\\.gemini\\/\\.env|` +
+    `\\.config\\/opencode\\/service\\.json|` +
+    `\\.config\\/opencode\\/service\\.js[*?\\[]|` +
+    `\\.dsh\\/\\.credentials\\.yaml|` +
+    `\\.dsh\\/\\.credentials\\.[*?\\[]|` +
+    `\\.config\\/antigravity\\/byok-secrets\\.json|` +
+    `\\.config\\/antigravity\\/byok-secrets[*?\\[]|` +
+    `\\.netrc|` +
+    `\\.ssh\\/id_[A-Za-z0-9._*?\\[\\]-]+(?<!\\.pub)` +
+    `)|` +
+    `(?:\\/|^)\\.gemini\\/(?:config\\/free-router\\.env|\\.env)|` +
+    `(?:\\/|^)\\.config\\/opencode\\/service\\.json|` +
+    `(?:\\/|^)\\.dsh\\/\\.credentials\\.yaml|` +
+    `(?:\\/|^)\\.config\\/antigravity\\/byok-secrets\\.json|` +
+    `\\/proc\\/(?:self|\\d+|\\*)\\/environ` +
+    `)(?=$|[\\s"'\\);|&>])`
+);
+
+const SAFE_SECRET_FILE_VERB_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:ls|stat|chmod|chown|test|\[|\[\[)(?:\s|$)/;
+const SECRET_ENV_VAR_EXPANSION_RE =
+  /\$(?:\{)?[A-Z0-9_]*(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|GH_TOKEN|GITHUB_TOKEN)\b/;
+const SECRET_ENV_NAME_RE =
+  /(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|GH_TOKEN|GITHUB_TOKEN|PASSWORD|PASSWD|CREDENTIAL)/i;
+const ENV_PRINT_CMD_RE = /\b(?:echo|printf|printenv|env|export\s+-p|declare\s+-[a-zA-Z]*x[a-zA-Z]*)\b/;
+const INLINE_ENV_DUMP_RE = /\b(?:os\.environ|process\.env|ENV\b|%ENV\b|\/proc\/(?:self|\d+)\/environ)/;
+
+const BENCH_SEGMENT_RE =
+  /^(?:(?:[\w./-]*\/)?vitest\b[^\n]*\bbench\b|cargo\s+bench\b|pytest\b[^\n]*--benchmark|go\s+test\b[^\n]*-bench\b|hyperfine\b)/i;
+
+const HEAVY_BUILD_SEGMENT_RE =
+  /^(?:(?:[\w./-]*\/)?(?:vitest|jest|pytest|tsdown|tsc|gradle|gradlew|ninja|oxlint|jscpd|esbuild|rollup|webpack|turbo|mvn)\b|python3?\s+-m\s+(?:pytest|unittest)\b|uv\s+run\s+pytest\b|cargo\s+(?:build|test|clippy|check)\b|cmake\s+--build\b|make(?:\s+|$)|vite\s+build\b|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:build(?::[\w-]+)?|test(?::[\w-]+)?|check(?::[\w-]+)?|lint(?::[\w-]+)?|typecheck(?::[\w-]+)?|bundle(?::[\w-]+)?|duplication|--filter\b[^\n]*\b(?:build|test|bundle|check|lint)\b)|go\s+(?:build|test)\b|dotnet\s+(?:build|test)\b|meson\s+(?:compile|test)\b|flutter\s+(?:build|test)\b)/i;
+
+const ALREADY_WRAPPED_SEG_RE =
+  /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:(?:~\/\.local\/bin\/|\/home\/[^/\s]+\/\.local\/bin\/)?(?:bg-build|bench-run)\b|(?:BG_BUILD_DISABLE=1|BENCH_RUN_NO_LOCK=1)\b)/;
+
+const READ_BINS = new Set([
+  'cat', 'nl', 'bat', 'batcat', 'head', 'tail', 'sed', 'awk', 'gawk', 'mawk',
+  'less', 'more', 'tac', 'rev', 'pr', 'fold', 'fmt', 'cut', 'paste',
+  'od', 'xxd', 'hexdump', 'strings',
+]);
+
+const SCRIPT_BINS = new Set(['python', 'python3', 'node', 'perl', 'ruby']);
+const WRAPPER_BINS = new Set(['env', 'command', 'time', 'nice', 'ionice', 'nohup']);
+const SEARCH_BINS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack']);
+
+export function extractHeredocs(cmd) {
+  const blocks = [];
+  if (typeof cmd !== 'string' || !cmd.includes('<<')) {
+    return { blocks, commandWithoutBodies: typeof cmd === 'string' ? cmd : '' };
+  }
+  const lines = cmd.split('\n');
+  const headerLines = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    headerLines.push(line);
+    // Match heredoc opener outside quotes (simple scan)
+    const m = line.match(/<<(-?)\s*(?:'([^']+)'|"([^"]+)"|\\?([^\s;&|<>'"()]+))/);
+    if (m && !line.includes('<<<')) {
+      const stripTabs = m[1] === '-';
+      const delim = m[2] || m[3] || m[4];
+      const { tokens, redirects } = tokenizeShellSegment(stripLineComment(line));
+      let target = null;
+      let append = false;
+      for (const r of redirects) {
+        if (r.op === '>' || r.op === '>>') {
+          target = r.target;
+          append = r.op === '>>';
+        }
+      }
+      if (!target) {
+        for (const pipeSeg of splitShellPipes(stripLineComment(line))) {
+          const parsed = tokenizeShellSegment(pipeSeg);
+          const { bin, rest } = unwrapCommandTokens(parsed.tokens);
+          if (bin === 'tee') {
+            append = rest.some((t) => t === '-a' || t === '--append');
+            const dest = rest.find((t) => t && !t.startsWith('-'));
+            if (dest) target = dest;
+          }
+        }
+      }
+      const body = [];
+      i += 1;
+      while (i < lines.length) {
+        const cur = stripTabs ? lines[i].replace(/^\t+/, '') : lines[i];
+        if (cur === delim) {
+          i += 1;
+          break;
+        }
+        body.push(lines[i]);
+        i += 1;
+      }
+      blocks.push({ delimiter: delim, target, append, lineCount: body.length, body: body.join('\n') });
+    } else {
+      i += 1;
+    }
+  }
+  return { blocks, commandWithoutBodies: headerLines.join('\n') };
+}
+
+function stripLineComment(line) {
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < line.length) {
+        out += ch + line[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      out += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < line.length) {
+      out += ch + line[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    if (ch === '#' && (i === 0 || /[\s;&|(]/.test(line[i - 1]))) {
+      break;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function stripUnquotedComments(cmd) {
+  if (typeof cmd !== 'string') return '';
+  return cmd.split('\n').map(stripLineComment).join('\n');
+}
+
+export function splitShellChains(cmd) {
+  if (typeof cmd !== 'string') return [];
+  const cleaned = stripUnquotedComments(cmd);
+  const out = [];
+  let cur = '';
+  let quote = '';
+  let parenDepth = 0;
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < cleaned.length) {
+        cur += ch + cleaned[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      cur += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < cleaned.length) {
+      cur += ch + cleaned[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+      cur += ch;
+      continue;
+    }
+    if (parenDepth === 0) {
+      if ((ch === '&' && cleaned[i + 1] === '&') || (ch === '|' && cleaned[i + 1] === '|')) {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+        i += 1;
+        continue;
+      }
+      if (ch === ';' || ch === '\n') {
+        if (cur.trim()) out.push(cur.trim());
+        cur = '';
+        continue;
+      }
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+export function splitShellPipes(chain) {
+  if (typeof chain !== 'string') return [];
+  const out = [];
+  let cur = '';
+  let quote = '';
+  let parenDepth = 0;
+  for (let i = 0; i < chain.length; i += 1) {
+    const ch = chain[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < chain.length) {
+        cur += ch + chain[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      cur += ch;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < chain.length) {
+      cur += ch + chain[i + 1];
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth -= 1;
+      cur += ch;
+      continue;
+    }
+    if (parenDepth === 0 && ch === '|' && chain[i + 1] !== '|') {
+      if (cur.trim()) out.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
+export function tokenizeShellSegment(seg) {
+  const tokens = [];
+  const redirects = [];
+  if (typeof seg !== 'string') return { tokens, redirects };
+  const s = seg.trim().replace(/^\(+\s*/, '').replace(/\s*\)+$/, '');
+  let i = 0;
+  let quote = '';
+  let buf = '';
+  let hasToken = false;
+
+  const flush = () => {
+    if (hasToken) {
+      tokens.push(buf);
+      buf = '';
+      hasToken = false;
+    }
+  };
+
+  while (i < s.length) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < s.length) {
+        buf += s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === quote) {
+        quote = '';
+      } else {
+        buf += ch;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < s.length) {
+      buf += s[i + 1];
+      hasToken = true;
+      i += 2;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      flush();
+      i += 1;
+      continue;
+    }
+    // Redirections (skip heredoc << and fd dup >&2 / 2>&1)
+    if (ch === '>' || ch === '<') {
+      const fdPrefix = hasToken && /^\d+$/.test(buf);
+      if (fdPrefix) {
+        buf = '';
+        hasToken = false;
+      } else {
+        flush();
+      }
+      if (ch === '<' && s[i + 1] === '<') {
+        i += 2;
+        if (s[i] === '<' || s[i] === '-') i += 1;
+        while (i < s.length && /\s/.test(s[i])) i += 1;
+        while (i < s.length && !/\s/.test(s[i])) i += 1;
+        continue;
+      }
+      if (ch === '>' && s[i + 1] === '&') {
+        i += 2;
+        while (i < s.length && !/\s/.test(s[i])) i += 1;
+        continue;
+      }
+      let op = ch;
+      if (ch === '>' && s[i + 1] === '>') {
+        op = '>>';
+        i += 2;
+      } else {
+        i += 1;
+      }
+      while (i < s.length && /\s/.test(s[i])) i += 1;
+      let target = '';
+      let rq = '';
+      while (i < s.length) {
+        const rc = s[i];
+        if (rq) {
+          if (rc === '\\' && rq === '"' && i + 1 < s.length) {
+            target += s[i + 1];
+            i += 2;
+            continue;
+          }
+          if (rc === rq) rq = '';
+          else target += rc;
+          i += 1;
+          continue;
+        }
+        if (rc === "'" || rc === '"') {
+          rq = rc;
+          i += 1;
+          continue;
+        }
+        if (/\s|[;&|<>]/.test(rc)) break;
+        target += rc;
+        i += 1;
+      }
+      if (target) redirects.push({ op, target });
+      continue;
+    }
+    buf += ch;
+    hasToken = true;
+    i += 1;
+  }
+  flush();
+  return { tokens, redirects };
+}
+
+function unwrapCommandTokens(tokens) {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const t = tokens[idx];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t)) {
+      idx += 1;
+      continue;
+    }
+    const base = path.basename(t);
+    if (WRAPPER_BINS.has(base)) {
+      let probe = idx + 1;
+      while (probe < tokens.length) {
+        const pt = tokens[probe];
+        if (base === 'env' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(pt)) {
+          probe += 1;
+          continue;
+        }
+        if (pt.startsWith('-')) {
+          if (
+            (base === 'nice' && pt === '-n') ||
+            (base === 'ionice' && (pt === '-c' || pt === '-n')) ||
+            (base === 'env' && (pt === '-u' || pt === '--unset' || pt === '-C' || pt === '--chdir'))
+          ) {
+            probe += 2;
+          } else {
+            probe += 1;
+          }
+          continue;
+        }
+        break;
+      }
+      // Keep bare `env` (or `env -0`) as the command itself so env-dump blocking catches it
+      if (base === 'env' && probe >= tokens.length) {
+        break;
+      }
+      idx = probe;
+      continue;
+    }
+    break;
+  }
+  const bin = idx < tokens.length ? path.basename(tokens[idx]) : '';
+  return { bin, rawBin: tokens[idx] || '', rest: tokens.slice(idx + 1) };
+}
+
+function advanceCwdIfCd(tokens, currentCwd) {
+  const { bin, rest } = unwrapCommandTokens(tokens);
+  if (bin !== 'cd') return currentCwd;
+  const target = rest.find((t) => t && !t.startsWith('-'));
+  if (!target || target === '-') return currentCwd;
+  return resolveCanonicalPath(target, currentCwd);
+}
+
+export function checkSecretCommand(cmdLine, cwd = process.cwd()) {
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return null;
+  const { commandWithoutBodies } = extractHeredocs(cmdLine);
+
+  // Raw pattern scan catches globs and unquoted/quoted direct paths even inside subshells
+  const rawSegments = commandWithoutBodies
+    .split(/(?:&&|\|\||[;\n|])+/)
+    .map((s) => s.trim().replace(/^\(+\s*/, '').replace(/\s*\)+$/, ''))
+    .filter(Boolean);
+
+  for (const seg of rawSegments) {
+    if (PROTECTED_SECRET_CMD_RE.test(seg)) {
+      const hasSubshell = /\$\(|`|<[(]/.test(seg);
+      if (!SAFE_SECRET_FILE_VERB_RE.test(seg) || hasSubshell) {
+        return '[rule-guard] Blocked shell command accessing a protected secret/credential file. Use sanitized templates or `free-router status`/`health` instead.';
+      }
+    }
+    if (SECRET_ENV_VAR_EXPANSION_RE.test(seg) && ENV_PRINT_CMD_RE.test(seg)) {
+      return '[rule-guard] Blocked shell command printing an API key or secret environment variable.';
+    }
+  }
+
+  let effectiveCwd = cwd || process.cwd();
+  for (const chain of splitShellChains(commandWithoutBodies)) {
+    const pipes = splitShellPipes(chain);
+    for (const seg of pipes) {
+      const hasSubshell = /\$\(|`|<[(]/.test(seg);
+      const safeVerb = !hasSubshell && SAFE_SECRET_FILE_VERB_RE.test(seg.trim());
+      const { tokens, redirects } = tokenizeShellSegment(seg);
+      const { bin, rest } = unwrapCommandTokens(tokens);
+
+      if (!safeVerb) {
+        for (const cand of [...rest, ...redirects.map((r) => r.target)]) {
+          if (!cand || cand.startsWith('-')) continue;
+          if (isProtectedSecretPath(cand, effectiveCwd)) {
+            return '[rule-guard] Blocked shell command accessing a protected secret/credential file. Use sanitized templates or `free-router status`/`health` instead.';
+          }
+        }
+      }
+
+      if (bin === 'printenv') {
+        const nonFlags = rest.filter((t) => !t.startsWith('-'));
+        if (nonFlags.length === 0) {
+          return '[rule-guard] Blocked bare `printenv` dump (can leak API keys in environment). Query a specific non-secret variable instead.';
+        }
+        if (nonFlags.some((v) => SECRET_ENV_NAME_RE.test(v))) {
+          return '[rule-guard] Blocked `printenv` on a secret/API-key environment variable.';
+        }
+      } else if (bin === 'env') {
+        const nonFlags = rest.filter((t) => !t.startsWith('-') && !t.includes('='));
+        if (nonFlags.length === 0) {
+          return '[rule-guard] Blocked bare `env` dump (can leak API keys in environment).';
+        }
+      } else if (
+        (bin === 'export' && (rest.length === 0 || (rest.length === 1 && rest[0] === '-p'))) ||
+        (bin === 'declare' && rest.length === 1 && /^-[a-zA-Z]*x[a-zA-Z]*$/.test(rest[0])) ||
+        (bin === 'set' && rest.length === 0)
+      ) {
+        return '[rule-guard] Blocked shell environment dump (`export -p`/`declare -x`/`set`) that can leak API keys.';
+      } else if (SCRIPT_BINS.has(bin)) {
+        const codeIdx = rest.findIndex((t) => t === '-c' || t === '-e');
+        const code = codeIdx >= 0 ? rest[codeIdx + 1] || '' : '';
+        if (code && INLINE_ENV_DUMP_RE.test(code)) {
+          return '[rule-guard] Blocked inline script dumping environment variables or /proc/*/environ.';
+        }
+        if (code) {
+          for (const lit of extractQuotedLiterals(code)) {
+            if (isProtectedSecretPath(lit, effectiveCwd)) {
+              return '[rule-guard] Blocked inline script accessing a protected secret/credential file.';
+            }
+          }
+        }
+      }
+    }
+    if (pipes.length === 1) {
+      effectiveCwd = advanceCwdIfCd(tokenizeShellSegment(pipes[0]).tokens, effectiveCwd);
+    }
+  }
+  return null;
+}
+
+function extractQuotedLiterals(code) {
+  const out = [];
+  const re = /'([^'\\\n]{2,240})'|"([^"\\\n]{2,240})"/g;
+  let m;
+  while ((m = re.exec(code)) !== null) {
+    out.push(m[1] ?? m[2] ?? '');
+  }
+  return out;
+}
+
+function parseHeadTailSlice(bin, rest) {
+  let lines = 10; // POSIX default for head/tail without -n
+  let hasExplicitBytes = false;
+  const files = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i];
+    if (tok === '--') {
+      files.push(...rest.slice(i + 1));
+      break;
+    }
+    if (tok === '-n' || tok === '--lines') {
+      const val = rest[i + 1] || '';
+      const n = Math.abs(parseInt(val.replace(/^[+-]/, ''), 10));
+      if (Number.isFinite(n) && n > 0) lines = n;
+      i += 1;
+      continue;
+    }
+    if (/^--lines=/.test(tok)) {
+      const n = Math.abs(parseInt(tok.slice(8).replace(/^[+-]/, ''), 10));
+      if (Number.isFinite(n) && n > 0) lines = n;
+      continue;
+    }
+    if (/^-n[+-]?\d+$/.test(tok)) {
+      const n = Math.abs(parseInt(tok.slice(2).replace(/^[+-]/, ''), 10));
+      if (Number.isFinite(n) && n > 0) lines = n;
+      continue;
+    }
+    if (/^-\d+$/.test(tok)) {
+      const n = parseInt(tok.slice(1), 10);
+      if (Number.isFinite(n) && n > 0) lines = n;
+      continue;
+    }
+    if (tok === '-c' || tok === '--bytes') {
+      const b = Math.abs(parseInt((rest[i + 1] || '').replace(/^[+-]/, ''), 10));
+      if (Number.isFinite(b) && b > 0) {
+        lines = Math.max(1, Math.ceil(b / 35));
+        hasExplicitBytes = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    files.push(tok);
+  }
+  return { files, lines, isTail: bin === 'tail', hasExplicitBytes };
+}
+
+function parseSedCommand(rest) {
+  let inPlace = false;
+  let hasScriptFlag = false;
+  let expr = '';
+  const positionals = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i];
+    if (tok === '--') {
+      positionals.push(...rest.slice(i + 1));
+      break;
+    }
+    if (tok === '-i' || tok.startsWith('-i') || tok === '--in-place' || tok.startsWith('--in-place=')) {
+      inPlace = true;
+      continue;
+    }
+    if (tok === '-e' || tok === '--expression') {
+      hasScriptFlag = true;
+      expr = rest[i + 1] || expr;
+      i += 1;
+      continue;
+    }
+    if (tok === '-f' || tok === '--file') {
+      hasScriptFlag = true;
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    positionals.push(tok);
+  }
+  if (inPlace) return { skip: true, files: [], slice: null };
+  const files = hasScriptFlag ? positionals : positionals.slice(1);
+  if (!hasScriptFlag && positionals.length > 0) expr = positionals[0];
+
+  let slice = null;
+  const rangeMatch = expr.match(/^\s*(\d+)\s*,\s*(\d+)\s*p\s*;?\s*(?:\d+q)?\s*$/);
+  if (rangeMatch) {
+    const start = Math.max(1, parseInt(rangeMatch[1], 10));
+    const end = Math.max(start, parseInt(rangeMatch[2], 10));
+    slice = { start, end, requestedLines: end - start + 1 };
+  } else {
+    const singleMatch = expr.match(/^\s*(\d+)\s*p\s*$/);
+    if (singleMatch) {
+      const n = Math.max(1, parseInt(singleMatch[1], 10));
+      slice = { start: n, end: n, requestedLines: 1 };
+    }
+  }
+  return { skip: false, files, slice };
+}
+
+function parseAwkFiles(rest) {
+  let hasFileFlag = false;
+  const positionals = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i];
+    if (tok === '--') {
+      positionals.push(...rest.slice(i + 1));
+      break;
+    }
+    if (tok === '-f' || tok === '--file') {
+      hasFileFlag = true;
+      i += 1;
+      continue;
+    }
+    if (tok === '-F' || tok === '-v' || tok === '--field-separator' || tok === '--assign') {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    positionals.push(tok);
+  }
+  return hasFileFlag ? positionals : positionals.slice(1);
+}
+
+function parseCutFiles(rest) {
+  const files = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i];
+    if (tok === '--') {
+      files.push(...rest.slice(i + 1));
+      break;
+    }
+    if (tok === '-d' || tok === '-f' || tok === '-c' || tok === '-b') {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    files.push(tok);
+  }
+  return files;
+}
+
+export function inspectShellReadBypass(cmdLine, cwd = process.cwd()) {
+  const out = [];
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return out;
+  const { commandWithoutBodies } = extractHeredocs(cmdLine);
+
+  const pushFile = (rawTarget, effectiveCwd, sliceOpt = null) => {
+    if (!rawTarget || rawTarget === '-' || rawTarget.startsWith('/dev/')) return;
+    const resolved = resolveCanonicalPath(rawTarget, effectiveCwd);
+    if (!resolved) return;
+    const base = path.basename(resolved);
+    const ext = path.extname(resolved).toLowerCase();
+    if (ALLOWLIST_BASENAMES.has(base) || BINARY_EXTS.has(ext)) return;
+    const lineCount = countLinesFast(resolved);
+    if (lineCount <= 0) return;
+
+    let start = 1;
+    let end = lineCount;
+    let requestedLines = lineCount;
+    let wholeFile = true;
+    if (sliceOpt) {
+      start = Math.max(1, Math.min(lineCount, sliceOpt.start));
+      end = Math.max(start, Math.min(lineCount, sliceOpt.end));
+      requestedLines = Math.min(lineCount, sliceOpt.requestedLines);
+      wholeFile = requestedLines >= lineCount;
+    }
+    out.push({ resolved, base, lineCount, start, end, requestedLines, wholeFile });
+  };
+
+  let effectiveCwd = cwd || process.cwd();
+  for (const chain of splitShellChains(commandWithoutBodies)) {
+    const pipes = splitShellPipes(chain);
+    for (const seg of pipes) {
+      const { tokens, redirects } = tokenizeShellSegment(seg);
+      if (tokens.length === 0) continue;
+      let { bin, rest } = unwrapCommandTokens(tokens);
+
+      // Handle `rtk read <file>`
+      if (bin === 'rtk' && rest[0] === 'read') {
+        bin = 'cat';
+        rest = rest.slice(1);
+      }
+
+      const inputRedirs = redirects.filter((r) => r.op === '<').map((r) => r.target);
+
+      if (READ_BINS.has(bin)) {
+        if (bin === 'head' || bin === 'tail') {
+          const { files, lines, isTail } = parseHeadTailSlice(bin, rest);
+          for (const f of [...files, ...inputRedirs]) {
+            const resolved = resolveCanonicalPath(f, effectiveCwd);
+            const lc = countLinesFast(resolved);
+            if (lc <= 0) continue;
+            const slice = isTail
+              ? { start: Math.max(1, lc - lines + 1), end: lc, requestedLines: Math.min(lc, lines) }
+              : { start: 1, end: Math.min(lc, lines), requestedLines: Math.min(lc, lines) };
+            pushFile(f, effectiveCwd, slice);
+          }
+        } else if (bin === 'sed') {
+          const { skip, files, slice } = parseSedCommand(rest);
+          if (!skip) {
+            for (const f of [...files, ...inputRedirs]) pushFile(f, effectiveCwd, slice);
+          }
+        } else if (bin === 'awk' || bin === 'gawk' || bin === 'mawk') {
+          for (const f of [...parseAwkFiles(rest), ...inputRedirs]) pushFile(f, effectiveCwd, null);
+        } else if (bin === 'cut') {
+          for (const f of [...parseCutFiles(rest), ...inputRedirs]) pushFile(f, effectiveCwd, null);
+        } else {
+          const files = rest.filter((t) => t && !t.startsWith('-'));
+          for (const f of [...files, ...inputRedirs]) pushFile(f, effectiveCwd, null);
+        }
+      } else if (SCRIPT_BINS.has(bin)) {
+        const codeIdx = rest.findIndex((t) => t === '-c' || t === '-e');
+        const code = codeIdx >= 0 ? rest[codeIdx + 1] || '' : '';
+        const readsFile =
+          code && /\b(?:open\s*\(|readFileSync\s*\(|readFile\s*\(|read_text\s*\(|readlines\s*\(|File\.read)/.test(code);
+        const writesOnly =
+          code &&
+          /\bopen\s*\([^)]*,\s*['"][wax]/.test(code) &&
+          !/\b(?:read\s*\(|readlines\s*\(|readFileSync|read_text)/.test(code);
+        if (readsFile && !writesOnly) {
+          for (const lit of extractQuotedLiterals(code)) {
+            if (lit.includes('\n') || lit.startsWith('-')) continue;
+            pushFile(lit, effectiveCwd, null);
+          }
+          // Also check positional file args passed to `python3 -c "..." file.py`
+          for (const arg of rest.slice(codeIdx + 2)) {
+            if (!arg.startsWith('-')) pushFile(arg, effectiveCwd, null);
+          }
+        }
+      }
+    }
+    if (pipes.length === 1) {
+      effectiveCwd = advanceCwdIfCd(tokenizeShellSegment(pipes[0]).tokens, effectiveCwd);
+    }
+  }
+  return out;
+}
+
+export function inspectShellWriteBypass(cmdLine, cwd = process.cwd()) {
+  const out = [];
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return out;
+
+  const { blocks, commandWithoutBodies } = extractHeredocs(cmdLine);
+
+  // Track cd before heredocs using top-level cwd (best-effort)
+  let effectiveCwd = cwd || process.cwd();
+  for (const chain of splitShellChains(commandWithoutBodies)) {
+    const pipes = splitShellPipes(chain);
+    if (pipes.length === 1) {
+      const parsed = tokenizeShellSegment(pipes[0]);
+      const nextCwd = advanceCwdIfCd(parsed.tokens, effectiveCwd);
+      if (nextCwd !== effectiveCwd) {
+        effectiveCwd = nextCwd;
+        continue;
+      }
+    }
+
+    for (const seg of pipes) {
+      const { tokens, redirects } = tokenizeShellSegment(seg);
+      const { bin, rest } = unwrapCommandTokens(tokens);
+
+      // Inline scripts writing files
+      if (SCRIPT_BINS.has(bin)) {
+        const codeIdx = rest.findIndex((t) => t === '-c' || t === '-e');
+        const code = codeIdx >= 0 ? rest[codeIdx + 1] || '' : '';
+        if (
+          code &&
+          /\b(?:writeFileSync\s*\(|writeFile\s*\(|write_text\s*\(|write_bytes\s*\(|open\s*\([^)]*,\s*['"][wa])/.test(
+            code
+          )
+        ) {
+          const literals = extractQuotedLiterals(code);
+          const target = literals.find(
+            (l) => !l.includes('\n') && /[/.a-zA-Z0-9_-]/.test(l) && !/^[rwa+bt]+$/.test(l)
+          );
+          if (target) {
+            const newlineCount = code.split('\n').length;
+            const escapedNewlines = (code.match(/\\n/g) || []).length + 1;
+            const sizeEst = code.length > 2400 ? Math.ceil(code.length / 40) : 0;
+            const estLines = Math.max(newlineCount, escapedNewlines, sizeEst);
+            const resolved = resolveCanonicalPath(target, effectiveCwd);
+            if (resolved) {
+              out.push({
+                resolved,
+                base: path.basename(resolved),
+                lineCount: estLines,
+                append: /open\s*\([^)]*,\s*['"]a|appendFile/i.test(code),
+              });
+            }
+          }
+        }
+      }
+
+      // Large multi-line printf / echo redirected to file
+      if (bin === 'printf' || bin === 'echo') {
+        const outRedir = redirects.find((r) => r.op === '>' || r.op === '>>');
+        if (outRedir) {
+          const joined = rest.join(' ');
+          const lines = Math.max(joined.split('\n').length, (joined.match(/\\n/g) || []).length + 1);
+          if (lines > 30) {
+            const resolved = resolveCanonicalPath(outRedir.target, effectiveCwd);
+            if (resolved) {
+              out.push({
+                resolved,
+                base: path.basename(resolved),
+                lineCount: lines,
+                append: outRedir.op === '>>',
+              });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const h of blocks) {
+    if (!h.target) continue;
+    const resolved = resolveCanonicalPath(h.target, effectiveCwd);
+    if (resolved) {
+      out.push({
+        resolved,
+        base: path.basename(resolved),
+        lineCount: h.lineCount,
+        append: h.append,
+      });
+    }
+  }
+  return out;
+}
+
+export function extractVerifiedCliToolUsage(cmdLine, cwd = process.cwd()) {
+  const result = { analyzePaths: [], draftPaths: [], usedAgent: false, usedCodegraph: false };
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return result;
+  const { commandWithoutBodies } = extractHeredocs(cmdLine);
+
+  let effectiveCwd = cwd || process.cwd();
+  for (const chain of splitShellChains(commandWithoutBodies)) {
+    const pipes = splitShellPipes(chain);
+    for (const seg of pipes) {
+      const { tokens } = tokenizeShellSegment(seg);
+      const { bin, rest } = unwrapCommandTokens(tokens);
+
+      if (bin === 'free-router' && rest.length > 0) {
+        const sub = rest[0];
+        const subArgs = rest.slice(1);
+        if (sub === 'analyze') {
+          let instr = '';
+          const candidateFiles = [];
+          const valFlags = new Set(['-i', '--instruction', '-m', '--model', '--max-tokens', '--timeout']);
+          for (let i = 0; i < subArgs.length; i += 1) {
+            const tok = subArgs[i];
+            if (tok === '-i' || tok === '--instruction') {
+              instr = subArgs[i + 1] || '';
+              i += 1;
+              continue;
+            }
+            if (tok.startsWith('--instruction=')) {
+              instr = tok.slice(14);
+              continue;
+            }
+            if (valFlags.has(tok)) {
+              i += 1;
+              continue;
+            }
+            if (tok.startsWith('-')) continue;
+            candidateFiles.push(tok);
+          }
+          if (instr.trim().length >= 10) {
+            for (const f of candidateFiles) {
+              const resolved = resolveCanonicalPath(f, effectiveCwd);
+              try {
+                if (resolved && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+                  result.analyzePaths.push(resolved);
+                }
+              } catch {
+                // ignore
+              }
+            }
+          }
+        } else if (sub === 'draft') {
+          let outPath = '';
+          let instr = '';
+          for (let i = 0; i < subArgs.length; i += 1) {
+            const tok = subArgs[i];
+            if (tok === '-o' || tok === '--output') {
+              outPath = subArgs[i + 1] || '';
+              i += 1;
+            } else if (tok.startsWith('--output=')) {
+              outPath = tok.slice(9);
+            } else if (tok === '-i' || tok === '--instruction') {
+              instr = subArgs[i + 1] || '';
+              i += 1;
+            } else if (tok.startsWith('--instruction=')) {
+              instr = tok.slice(14);
+            }
+          }
+          if (outPath && instr.trim().length >= 15) {
+            const resolved = resolveCanonicalPath(outPath, effectiveCwd);
+            if (resolved) result.draftPaths.push(resolved);
+          }
+        } else if (sub === 'agent') {
+          result.usedAgent = true;
+        }
+      } else if (bin === 'codegraph' && rest[0] === 'explore') {
+        const query = rest.slice(1).find((t) => t && !t.startsWith('-'));
+        if (query && query.trim().length > 0) {
+          result.usedCodegraph = true;
+        }
+      }
+    }
+    if (pipes.length === 1) {
+      effectiveCwd = advanceCwdIfCd(tokenizeShellSegment(pipes[0]).tokens, effectiveCwd);
+    }
+  }
+  return result;
+}
+
+export function isRepoWideSearchCommand(cmdVal, cwd, repoRoot) {
+  if (typeof cmdVal !== 'string' || !cmdVal.trim()) return false;
+  const { commandWithoutBodies } = extractHeredocs(cmdVal);
+  const repoCanon = realpathSafe(repoRoot);
+
+  let effectiveCwd = cwd || process.cwd();
+  for (const chain of splitShellChains(commandWithoutBodies)) {
+    const pipes = splitShellPipes(chain);
+    if (pipes.length === 0) continue;
+    const { tokens } = tokenizeShellSegment(pipes[0]);
+    if (tokens.length === 0) continue;
+
+    let { bin, rest } = unwrapCommandTokens(tokens);
+    if (bin === 'rtk' && rest[0] === 'grep') {
+      bin = 'rg';
+      rest = rest.slice(1);
+    } else if (bin === 'git' && rest[0] === 'grep') {
+      bin = 'grep';
+      rest = rest.slice(1);
+    }
+
+    if (SEARCH_BINS.has(bin)) {
+      const valueFlags = new Set([
+        '-e', '--regexp', '-f', '--file', '-g', '--glob', '--iglob', '-t', '--type', '-T', '--type-not',
+        '-A', '-B', '-C', '-m', '--max-count', '--max-depth', '--include', '--exclude', '--exclude-dir',
+      ]);
+      let hasExplicitPattern = false;
+      const positionals = [];
+      let afterDoubleDash = false;
+      for (let i = 0; i < rest.length; i += 1) {
+        const tok = rest[i];
+        if (!afterDoubleDash && tok === '--') {
+          afterDoubleDash = true;
+          continue;
+        }
+        if (!afterDoubleDash && tok.startsWith('-')) {
+          if (tok === '-e' || tok === '--regexp' || tok === '-f' || tok === '--file') hasExplicitPattern = true;
+          if (tok.startsWith('-e=') || tok.startsWith('--regexp=')) hasExplicitPattern = true;
+          if (tok === '--files') return false;
+          if (valueFlags.has(tok) && i + 1 < rest.length) i += 1;
+          continue;
+        }
+        positionals.push(tok);
+      }
+
+      const pathArgs = hasExplicitPattern ? positionals : positionals.slice(1);
+      if (pathArgs.length === 0) return true;
+
+      for (const rawTarget of pathArgs) {
+        const resolved = resolveCanonicalPath(rawTarget, effectiveCwd);
+        const insideRepo = resolved === repoCanon || resolved.startsWith(`${repoCanon}${path.sep}`);
+        if (!insideRepo) continue;
+        try {
+          const st = fs.statSync(resolved);
+          if (st.isDirectory()) return true;
+        } catch {
+          return true; // glob or missing path inside repo -> exploratory
+        }
+      }
+    }
+
+    if (pipes.length === 1) {
+      effectiveCwd = advanceCwdIfCd(tokens, effectiveCwd);
+    }
+  }
+  return false;
+}
+
+export function checkForcePushCommand(cmdLine) {
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return null;
+  const { commandWithoutBodies } = extractHeredocs(cmdLine);
+  for (const chain of splitShellChains(commandWithoutBodies)) {
+    for (const seg of splitShellPipes(chain)) {
+      const { tokens } = tokenizeShellSegment(seg);
+      const { bin, rest } = unwrapCommandTokens(tokens);
+      if (bin !== 'git') continue;
+      // Skip global git flags (-C dir, -c k=v, --git-dir=...)
+      let idx = 0;
+      while (idx < rest.length && rest[idx].startsWith('-')) {
+        if (rest[idx] === '-C' || rest[idx] === '-c' || rest[idx] === '--git-dir' || rest[idx] === '--work-tree') {
+          idx += 2;
+        } else {
+          idx += 1;
+        }
+      }
+      if (rest[idx] !== 'push') continue;
+      const pushArgs = rest.slice(idx + 1);
+      const isForce = pushArgs.some(
+        (t) =>
+          t === '-f' ||
+          t === '--force' ||
+          t === '--force-with-lease' ||
+          t.startsWith('--force-with-lease=') ||
+          t === '--force-if-includes' ||
+          /^\+[^\s]/.test(t)
+      );
+      if (isForce) {
+        return '[rule-guard] Force push detected (`git push --force`/`-f`/`+refspec`). Policy forbids unasked force-push; confirm to proceed.';
+      }
+    }
+  }
+  return null;
+}
+
+function capUnquotedSpan(span) {
+  let out = span;
+  out = out.replace(/(\s|^)-j\s*\$\(nproc[^)]*\)/g, '$1-j4');
+  out = out.replace(/(\s|^)-j\s*([5-9]|\d{2,})\b/g, '$1-j4');
+  out = out.replace(/(--jobs)([=\s]+)(?:\$\(nproc[^)]*\)|(?:[5-9]|\d{2,})\b)/gi, (_, flag, sep) => `${flag}${sep}4`);
+  out = out.replace(/(--max-?workers)([=\s]+)(?:[5-9]|\d{2,})\b/gi, (_, flag, sep) => `${flag}${sep}4`);
+  out = out.replace(/(--test-threads)([=\s]+)(?:[5-9]|\d{2,})\b/gi, (_, flag, sep) => `${flag}${sep}4`);
+  out = out.replace(/(CARGO_BUILD_JOBS=)(?:[5-9]|\d{2,})\b/g, (_, prefix) => `${prefix}4`);
+  out = out.replace(/(CMAKE_BUILD_PARALLEL_LEVEL=)(?:[5-9]|\d{2,})\b/g, (_, prefix) => `${prefix}4`);
+  return out;
+}
+
+export function capParallelismFlags(cmd) {
+  if (typeof cmd !== 'string' || !cmd) return cmd;
+  let out = '';
+  let buf = '';
+  let quote = '';
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < cmd.length) {
+        out += ch + cmd[i + 1];
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      out += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      if (buf) {
+        out += capUnquotedSpan(buf);
+        buf = '';
+      }
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf) out += capUnquotedSpan(buf);
+  return out;
+}
+
+function shellSingleQuote(s) {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+function stripQuotedContent(cmd) {
+  let out = '';
+  let quote = '';
+  for (let i = 0; i < cmd.length; i += 1) {
+    const ch = cmd[i];
+    if (quote) {
+      if (ch === '\\' && quote === '"' && i + 1 < cmd.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function extractBuildSegments(cmd) {
+  const { commandWithoutBodies } = extractHeredocs(cmd);
+  const unquoted = stripQuotedContent(stripUnquotedComments(commandWithoutBodies));
+  return unquoted
+    .split(/(?:&&|\|\||[;\n|])+/)
+    .map((seg) => seg.trim().replace(/^\(+\s*/, '').trim())
+    .filter(Boolean);
+}
+
+export function rewriteBuildOrBenchCommand(cmdLine) {
+  if (typeof cmdLine !== 'string') return null;
+  const trimmed = cmdLine.trim();
+  if (!trimmed) return null;
+
+  const capped = capParallelismFlags(trimmed);
+  const rawSegments = extractBuildSegments(capped);
+
+  // Check ALREADY_WRAPPED only on actual unquoted segments (never inside echo strings)
+  if (rawSegments.some((s) => ALREADY_WRAPPED_SEG_RE.test(s))) {
+    return capped !== trimmed ? capped : null;
+  }
+
+  const normalized = rawSegments.map((seg) =>
+    seg.replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)|(?:env|rtk|npx|command|time)\s+)+/i, '').trim()
+  );
+
+  const isBench = normalized.some((s) => BENCH_SEGMENT_RE.test(s));
+  const isHeavyBuild = !isBench && normalized.some((s) => HEAVY_BUILD_SEGMENT_RE.test(s));
+  if (!isBench && !isHeavyBuild) {
+    return capped !== trimmed ? capped : null;
+  }
+
+  const wrapper = isBench ? '~/.local/bin/bench-run' : '~/.local/bin/bg-build';
+  const hasShellMeta = /[|><;&`\r\n$()]/.test(capped) || /^\s*[A-Za-z_][A-Za-z0-9_]*=/.test(capped);
+  if (hasShellMeta) {
+    return `${wrapper} bash -c ${shellSingleQuote(capped)}`;
+  }
+  return `${wrapper} ${capped}`;
+}

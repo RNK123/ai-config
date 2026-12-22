@@ -1,133 +1,88 @@
 #!/usr/bin/env node
-// Deterministic rule-enforcement hook for Antigravity (PreToolUse + PreInvocation).
-// Strictly fail-open (< 30 ms). Enforces:
-//   1. PreToolUse(call_mcp_tool): records free-router (analyze/draft/agent) & codegraph usage in session state.
-//   2. PreToolUse(read_file|view_file): hard-blocks protected secret files (no escape hatch);
-//      enforces free_analyze_files for unanalyzed files > 250 lines (single-read > 200L, cumulative > 220L,
-//      or >= 3 distinct > 250L files in 10m without free-router), with exact copy-paste MCP syntax.
-//   3. PreToolUse(write_file|write_to_file): blocks creating new files > 60L (draftable) / > 100L (general);
-//      for large new files > 180L requires attempting free_write_draft / free-router draft first (no lazy 2x repeat).
-//   4. PreToolUse(run_command): hard-blocks secret reads/env dumps; tracks free-router/codegraph CLI calls;
-//      blocks repeated repo-wide rg/grep when .codegraph/codegraph.db exists and codegraph_explore wasn't used;
-//      auto-wraps heavy builds/tests/benchmarks with bg-build / bench-run and caps -j / --maxWorkers > 4.
-//   5. PreToolUse(swarm): auto-appends mandatory rule footer to worker briefs; blocks forbidden models.
-//   6. PreInvocation: tracks latest context size and injects warnings at 140K / 155K / 170K / 185K.
+// Deterministic, non-bypassable rule-enforcement hook for Antigravity
+// (PreInvocation + PreToolUse + PostToolUse). Strictly fail-open (< 30 ms).
+// Enforces:
+//   1. PreToolUse(call_mcp_tool): validates & records free-router (analyze/draft/agent) & codegraph usage.
+//   2. PostToolUse(call_mcp_tool|run_command): tracks genuine free-router errors to unlock safe fallback.
+//   3. PreToolUse(read_file|view_file): hard-blocks protected secrets; enforces free_analyze_files for
+//      files > 250L (single > 150L, cumulative > 180L), >= 2 files > 200L in 10m, and ByteOffset bypasses
+//      with NO blind 2x repeat escape hatch when free-router is installed.
+//   4. PreToolUse(write_file|write_to_file|edit_file|...): hard-blocks secret writes; enforces
+//      free_write_draft for new files > 60L (draftable) / > 100L (general) with NO blind repeat, NO
+//      Append=true bypass, NO 1-line stub + overwrite/edit bypass, and NO global draft-unlock bypass.
+//   5. PreToolUse(run_command): blocks secret reads/env dumps; blocks shell read/write bypasses of
+//      free-router (cat/head/tail/sed/awk/rtk read/heredocs/inline scripts); asks on git push --force;
+//      verifies CLI free-router/codegraph usage; enforces codegraph before repeated repo-wide search;
+//      auto-wraps heavy builds/tests/benchmarks with bg-build/bench-run and caps parallelism at 4.
+//   6. PreToolUse(swarm|invoke_subagent): blocks Carbon/Opus/Helium-xHigh; blocks parallel inherit;
+//      auto-appends mandatory rule footer to swarm briefs.
+//   7. PreInvocation: tracks latest context size and injects warnings at 140K / 155K / 170K / 185K.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  ALLOWLIST_BASENAMES,
+  BINARY_EXTS,
+  DRAFTABLE_FILE_RE,
+  FREE_ROUTER_BIN,
+  HOME_DIR,
+  WRITE_SKIP_PATH_RE,
+  capParallelismFlags,
+  checkForcePushCommand,
+  checkSecretCommand,
+  countLinesFast,
+  extractVerifiedCliToolUsage,
+  inspectShellReadBypass,
+  inspectShellWriteBypass,
+  isProtectedSecretPath,
+  isRepoWideSearchCommand,
+  realpathSafe,
+  resolveCanonicalPath,
+  rewriteBuildOrBenchCommand,
+} from './rule-guard-shell.mjs';
+
+export { capParallelismFlags, checkForcePushCommand, checkSecretCommand, isProtectedSecretPath, rewriteBuildOrBenchCommand };
 
 const LARGE_FILE_MIN_LINES = 250;
-const MAX_UNANALYZED_SINGLE_LINES = 200;
-const MAX_UNANALYZED_CUMULATIVE_LINES = 220;
-const MAX_ANALYZED_SINGLE_LINES = 300;
+const MULTI_FILE_MIN_LINES = 200;
+const MAX_UNANALYZED_SINGLE_LINES = 150;
+const MAX_UNANALYZED_CUMULATIVE_LINES = 180;
+const MAX_ANALYZED_SINGLE_LINES = 220;
+const MAX_ANALYZED_CUMULATIVE_LINES = 550;
 const HIGH_CTX_MAX_READ_LINES = 140;
-const HIGH_CTX_CUMULATIVE_LINES = 160;
+const HIGH_CTX_CUMULATIVE_LINES = 150;
+const HIGH_CTX_ANALYZED_CUMULATIVE_LINES = 300;
 const HIGH_CTX_THRESHOLD = 155_000;
 const MULTI_FILE_WINDOW_MS = 10 * 60 * 1000;
-const MULTI_FILE_MIN_SLICE = 80;
-const MULTI_FILE_MAX_COUNT = 2;
+const MULTI_FILE_MIN_SLICE = 40;
+const MULTI_FILE_MAX_OTHER_FILES = 1; // 1st >200L file allowed (up to slice cap); 2nd triggers free_analyze_files
 const ANALYZED_TTL_MS = 30 * 60 * 1000;
+const FAILED_FALLBACK_TTL_MS = 5 * 60 * 1000;
 const MAX_NEW_DRAFTABLE_LINES = 60;
 const MAX_NEW_GENERAL_LINES = 100;
-const HARD_DRAFT_LINES = 180;
-const DRAFT_ATTEMPT_TTL_MS = 10 * 60 * 1000;
+const DRAFT_ATTEMPT_TTL_MS = 15 * 60 * 1000;
+const CREATED_FILE_TTL_MS = 15 * 60 * 1000;
 const CODEGRAPH_TTL_MS = 20 * 60 * 1000;
 const CODEGRAPH_RG_MAX_WITHOUT_CALL = 1;
 const ESCAPE_TTL_MS = 3 * 60 * 1000;
+const PARALLEL_INHERIT_WINDOW_MS = 15 * 1000;
+const LOCK_STALE_MS = 5000;
+const LOCK_WAIT_MS = 600;
 const STATE_DIR = path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
-
-const ALLOWLIST_BASENAMES = new Set([
-  'SKILL.md',
-  'GEMINI.md',
-  'HANDOFF.md',
-  'AGENTS.md',
-  'CLAUDE.md',
-  'plan.json',
-]);
-
-const WRITE_SKIP_PATH_RE = /(?:^|\/)(?:\.system_generated|\.git|antigravity\/brain)(?:\/|$)/;
-const DRAFTABLE_FILE_RE = /(?:^|\/)(?:tests?|__tests__|specs?|scripts?|docs?|fixtures?|mocks?)\/|\.(?:test|spec)\.[a-z0-9]+$|\.md$/i;
-
-const BINARY_EXTS = new Set([
-  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.ico', '.bmp', '.avif',
-  '.pdf', '.mp3', '.wav', '.ogg', '.mp4', '.webm', '.mov', '.mkv',
-  '.zip', '.tar', '.gz', '.zst', '.wasm', '.so', '.dylib', '.dll', '.exe',
-]);
 
 const FORBIDDEN_SWARM_MODEL_RE = /\b(carbon|opus)\b|helium.*xhigh|xhigh.*helium/i;
 
-const BENCH_SEGMENT_RE = /^(?:(?:[\w./-]*\/)?vitest\b[^\n]*\bbench\b|cargo\s+bench\b|pytest\b[^\n]*--benchmark|go\s+test\b[^\n]*-bench\b|hyperfine\b)/i;
-
-const HEAVY_BUILD_SEGMENT_RE = /^(?:(?:[\w./-]*\/)?(?:vitest|jest|pytest|tsdown|tsc|gradle|gradlew|ninja|oxlint|jscpd|esbuild|rollup|webpack|turbo)\b|cargo\s+(?:build|test|clippy|check)\b|cmake\s+--build\b|make(?:\s+|$)|vite\s+build\b|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:build(?::[\w-]+)?|test(?::[\w-]+)?|check(?::[\w-]+)?|lint(?::[\w-]+)?|typecheck(?::[\w-]+)?|bundle(?::[\w-]+)?|duplication|--filter\b[^\n]*\b(?:build|test|bundle|check|lint)\b)|go\s+(?:build|test)\b)/i;
-
-const ALREADY_WRAPPED_RE = /(?:^|[\s;&|(])(?:~\/\.local\/bin\/|\/home\/[^/\s]+\/\.local\/bin\/)?(?:bg-build|bench-run)\b|BG_BUILD_DISABLE=1|BENCH_RUN_NO_LOCK=1/;
-
-const HOME_DIR = os.homedir();
-const PROTECTED_SECRET_REL_PATHS = [
-  '.gemini/config/free-router.env',
-  '.gemini/.env',
-  '.config/opencode/service.json',
-  '.dsh/.credentials.yaml',
-  '.config/antigravity/byok-secrets.json',
-  '.netrc',
-];
-
-function realpathSafe(p) {
-  try {
-    return fs.realpathSync(p);
-  } catch {
-    return path.normalize(p);
-  }
-}
-
-const PROTECTED_SECRET_ABS_SET = new Set(
-  PROTECTED_SECRET_REL_PATHS.flatMap((rel) => {
-    const joined = path.join(HOME_DIR, rel);
-    return [path.normalize(joined), realpathSafe(joined)];
-  })
-);
-const SSH_DIR_ABS = realpathSafe(path.join(HOME_DIR, '.ssh'));
-
-function escapeRegExp(s) {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-const HOME_PREFIX_PATTERN = `(?:~|\\x24HOME|\\x24\\{HOME\\}|${escapeRegExp(HOME_DIR)})`;
-const FREE_ROUTER_BIN = path.join(HOME_DIR, '.local', 'bin', 'free-router');
-const PROTECTED_SECRET_CMD_RE = new RegExp(
-  `(?:^|[\\s"'=:(<])(?:` +
-    `${HOME_PREFIX_PATTERN}\\/(?:` +
-    `\\.gemini\\/config\\/free-router\\.env|` +
-    `\\.gemini\\/\\.env|` +
-    `\\.config\\/opencode\\/service\\.json|` +
-    `\\.dsh\\/\\.credentials\\.yaml|` +
-    `\\.config\\/antigravity\\/byok-secrets\\.json|` +
-    `\\.netrc|` +
-    `\\.ssh\\/id_[A-Za-z0-9._-]+(?<!\\.pub)` +
-    `)|` +
-    `(?:\\/|^)\\.gemini\\/(?:config\\/free-router\\.env|\\.env)|` +
-    `(?:\\/|^)\\.config\\/opencode\\/service\\.json|` +
-    `(?:\\/|^)\\.dsh\\/\\.credentials\\.yaml|` +
-    `(?:\\/|^)\\.config\\/antigravity\\/byok-secrets\\.json` +
-    `)(?=$|[\\s"'\\);|&>])`
-);
-
-const SAFE_SECRET_FILE_VERB_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:ls|stat|chmod|chown|test|\[|\[\[|source|\.)(?:\s|$)/;
-const SECRET_ENV_VAR_EXPANSION_RE = /\$(?:\{)?[A-Z0-9_]*(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|GH_TOKEN|GITHUB_TOKEN)\b/;
-const SECRET_ENV_NAME_RE = /(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|GH_TOKEN|GITHUB_TOKEN|PASSWORD|PASSWD|CREDENTIAL)/i;
-const ENV_PRINT_CMD_RE = /\b(?:echo|printf|printenv|env|export\s+-p|declare\s+-[a-zA-Z]*x[a-zA-Z]*)\b/;
-
 const SWARM_BRIEF_FOOTER =
   '\n\n[Mandatory rules — auto-enforced]\n' +
-  '- Tier 0 (`~/.local/bin/free-router`, $0 quota, exact CLI syntax):\n' +
-  '  • Analyze >250L files/logs BEFORE reading (returns line-numbered findings): `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
-  '  • Draft new standalone files >60L (tests/docs/scripts/boilerplate; required >180L): `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
+  '- Tier 0 (`~/.local/bin/free-router`, $0 quota, NO shell cat/heredoc bypasses):\n' +
+  '  • Analyze >250L files/logs (or >=2 files >200L) BEFORE reading: `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
+  '  • Draft new files >60L (tests/docs/scripts) or >100L (general): `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
   '- CodeGraph: run `codegraph explore "<query>"` BEFORE grep/find/read_file whenever `.codegraph/` exists.\n' +
   '- Builds/tests/benchmarks: wrap builds/tests/linters with `~/.local/bin/bg-build` (cap `-j4`/`--maxWorkers=4`; serialized via lock) and benchmarks with `~/.local/bin/bench-run`.\n' +
-  '- Context cap: stay < 170K tokens (analyze first, then targeted slices <= 150L; do NOT split unanalyzed files into multiple slices); wrap up and post if nearing 140K.';
+  '- Context cap: stay < 170K tokens (analyze first, then targeted slices <= 150L; read cap tightens to 140L at 155K); wrap up and post if nearing 140K.';
 
 function readStdin() {
   try {
@@ -150,6 +105,65 @@ function stateFileFor(convId) {
   return path.join(STATE_DIR, `${safe}.json`);
 }
 
+function sleepMs(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      // fallback busy wait
+    }
+  }
+}
+
+function acquireLock(convId) {
+  ensureStateDir();
+  const lockPath = `${stateFileFor(convId)}.lock`;
+  const deadline = Date.now() + LOCK_WAIT_MS;
+  while (Date.now() <= deadline) {
+    try {
+      const fd = fs.openSync(lockPath, 'wx', 0o600);
+      try {
+        fs.writeSync(fd, `${process.pid}\n`);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return lockPath;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return null;
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      sleepMs(10);
+    }
+  }
+  return null;
+}
+
+function releaseLock(lockPath) {
+  if (!lockPath) return;
+  try {
+    fs.unlinkSync(lockPath);
+  } catch {
+    // ignore
+  }
+}
+
+function withSessionLock(convId, fn) {
+  const lockPath = acquireLock(convId);
+  try {
+    return fn();
+  } finally {
+    releaseLock(lockPath);
+  }
+}
+
 function loadState(convId) {
   try {
     const raw = fs.readFileSync(stateFileFor(convId), 'utf8');
@@ -164,178 +178,13 @@ function saveState(convId, state) {
   try {
     ensureStateDir();
     const target = stateFileFor(convId);
-    const tmp = `${target}.${process.pid}.tmp`;
+    const tmp = `${target}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
     fs.renameSync(tmp, target);
     return true;
   } catch {
     return false;
   }
-}
-
-function resolveFilePath(rawPath, cwd) {
-  if (!rawPath || typeof rawPath !== 'string') return '';
-  const expanded =
-    rawPath === '~'
-      ? HOME_DIR
-      : rawPath.startsWith('~/')
-        ? path.join(HOME_DIR, rawPath.slice(2))
-        : rawPath;
-  return path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(cwd || process.cwd(), expanded);
-}
-
-export function isProtectedSecretPath(rawPath, cwd) {
-  const resolved = resolveFilePath(rawPath, cwd);
-  if (!resolved) return false;
-  const real = realpathSafe(resolved);
-  for (const candidate of [resolved, real]) {
-    if (PROTECTED_SECRET_ABS_SET.has(candidate)) return true;
-    const dir = path.dirname(candidate);
-    const base = path.basename(candidate);
-    if ((dir === SSH_DIR_ABS || dir === path.join(HOME_DIR, '.ssh')) && /^id_[A-Za-z0-9._-]+$/.test(base) && !base.endsWith('.pub')) {
-      return true;
-    }
-  }
-  return false;
-}
-
-export function checkSecretCommand(cmdLine) {
-  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return null;
-  const rawSegments = cmdLine
-    .split(/(?:&&|\|\||[;\n|])+/)
-    .map((s) => s.trim().replace(/^\(+\s*/, '').replace(/\s*\)+$/, ''))
-    .filter(Boolean);
-
-  for (const seg of rawSegments) {
-    if (PROTECTED_SECRET_CMD_RE.test(seg)) {
-      const hasSubshell = /\$\(|`|<[(]/.test(seg);
-      if (!SAFE_SECRET_FILE_VERB_RE.test(seg) || hasSubshell) {
-        return '[rule-guard] Blocked shell command accessing a protected secret/credential file. Use sanitized templates or `free-router status`/`health` instead.';
-      }
-    }
-
-    if (SECRET_ENV_VAR_EXPANSION_RE.test(seg) && ENV_PRINT_CMD_RE.test(seg)) {
-      return '[rule-guard] Blocked shell command printing an API key or secret environment variable.';
-    }
-
-    // Block full-environment dumps (bare env/printenv/export -p/declare -x/bare set)
-    const stripped = seg.replace(/^(?:command\s+|builtin\s+)/, '').trim();
-    if (/^printenv(?:\s+(?:-[0a-zA-Z]+\s*)*)?$/.test(stripped)) {
-      return '[rule-guard] Blocked bare `printenv` dump (can leak API keys in environment). Query a specific non-secret variable instead.';
-    }
-    const printenvArg = stripped.match(/^printenv(?:\s+-[0a-zA-Z]+)*\s+(.+)$/);
-    if (printenvArg && SECRET_ENV_NAME_RE.test(printenvArg[1])) {
-      return '[rule-guard] Blocked `printenv` on a secret/API-key environment variable.';
-    }
-    if (/^env(?:\s+(?:-0|--null|-u\s+\S+))*$/.test(stripped)) {
-      return '[rule-guard] Blocked bare `env` dump (can leak API keys in environment).';
-    }
-    if (/^export(?:\s+-p)?$/.test(stripped) || /^declare\s+-[a-zA-Z]*x[a-zA-Z]*$/.test(stripped) || /^set$/.test(stripped)) {
-      return '[rule-guard] Blocked shell environment dump (`export -p`/`declare -x`/`set`) that can leak API keys.';
-    }
-  }
-  return null;
-}
-
-function countLinesFast(filePath, maxCheckBytes = 2 * 1024 * 1024) {
-  try {
-    const st = fs.statSync(filePath);
-    if (!st.isFile() || st.size < 2048) return 0; // < 2 KB rarely > 250 meaningful lines
-    const len = Math.min(st.size, maxCheckBytes);
-    const fd = fs.openSync(filePath, 'r');
-    try {
-      const buf = Buffer.allocUnsafe(len);
-      const bytesRead = fs.readSync(fd, buf, 0, len, 0);
-      let lines = 1;
-      for (let i = 0; i < bytesRead; i += 1) {
-        if (buf[i] === 0x0a) lines += 1;
-      }
-      if (st.size > maxCheckBytes) {
-        lines = Math.round(lines * (st.size / maxCheckBytes));
-      }
-      return lines;
-    } finally {
-      fs.closeSync(fd);
-    }
-  } catch {
-    return 0;
-  }
-}
-
-export function capParallelismFlags(cmd) {
-  if (typeof cmd !== 'string') return cmd;
-  let out = cmd;
-  out = out.replace(/(\s|^)-j\s*\$\(nproc\)/g, '$1-j4');
-  out = out.replace(/(\s|^)-j\s*([5-9]|\d{2,})\b/g, '$1-j4');
-  out = out.replace(/(--max-?workers)([=\s]+)([5-9]|\d{2,})\b/gi, '$1$24');
-  return out;
-}
-
-function shellSingleQuote(s) {
-  return `'${String(s).replace(/'/g, `'\\''`)}'`;
-}
-
-function stripQuotedContent(cmd) {
-  let out = '';
-  let quote = '';
-  for (let i = 0; i < cmd.length; i += 1) {
-    const ch = cmd[i];
-    if (quote) {
-      if (ch === '\\' && quote === '"' && i + 1 < cmd.length) {
-        i += 1;
-        continue;
-      }
-      if (ch === quote) quote = '';
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      out += ' ';
-      continue;
-    }
-    out += ch;
-  }
-  return out;
-}
-
-function extractCommandSegments(cmd) {
-  const unquoted = stripQuotedContent(cmd);
-  return unquoted
-    .split(/(?:&&|\|\||[;\n|])+/)
-    .map((seg) =>
-      seg
-        .trim()
-        .replace(/^\(+\s*/, '')
-        .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)|(?:env|rtk|npx|command|time)\s+)+/i, '')
-        .trim()
-    )
-    .filter(Boolean);
-}
-
-export function rewriteBuildOrBenchCommand(cmdLine) {
-  if (typeof cmdLine !== 'string') return null;
-  const trimmed = cmdLine.trim();
-  if (!trimmed) return null;
-
-  const capped = capParallelismFlags(trimmed);
-
-  if (ALREADY_WRAPPED_RE.test(capped)) {
-    return capped !== trimmed ? capped : null;
-  }
-
-  const segments = extractCommandSegments(capped);
-  const isBench = segments.some((s) => BENCH_SEGMENT_RE.test(s));
-  const isHeavyBuild = !isBench && segments.some((s) => HEAVY_BUILD_SEGMENT_RE.test(s));
-  if (!isBench && !isHeavyBuild) {
-    return capped !== trimmed ? capped : null;
-  }
-
-  const wrapper = isBench ? '~/.local/bin/bench-run' : '~/.local/bin/bg-build';
-  const hasShellMeta = /[|><;&`\r\n$()]/.test(capped) || /^\s*[A-Za-z_][A-Za-z0-9_]*=/.test(capped);
-  if (hasShellMeta) {
-    return `${wrapper} bash -c ${shellSingleQuote(capped)}`;
-  }
-  return `${wrapper} ${capped}`;
 }
 
 function hasFreeRouterInstalled() {
@@ -391,8 +240,8 @@ function pruneTimestampMap(map, nowMs, ttlMs) {
 
 function findCodegraphRepoRoot(startDir) {
   if (!startDir || typeof startDir !== 'string') return null;
-  let dir = path.resolve(startDir);
-  const homeNorm = path.normalize(HOME_DIR);
+  let dir = realpathSafe(path.resolve(startDir));
+  const homeNorm = realpathSafe(HOME_DIR);
   for (let depth = 0; depth < 8; depth += 1) {
     try {
       if (fs.existsSync(path.join(dir, '.codegraph', 'codegraph.db'))) return dir;
@@ -406,79 +255,194 @@ function findCodegraphRepoRoot(startDir) {
   return null;
 }
 
-function tokenizeSimpleShell(seg) {
-  const out = [];
-  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
-  let m;
-  while ((m = re.exec(seg)) !== null) {
-    out.push(m[1] ?? m[2] ?? m[3] ?? '');
+function evaluateReadBudget(state, opts, nowMs) {
+  const {
+    resolved,
+    base,
+    lineCount,
+    start,
+    end,
+    requestedLines,
+    hasSlice,
+    hasByteOffset,
+    escapeKey,
+    channel, // 'read_file' | 'shell'
+  } = opts;
+
+  const isLargeFile = lineCount > LARGE_FILE_MIN_LINES;
+  const isMultiEligible = lineCount > MULTI_FILE_MIN_LINES;
+  const highCtx = Number(state.lastCtxTokens || 0) >= HIGH_CTX_THRESHOLD;
+  const ctxNote = highCtx ? ' (tightened because context >= 155K)' : '';
+
+  state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+  state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
+  state.fileReadRanges = pruneTimestampMap(state.fileReadRanges, nowMs, ANALYZED_TTL_MS);
+  state.recentLargeReads = pruneTimestampMap(state.recentLargeReads, nowMs, MULTI_FILE_WINDOW_MS);
+  state.readEscapes = pruneTimestampMap(state.readEscapes, nowMs, ESCAPE_TTL_MS);
+
+  const wasAnalyzed = Boolean(state.analyzedFiles[resolved]);
+  const hasFailed = Boolean(state.freeRouterFailed[resolved]);
+  const frInstalled = hasFreeRouterInstalled();
+
+  // Small files (<= 200L) always pass
+  if (!isMultiEligible && requestedLines <= MAX_ANALYZED_SINGLE_LINES) {
+    return { allowed: true, dirty: false };
   }
-  return out;
+
+  const singleCap = highCtx
+    ? HIGH_CTX_MAX_READ_LINES
+    : wasAnalyzed || hasFailed
+      ? MAX_ANALYZED_SINGLE_LINES
+      : MAX_UNANALYZED_SINGLE_LINES;
+  const unanalyzedCumCap = highCtx ? HIGH_CTX_CUMULATIVE_LINES : MAX_UNANALYZED_CUMULATIVE_LINES;
+  const analyzedCumCap = highCtx ? HIGH_CTX_ANALYZED_CUMULATIVE_LINES : MAX_ANALYZED_CUMULATIVE_LINES;
+
+  const existingEntry = state.fileReadRanges[resolved];
+  const existingRanges = Array.isArray(existingEntry?.ranges) ? existingEntry.ranges : [];
+  const existingLines = countUniqueLines(existingRanges);
+  const projectedRanges = mergeLineRanges([...existingRanges, [start, end]]);
+  const projectedLines = countUniqueLines(projectedRanges);
+
+  let denyKind = null;
+  let targetDesc = '';
+  let suggestPaths = [resolved];
+
+  if (hasByteOffset && isLargeFile && !wasAnalyzed && !hasFailed) {
+    denyKind = 'byte_offset';
+    targetDesc = `ByteOffset read on unanalyzed large file ${base} (${lineCount}L > ${LARGE_FILE_MIN_LINES}L) is blocked until free_analyze_files runs.`;
+  } else if (isLargeFile && requestedLines > singleCap) {
+    denyKind = 'single';
+    targetDesc = hasSlice
+      ? `${channel === 'shell' ? 'Shell read' : 'Slice'} of ${base} (${lineCount}L file) requests ${requestedLines} lines (> ${singleCap}L cap${ctxNote}).`
+      : `Whole-file ${channel === 'shell' ? 'shell read' : 'read'} of ${base} has ${lineCount} lines (> ${singleCap}L cap${ctxNote}).`;
+  } else if (isLargeFile && !wasAnalyzed && !hasFailed && projectedLines > unanalyzedCumCap && existingLines > 0) {
+    denyKind = 'cumulative';
+    targetDesc =
+      `Cumulative reads on unanalyzed ${base} (${lineCount}L) would reach ${projectedLines} lines ` +
+      `(already read ${existingLines}L; cap ${unanalyzedCumCap}L${ctxNote}). Do NOT split large files into multiple slices.`;
+  } else if (isLargeFile && wasAnalyzed && !hasFailed && projectedLines > analyzedCumCap && existingLines > 0) {
+    denyKind = 'analyzed_cumulative';
+    targetDesc =
+      `Cumulative reads on analyzed ${base} (${lineCount}L) would reach ${projectedLines} lines ` +
+      `(cap ${analyzedCumCap}L${ctxNote}). Ask free_analyze_files a follow-up question instead of dumping the whole file.`;
+  } else if (
+    isMultiEligible &&
+    !wasAnalyzed &&
+    !hasFailed &&
+    requestedLines > MULTI_FILE_MIN_SLICE &&
+    !state.recentLargeReads[resolved]
+  ) {
+    const recentOtherFiles = Object.keys(state.recentLargeReads).filter((p) => p !== resolved);
+    const recentFreeAnalyze =
+      Number(state.lastFreeAnalyzeAt || 0) > 0 && nowMs - Number(state.lastFreeAnalyzeAt) <= MULTI_FILE_WINDOW_MS;
+    if (!recentFreeAnalyze && recentOtherFiles.length >= MULTI_FILE_MAX_OTHER_FILES) {
+      denyKind = 'multi';
+      suggestPaths = [...recentOtherFiles.slice(-3), resolved];
+      targetDesc =
+        `Reading ${recentOtherFiles.length + 1} distinct files > ${MULTI_FILE_MIN_LINES}L within 10m ` +
+        `without calling free_analyze_files.`;
+    }
+  }
+
+  const recordAllowed = () => {
+    if (isMultiEligible) {
+      state.fileReadRanges[resolved] = { ts: nowMs, ranges: projectedRanges };
+      if (!wasAnalyzed && requestedLines > MULTI_FILE_MIN_SLICE) {
+        state.recentLargeReads[resolved] = nowMs;
+      }
+      return true;
+    }
+    return false;
+  };
+
+  if (!denyKind) {
+    return { allowed: true, dirty: recordAllowed() };
+  }
+
+  // Allow 1-repeat override ONLY when:
+  //   - free-router is NOT installed, OR
+  //   - free-router genuinely failed on this file (fallback), OR
+  //   - file was ALREADY analyzed via free_analyze_files (for deep audits needing extra slices).
+  // NEVER allow blind 2x repeat bypass on unanalyzed files when free-router is installed!
+  const escapePermitted = !frInstalled || hasFailed || (wasAnalyzed && channel === 'read_file');
+  if (escapePermitted) {
+    if (state.readEscapes[escapeKey]) {
+      delete state.readEscapes[escapeKey];
+      recordAllowed();
+      return { allowed: true, dirty: true };
+    }
+    state.readEscapes[escapeKey] = nowMs;
+  }
+
+  const pathsJson = JSON.stringify(suggestPaths);
+  const cliPaths = suggestPaths.map((p) => JSON.stringify(p)).join(' ');
+  const tailNote = escapePermitted
+    ? ' Only if verbatim lines are strictly needed right now, repeat this exact call once to override.'
+    : ' Repeating this read or using shell cat/head/sed will stay BLOCKED until free_analyze_files runs (automatic fallback unlocks if free-router returns an error).';
+
+  return {
+    allowed: false,
+    dirty: escapePermitted,
+    reason:
+      `[rule-guard] ${targetDesc} ` +
+      `Call Tier 0 ($0 quota) FIRST (no schema read needed): ` +
+      `call_mcp_tool(ServerName="free-router", ToolName="free_analyze_files", Arguments={"paths": ${pathsJson}, "instruction": "<what you need, asking for exact line numbers>"}) ` +
+      `— or in /swarm: \`~/.local/bin/free-router analyze -i "<question>" ${cliPaths}\`.` +
+      tailNote,
+  };
 }
 
-function isRepoWideSearchCommand(cmdVal, cwd, repoRoot) {
-  if (typeof cmdVal !== 'string' || !cmdVal.trim()) return false;
-  const chains = cmdVal.split(/(?:&&|\|\||[;\n])+/).map((s) => s.trim()).filter(Boolean);
-  for (const chain of chains) {
-    // Only inspect the source command of a pipeline (ignore downstream `git diff | rg ...`)
-    const firstPipe = chain.split('|')[0].trim().replace(/^\(+\s*/, '');
-    const stripped = firstPipe
-      .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S*)\s+)+)/, '')
-      .replace(/^(?:(?:env|rtk|command|time)\s+)+/, '')
-      .trim();
-    const tokens = tokenizeSimpleShell(stripped);
-    if (tokens.length === 0) continue;
-    const bin = path.basename(tokens[0]);
-    if (bin !== 'rg' && bin !== 'grep' && bin !== 'egrep' && bin !== 'fgrep') continue;
+function evaluateWriteBudget(state, opts, nowMs) {
+  const { resolved, base, lineCount, append, existsNow, channel } = opts;
 
-    // Parse flags to locate positional args (pattern + optional paths)
-    const valueFlags = new Set([
-      '-e', '--regexp', '-f', '--file', '-g', '--glob', '--iglob', '-t', '--type', '-T', '--type-not',
-      '-A', '-B', '-C', '-m', '--max-count', '--max-depth', '--include', '--exclude', '--exclude-dir',
-    ]);
-    let hasExplicitPattern = false;
-    const positionals = [];
-    let afterDoubleDash = false;
-    for (let i = 1; i < tokens.length; i += 1) {
-      const tok = tokens[i];
-      if (!afterDoubleDash && tok === '--') {
-        afterDoubleDash = true;
-        continue;
-      }
-      if (!afterDoubleDash && tok.startsWith('-')) {
-        if (tok === '-e' || tok === '--regexp' || tok === '-f' || tok === '--file') hasExplicitPattern = true;
-        if (tok.startsWith('-e=') || tok.startsWith('--regexp=')) hasExplicitPattern = true;
-        if (tok === '--files') return false;
-        if (valueFlags.has(tok) && i + 1 < tokens.length) i += 1;
-        continue;
-      }
-      positionals.push(tok);
-    }
-
-    const pathArgs = hasExplicitPattern ? positionals : positionals.slice(1);
-    if (pathArgs.length === 0) return true; // searches whole cwd
-
-    // If every explicit path arg is an existing regular file or outside repoRoot, skip
-    let anyRepoDir = false;
-    for (const rawTarget of pathArgs) {
-      const resolved = resolveFilePath(rawTarget, cwd);
-      const insideRepo = resolved === repoRoot || resolved.startsWith(`${repoRoot}${path.sep}`);
-      if (!insideRepo) continue;
-      try {
-        const st = fs.statSync(resolved);
-        if (st.isDirectory()) {
-          anyRepoDir = true;
-          break;
-        }
-      } catch {
-        // glob or missing path inside repo -> treat as exploratory
-        anyRepoDir = true;
-        break;
-      }
-    }
-    if (anyRepoDir) return true;
+  if (ALLOWLIST_BASENAMES.has(base) || WRITE_SKIP_PATH_RE.test(resolved.replace(/\\/g, '/'))) {
+    return { allowed: true, dirty: false };
   }
-  return false;
+
+  state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
+  state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
+  state.createdFiles = pruneTimestampMap(state.createdFiles, nowMs, CREATED_FILE_TTL_MS);
+
+  const createdEntry = state.createdFiles[resolved];
+  const isNewOrSessionStub = !existsNow || Boolean(createdEntry);
+  if (!isNewOrSessionStub) {
+    return { allowed: true, dirty: false };
+  }
+
+  const prevLines = createdEntry ? Number(createdEntry.lines || 0) : 0;
+  const effectiveLines = append ? prevLines + lineCount : Math.max(lineCount, prevLines);
+  const isDraftable = DRAFTABLE_FILE_RE.test(resolved.replace(/\\/g, '/'));
+  const threshold = isDraftable ? MAX_NEW_DRAFTABLE_LINES : MAX_NEW_GENERAL_LINES;
+
+  if (effectiveLines <= threshold) {
+    state.createdFiles[resolved] = { ts: nowMs, lines: effectiveLines };
+    return { allowed: true, dirty: true };
+  }
+
+  // Unlock ONLY for THIS SPECIFIC FILE if free_write_draft ran or failed on it (no global unlock!)
+  const attemptedThisFile = Boolean(state.draftedFiles[resolved]);
+  const failedThisFile = Boolean(state.freeRouterFailed[resolved]);
+  if (attemptedThisFile || failedThisFile || !hasFreeRouterInstalled()) {
+    return { allowed: true, dirty: false };
+  }
+
+  const mcpCall =
+    `call_mcp_tool(ServerName="free-router", ToolName="free_write_draft", ` +
+    `Arguments={"output_path": ${JSON.stringify(resolved)}, "instruction": "<detailed spec>", "context_paths": []})`;
+  const cliCall = `\`~/.local/bin/free-router draft -o ${JSON.stringify(resolved)} -i "<spec>" -c <refs>\``;
+  const verb = existsNow
+    ? `growing newly-created stub ${base} to ${effectiveLines} lines`
+    : `creating new file ${base} (${effectiveLines} lines)`;
+
+  return {
+    allowed: false,
+    dirty: false,
+    reason:
+      `[rule-guard] Blocked ${verb} (> ${threshold}L threshold) directly via ${channel}. ` +
+      `Call Tier 0 ($0 quota) FIRST: ${mcpCall} — or in /swarm: ${cliCall}. ` +
+      `Direct writes unlock automatically for THIS file once free_write_draft runs (or fails). ` +
+      `Repeating write_file, using Append=true, creating a stub + edit_file, or shell heredocs will stay BLOCKED.`,
+  };
 }
 
 export function handleMcpToolTracker(payload, nowMs = Date.now()) {
@@ -492,88 +456,142 @@ export function handleMcpToolTracker(payload, nowMs = Date.now()) {
   const toolArgs = parseMaybeJson(args.Arguments ?? args.arguments);
 
   if (serverName === 'free-router') {
-    const state = loadState(convId);
     if (toolName === 'free_analyze_files') {
-      state.lastFreeAnalyzeAt = nowMs;
-      state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
-      state.fileReadRanges = state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
-      state.recentLargeReads = {};
-      const paths = Array.isArray(toolArgs.paths) ? toolArgs.paths : [];
-      for (const p of paths) {
-        if (typeof p === 'string' && p.trim()) {
-          const res = resolveFilePath(p, cwd);
-          state.analyzedFiles[res] = nowMs;
-          delete state.fileReadRanges[res];
+      const paths = Array.isArray(toolArgs.paths)
+        ? toolArgs.paths.filter((p) => typeof p === 'string' && p.trim())
+        : [];
+      const instruction = typeof toolArgs.instruction === 'string' ? toolArgs.instruction.trim() : '';
+      if (paths.length === 0 || instruction.length < 10) {
+        return {
+          decision: 'deny',
+          reason:
+            '[rule-guard] Invalid free_analyze_files call: provide non-empty `paths` array and a concrete `instruction` (>= 10 chars).',
+        };
+      }
+      return withSessionLock(convId, () => {
+        const state = loadState(convId);
+        state.lastFreeAnalyzeAt = nowMs;
+        state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+        state.fileReadRanges = state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
+        state.recentLargeReads = {};
+        for (const p of paths) {
+          const res = resolveCanonicalPath(p, cwd);
+          if (res) {
+            state.analyzedFiles[res] = nowMs;
+            delete state.fileReadRanges[res];
+          }
         }
+        saveState(convId, state);
+        return { decision: 'allow' };
+      });
+    }
+
+    if (toolName === 'free_write_draft') {
+      const outPath = typeof toolArgs.output_path === 'string' ? toolArgs.output_path.trim() : '';
+      const instruction = typeof toolArgs.instruction === 'string' ? toolArgs.instruction.trim() : '';
+      if (!outPath || instruction.length < 15) {
+        return {
+          decision: 'deny',
+          reason:
+            '[rule-guard] Invalid free_write_draft call: provide `output_path` and a real specification in `instruction` (>= 15 chars).',
+        };
       }
-      saveState(convId, state);
-    } else if (toolName === 'free_write_draft') {
-      state.lastFreeDraftAt = nowMs;
-      state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
-      if (typeof toolArgs.output_path === 'string' && toolArgs.output_path.trim()) {
-        state.draftedFiles[resolveFilePath(toolArgs.output_path, cwd)] = nowMs;
+      if (isProtectedSecretPath(outPath, cwd)) {
+        return {
+          decision: 'deny',
+          reason: `[rule-guard] Blocked free_write_draft targeting protected secret file (${path.basename(outPath)}).`,
+        };
       }
-      saveState(convId, state);
-    } else if (toolName === 'free_agent_task') {
-      state.lastFreeAgentAt = nowMs;
-      saveState(convId, state);
+      return withSessionLock(convId, () => {
+        const state = loadState(convId);
+        state.lastFreeDraftAt = nowMs;
+        state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
+        const res = resolveCanonicalPath(outPath, cwd);
+        if (res) state.draftedFiles[res] = nowMs;
+        saveState(convId, state);
+        return { decision: 'allow' };
+      });
+    }
+
+    if (toolName === 'free_agent_task') {
+      return withSessionLock(convId, () => {
+        const state = loadState(convId);
+        state.lastFreeAgentAt = nowMs;
+        saveState(convId, state);
+        return { decision: 'allow' };
+      });
     }
   } else if (serverName === 'codegraph') {
-    const state = loadState(convId);
-    state.lastCodegraphAt = nowMs;
-    state.rgWithoutCodegraph = {};
-    saveState(convId, state);
+    const query = typeof toolArgs.query === 'string' ? toolArgs.query.trim() : '';
+    if (toolName === 'codegraph_explore' && query.length > 0) {
+      return withSessionLock(convId, () => {
+        const state = loadState(convId);
+        state.lastCodegraphAt = nowMs;
+        state.rgWithoutCodegraph = {};
+        saveState(convId, state);
+        return { decision: 'allow' };
+      });
+    }
   }
 
   return { decision: 'allow' };
 }
 
-function recordCliToolUsage(cmdVal, cwd, convId, nowMs) {
-  if (typeof cmdVal !== 'string' || !cmdVal.trim()) return;
-  const hasFrAnalyze = /(?:^|[\s;|&(])(?:[^\s;|&]*\/)?free-router\s+analyze\b/.test(cmdVal);
-  const hasFrDraft = /(?:^|[\s;|&(])(?:[^\s;|&]*\/)?free-router\s+draft\b/.test(cmdVal);
-  const hasFrAgent = /(?:^|[\s;|&(])(?:[^\s;|&]*\/)?free-router\s+agent\b/.test(cmdVal);
-  const hasCgExplore = /(?:^|[\s;|&(])(?:[^\s;|&]*\/)?codegraph\s+explore\b/.test(cmdVal);
-  if (!hasFrAnalyze && !hasFrDraft && !hasFrAgent && !hasCgExplore) return;
+export function handlePostToolUse(payload, nowMs = Date.now()) {
+  const toolName = String(payload?.toolCall?.name || '').toLowerCase();
+  const args = payload?.toolCall?.args || {};
+  const errorText = typeof payload?.error === 'string' ? payload.error.trim() : '';
+  const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
+  const convId = payload?.conversationId || 'default';
 
-  const state = loadState(convId);
-  if (hasFrAnalyze) {
-    state.lastFreeAnalyzeAt = nowMs;
-    state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
-    state.fileReadRanges = state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
-    state.recentLargeReads = {};
-    for (const tok of tokenizeSimpleShell(cmdVal)) {
-      if (!tok || tok.startsWith('-')) continue;
-      const res = resolveFilePath(tok, cwd);
-      try {
-        if (fs.existsSync(res) && fs.statSync(res).isFile()) {
-          state.analyzedFiles[res] = nowMs;
-          delete state.fileReadRanges[res];
+  if (toolName === 'call_mcp_tool') {
+    const serverName = String(args.ServerName ?? args.serverName ?? args.server ?? '').toLowerCase();
+    const mcpTool = String(args.ToolName ?? args.toolName ?? args.tool ?? '').toLowerCase();
+    if (serverName !== 'free-router') return {};
+    const toolArgs = parseMaybeJson(args.Arguments ?? args.arguments);
+
+    const targets = [];
+    if (mcpTool === 'free_analyze_files' && Array.isArray(toolArgs.paths)) {
+      for (const p of toolArgs.paths) {
+        if (typeof p === 'string' && p.trim()) targets.push(resolveCanonicalPath(p, cwd));
+      }
+    } else if (mcpTool === 'free_write_draft' && typeof toolArgs.output_path === 'string' && toolArgs.output_path.trim()) {
+      targets.push(resolveCanonicalPath(toolArgs.output_path, cwd));
+    }
+    if (targets.length === 0) return {};
+
+    withSessionLock(convId, () => {
+      const state = loadState(convId);
+      state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
+      for (const res of targets) {
+        if (!res) continue;
+        if (errorText) {
+          state.freeRouterFailed[res] = nowMs;
+        } else {
+          delete state.freeRouterFailed[res];
         }
-      } catch {
-        // ignore
       }
-    }
+      saveState(convId, state);
+    });
+    return {};
   }
-  if (hasFrDraft) {
-    state.lastFreeDraftAt = nowMs;
-    state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
-    const tokens = tokenizeSimpleShell(cmdVal);
-    for (let i = 0; i < tokens.length - 1; i += 1) {
-      if (tokens[i] === '-o' || tokens[i] === '--output') {
-        state.draftedFiles[resolveFilePath(tokens[i + 1], cwd)] = nowMs;
-        break;
+
+  if (toolName === 'run_command' && errorText) {
+    const cmdVal = args.CommandLine ?? args.command ?? '';
+    const cli = extractVerifiedCliToolUsage(cmdVal, cwd);
+    const targets = [...cli.analyzePaths, ...cli.draftPaths];
+    if (targets.length === 0) return {};
+    withSessionLock(convId, () => {
+      const state = loadState(convId);
+      state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
+      for (const res of targets) {
+        if (res) state.freeRouterFailed[res] = nowMs;
       }
-    }
+      saveState(convId, state);
+    });
   }
-  if (hasFrAgent) {
-    state.lastFreeAgentAt = nowMs;
-  }
-  if (hasCgExplore) {
-    state.lastCodegraphAt = nowMs;
-    state.rgWithoutCodegraph = {};
-  }
-  saveState(convId, state);
+
+  return {};
 }
 
 export function handleReadGuard(payload, nowMs = Date.now()) {
@@ -591,12 +609,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
     };
   }
 
-  const hasStart = args.StartLine !== undefined && args.StartLine !== null;
-  const hasEnd = args.EndLine !== undefined && args.EndLine !== null;
-  const hasByteOffset = Number(args.ByteOffset ?? 0) > 0;
-  if (hasByteOffset) return { decision: 'allow' };
-
-  const resolved = resolveFilePath(rawPath, cwd);
+  const resolved = resolveCanonicalPath(rawPath, cwd);
   const base = path.basename(resolved);
   const ext = path.extname(resolved).toLowerCase();
   if (ALLOWLIST_BASENAMES.has(base) || BINARY_EXTS.has(ext)) {
@@ -604,7 +617,9 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
   }
 
   const lineCount = countLinesFast(resolved);
-  const isLargeFile = lineCount > LARGE_FILE_MIN_LINES;
+  const hasStart = args.StartLine !== undefined && args.StartLine !== null;
+  const hasEnd = args.EndLine !== undefined && args.EndLine !== null;
+  const hasByteOffset = Number(args.ByteOffset ?? 0) > 0;
 
   let start = 1;
   let end = Math.max(1, lineCount || 1);
@@ -628,113 +643,32 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
     escapeKey = `${resolved}:1-${requestedLines}`;
   }
 
-  // Small files (<= 250L) and small slices when file isn't large pass immediately
-  if (!isLargeFile && requestedLines <= MAX_ANALYZED_SINGLE_LINES) {
-    return { decision: 'allow' };
-  }
-
   const convId = payload?.conversationId || 'default';
-  const state = loadState(convId);
-  const highCtx = Number(state.lastCtxTokens || 0) >= HIGH_CTX_THRESHOLD;
-  const ctxNote = highCtx ? ' (tightened because context >= 155K)' : '';
-
-  state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
-  state.fileReadRanges = pruneTimestampMap(state.fileReadRanges, nowMs, ANALYZED_TTL_MS);
-  state.recentLargeReads = pruneTimestampMap(state.recentLargeReads, nowMs, MULTI_FILE_WINDOW_MS);
-  state.readEscapes = pruneTimestampMap(state.readEscapes, nowMs, ESCAPE_TTL_MS);
-
-  const wasAnalyzed = Boolean(state.analyzedFiles[resolved]);
-  const singleCap = highCtx
-    ? HIGH_CTX_MAX_READ_LINES
-    : wasAnalyzed
-      ? MAX_ANALYZED_SINGLE_LINES
-      : MAX_UNANALYZED_SINGLE_LINES;
-  const cumulativeCap = highCtx ? HIGH_CTX_CUMULATIVE_LINES : MAX_UNANALYZED_CUMULATIVE_LINES;
-
-  const existingEntry = state.fileReadRanges[resolved];
-  const existingRanges = Array.isArray(existingEntry?.ranges) ? existingEntry.ranges : [];
-  const existingLines = countUniqueLines(existingRanges);
-  const projectedRanges = mergeLineRanges([...existingRanges, [start, end]]);
-  const projectedLines = countUniqueLines(projectedRanges);
-
-  const recordAllowedRead = () => {
-    if (isLargeFile) {
-      state.fileReadRanges[resolved] = { ts: nowMs, ranges: projectedRanges };
-      if (!wasAnalyzed && requestedLines > MULTI_FILE_MIN_SLICE) {
-        state.recentLargeReads[resolved] = nowMs;
-      }
-      saveState(convId, state);
-    }
-  };
-
-  let denyKind = null;
-  let targetDesc = '';
-  let suggestPaths = [resolved];
-
-  if (requestedLines > singleCap) {
-    denyKind = 'single';
-    const isSlice = hasStart || hasEnd;
-    targetDesc = isSlice
-      ? `Slice of ${base} (${lineCount || '?'}L file) requests ${requestedLines} lines (> ${singleCap}L cap${ctxNote}).`
-      : `Whole-file read of ${base} has ~${lineCount} lines (> ${singleCap}L cap${ctxNote}).`;
-  } else if (isLargeFile && !wasAnalyzed && projectedLines > cumulativeCap && existingLines > 0) {
-    denyKind = 'cumulative';
-    targetDesc =
-      `Cumulative reads on unanalyzed ${base} (~${lineCount}L) would reach ${projectedLines} lines ` +
-      `(already read ${existingLines}L; cap ${cumulativeCap}L${ctxNote}). Do NOT split large files into multiple read_file slices.`;
-  } else if (
-    isLargeFile &&
-    !wasAnalyzed &&
-    requestedLines > MULTI_FILE_MIN_SLICE &&
-    !state.recentLargeReads[resolved]
-  ) {
-    const recentOtherFiles = Object.keys(state.recentLargeReads).filter((p) => p !== resolved);
-    const recentFreeAnalyze =
-      Number(state.lastFreeAnalyzeAt || 0) > 0 && nowMs - Number(state.lastFreeAnalyzeAt) <= MULTI_FILE_WINDOW_MS;
-    if (!recentFreeAnalyze && recentOtherFiles.length >= MULTI_FILE_MAX_COUNT) {
-      denyKind = 'multi';
-      suggestPaths = [...recentOtherFiles.slice(-3), resolved];
-      targetDesc =
-        `Reading ${recentOtherFiles.length + 1} distinct large files (> ${LARGE_FILE_MIN_LINES}L) within 10m ` +
-        `without calling free_analyze_files.`;
-    }
-  }
-
-  if (!denyKind) {
-    recordAllowedRead();
-    return { decision: 'allow' };
-  }
-
-  // Escape hatch: 1 exact repeat allowed (so fallback works if free-router fails or verbatim edit is strictly needed)
-  if (state.readEscapes[escapeKey]) {
-    delete state.readEscapes[escapeKey];
-    recordAllowedRead();
-    saveState(convId, state);
-    return { decision: 'allow' };
-  }
-
-  state.readEscapes[escapeKey] = nowMs;
-  if (!saveState(convId, state)) return { decision: 'allow' }; // fail-open if escape hatch cannot persist
-
-  const pathsJson = JSON.stringify(suggestPaths);
-  const cliPaths = suggestPaths.map((p) => JSON.stringify(p)).join(' ');
-
-  return {
-    decision: 'deny',
-    reason:
-      `[rule-guard] ${targetDesc} ` +
-      `Call Tier 0 ($0 quota) FIRST (no schema read needed): ` +
-      `call_mcp_tool(ServerName="free-router", ToolName="free_analyze_files", Arguments={"paths": ${pathsJson}, "instruction": "<what you need, asking for exact line numbers>"}) ` +
-      `— or in /swarm: \`~/.local/bin/free-router analyze -i "<question>" ${cliPaths}\`. ` +
-      `After free_analyze_files runs, targeted read_file slices for editing unlock automatically. ` +
-      `Do NOT bypass by slicing into smaller chunks. Only if free-router failed or exact verbatim lines are strictly needed for an immediate edit, repeat this exact call once to override.`,
-  };
+  return withSessionLock(convId, () => {
+    const state = loadState(convId);
+    const verdict = evaluateReadBudget(
+      state,
+      {
+        resolved,
+        base,
+        lineCount,
+        start,
+        end,
+        requestedLines,
+        hasSlice: hasStart || hasEnd,
+        hasByteOffset,
+        escapeKey,
+        channel: 'read_file',
+      },
+      nowMs
+    );
+    if (verdict.dirty) saveState(convId, state);
+    return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
+  });
 }
 
 export function handleWriteGuard(payload, nowMs = Date.now()) {
   const args = payload?.toolCall?.args || {};
-  if (args.Append === true) return { decision: 'allow' };
-
   const rawPath = args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path ?? args.file_path ?? '';
   const content = args.Content ?? args.CodeContent ?? args.content ?? '';
   if (typeof rawPath !== 'string' || !rawPath.trim() || typeof content !== 'string') {
@@ -742,69 +676,95 @@ export function handleWriteGuard(payload, nowMs = Date.now()) {
   }
 
   const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
-  const resolved = resolveFilePath(rawPath, cwd);
-  const base = path.basename(resolved);
-  if (ALLOWLIST_BASENAMES.has(base) || WRITE_SKIP_PATH_RE.test(resolved.replace(/\\/g, '/'))) {
-    return { decision: 'allow' };
+  if (isProtectedSecretPath(rawPath, cwd)) {
+    return {
+      decision: 'deny',
+      reason: `[rule-guard] Blocked direct write to protected secret file (${path.basename(rawPath)}).`,
+    };
   }
 
-  // Only guard creation of NEW files (existing file rewrites are allowed)
+  const resolved = resolveCanonicalPath(rawPath, cwd);
+  const base = path.basename(resolved);
+  const append = args.Append === true;
+  let existsNow = false;
   try {
-    if (fs.existsSync(resolved)) return { decision: 'allow' };
+    existsNow = fs.existsSync(resolved);
   } catch {
     return { decision: 'allow' };
   }
 
   const lineCount = content ? content.split('\n').length : 0;
-  const isDraftable = DRAFTABLE_FILE_RE.test(resolved.replace(/\\/g, '/'));
-  const threshold = isDraftable ? MAX_NEW_DRAFTABLE_LINES : MAX_NEW_GENERAL_LINES;
-  if (lineCount <= threshold) return { decision: 'allow' };
-
   const convId = payload?.conversationId || 'default';
-  const state = loadState(convId);
-  state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
-  state.writeEscapes = pruneTimestampMap(state.writeEscapes, nowMs, ESCAPE_TTL_MS);
 
-  // If free_write_draft / free-router draft was already attempted for this file (or within 3 min), allow fallback immediately
-  const attemptedThisFile = Boolean(state.draftedFiles[resolved]);
-  const recentDraftAttempt =
-    Number(state.lastFreeDraftAt || 0) > 0 && nowMs - Number(state.lastFreeDraftAt) <= ESCAPE_TTL_MS;
-  if (attemptedThisFile || recentDraftAttempt) {
-    return { decision: 'allow' };
-  }
+  return withSessionLock(convId, () => {
+    const state = loadState(convId);
+    const verdict = evaluateWriteBudget(
+      state,
+      { resolved, base, lineCount, append, existsNow, channel: 'write_file' },
+      nowMs
+    );
+    if (verdict.dirty) saveState(convId, state);
+    return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
+  });
+}
 
-  const mcpCall =
-    `call_mcp_tool(ServerName="free-router", ToolName="free_write_draft", ` +
-    `Arguments={"output_path": ${JSON.stringify(resolved)}, "instruction": "<detailed spec>", "context_paths": []})`;
-  const cliCall = `\`~/.local/bin/free-router draft -o ${JSON.stringify(resolved)} -i "<spec>" -c <refs>\``;
+export function handleEditGuard(payload, nowMs = Date.now()) {
+  const args = payload?.toolCall?.args || {};
+  const rawPath = args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path ?? args.file_path ?? '';
+  if (typeof rawPath !== 'string' || !rawPath.trim()) return { decision: 'allow' };
 
-  // For huge new files (> 180L), require an actual free_write_draft attempt first (prevents 2x Neon output burn)
-  if (lineCount > HARD_DRAFT_LINES && hasFreeRouterInstalled()) {
+  const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
+  if (isProtectedSecretPath(rawPath, cwd)) {
     return {
       decision: 'deny',
-      reason:
-        `[rule-guard] Blocked creating large new file ${base} (${lineCount} lines > ${HARD_DRAFT_LINES}L) directly with write_file. ` +
-        `Try Tier 0 ($0 quota) FIRST: ${mcpCall} — or in /swarm: ${cliCall}. ` +
-        `Direct write_file unlocks automatically if free_write_draft fails or needs fallback (repeating write_file without trying free_write_draft will stay blocked).`,
+      reason: `[rule-guard] Blocked direct edit of protected secret file (${path.basename(rawPath)}).`,
     };
   }
 
-  if (state.writeEscapes[resolved]) {
-    delete state.writeEscapes[resolved];
-    saveState(convId, state);
-    return { decision: 'allow' };
+  const resolved = resolveCanonicalPath(rawPath, cwd);
+  const base = path.basename(resolved);
+  const convId = payload?.conversationId || 'default';
+
+  // Compute net lines added by this edit
+  let addedLines = 0;
+  if (Array.isArray(args.Edits)) {
+    for (const e of args.Edits) {
+      const rep = typeof e?.Replacement === 'string' ? e.Replacement.split('\n').length : 0;
+      const tgt = typeof e?.Target === 'string' ? e.Target.split('\n').length : 0;
+      addedLines += Math.max(0, rep - tgt);
+    }
+  } else if (Array.isArray(args.ReplacementChunks)) {
+    for (const c of args.ReplacementChunks) {
+      const rep = typeof c?.ReplacementContent === 'string' ? c.ReplacementContent.split('\n').length : 0;
+      const tgt = typeof c?.TargetContent === 'string' ? c.TargetContent.split('\n').length : 0;
+      addedLines += Math.max(0, rep - tgt);
+    }
+  } else {
+    const repStr = args.Replacement ?? args.ReplacementContent ?? '';
+    const tgtStr = args.Target ?? args.TargetContent ?? '';
+    if (typeof repStr === 'string') {
+      const rep = repStr.split('\n').length;
+      const tgt = typeof tgtStr === 'string' && tgtStr ? tgtStr.split('\n').length : 0;
+      addedLines = Math.max(0, rep - tgt);
+    }
   }
 
-  state.writeEscapes[resolved] = nowMs;
-  if (!saveState(convId, state)) return { decision: 'allow' };
+  if (addedLines <= 0) return { decision: 'allow' };
 
-  return {
-    decision: 'deny',
-    reason:
-      `[rule-guard] Creating new file ${base} (${lineCount} lines > ${threshold}L threshold) directly with write_file is blocked on first try. ` +
-      `Use Tier 0 ($0 quota): ${mcpCall} — or in /swarm: ${cliCall}. ` +
-      `Only if tightly-coupled core logic or free-router failed, repeat this exact write_file call once to override.`,
-  };
+  return withSessionLock(convId, () => {
+    const state = loadState(convId);
+    state.createdFiles = pruneTimestampMap(state.createdFiles, nowMs, CREATED_FILE_TTL_MS);
+    if (!state.createdFiles[resolved]) {
+      return { decision: 'allow' }; // normal edit to pre-existing file
+    }
+    const verdict = evaluateWriteBudget(
+      state,
+      { resolved, base, lineCount: addedLines, append: true, existsNow: true, channel: 'edit_file' },
+      nowMs
+    );
+    if (verdict.dirty) saveState(convId, state);
+    return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
+  });
 }
 
 export function handleSwarmGuard(payload) {
@@ -852,58 +812,208 @@ export function handleSwarmGuard(payload) {
   return { decision: 'allow' };
 }
 
+export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
+  const args = payload?.toolCall?.args || {};
+  const typeName = String(args.TypeName ?? args.typeName ?? '').toLowerCase();
+  const modelRaw = String(args.Model ?? args.model ?? '');
+  const modelNorm = modelRaw.trim().toLowerCase();
+
+  if (modelRaw && FORBIDDEN_SWARM_MODEL_RE.test(modelRaw)) {
+    return {
+      decision: 'deny',
+      reason:
+        `[rule-guard] Subagent model "${modelRaw}" violates model ladder policy (never use Carbon/Opus or Helium xHigh). ` +
+        `Use "flash_lite", "flash", or Helium/Neon tiers.`,
+    };
+  }
+
+  const isInherit = !modelNorm || modelNorm === 'inherit';
+  if (isInherit && typeName !== 'browser' && typeName !== 'image-generator') {
+    const convId = payload?.conversationId || 'default';
+    return withSessionLock(convId, () => {
+      const state = loadState(convId);
+      const recent = Array.isArray(state.recentInheritSubagents)
+        ? state.recentInheritSubagents.filter((ts) => nowMs - Number(ts) <= PARALLEL_INHERIT_WINDOW_MS)
+        : [];
+      if (recent.length >= 1) {
+        return {
+          decision: 'deny',
+          reason:
+            '[rule-guard] Blocked parallel `invoke_subagent` with Model="inherit" (GEMINI.md: "never parallel inherit"). ' +
+            'Use Model="flash" / "flash_lite" for bounded parallel recon, or run inherit subagents sequentially.',
+        };
+      }
+      recent.push(nowMs);
+      state.recentInheritSubagents = recent;
+      saveState(convId, state);
+      return { decision: 'allow' };
+    });
+  }
+
+  return { decision: 'allow' };
+}
+
 export function handleRunCommandGuard(payload, nowMs = Date.now()) {
   const args = payload?.toolCall?.args || {};
   const cmdKey = 'CommandLine' in args ? 'CommandLine' : 'command' in args ? 'command' : 'CommandLine';
   const cmdVal = args[cmdKey];
   if (typeof cmdVal !== 'string') return { decision: 'allow' };
 
-  const secretDeny = checkSecretCommand(cmdVal);
-  if (secretDeny) {
-    return {
-      decision: 'deny',
-      reason: secretDeny,
-    };
-  }
-
   const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
   const convId = payload?.conversationId || 'default';
-  recordCliToolUsage(cmdVal, cwd, convId, nowMs);
 
-  // Enforce codegraph_explore before repeated repo-wide rg/grep when .codegraph/codegraph.db exists
+  // 1. Hard-block secret reads / env dumps (no escape hatch)
+  const secretDeny = checkSecretCommand(cmdVal, cwd);
+  if (secretDeny) {
+    return { decision: 'deny', reason: secretDeny };
+  }
+
+  // 2. Ask before unasked force-push
+  const forcePushAsk = checkForcePushCommand(cmdVal);
+  if (forcePushAsk) {
+    return { decision: 'ask', reason: forcePushAsk };
+  }
+
+  // 3. Inspect shell read/write bypasses of free-router BEFORE crediting CLI usage in the same chained command
+  const shellReads = inspectShellReadBypass(cmdVal, cwd);
+  const shellWrites = inspectShellWriteBypass(cmdVal, cwd);
+  const cliUsage = extractVerifiedCliToolUsage(cmdVal, cwd);
   const repoRoot = findCodegraphRepoRoot(cwd);
-  if (repoRoot && isRepoWideSearchCommand(cmdVal, cwd, repoRoot)) {
-    const state = loadState(convId);
-    const recentCodegraph =
-      Number(state.lastCodegraphAt || 0) > 0 && nowMs - Number(state.lastCodegraphAt) <= CODEGRAPH_TTL_MS;
-    if (!recentCodegraph) {
-      state.rgWithoutCodegraph = pruneTimestampMap(state.rgWithoutCodegraph, nowMs, CODEGRAPH_TTL_MS);
-      state.rgEscapes = pruneTimestampMap(state.rgEscapes, nowMs, ESCAPE_TTL_MS);
-      const escapeKey = `${repoRoot}:${cmdVal.trim()}`;
-      if (state.rgEscapes[escapeKey]) {
-        delete state.rgEscapes[escapeKey];
-        saveState(convId, state);
-      } else {
-        const prevCount = Number(state.rgWithoutCodegraph[repoRoot]?.count || 0);
-        const nextCount = prevCount + 1;
-        state.rgWithoutCodegraph[repoRoot] = { ts: nowMs, count: nextCount };
-        if (nextCount > CODEGRAPH_RG_MAX_WITHOUT_CALL) {
-          state.rgEscapes[escapeKey] = nowMs;
-          if (saveState(convId, state)) {
-            return {
-              decision: 'deny',
-              reason:
-                `[rule-guard] Repo ${path.basename(repoRoot)} has .codegraph/codegraph.db, and you ran ${nextCount} repo-wide rg/grep searches without calling codegraph_explore. ` +
-                `Call MCP first (no schema read needed): call_mcp_tool(ServerName="codegraph", ToolName="codegraph_explore", Arguments={"query": "<symbols or question>", "projectPath": ${JSON.stringify(repoRoot)}}) ` +
-                `— or in /swarm: \`codegraph explore "<query>"\`. ` +
-                `Only if you strictly need a literal regex grep, repeat this exact command once to override.`,
-            };
-          }
-        } else {
-          saveState(convId, state);
+  const isRepoSearch = Boolean(repoRoot && isRepoWideSearchCommand(cmdVal, cwd, repoRoot));
+
+  if (
+    shellReads.length > 0 ||
+    shellWrites.length > 0 ||
+    cliUsage.analyzePaths.length > 0 ||
+    cliUsage.draftPaths.length > 0 ||
+    cliUsage.usedAgent ||
+    cliUsage.usedCodegraph ||
+    isRepoSearch
+  ) {
+    const decision = withSessionLock(convId, () => {
+      const state = loadState(convId);
+      let dirty = false;
+
+      // Enforce shell read guard (blocks cat/head/tail/sed/awk/rtk read/python bypasses of free_analyze_files)
+      for (const rd of shellReads) {
+        const verdict = evaluateReadBudget(
+          state,
+          {
+            resolved: rd.resolved,
+            base: rd.base,
+            lineCount: rd.lineCount,
+            start: rd.start,
+            end: rd.end,
+            requestedLines: rd.requestedLines,
+            hasSlice: !rd.wholeFile,
+            hasByteOffset: false,
+            escapeKey: `shell:${rd.resolved}:${rd.start}-${rd.end}`,
+            channel: 'shell',
+          },
+          nowMs
+        );
+        if (verdict.dirty) dirty = true;
+        if (!verdict.allowed) {
+          if (dirty) saveState(convId, state);
+          return { decision: 'deny', reason: verdict.reason };
         }
       }
-    }
+
+      // Enforce shell write guard (blocks heredoc / inline script bypasses of free_write_draft)
+      for (const wr of shellWrites) {
+        let existsNow = false;
+        try {
+          existsNow = fs.existsSync(wr.resolved);
+        } catch {
+          existsNow = false;
+        }
+        const verdict = evaluateWriteBudget(
+          state,
+          {
+            resolved: wr.resolved,
+            base: wr.base,
+            lineCount: wr.lineCount,
+            append: wr.append,
+            existsNow,
+            channel: 'run_command',
+          },
+          nowMs
+        );
+        if (verdict.dirty) dirty = true;
+        if (!verdict.allowed) {
+          if (dirty) saveState(convId, state);
+          return { decision: 'deny', reason: verdict.reason };
+        }
+      }
+
+      // Record verified CLI free-router / codegraph usage
+      if (cliUsage.analyzePaths.length > 0) {
+        state.lastFreeAnalyzeAt = nowMs;
+        state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+        state.fileReadRanges = state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
+        state.recentLargeReads = {};
+        for (const res of cliUsage.analyzePaths) {
+          state.analyzedFiles[res] = nowMs;
+          delete state.fileReadRanges[res];
+        }
+        dirty = true;
+      }
+      if (cliUsage.draftPaths.length > 0) {
+        state.lastFreeDraftAt = nowMs;
+        state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
+        for (const res of cliUsage.draftPaths) {
+          state.draftedFiles[res] = nowMs;
+        }
+        dirty = true;
+      }
+      if (cliUsage.usedAgent) {
+        state.lastFreeAgentAt = nowMs;
+        dirty = true;
+      }
+      if (cliUsage.usedCodegraph) {
+        state.lastCodegraphAt = nowMs;
+        state.rgWithoutCodegraph = {};
+        dirty = true;
+      }
+
+      // Enforce codegraph_explore before repeated repo-wide rg/grep when .codegraph/codegraph.db exists
+      if (isRepoSearch) {
+        const recentCodegraph =
+          Number(state.lastCodegraphAt || 0) > 0 && nowMs - Number(state.lastCodegraphAt) <= CODEGRAPH_TTL_MS;
+        if (!recentCodegraph) {
+          state.rgWithoutCodegraph = pruneTimestampMap(state.rgWithoutCodegraph, nowMs, CODEGRAPH_TTL_MS);
+          state.rgEscapes = pruneTimestampMap(state.rgEscapes, nowMs, ESCAPE_TTL_MS);
+          const escapeKey = `${repoRoot}:${cmdVal.trim()}`;
+          if (state.rgEscapes[escapeKey]) {
+            delete state.rgEscapes[escapeKey];
+            dirty = true;
+          } else {
+            const prevCount = Number(state.rgWithoutCodegraph[repoRoot]?.count || 0);
+            const nextCount = prevCount + 1;
+            state.rgWithoutCodegraph[repoRoot] = { ts: nowMs, count: nextCount };
+            dirty = true;
+            if (nextCount > CODEGRAPH_RG_MAX_WITHOUT_CALL) {
+              state.rgEscapes[escapeKey] = nowMs;
+              if (saveState(convId, state)) {
+                return {
+                  decision: 'deny',
+                  reason:
+                    `[rule-guard] Repo ${path.basename(repoRoot)} has .codegraph/codegraph.db, and you ran ${nextCount} repo-wide searches without calling codegraph_explore. ` +
+                    `Call MCP first (no schema read needed): call_mcp_tool(ServerName="codegraph", ToolName="codegraph_explore", Arguments={"query": "<symbols or question>", "projectPath": ${JSON.stringify(repoRoot)}}) ` +
+                    `— or in /swarm: \`codegraph explore "<query>"\`. ` +
+                    `Only if you strictly need a literal regex grep, repeat this exact command once to override.`,
+                };
+              }
+            }
+          }
+        }
+      }
+
+      if (dirty) saveState(convId, state);
+      return null;
+    });
+
+    if (decision) return decision;
   }
 
   const rewritten = rewriteBuildOrBenchCommand(cmdVal);
@@ -974,57 +1084,60 @@ export function handlePreInvocationGuard(payload) {
   const transcriptPath = payload?.transcriptPath || '';
   const totalCtx = readLatestContextTokens(transcriptPath);
   const convId = payload?.conversationId || transcriptPath || 'default';
-  const state = loadState(convId);
 
-  let stateDirty = false;
-  if (totalCtx > 0 && state.lastCtxTokens !== totalCtx) {
-    state.lastCtxTokens = totalCtx;
-    stateDirty = true;
-  } else if (totalCtx === 0 && (state.lastCtxTokens || 0) > 0) {
-    state.lastCtxTokens = 0;
-    stateDirty = true;
-  }
+  return withSessionLock(convId, () => {
+    const state = loadState(convId);
 
-  if (totalCtx < 140_000) {
-    if ((state.lastCtxBucket || 0) > 0) {
-      state.lastCtxBucket = 0;
+    let stateDirty = false;
+    if (totalCtx > 0 && state.lastCtxTokens !== totalCtx) {
+      state.lastCtxTokens = totalCtx;
+      stateDirty = true;
+    } else if (totalCtx === 0 && (state.lastCtxTokens || 0) > 0) {
+      state.lastCtxTokens = 0;
       stateDirty = true;
     }
-    if (stateDirty) saveState(convId, state);
-    return {};
-  }
 
-  const bucket =
-    totalCtx >= 185_000 ? 185 : totalCtx >= 170_000 ? 170 : totalCtx >= 155_000 ? 155 : 140;
-  if ((state.lastCtxBucket || 0) >= bucket) {
-    if (stateDirty) saveState(convId, state);
-    return {};
-  }
+    if (totalCtx < 140_000) {
+      if ((state.lastCtxBucket || 0) > 0) {
+        state.lastCtxBucket = 0;
+        stateDirty = true;
+      }
+      if (stateDirty) saveState(convId, state);
+      return {};
+    }
 
-  state.lastCtxBucket = bucket;
-  saveState(convId, state);
+    const bucket =
+      totalCtx >= 185_000 ? 185 : totalCtx >= 170_000 ? 170 : totalCtx >= 155_000 ? 155 : 140;
+    if ((state.lastCtxBucket || 0) >= bucket) {
+      if (stateDirty) saveState(convId, state);
+      return {};
+    }
 
-  const kLabel = `${Math.round(totalCtx / 1000)}K`;
-  const urgency =
-    bucket >= 170
-      ? `CONTEXT CAP REACHED (${kLabel} >= 170K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to 150L). ` +
-        `If you are a /swarm worker or subagent: do NOT run agy-guard rollover; finish your current edit/check and report back NOW. ` +
-        `If you are a main session: execute AUTO-ROLLOVER NOW — (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Next), ` +
-        `(2) run \`agy-guard rollover --archive --prompt "<concise next step from HANDOFF.md, or 'Read HANDOFF.md, confirm ready in 1 line, and wait for user.' if done>"\` via run_command, ` +
-        `(3) reply with the clickable \`[Ouvrir le nouveau fil](conversation://<new-id>)\` link + brief summary and STOP (no further tool calls). If rollover fails, tell the user to run /compact.`
-      : bucket >= 155
-        ? `Context is at ${kLabel} / 170K (read cap tightened to 150L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 170K.`
-        : `Context is approaching the 170K hard limit (${kLabel} / 170K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 170K.`;
+    state.lastCtxBucket = bucket;
+    saveState(convId, state);
 
-  return {
-    injectSteps: [
-      {
-        systemMessage: {
-          systemMessage: `[rule-guard] ${urgency}`,
+    const kLabel = `${Math.round(totalCtx / 1000)}K`;
+    const urgency =
+      bucket >= 170
+        ? `CONTEXT CAP REACHED (${kLabel} >= 170K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). ` +
+          `If you are a /swarm worker or subagent: do NOT run agy-guard rollover; finish your current edit/check and report back NOW. ` +
+          `If you are a main session: execute AUTO-ROLLOVER NOW — (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Next), ` +
+          `(2) run \`agy-guard rollover --archive --prompt "<concise next step from HANDOFF.md, or 'Read HANDOFF.md, confirm ready in 1 line, and wait for user.' if done>"\` via run_command, ` +
+          `(3) reply with the clickable \`[Ouvrir le nouveau fil](conversation://<new-id>)\` link + brief summary and STOP (no further tool calls). If rollover fails, tell the user to run /compact.`
+        : bucket >= 155
+          ? `Context is at ${kLabel} / 170K (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 170K.`
+          : `Context is approaching the 170K hard limit (${kLabel} / 170K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 170K.`;
+
+    return {
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: `[rule-guard] ${urgency}`,
+          },
         },
-      },
-    ],
-  };
+      ],
+    };
+  });
 }
 
 function main() {
@@ -1044,6 +1157,11 @@ function main() {
       return;
     }
 
+    if (eventName === 'PostToolUse') {
+      process.stdout.write(JSON.stringify(handlePostToolUse(payload)));
+      return;
+    }
+
     if (eventName === 'PreToolUse') {
       const toolName = String(payload?.toolCall?.name || '').toLowerCase();
       let res = { decision: 'allow' };
@@ -1053,10 +1171,18 @@ function main() {
         res = handleReadGuard(payload);
       } else if (toolName === 'write_file' || toolName === 'write_to_file') {
         res = handleWriteGuard(payload);
+      } else if (
+        toolName === 'edit_file' ||
+        toolName === 'replace_file_content' ||
+        toolName === 'multi_replace_file_content'
+      ) {
+        res = handleEditGuard(payload);
       } else if (toolName === 'run_command') {
         res = handleRunCommandGuard(payload);
       } else if (toolName === 'swarm') {
         res = handleSwarmGuard(payload);
+      } else if (toolName === 'invoke_subagent') {
+        res = handleInvokeSubagentGuard(payload);
       }
       process.stdout.write(JSON.stringify(res));
       return;

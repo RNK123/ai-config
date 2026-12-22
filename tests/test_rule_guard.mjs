@@ -1,0 +1,325 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import {
+  handleReadGuard,
+  handleWriteGuard,
+  handleEditGuard,
+  handleMcpToolTracker,
+  handlePostToolUse,
+  handleRunCommandGuard,
+  handleSwarmGuard,
+  handleInvokeSubagentGuard,
+  checkSecretCommand,
+  checkForcePushCommand,
+  capParallelismFlags,
+  rewriteBuildOrBenchCommand,
+} from '../antigravity/hooks/rule-guard.mjs';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rule-guard-test-'));
+const home = os.homedir();
+let convCounter = 0;
+function convId() { return `test-conv-${++convCounter}-${Date.now()}`; }
+function writeFile(p, lines) { fs.writeFileSync(p, Array.from({ length: lines }, (_, i) => `line ${i + 1}`).join('\n') + '\n'); }
+function makeLines(n) { return Array.from({ length: n }, (_, i) => `line ${i + 1}`).join('\n') + '\n'; }
+
+test.after(() => { fs.rmSync(tmpDir, { recursive: true, force: true }); });
+
+// 1. Secret protections
+test('secret protections read/write/edit/draft', () => {
+  const cid = convId();
+  const gemini = path.join(home, '.gemini/config/free-router.env');
+  const sshPriv = path.join(home, '.ssh/id_ed25519');
+  const sshPub = path.join(home, '.ssh/id_ed25519.pub');
+  for (const p of [gemini, sshPriv, sshPub]) {
+    // ensure parent exists
+  }
+  for (const fn of [handleReadGuard, handleWriteGuard, handleEditGuard]) {
+    for (const p of [gemini, sshPriv]) {
+      const payload = { conversationId: cid, cwd: tmpDir, toolCall: { name: 'x', args: { Path: p, Content: 'x', Edits: [{ Replacement: 'x', Target: '' }] } } };
+      const r = fn(payload);
+      assert.equal(r.decision, 'deny', `${fn.name} ${p}`);
+    }
+  }
+  // free_write_draft
+  const draftRes = handleMcpToolTracker({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_write_draft', Arguments: JSON.stringify({ output_path: gemini, instruction: 'write secret file content now' }) } } });
+  assert.equal(draftRes.decision, 'deny');
+  const draftRes2 = handleMcpToolTracker({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_write_draft', Arguments: JSON.stringify({ output_path: sshPriv, instruction: 'write secret file content now' }) } } });
+  assert.equal(draftRes2.decision, 'deny');
+  // pub allowed read
+  const pubRead = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: sshPub } } });
+  assert.notEqual(pubRead.decision, 'deny');
+});
+
+test('checkSecretCommand denials', () => {
+  const cwd = tmpDir;
+  const denied = [
+    'cat ~/.gemini/config/free-router.env',
+    'cd ~/.gemini/config && cat free-router.env',
+    'source ~/.gemini/config/free-router.env',
+    'cat ~/.gemini/config/free-router.e*',
+    'printenv',
+    'env',
+    'python3 -c "import os; print(os.environ)"',
+    '/proc/self/environ',
+  ];
+  for (const cmd of denied) {
+    assert.ok(checkSecretCommand(cmd, cwd), cmd);
+  }
+  assert.equal(checkSecretCommand('ls -la ~/.gemini/config/free-router.env', cwd), null);
+});
+
+// 2. read_file non-bypassability
+test('read_file unanalyzed whole read denied and repeat denied', () => {
+  const f = path.join(tmpDir, 'big350.txt');
+  writeFile(f, 350);
+  const cid = convId();
+  const p1 = { conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } };
+  const r1 = handleReadGuard(p1);
+  assert.equal(r1.decision, 'deny');
+  const r2 = handleReadGuard({ ...p1, toolCall: { name: 'read_file', args: { Path: f } } });
+  assert.equal(r2.decision, 'deny');
+});
+
+test('read_file byteoffset denied', () => {
+  const f = path.join(tmpDir, 'big350b.txt');
+  writeFile(f, 350);
+  const cid = convId();
+  const r = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, ByteOffset: 1 } } });
+  assert.equal(r.decision, 'deny');
+});
+
+test('symlink shares cumulative count', () => {
+  const f = path.join(tmpDir, 'big350c.txt');
+  const link = path.join(tmpDir, 'link350.txt');
+  writeFile(f, 350);
+  try { fs.unlinkSync(link); } catch {}
+  fs.symlinkSync(f, link);
+  const cid = convId();
+  // first read 181 lines denied cumulative? read 100 then 100 via symlink should deny second? We'll do 190 then 10.
+  const r1 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 190 } } });
+  assert.equal(r1.decision, 'deny'); // single cap 150
+  // Use allowed 120 then symlink 70 -> cumulative 190 > 180 denied
+  const cid2 = convId();
+  const a = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 120 } } });
+  assert.equal(a.decision, 'allow');
+  const b = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: link, StartLine: 121, EndLine: 190 } } });
+  assert.equal(b.decision, 'deny');
+});
+
+test('two distinct 220L files second denied', () => {
+  const f1 = path.join(tmpDir, 'a220.txt');
+  const f2 = path.join(tmpDir, 'b220.txt');
+  writeFile(f1, 220);
+  writeFile(f2, 220);
+  const cid = convId();
+  const r1 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f1, StartLine: 1, EndLine: 60 } } });
+  assert.equal(r1.decision, 'allow');
+  const r2 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f2, StartLine: 1, EndLine: 60 } } });
+  assert.equal(r2.decision, 'deny');
+});
+
+test('fake free_analyze_files denied', () => {
+  const cid = convId();
+  const r = handleMcpToolTracker({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_analyze_files', Arguments: JSON.stringify({ paths: ['/tmp/x'], instruction: 'ok' }) } } });
+  assert.equal(r.decision, 'deny');
+});
+
+test('valid analyze unlocks targeted slice; posttooluse error unlocks fallback', () => {
+  const f = path.join(tmpDir, 'big350d.txt');
+  writeFile(f, 350);
+  const cid = convId();
+  const ok = handleMcpToolTracker({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_analyze_files', Arguments: JSON.stringify({ paths: [f], instruction: 'list functions with lines' }) } } });
+  assert.equal(ok.decision, 'allow');
+  const slice = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 220 } } });
+  assert.equal(slice.decision, 'allow');
+  // fallback escape
+  const f2 = path.join(tmpDir, 'big350e.txt');
+  writeFile(f2, 350);
+  const cid2 = convId();
+  handlePostToolUse({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_analyze_files', Arguments: JSON.stringify({ paths: [f2], instruction: 'list functions with lines' }) } }, error: 'boom' });
+  const whole = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f2 } } });
+  // first denied but sets escape; repeat unlocks
+  assert.equal(whole.decision, 'deny');
+  const whole2 = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f2 } } });
+  assert.equal(whole2.decision, 'allow');
+});
+
+test('concurrency salami slice race', () => {
+  const f = path.join(tmpDir, 'big500.txt');
+  writeFile(f, 500);
+  const cid = convId();
+  const slices = [[1,120],[121,240],[241,360],[361,480]];
+  const results = slices.map(([s,e]) => {
+    const payload = { conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: s, EndLine: e } } };
+    const input = JSON.stringify(payload);
+    const r = spawnSync(process.execPath, ['antigravity/hooks/rule-guard.mjs', 'PreToolUse'], { input, encoding: 'utf8', cwd: process.cwd() });
+    try { return JSON.parse(r.stdout); } catch { return {}; }
+  });
+  const denied = results.filter((r) => r.decision === 'deny').length;
+  assert.ok(denied >= 2, `expected >=2 denied, got ${denied}`);
+});
+
+// 3. write & edit
+test('new files denied even on repeat', () => {
+  const cid = convId();
+  const f70 = path.join(tmpDir, 'new70.test.js');
+  const f120 = path.join(tmpDir, 'new120.txt');
+  const c70 = makeLines(70);
+  const c120 = makeLines(120);
+  const r1 = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f70, Content: c70 } } });
+  assert.equal(r1.decision, 'deny');
+  const r2 = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f70, Content: c70 } } });
+  assert.equal(r2.decision, 'deny');
+  const r3 = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f120, Content: c120 } } });
+  assert.equal(r3.decision, 'deny');
+  const r4 = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f120, Content: c120 } } });
+  assert.equal(r4.decision, 'deny');
+});
+
+test('append true on non-existent denied', () => {
+  const cid = convId();
+  const f = path.join(tmpDir, 'append120.txt');
+  const r = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f, Content: makeLines(120), Append: true } } });
+  assert.equal(r.decision, 'deny');
+});
+
+test('stub then overwrite/edit denied', () => {
+  const cid = convId();
+  const f = path.join(tmpDir, 'stub150.txt');
+  const stub = 'x\n';
+  const w = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f, Content: stub } } });
+  assert.equal(w.decision, 'allow');
+  const ow = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f, Content: makeLines(150) } } });
+  assert.equal(ow.decision, 'deny');
+  // edit path: create stub then edit +120
+  const f2 = path.join(tmpDir, 'stubedit.txt');
+  handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f2, Content: stub } } });
+  const ed = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: f2, Edits: [{ Replacement: makeLines(121), Target: '' }] } } });
+  assert.equal(ed.decision, 'deny');
+});
+
+test('free_write_draft unlocks only target file', () => {
+  const cid = convId();
+  const a = path.join(tmpDir, 'draftA.txt');
+  const b = path.join(tmpDir, 'draftB.txt');
+  handleMcpToolTracker({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_write_draft', Arguments: JSON.stringify({ output_path: a, instruction: 'detailed spec for A output' }) } } });
+  const ra = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: a, Content: makeLines(120) } } });
+  assert.equal(ra.decision, 'allow');
+  const rb = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: b, Content: makeLines(120) } } });
+  assert.equal(rb.decision, 'deny');
+});
+
+test('pre-existing file edit allowed', () => {
+  const cid = convId();
+  const f = path.join(tmpDir, 'preexisting.txt');
+  writeFile(f, 10);
+  const r = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: f, Edits: [{ Replacement: makeLines(201), Target: 'x' }] } } });
+  assert.equal(r.decision, 'allow');
+});
+
+// 4. shell bypass
+test('shell read bypass denied', () => {
+  const f = path.join(tmpDir, 'big350shell.txt');
+  writeFile(f, 350);
+  const cid = convId();
+  const cmds = [
+    `cat ${f}`,
+    `nl -ba ${f}`,
+    `head -n 300 ${f}`,
+    `sed -n '1,300p' ${f}`,
+    `rtk read ${f}`,
+    `python3 -c "print(open('${f}').read())"`,
+  ];
+  for (const cmd of cmds) {
+    const r = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: cmd } } });
+    assert.equal(r.decision, 'deny', cmd);
+  }
+  const allowed = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: `head -n 20 ${f}` } } });
+  assert.equal(allowed.decision, 'allow');
+});
+
+test('heredoc writes denied', () => {
+  const cid = convId();
+  const f1 = path.join(tmpDir, 'new_big.py');
+  const f2 = path.join(tmpDir, 'new_spec.test.js');
+  const cmd1 = `cat <<'EOF' > ${f1}\n${makeLines(120)}EOF`;
+  const cmd2 = `tee ${f2} <<'EOF'\n${makeLines(70)}EOF`;
+  const r1 = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: cmd1 } } });
+  assert.equal(r1.decision, 'deny');
+  const r2 = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: cmd2 } } });
+  assert.equal(r2.decision, 'deny');
+});
+
+test('fake analyze echo does not unlock; real unlocks; chained denied', () => {
+  const f = path.join(tmpDir, 'bigpy.txt');
+  writeFile(f, 350);
+  const cid = convId();
+  const fake = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: `echo "free-router analyze -i 'fake question here' ${f}"` } } });
+  assert.equal(fake.decision, 'allow');
+  const real = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f}` } } });
+  assert.equal(real.decision, 'allow');
+  const chained = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} && cat ${f}` } } });
+  assert.equal(chained.decision, 'deny');
+});
+
+// 5. codegraph, build/bench, force-push, swarm/subagent
+test('codegraph rg gating', () => {
+  const repo = path.join(tmpDir, 'repo');
+  fs.mkdirSync(path.join(repo, '.codegraph'), { recursive: true });
+  fs.writeFileSync(path.join(repo, '.codegraph', 'codegraph.db'), '');
+  fs.writeFileSync(path.join(repo, 'single.js'), 'foo\n');
+  const cid = convId();
+  const first = handleRunCommandGuard({ conversationId: cid, cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: 'rg "foo|bar" single.js' } } });
+  assert.equal(first.decision, 'allow');
+  const firstRepoWide = handleRunCommandGuard({ conversationId: cid, cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: 'rg "foo|bar" .' } } });
+  assert.equal(firstRepoWide.decision, 'allow');
+  const secondRepoWide = handleRunCommandGuard({ conversationId: cid, cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: 'rg "baz|qux" .' } } });
+  assert.equal(secondRepoWide.decision, 'deny');
+  handleMcpToolTracker({ conversationId: cid, cwd: repo, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'codegraph', ToolName: 'codegraph_explore', Arguments: JSON.stringify({ query: 'foo' }) } } });
+  const third = handleRunCommandGuard({ conversationId: cid, cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: 'rg "foo|bar" .' } } });
+  assert.equal(third.decision, 'allow');
+});
+
+test('capParallelismFlags', () => {
+  assert.equal(capParallelismFlags('echo "cargo test -j12"'), 'echo "cargo test -j12"');
+  assert.match(capParallelismFlags('cmd --jobs=12'), /--jobs=4/);
+  assert.match(capParallelismFlags('cmd --max-workers=8'), /--max-workers=4/);
+  assert.match(capParallelismFlags('cmd -j$(nproc)'), /-j4/);
+});
+
+test('rewrite build/bench', () => {
+  assert.ok(rewriteBuildOrBenchCommand('echo bg-build && cargo test')?.includes('bg-build'));
+  const pytest = rewriteBuildOrBenchCommand('python3 -m pytest tests/');
+  assert.ok(pytest?.includes('bg-build'));
+  const bench = rewriteBuildOrBenchCommand('cargo bench');
+  assert.ok(bench?.includes('bench-run'));
+});
+
+test('force push ask', () => {
+  const a = handleRunCommandGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: 'git push --force' } } });
+  assert.equal(a.decision, 'ask');
+  const b = handleRunCommandGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: 'git push origin +main' } } });
+  assert.equal(b.decision, 'ask');
+});
+
+test('swarm/subagent model blocks', () => {
+  const blocked = ['Carbon', 'Opus', 'Helium xHigh'];
+  for (const m of blocked) {
+    const r1 = handleSwarmGuard({ toolCall: { name: 'swarm', args: { action: 'add', name: 'worker', model: m, brief: 'x' } } });
+    assert.equal(r1.decision, 'deny');
+    const r2 = handleInvokeSubagentGuard({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'general', Model: m } } });
+    assert.equal(r2.decision, 'deny');
+  }
+  // parallel inherit blocked
+  const cid = convId();
+  const first = handleInvokeSubagentGuard({ conversationId: cid, toolCall: { name: 'invoke_subagent', args: { TypeName: 'general', Model: 'inherit' } } });
+  assert.equal(first.decision, 'allow');
+  const second = handleInvokeSubagentGuard({ conversationId: cid, toolCall: { name: 'invoke_subagent', args: { TypeName: 'general', Model: 'inherit' } } });
+  assert.equal(second.decision, 'deny');
+  const flash = handleInvokeSubagentGuard({ conversationId: cid, toolCall: { name: 'invoke_subagent', args: { TypeName: 'general', Model: 'flash' } } });
+  assert.equal(flash.decision, 'allow');
+});

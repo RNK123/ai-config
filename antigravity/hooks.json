@@ -1,18 +1,4 @@
 {
-  "rtk-token-opt": {
-    "PreToolUse": [
-      {
-        "matcher": "run_command",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "~/.local/bin/rtk hook antigravity",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
   "rule-guard": {
     "PreInvocation": [
       {
@@ -23,12 +9,38 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|read_file|view_file|write_file|write_to_file|run_command|swarm",
+        "matcher": "call_mcp_tool|read_file|view_file|write_file|write_to_file|edit_file|replace_file_content|multi_replace_file_content|run_command|swarm|invoke_subagent",
         "hooks": [
           {
             "type": "command",
             "command": "node hooks/rule-guard.mjs PreToolUse",
             "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "call_mcp_tool|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/rule-guard.mjs PostToolUse",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  },
+  "rtk-token-opt": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/rtk hook antigravity",
+            "timeout": 5
           }
         ]
       }

@@ -209,7 +209,7 @@ function extractChildSessionIDFromResult(result: any): string {
   for (const part of content) {
     const text = typeof part?.text === "string" ? part.text : ""
     if (!text) continue
-    const match = text.match(/\(sessionID:\s*([A-Za-z0-9_-]+)\)/)
+    const match = text.match(/\(sessionID:\s*([A-Za-z0-9_.:-]+)\)/)
     if (match?.[1]) return match[1]
   }
   return ""
@@ -755,8 +755,15 @@ export default {
         }
         return "unknown-allowed"
       }
-      // free-known: specialists must stay on their own row
+      // free-known: specialists must stay on their own row (and unknown/empty agents cannot bypass row limits)
       const allowed = AGENT_FREE_KEYS[agent]
+      if (!allowed && !allowUnknownRoutes) {
+        logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "unknown-agent")
+        throw new Error(
+          `[subagent-model-guard] Agent "${agent}" inconnu de la matrice AGENTS.md §2 : ` +
+            `spécifie un spécialiste autorisé (${Object.keys(AGENT_FREE_KEYS).join(", ")}).`,
+        )
+      }
       if (allowed && !allowed.has(route.key)) {
         logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "route-off-agent-line")
         throw new Error(
