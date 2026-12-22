@@ -178,6 +178,7 @@ def _primary_rpd_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
     for prov, key in (
         ("groq", "DEEPSEEK_GROQ_PRIMARY_RPD"),
         ("infron", "DEEPSEEK_INFRON_PRIMARY_RPD"),
+        ("opencode-go", "DEEPSEEK_OPENCODE_GO_PRIMARY_RPD"),
         ("openrouter", "DEEPSEEK_OPENROUTER_PRIMARY_RPD"),
     ):
         raw = str(cfg.get(key) or "").strip()

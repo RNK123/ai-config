@@ -668,6 +668,9 @@ def optimize_configs(
         "OPENCODE_FALLBACK_MODELS": oc_fallback_free,
     }
 
+    live_go = ds_qualify.list_opencode_go_models()
+    live_go_set = set(live_go)
+
     changes: list[str] = []
     new_env_lines: list[str] = []
     env_changed = False
@@ -685,11 +688,21 @@ def optimize_configs(
 
         orig_items = [x.strip() for x in v.strip().split(",") if x.strip()]
         _, paid_tail = _split_paid_tail(orig_items)
-        # Preserve paid tails verbatim ONLY on fallback/models lists (never on *_PRIMARY or OPENCODE_MODEL)
+        # Preserve paid tails verbatim on fallback/models lists; on *_PRIMARY and
+        # OPENCODE_PRIMARY_MODELS preserve live opencode-go/* primaries (never paid OpenRouter).
         keep_paid = key.endswith("_MODELS") and not key.endswith("_PRIMARY_MODELS")
         if key in ("DEEPSEEK_FALLBACKS", "OPENCODE_FALLBACK_MODELS"):
             keep_paid = True
+        keep_go_primary = key.endswith("_PRIMARY") or key == "OPENCODE_PRIMARY_MODELS"
         new_items = list(desired_free[key])
+        if keep_go_primary:
+            orig_go = [
+                lbl for lbl in orig_items
+                if lbl.startswith("opencode-go/") and (len(live_go_set) < 3 or lbl in live_go_set)
+            ]
+            for go_lbl in orig_go:
+                if go_lbl not in new_items:
+                    new_items.append(go_lbl)
         if keep_paid:
             for p_lbl in paid_tail:
                 if p_lbl not in new_items:
@@ -704,7 +717,6 @@ def optimize_configs(
         else:
             new_env_lines.append(raw_line)
 
-    live_go = ds_qualify.list_opencode_go_models()
     oc_changes = _heal_opencode_agents(opencode_data, meta, profiles, live_zen, dry_run=dry_run, go_models=live_go)
     changes.extend(oc_changes)
 

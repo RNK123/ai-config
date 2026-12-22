@@ -89,6 +89,10 @@ def load_config() -> dict:
         "DEEPSEEK_INFRON_PRIMARY_RPD": os.environ.get("DEEPSEEK_INFRON_PRIMARY_RPD", str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["infron"])),
         "DEEPSEEK_OPENCODE_RPM": os.environ.get("DEEPSEEK_OPENCODE_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["opencode"])),
         "DEEPSEEK_OPENCODE_GO_RPM": os.environ.get("DEEPSEEK_OPENCODE_GO_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["opencode-go"])),
+        "DEEPSEEK_OPENCODE_GO_PRIMARY_RPD": os.environ.get(
+            "DEEPSEEK_OPENCODE_GO_PRIMARY_RPD",
+            str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["opencode-go"]),
+        ),
         "DEEPSEEK_OPENCODE_GO_RPD": os.environ.get("DEEPSEEK_OPENCODE_GO_RPD", str(common.DEFAULT_PROVIDER_HARD_RPD_CAPS["opencode-go"])),
         "DEEPSEEK_OPENCODE_GO_ALLOWLIST": os.environ.get(
             "DEEPSEEK_OPENCODE_GO_ALLOWLIST",

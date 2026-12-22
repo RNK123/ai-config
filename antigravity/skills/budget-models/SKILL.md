@@ -18,7 +18,7 @@ Use `opencode run -m opencode-go/...` first; fall back to paid `openrouter/meta/
   - `opencode-go/mimo-v2.6-flash`: 1M audio + image + video, \$0.14 / **\$0.0028 cacheR**.
   - `opencode-go/mimo-v2.6-pro`: >1T 1M omni, \$0.435 / **\$0.0036 cacheR**.
 - **Denylist**: **Never** auto-spawn heavy Go models (\$2–\$4/M: `gemini-4-argon`, `kimi-k3*`, `grok-4.7`, `qwen3.8-max`, `*-fast`) without explicit user request.
-- **`free-router` cap**: `DEEPSEEK_OPENCODE_GO_RPD=80` (Eco/Pro allowlist, runs in `OPENCODE_FALLBACK_MODELS` before paid OpenRouter).
+- **`free-router` cap**: `DEEPSEEK_OPENCODE_GO_PRIMARY_RPD=45` (soft primary load-balancing across `ask`/`draft`/`analyze`/`mega`/`agent` via direct HTTP `OPENCODE_GO_API_KEY` + `x-opencode-session`), `DEEPSEEK_OPENCODE_GO_RPD=80` hard daily cap (Eco/Pro allowlist, demotes cleanly to priority fallback ahead of paid OpenRouter).
 
 ## Infron AI
 - `:free` only (\$0), **1,000 RPD total** shared across all Infron models (`DEEPSEEK_INFRON_PRIMARY_RPD=700` keeps headroom).
