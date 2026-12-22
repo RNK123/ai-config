@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Global post-commit hook: chains repo-local hook, then triggers detached CodeGraph sync.
+set -u
+
+hook_name="post-commit"
+git_dir="$(git rev-parse --git-dir 2>/dev/null || true)"
+self_path="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+if [[ -n "$git_dir" && -x "$git_dir/hooks/$hook_name" ]]; then
+    local_path="$(readlink -f "$git_dir/hooks/$hook_name" 2>/dev/null || echo "$git_dir/hooks/$hook_name")"
+    if [[ "$local_path" != "$self_path" ]]; then
+        "$git_dir/hooks/$hook_name" "$@" || exit $?
+    fi
+fi
+
+helper="$(dirname "$self_path")/codegraph-auto-sync.sh"
+[[ -x "$helper" ]] && "$helper" || true
+exit 0

@@ -30,8 +30,37 @@ DSH_ACCOUNT_RE = re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")
 DSH_PLACEHOLDER = "DSH_OPENCODE_GO_ACCOUNT_<YOUR_ACCOUNT_ID>"
 YAML_KV_RE = re.compile(r'^(\s*)(?:-\s*)?(["\']?)([A-Za-z0-9_.-]+)\2(\s*:\s*)(.*)$')
 
-ALL_COMPONENTS = ("codegraph", "antigravity", "free-router", "opencode", "dsh", "bin", "systemd")
+ALL_COMPONENTS = (
+    "codegraph",
+    "devtools",
+    "git-hooks",
+    "antigravity",
+    "free-router",
+    "opencode",
+    "dsh",
+    "bin",
+    "systemd",
+)
 CODEGRAPH_INSTALL_URL = "https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh"
+DEVTOOL_RELEASES: dict[str, tuple[str, str]] = {
+    "rtk": (
+        "https://github.com/rtk-ai/rtk/releases/download/v1.4.0/rtk-x86_64-unknown-linux-musl.tar.gz",
+        "tar.gz",
+    ),
+    "ast-grep": (
+        "https://github.com/ast-grep/ast-grep/releases/download/0.51.4/app-x86_64-unknown-linux-gnu.zip",
+        "zip",
+    ),
+    "sccache": (
+        "https://github.com/mozilla/sccache/releases/download/v0.22.0/sccache-v0.22.0-x86_64-unknown-linux-musl.tar.gz",
+        "tar.gz",
+    ),
+    "mold": (
+        "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz",
+        "mold",
+    ),
+}
+MANAGED_GIT_HOOKS = ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -329,6 +358,127 @@ def apply_codegraph(tr: Tracker) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Component: devtools (rtk, ast-grep, sccache, mold + rtk config)
+# ---------------------------------------------------------------------------
+
+
+def _find_tool(name: str) -> str | None:
+    local_bin = HOME / ".local/bin" / name
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return shutil.which(name)
+
+
+def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
+    existing = _find_tool(name)
+    if existing:
+        print(f"{tr.prefix}[UNCHANGED] {name} ({existing})")
+        tr.unchanged += 1
+        return
+    if sys.platform != "linux" or os.uname().machine != "x86_64":
+        print(f"{tr.prefix}[SKIP] {name}: auto-install only supports linux/x86_64", file=sys.stderr)
+        return
+    if tr.dry_run:
+        print(f"{tr.prefix}[INSTALL] {name} -> {HOME / '.local/bin' / name}")
+        tr.created += 1
+        return
+
+    import tarfile
+    import tempfile
+    import urllib.request
+    import zipfile
+
+    bin_dir = HOME / ".local/bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    print(f"[INSTALL] Downloading {name} from {url} ...")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            archive = tmp_path / "pkg"
+            with urllib.request.urlopen(url, timeout=90) as resp, archive.open("wb") as out:
+                shutil.copyfileobj(resp, out)
+            extract_dir = tmp_path / "ext"
+            extract_dir.mkdir()
+            if kind == "zip":
+                with zipfile.ZipFile(archive) as zf:
+                    zf.extractall(extract_dir)
+            else:
+                with tarfile.open(archive, "r:gz") as tf:
+                    if sys.version_info >= (3, 12):
+                        tf.extractall(extract_dir, filter="tar")
+                    else:
+                        tf.extractall(extract_dir)
+
+            if kind == "mold":
+                roots = [p for p in extract_dir.iterdir() if p.is_dir()]
+                if not roots:
+                    raise RuntimeError("unexpected mold archive layout")
+                opt_mold = HOME / ".local/opt/mold"
+                opt_mold.parent.mkdir(parents=True, exist_ok=True)
+                if opt_mold.exists():
+                    shutil.rmtree(opt_mold)
+                shutil.move(str(roots[0]), str(opt_mold))
+                for link_name in ("mold", "ld.mold"):
+                    link = bin_dir / link_name
+                    if link.is_symlink() or link.exists():
+                        link.unlink()
+                    link.symlink_to(opt_mold / "bin" / link_name)
+            else:
+                matches = [p for p in extract_dir.rglob(name) if p.is_file()]
+                if not matches:
+                    raise RuntimeError(f"binary '{name}' not found in archive")
+                copy_file_preserve(matches[0], bin_dir / name, executable=True)
+        tr.created += 1
+    except Exception as exc:
+        print(f"[WARN] {name} install failed ({exc}); skipping.", file=sys.stderr)
+
+
+def apply_devtools(tr: Tracker) -> None:
+    """Install lean RTK config and user-space CLI optimizers (rtk, ast-grep, sccache, mold)."""
+    rtk_cfg_src = REPO_DIR / "rtk" / "config.toml"
+    if rtk_cfg_src.is_file():
+        content = expand_home(read_text_safe(rtk_cfg_src) or "")
+        tr.write(HOME / ".config/rtk/config.toml", content)
+
+    for name, (url, kind) in DEVTOOL_RELEASES.items():
+        _install_release_tool(name, url, kind, tr)
+
+
+# ---------------------------------------------------------------------------
+# Component: git-hooks (non-blocking CodeGraph auto-sync)
+# ---------------------------------------------------------------------------
+
+
+def apply_git_hooks(tr: Tracker) -> None:
+    """Install global CodeGraph auto-sync Git hooks without overwriting unrelated hooks."""
+    src_dir = REPO_DIR / "git-hooks"
+    dst_dir = HOME / ".local/share/git-hooks"
+    if not src_dir.is_dir():
+        return
+
+    for name in MANAGED_GIT_HOOKS:
+        src = src_dir / name
+        if src.is_file():
+            content = expand_home(read_text_safe(src) or "")
+            tr.write(dst_dir / name, content, executable=True)
+
+    # Set core.hooksPath only if currently unset (never clobber a custom path).
+    try:
+        current = subprocess.check_output(
+            ["git", "config", "--global", "core.hooksPath"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        current = ""
+    if not current:
+        if tr.dry_run:
+            print(f"{tr.prefix}[GIT] would set global core.hooksPath = {dst_dir}")
+        else:
+            subprocess.run(["git", "config", "--global", "core.hooksPath", str(dst_dir)], check=False)
+
+
+# ---------------------------------------------------------------------------
 # Component: antigravity
 # ---------------------------------------------------------------------------
 
@@ -348,6 +498,20 @@ def apply_antigravity(tr: Tracker) -> None:
     if src.is_file():
         content = expand_home(read_text_safe(src) or "")
         tr.write(dst_dir / "agy-guard.json", content)
+
+    # Global lifecycle hooks (RTK PreToolUse + fast PostToolUse syntax check)
+    hooks_json_src = src_dir / "hooks.json"
+    if hooks_json_src.is_file():
+        content = expand_home(read_text_safe(hooks_json_src) or "")
+        tr.write(dst_dir / "hooks.json", content)
+
+    hooks_dir_src = src_dir / "hooks"
+    if hooks_dir_src.is_dir():
+        for hook_file in sorted(hooks_dir_src.iterdir()):
+            if hook_file.is_symlink() or not hook_file.is_file():
+                continue
+            content = expand_home(read_text_safe(hook_file) or "")
+            tr.write(dst_dir / "hooks" / hook_file.name, content, executable=True)
 
     # mcp_config.free-router.json -> merge into mcp_config.json
     src = src_dir / "mcp_config.free-router.json"
@@ -838,6 +1002,10 @@ def main() -> int:
     for comp in components:
         if comp == "codegraph":
             apply_codegraph(tr)
+        elif comp == "devtools":
+            apply_devtools(tr)
+        elif comp == "git-hooks":
+            apply_git_hooks(tr)
         elif comp == "antigravity":
             apply_antigravity(tr)
         elif comp == "free-router":

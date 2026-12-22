@@ -394,6 +394,23 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
     if agy_guard.is_file() and not agy_guard.is_symlink():
         add_file("antigravity/agy-guard.json", sanitize_text_file(agy_guard))
 
+    agy_hooks_json = HOME / ".gemini/config/hooks.json"
+    if agy_hooks_json.is_file() and not agy_hooks_json.is_symlink():
+        add_file("antigravity/hooks.json", sanitize_text_file(agy_hooks_json))
+
+    agy_hooks_dir = HOME / ".gemini/config/hooks"
+    if agy_hooks_dir.is_dir():
+        for hook_src in sorted(agy_hooks_dir.iterdir()):
+            if hook_src.is_symlink() or not hook_src.is_file():
+                continue
+            if hook_src.suffix not in (".mjs", ".js", ".sh", ".py"):
+                continue
+            add_file(
+                f"antigravity/hooks/{hook_src.name}",
+                sanitize_text_file(hook_src, special_ts=(hook_src.suffix in (".mjs", ".js"))),
+                executable=True,
+            )
+
     mcp_cfg = HOME / ".gemini/config/mcp_config.json"
     if mcp_cfg.is_file() and not mcp_cfg.is_symlink():
         add_file("antigravity/mcp_config.free-router.json", sanitize_mcp_config(mcp_cfg))
@@ -475,6 +492,18 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
         unit_src = systemd_dir / unit_name
         if unit_src.is_file() and not unit_src.is_symlink():
             add_file(f"systemd/{unit_name}", sanitize_text_file(unit_src))
+
+    # 7) RTK configuration
+    rtk_cfg = HOME / ".config/rtk/config.toml"
+    if rtk_cfg.is_file() and not rtk_cfg.is_symlink():
+        add_file("rtk/config.toml", sanitize_text_file(rtk_cfg))
+
+    # 8) Managed global CodeGraph Git hooks
+    git_hooks_dir = HOME / ".local/share/git-hooks"
+    for hook_name in ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout"):
+        hook_src = git_hooks_dir / hook_name
+        if hook_src.is_file() and not hook_src.is_symlink():
+            add_file(f"git-hooks/{hook_name}", sanitize_text_file(hook_src), executable=True)
 
     return plan
 

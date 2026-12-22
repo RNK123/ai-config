@@ -35,7 +35,8 @@
       "options": {
         "maxFollowUpsPerChild": 1
       }
-    }
+    },
+    "$HOME/.config/opencode/plugins/rtk"
   ],
   "compaction": {
     "auto": true,

@@ -1,0 +1,30 @@
+{
+  "rtk-token-opt": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/rtk hook antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "fast-syntax-check": {
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|replace_file_content|multi_replace_file_content|write_to_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node hooks/fast-syntax-check.mjs",
+            "timeout": 4
+          }
+        ]
+      }
+    ]
+  }
+}
