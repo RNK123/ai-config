@@ -16,7 +16,7 @@
 //      auto-wraps heavy builds/tests/benchmarks with bg-build/bench-run and caps parallelism at 4.
 //   6. PreToolUse(swarm|invoke_subagent): blocks Carbon/Opus/Helium-xHigh; blocks parallel inherit;
 //      auto-appends mandatory rule footer to swarm briefs.
-//   7. PreInvocation: tracks latest context size and injects warnings at 140K / 155K / 170K / 185K.
+//   7. PreInvocation: tracks latest context size and injects warnings at 170K / 185K / 200K / 215K.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -55,7 +55,7 @@ const MAX_ANALYZED_CUMULATIVE_LINES = 550;
 const HIGH_CTX_MAX_READ_LINES = 140;
 const HIGH_CTX_CUMULATIVE_LINES = 150;
 const HIGH_CTX_ANALYZED_CUMULATIVE_LINES = 300;
-const HIGH_CTX_THRESHOLD = 155_000;
+const HIGH_CTX_THRESHOLD = 185_000;
 const MULTI_FILE_WINDOW_MS = 10 * 60 * 1000;
 const MULTI_FILE_MIN_SLICE = 40;
 const MULTI_FILE_MAX_OTHER_FILES = 1; // 1st >200L file allowed (up to slice cap); 2nd triggers free_analyze_files
@@ -82,7 +82,7 @@ const SWARM_BRIEF_FOOTER =
   '  • Draft new files >60L (tests/docs/scripts) or >100L (general): `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
   '- CodeGraph: run `codegraph explore "<query>"` BEFORE grep/find/read_file whenever `.codegraph/` exists.\n' +
   '- Builds/tests/benchmarks: wrap builds/tests/linters with `~/.local/bin/bg-build` (cap `-j4`/`--maxWorkers=4`; serialized via lock) and benchmarks with `~/.local/bin/bench-run`.\n' +
-  '- Context cap: stay < 170K tokens (analyze first, then targeted slices <= 150L; read cap tightens to 140L at 155K); wrap up and post if nearing 140K.';
+  '- Context cap: stay < 200K tokens (analyze first, then targeted slices <= 150L; read cap tightens to 140L at 185K); wrap up and post if nearing 170K.';
 
 function readStdin() {
   try {
@@ -272,7 +272,7 @@ function evaluateReadBudget(state, opts, nowMs) {
   const isLargeFile = lineCount > LARGE_FILE_MIN_LINES;
   const isMultiEligible = lineCount > MULTI_FILE_MIN_LINES;
   const highCtx = Number(state.lastCtxTokens || 0) >= HIGH_CTX_THRESHOLD;
-  const ctxNote = highCtx ? ' (tightened because context >= 155K)' : '';
+  const ctxNote = highCtx ? ' (tightened because context >= 185K)' : '';
 
   state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
   state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
@@ -788,7 +788,7 @@ export function handleSwarmGuard(payload) {
     if (name !== 'monitor' && brief.trim()) {
       const hasFrSyntax = /free-router\s+analyze\s+-i\b/i.test(brief);
       const hasBg = /bg-build|bench-run/i.test(brief);
-      const hasCap = /140k|140,000|170k|170,000|context cap/i.test(brief);
+      const hasCap = /140k|140,000|170k|170,000|200k|200,000|context cap/i.test(brief);
       const cwd = typeof payload?.cwd === 'string' ? payload.cwd : '';
       let needsCg = false;
       if (cwd) {
@@ -1097,7 +1097,7 @@ export function handlePreInvocationGuard(payload) {
       stateDirty = true;
     }
 
-    if (totalCtx < 140_000) {
+    if (totalCtx < 170_000) {
       if ((state.lastCtxBucket || 0) > 0) {
         state.lastCtxBucket = 0;
         stateDirty = true;
@@ -1107,7 +1107,7 @@ export function handlePreInvocationGuard(payload) {
     }
 
     const bucket =
-      totalCtx >= 185_000 ? 185 : totalCtx >= 170_000 ? 170 : totalCtx >= 155_000 ? 155 : 140;
+      totalCtx >= 215_000 ? 215 : totalCtx >= 200_000 ? 200 : totalCtx >= 185_000 ? 185 : 170;
     if ((state.lastCtxBucket || 0) >= bucket) {
       if (stateDirty) saveState(convId, state);
       return {};
@@ -1118,15 +1118,16 @@ export function handlePreInvocationGuard(payload) {
 
     const kLabel = `${Math.round(totalCtx / 1000)}K`;
     const urgency =
-      bucket >= 170
-        ? `CONTEXT CAP REACHED (${kLabel} >= 170K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). ` +
+      bucket >= 200
+        ? `CONTEXT CAP REACHED (${kLabel} >= 200K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). ` +
           `If you are a /swarm worker or subagent: do NOT run agy-guard rollover; finish your current edit/check and report back NOW. ` +
-          `If you are a main session: execute AUTO-ROLLOVER NOW — (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Next), ` +
-          `(2) run \`agy-guard rollover --archive --prompt "<concise next step from HANDOFF.md, or 'Read HANDOFF.md, confirm ready in 1 line, and wait for user.' if done>"\` via run_command, ` +
+          `If you are a main session: if the task is DONE (or <= 3-5 turns from finishing), finish and reply directly (update HANDOFF.md; do NOT spawn an empty rollover thread just to wait). ` +
+          `Only if substantial work remains: (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Next), ` +
+          `(2) run \`agy-guard rollover --archive --prompt "<concise next step from HANDOFF.md>"\` via run_command, ` +
           `(3) reply with the clickable \`[Ouvrir le nouveau fil](conversation://<new-id>)\` link + brief summary and STOP (no further tool calls). If rollover fails, tell the user to run /compact.`
-        : bucket >= 155
-          ? `Context is at ${kLabel} / 170K (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 170K.`
-          : `Context is approaching the 170K hard limit (${kLabel} / 170K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 170K.`;
+        : bucket >= 185
+          ? `Context is at ${kLabel} / 200K (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 200K.`
+          : `Context is approaching the 200K hard limit (${kLabel} / 200K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 200K.`;
 
     return {
       injectSteps: [
