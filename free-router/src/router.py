@@ -14,7 +14,7 @@ Design principles:
   and daily primary RPD budgets (e.g. OpenRouter 700/day, Infron 700/day,
   Groq 180/day) BEFORE issuing a request, avoiding 429 stalls.
 - Automatic failure cooldowns: 429 -> 65s (+ provider cooldown on capped
-  providers), 401/403/404 -> 30m, 5xx/timeout/degenerate -> 90s..300s backoff.
+  providers), 401/403 -> 30m, 404 -> 6h, 5xx/timeout/degenerate -> 90s..30m backoff.
 """
 
 from __future__ import annotations
@@ -50,8 +50,31 @@ COOLDOWN_NOT_FOUND_S = 21600.0
 AUTO_SYNC_DEBOUNCE_S = 1800.0
 AUTO_SYNC_BIN = Path.home() / ".local" / "bin" / "free-router"
 COOLDOWN_TRANSIENT_BASE_S = 90.0
-COOLDOWN_TRANSIENT_MAX_S = 300.0
+COOLDOWN_TRANSIENT_MAX_S = 1800.0
+COOLDOWN_CHRONIC_MIN_S = 900.0
 HISTORY_DAYS = 14
+
+
+def _model_health(state: dict[str, Any], label: str) -> tuple[int, float, int]:
+    """Return (health_tier, smoothed_err_rate, streak) for reliability-aware routing.
+
+    Optimistic Laplace prior (prior_ok=3) keeps brand-new models (0 ok / 0 err) at tier 0,
+    while pushing consecutive failures (streak >= 1) and high-error models behind healthy ones.
+    """
+    streak = max(0, int((state.get("model_failures") or {}).get(label, 0)))
+    st = (state.get("stats") or {}).get(label) or {}
+    ok = max(0, int(st.get("ok", 0)))
+    err = max(0, int(st.get("err", 0)))
+    err_rate = err / (ok + err + 3.0)
+    if streak >= 3 or err_rate >= 0.65:
+        tier = 3
+    elif streak >= 2 or err_rate >= 0.40:
+        tier = 2
+    elif streak >= 1 or err_rate >= 0.25:
+        tier = 1
+    else:
+        tier = 0
+    return tier, round(err_rate, 3), streak
 
 
 def _today_str(now: float | None = None) -> str:
@@ -383,9 +406,8 @@ def plan_and_claim_first(
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         today = _today_str(ts)
         last_used = state.get("last_used") or {}
-        model_failures = state.get("model_failures") or {}
 
-        eligible_primary: list[tuple[tuple[int, int, int, float, int], str]] = []
+        eligible_primary: list[tuple[tuple[int, tuple[float, int], int, int, float, int], str]] = []
         rpd_demoted_primary: list[str] = []
         deferred_primary: list[tuple[tuple[float, int], str]] = []
         for idx, lbl in enumerate(primaries):
@@ -406,9 +428,17 @@ def plan_and_claim_first(
             if status == "hard_rpd_exceeded":
                 continue
             if status == "eligible":
-                fail_penalty = 1 if int(model_failures.get(lbl, 0)) >= 2 else 0
+                health_tier, err_rate, streak = _model_health(state, lbl)
+                degraded_key = (0.0, 0) if health_tier == 0 else (err_rate, streak)
                 pacing_rank = int(pacing.get("rank", 0))
-                score = (fail_penalty, pacing_rank, _provider_rpm_count(state, prov), float(last_used.get(lbl, 0.0)), idx)
+                score = (
+                    health_tier,
+                    degraded_key,
+                    pacing_rank,
+                    _provider_rpm_count(state, prov),
+                    float(last_used.get(lbl, 0.0)),
+                    idx,
+                )
                 eligible_primary.append((score, lbl))
             elif status == "rpd_demoted":
                 rpd_demoted_primary.append(lbl)
@@ -418,7 +448,7 @@ def plan_and_claim_first(
         eligible_primary.sort(key=lambda item: item[0])
         deferred_primary.sort(key=lambda item: item[0])
 
-        eligible_fallback: list[str] = []
+        eligible_fallback_scored: list[tuple[tuple[int, tuple[float, int], int], str]] = []
         deferred_fallback: list[tuple[tuple[float, int], str]] = []
         for idx, lbl in enumerate(fallbacks):
             prov = provider_from_label(lbl)
@@ -438,10 +468,14 @@ def plan_and_claim_first(
             if status == "hard_rpd_exceeded":
                 continue
             if status == "eligible":
-                eligible_fallback.append(lbl)
+                health_tier, err_rate, streak = _model_health(state, lbl)
+                degraded_key = (0.0, 0) if health_tier == 0 else (err_rate, streak)
+                eligible_fallback_scored.append(((health_tier, degraded_key, idx), lbl))
             else:
                 deferred_fallback.append(((retry_at, idx), lbl))
 
+        eligible_fallback_scored.sort(key=lambda item: item[0])
+        eligible_fallback = [lbl for _, lbl in eligible_fallback_scored]
         deferred_fallback.sort(key=lambda item: item[0])
 
         plan: list[tuple[str, bool, bool]] = (
@@ -515,7 +549,12 @@ def record_success(
     out_tok = max(0, int(output_tokens or 0))
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         state.setdefault("model_cooldowns", {}).pop(label, None)
-        state.setdefault("model_failures", {}).pop(label, None)
+        failures = state.setdefault("model_failures", {})
+        prev_streak = max(0, int(failures.get(label, 0)))
+        if prev_streak <= 1:
+            failures.pop(label, None)
+        else:
+            failures[label] = prev_streak // 2
         stats = state.setdefault("stats", {}).setdefault(
             label,
             {"ok": 0, "err": 0, "avg_s": 0.0, "last_ok": 0.0},
@@ -607,6 +646,13 @@ def record_failure(
         streak = int(failures.get(label, 0)) + 1
         failures[label] = streak
 
+        stats = state.setdefault("stats", {}).setdefault(
+            label,
+            {"ok": 0, "err": 0, "avg_s": 0.0, "last_ok": 0.0},
+        )
+        total_err = int(stats.get("err", 0)) + 1
+        total_ok = int(stats.get("ok", 0))
+
         if reason == "http_429_daily":
             cd_s = base_cd
         elif reason == "http_429":
@@ -618,7 +664,10 @@ def record_failure(
         elif reason.startswith("http_40"):
             cd_s = COOLDOWN_FORBIDDEN_S
         else:
-            cd_s = min(COOLDOWN_TRANSIENT_MAX_S, base_cd * (2 ** min(streak - 1, 2)))
+            cd_s = min(COOLDOWN_TRANSIENT_MAX_S, base_cd * (2 ** min(streak - 1, 5)))
+            if total_err >= 5 and (total_err / (total_ok + total_err + 3.0)) >= 0.65:
+                chronic_cd = COOLDOWN_CHRONIC_MIN_S * (2 ** min(streak - 1, 1))
+                cd_s = min(COOLDOWN_TRANSIENT_MAX_S, max(cd_s, chronic_cd))
 
         state.setdefault("model_cooldowns", {})[label] = {
             "until": round(ts + cd_s, 1),
@@ -650,11 +699,7 @@ def record_failure(
                 "reason": reason,
             }
 
-        stats = state.setdefault("stats", {}).setdefault(
-            label,
-            {"ok": 0, "err": 0, "avg_s": 0.0, "last_ok": 0.0},
-        )
-        stats["err"] = int(stats.get("err", 0)) + 1
+        stats["err"] = total_err
         stats["last_err"] = round(ts, 1)
         stats["last_err_reason"] = reason
         _bump_history(state, _today_str(ts), prov, err=1)

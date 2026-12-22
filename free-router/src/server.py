@@ -597,23 +597,131 @@ def _infer_effective_provider(base: str, model: str, provider_name: str | None =
     return _match_provider_alias(low) or ""
 
 
+def _set_resp_socket_timeout(resp, seconds: float) -> None:
+    try:
+        raw_sock = getattr(resp.fp, "raw", None)
+        if raw_sock is not None and hasattr(raw_sock, "_sock") and raw_sock._sock is not None:
+            raw_sock._sock.settimeout(max(0.5, float(seconds)))
+    except Exception:
+        pass
+
+
 def _read_http_json_with_deadline(resp, req_deadline: float, timeout: int) -> dict:
     chunks: list[bytes] = []
     while True:
         rem = req_deadline - time.monotonic()
         if rem <= 0:
             raise TimeoutError(f"Wall-clock timeout ({timeout}s)")
-        try:
-            raw_sock = getattr(resp.fp, "raw", None)
-            if raw_sock is not None and hasattr(raw_sock, "_sock") and raw_sock._sock is not None:
-                raw_sock._sock.settimeout(max(1.0, rem))
-        except Exception:
-            pass
+        _set_resp_socket_timeout(resp, max(1.0, rem))
         chunk = resp.read(65536)
         if not chunk:
             break
         chunks.append(chunk)
     return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+
+
+def _read_openai_sse_with_deadline(
+    resp,
+    req_deadline: float,
+    timeout: int,
+    ttft_timeout: float,
+    model: str,
+    idle_timeout: float = 20.0,
+    require_content: bool = False,
+) -> dict:
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    if "text/event-stream" not in ctype:
+        return _read_http_json_with_deadline(resp, req_deadline, timeout)
+
+    t_start = time.monotonic()
+    first_token_deadline = min(req_deadline, t_start + max(5.0, float(ttft_timeout)))
+    first_content_deadline = (
+        min(req_deadline, t_start + max(5.0, float(ttft_timeout) + 5.0))
+        if require_content
+        else req_deadline
+    )
+    idle_s = max(5.0, min(float(idle_timeout), float(ttft_timeout)))
+    got_token = False
+    got_content = False
+    content_parts: list[str] = []
+    reasoning_parts: list[str] = []
+    usage_obj: dict | None = None
+    saw_data = False
+
+    while True:
+        now = time.monotonic()
+        rem_total = req_deadline - now
+        if rem_total <= 0:
+            raise TimeoutError(f"Wall-clock timeout ({timeout}s)")
+        if not got_token:
+            rem_step = first_token_deadline - now
+            if rem_step <= 0:
+                raise TimeoutError(f"TTFT timeout ({int(ttft_timeout)}s without first token)")
+        elif require_content and not got_content:
+            rem_content = first_content_deadline - now
+            if rem_content <= 0:
+                raise TimeoutError(f"Content TTFT timeout ({int(ttft_timeout + 5)}s thinking without visible content)")
+            rem_step = min(rem_total, idle_s, rem_content)
+        else:
+            rem_step = min(rem_total, idle_s)
+        _set_resp_socket_timeout(resp, min(rem_total, rem_step))
+        raw_line = resp.readline()
+        if not raw_line:
+            break
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line or line.startswith(":"):
+            continue
+        if not line.startswith("data:"):
+            continue
+        payload_str = line[5:].strip()
+        if not payload_str:
+            continue
+        if payload_str == "[DONE]":
+            break
+        saw_data = True
+        try:
+            obj = json.loads(payload_str)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        err_obj = obj.get("error")
+        if err_obj:
+            err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+            err_code = err_obj.get("code") if isinstance(err_obj, dict) else None
+            code_int = err_code if isinstance(err_code, int) else None
+            if code_int == 429 or "rate limit" in str(err_msg).lower():
+                raise LLMCallError(f"SSE rate limit sur {model}: {str(err_msg)[:220]}", status_code=429, kind="rate_limit")
+            if code_int is not None and code_int >= 500:
+                raise LLMCallError(f"SSE HTTP {code_int} sur {model}: {str(err_msg)[:220]}", status_code=code_int, kind="server_error")
+            raise LLMCallError(f"SSE erreur upstream sur {model}: {str(err_msg)[:220]}", status_code=code_int, kind="upstream_error")
+        if isinstance(obj.get("usage"), dict):
+            usage_obj = obj["usage"]
+        choices = obj.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            continue
+        delta = choices[0].get("delta") or choices[0].get("message") or {}
+        if not isinstance(delta, dict):
+            continue
+        c = delta.get("content")
+        if isinstance(c, str) and c:
+            content_parts.append(c)
+            got_token = True
+            got_content = True
+        r = delta.get("reasoning_content") or delta.get("reasoning")
+        if isinstance(r, str) and r:
+            reasoning_parts.append(r)
+            got_token = True
+
+    if not saw_data and not content_parts and not reasoning_parts:
+        return {"choices": []}
+    msg_out: dict[str, str] = {"content": "".join(content_parts)}
+    if reasoning_parts:
+        msg_out["reasoning_content"] = "".join(reasoning_parts)
+    result: dict = {"choices": [{"message": msg_out}]}
+    if usage_obj is not None:
+        result["usage"] = usage_obj
+    return result
 
 
 def _raise_for_http_error(exc: urllib.error.HTTPError, eff_prov: str, model: str) -> None:
@@ -688,6 +796,8 @@ def _call_anthropic_once(
     cfg: dict | None = None,
     provider_name: str | None = None,
     usage_out: dict | None = None,
+    ttft_timeout: int | None = None,
+    reasoning_effort: str | None = None,
 ) -> str:
     if not ds_autoconfig._is_local_url(base) and _is_placeholder_key(api_key):
         raise RuntimeError(
@@ -820,6 +930,8 @@ def _call_openai_once(
     cfg: dict | None = None,
     provider_name: str | None = None,
     usage_out: dict | None = None,
+    ttft_timeout: int | None = None,
+    reasoning_effort: str | None = None,
 ) -> str:
     is_local = ds_autoconfig._is_local_url(base)
     if not is_local and _is_placeholder_key(api_key):
@@ -838,11 +950,18 @@ def _call_openai_once(
         min_tokens = 512
     else:
         min_tokens = 2048
-    payload = {
+    use_stream = str((cfg or {}).get("DEEPSEEK_STREAM", "1")).strip().lower() not in ("0", "false", "no", "off")
+    payload: dict = {
         "model": model,
         "messages": messages,
         "max_tokens": max(min_tokens, min(int(max_tokens), 32768)),
     }
+    if use_stream:
+        payload["stream"] = True
+    effort = (reasoning_effort or "").strip().lower()
+    if effort and effort not in ("none", "off"):
+        payload["reasoning_effort"] = effort
+
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "antigravity-free-router/1.2",
@@ -856,29 +975,69 @@ def _call_openai_once(
         headers["x-opencode-session"] = _opencode_session_id()
 
     eff_prov = _infer_effective_provider(base, model, provider_name)
-
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
     req_deadline = time.monotonic() + max(5, int(timeout))
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            if eff_prov:
-                try:
-                    quota_tracker.record_response_headers(eff_prov, resp.headers, status_code=getattr(resp, "status", 200))
-                except Exception:
-                    pass
-            data = _read_http_json_with_deadline(resp, req_deadline, timeout)
-    except urllib.error.HTTPError as exc:
-        _raise_for_http_error(exc, eff_prov, model)
-    except TimeoutError as exc:
-        raise LLMCallError(f"Timeout réseau vers {url} ({model}): {exc}", kind="timeout") from exc
-    except Exception as exc:
-        kind = "timeout" if "timed out" in str(exc).lower() else "network"
-        raise LLMCallError(f"Erreur réseau vers {url} ({model}): {exc}", kind=kind) from exc
+    eff_ttft = max(5, min(int(timeout), int(ttft_timeout or timeout)))
+
+    data: dict | None = None
+    for _retry in range(3):
+        rem = req_deadline - time.monotonic()
+        if rem <= 1.0:
+            raise LLMCallError(f"Timeout réseau vers {url} ({model}): Wall-clock timeout ({timeout}s)", kind="timeout")
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        open_timeout = min(rem, float(eff_ttft)) if payload.get("stream") else min(rem, float(timeout))
+        try:
+            with urllib.request.urlopen(req, timeout=max(2.0, open_timeout)) as resp:
+                if eff_prov:
+                    try:
+                        quota_tracker.record_response_headers(eff_prov, resp.headers, status_code=getattr(resp, "status", 200))
+                    except Exception:
+                        pass
+                if payload.get("stream"):
+                    data = _read_openai_sse_with_deadline(
+                        resp,
+                        req_deadline,
+                        timeout,
+                        ttft_timeout=min(float(eff_ttft), max(5.0, req_deadline - time.monotonic())),
+                        model=model,
+                        require_content=not allow_reasoning_fallback,
+                    )
+                else:
+                    data = _read_http_json_with_deadline(resp, req_deadline, timeout)
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and ("reasoning_effort" in payload or payload.get("stream")):
+                if eff_prov:
+                    try:
+                        quota_tracker.record_response_headers(eff_prov, exc.headers, status_code=exc.code)
+                    except Exception:
+                        pass
+                body = exc.read().decode("utf-8", errors="replace")[:500]
+                body_l = body.lower()
+                if "reasoning_effort" in payload and any(
+                    tok in body_l for tok in ("reasoning_effort", "reasoning", "unknown", "extra", "unrecognized", "unsupported")
+                ):
+                    payload.pop("reasoning_effort", None)
+                    continue
+                if payload.get("stream") and "stream" in body_l:
+                    payload.pop("stream", None)
+                    continue
+                raise LLMCallError(f"HTTP 400 sur {model}: {body}", status_code=400, kind="error") from exc
+            _raise_for_http_error(exc, eff_prov, model)
+        except LLMCallError:
+            raise
+        except TimeoutError as exc:
+            raise LLMCallError(f"Timeout réseau vers {url} ({model}): {exc}", kind="timeout") from exc
+        except Exception as exc:
+            kind = "timeout" if "timed out" in str(exc).lower() else "network"
+            raise LLMCallError(f"Erreur réseau vers {url} ({model}): {exc}", kind=kind) from exc
+
+    if data is None:
+        raise LLMCallError(f"Réponse API vide ({model})", kind="empty")
 
     if usage_out is not None:
         in_tok, out_tok = _extract_usage_tokens(data)
@@ -921,9 +1080,18 @@ def call_openai_http(
     primary_key: str | None = None,
     allow_reasoning_fallback: bool = True,
     per_attempt_timeout_override: int | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, str]:
     per_attempt_timeout = max(10, int(per_attempt_timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "50") or "50"))
     total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "145") or "145"))
+    default_ttft = 40 if (per_attempt_timeout_override and per_attempt_timeout_override >= 75) else 25
+    ttft_timeout = max(
+        8,
+        min(
+            per_attempt_timeout,
+            int(cfg.get("DEEPSEEK_TTFT_TIMEOUT", str(default_ttft)) or str(default_ttft)),
+        ),
+    )
     deadline = time.monotonic() + total_timeout
     primaries, fallbacks = _resolve_http_pools(cfg, chain_key=chain_key, primary_key=primary_key)
     est_input_tokens = _estimate_messages_tokens(messages)
@@ -964,6 +1132,7 @@ def call_openai_http(
                 continue
         base, api_key, model, _lbl = target
         attempt_timeout = min(per_attempt_timeout, max(8, int(remaining)))
+        attempt_ttft = min(ttft_timeout, attempt_timeout)
         attempt_max_tokens = int(max_tokens)
         if smart_router.provider_from_label(label) == "groq" and groq_max_tpm > 0:
             avail = max(groq_min_out, groq_max_tpm - est_input_tokens)
@@ -984,6 +1153,8 @@ def call_openai_http(
                 cfg=cfg,
                 provider_name=prov_name,
                 usage_out=usage_out,
+                ttft_timeout=attempt_ttft,
+                reasoning_effort=reasoning_effort,
             )
             if use_smart:
                 smart_router.record_success(
@@ -1013,6 +1184,7 @@ def call_llm(
     primary_key: str | None = None,
     allow_reasoning_fallback: bool = True,
     per_attempt_timeout_override: int | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[str, str]:
     cfg = load_config()
     if cfg["DEEPSEEK_BACKEND"].lower() == "opencode":
@@ -1025,6 +1197,7 @@ def call_llm(
         primary_key=primary_key,
         allow_reasoning_fallback=allow_reasoning_fallback,
         per_attempt_timeout_override=per_attempt_timeout_override,
+        reasoning_effort=reasoning_effort,
     )
 
 
@@ -1114,7 +1287,7 @@ TOOLS = [
             "properties": {
                 "prompt": {"type": "string", "description": "The prompt or task for the free-model router."},
                 "system": {"type": "string", "description": "Optional system instruction."},
-                "max_tokens": {"type": "integer", "description": "Max output tokens (default 2048)."},
+                "max_tokens": {"type": "integer", "description": "Max output tokens (default 4096)."},
             },
             "required": ["prompt"],
         },
@@ -1137,7 +1310,7 @@ TOOLS = [
                     "type": "string",
                     "description": "What to analyze, summarize, or extract from the files.",
                 },
-                "max_tokens": {"type": "integer", "description": "Max output tokens (default 2048)."},
+                "max_tokens": {"type": "integer", "description": "Max output tokens (default 6144; min 4096 for reasoning headroom)."},
             },
             "required": ["paths", "instruction"],
         },
@@ -1202,12 +1375,15 @@ def handle_tool_call(name: str, args: dict) -> dict:
             if args.get("system"):
                 messages.append({"role": "system", "content": str(args["system"])})
             messages.append({"role": "user", "content": str(args["prompt"])})
+            ask_effort_raw = (cfg.get("DEEPSEEK_ASK_REASONING_EFFORT", "low") or "low").strip().lower()
+            ask_effort = None if ask_effort_raw in ("", "none", "off") else ask_effort_raw
             reply, model_used = call_llm(
                 messages,
-                max_tokens=args.get("max_tokens", 2048),
+                max_tokens=max(2048, int(args.get("max_tokens") or 4096)),
                 chain_key="DEEPSEEK_ASK_MODELS",
                 primary_key="DEEPSEEK_ASK_PRIMARY",
                 allow_reasoning_fallback=False,
+                reasoning_effort=ask_effort,
             )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
@@ -1234,13 +1410,17 @@ def handle_tool_call(name: str, args: dict) -> dict:
                     "content": f"{args['instruction']}\n\nFiles:\n{bundle}",
                 },
             ]
+            analyze_max_tokens = max(4096, int(args.get("max_tokens") or 6144))
+            analyze_effort_raw = (cfg.get("DEEPSEEK_ANALYZE_REASONING_EFFORT", "low") or "low").strip().lower()
+            analyze_effort = None if analyze_effort_raw in ("", "none", "off") else analyze_effort_raw
             reply, model_used = call_llm(
                 messages,
-                max_tokens=args.get("max_tokens", 4096),
+                max_tokens=analyze_max_tokens,
                 chain_key="DEEPSEEK_ANALYZE_MEGA_MODELS" if use_mega else "DEEPSEEK_ANALYZE_MODELS",
                 primary_key="DEEPSEEK_ANALYZE_MEGA_PRIMARY" if use_mega else "DEEPSEEK_ANALYZE_PRIMARY",
                 allow_reasoning_fallback=False,
                 per_attempt_timeout_override=90 if use_mega else None,
+                reasoning_effort=analyze_effort,
             )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
@@ -1266,12 +1446,16 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 },
                 {"role": "user", "content": user_msg},
             ]
+            draft_max_tokens = max(4096, int(args.get("max_tokens") or 8192))
+            draft_effort_raw = (cfg.get("DEEPSEEK_DRAFT_REASONING_EFFORT", "low") or "low").strip().lower()
+            draft_effort = None if draft_effort_raw in ("", "none", "off") else draft_effort_raw
             raw_content, model_used = call_llm(
                 messages,
-                max_tokens=args.get("max_tokens", 4096),
+                max_tokens=draft_max_tokens,
                 chain_key="DEEPSEEK_DRAFT_MODELS",
                 primary_key="DEEPSEEK_DRAFT_PRIMARY",
                 allow_reasoning_fallback=False,
+                reasoning_effort=draft_effort,
             )
             clean_content = strip_outer_code_fence(raw_content)
             common.atomic_write_text(
