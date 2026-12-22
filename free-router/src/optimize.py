@@ -872,8 +872,135 @@ def run_maintain(
         return 0
 
 
-def run_health() -> int:
-    """Print concise freshness & model-health dashboard."""
+def _load_openrouter_api_key() -> str:
+    """Resolve OpenRouter API key without ever logging or printing it."""
+    env_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+    if env_key and not env_key.startswith("__YOUR_"):
+        return env_key
+    if OPENCODE_JSON.is_file():
+        try:
+            data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+            key = str(((data.get("provider") or {}).get("openrouter") or {}).get("options", {}).get("apiKey") or "").strip()
+            if key and not key.startswith("__YOUR_") and key not in ("YOUR_API_KEY", "COLLE_TA_CLE_ICI"):
+                return key
+        except Exception:
+            pass
+    if ENV_FILE.is_file():
+        try:
+            for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+                s = line.strip()
+                if s.startswith("OPENROUTER_API_KEY="):
+                    val = s.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val and not val.startswith("__YOUR_"):
+                        return val
+        except Exception:
+            pass
+    return ""
+
+
+def _check_openrouter_budget() -> str:
+    """Query OpenRouter /api/v1/auth/key for live spend and remaining cap (0 secrets printed)."""
+    import urllib.error
+    import urllib.request
+
+    api_key = _load_openrouter_api_key()
+    if not api_key:
+        return "MISSING OpenRouter API key"
+    req = urllib.request.Request(
+        "https://openrouter.ai/api/v1/auth/key",
+        headers={"Authorization": f"Bearer {api_key}", "User-Agent": "antigravity-free-router/1.2"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace")).get("data") or {}
+        parts: list[str] = []
+        if payload.get("usage") is not None:
+            parts.append(f"spend_usd={float(payload['usage']):.4f}")
+        if payload.get("limit_remaining") is not None:
+            parts.append(f"limit_remaining={float(payload['limit_remaining']):.2f}")
+        elif payload.get("limit") is not None:
+            parts.append(f"limit={float(payload['limit']):.2f}")
+        if payload.get("is_free_tier") is not None:
+            parts.append(f"free_tier={payload['is_free_tier']}")
+        rl = payload.get("rate_limit") or {}
+        if rl.get("requests") is not None:
+            parts.append(f"rl={rl.get('requests')}/{rl.get('interval', '?')}")
+        return ", ".join(parts) or "OK"
+    except urllib.error.HTTPError as exc:
+        return f"HTTP {exc.code}"
+    except Exception as exc:
+        return f"ERR ({exc})"
+
+
+def _read_json_quiet(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _print_stack_guards() -> None:
+    """Print concise local Antigravity guard & toolchain summary (offline, 0 secrets)."""
+    home = Path.home()
+    cfg_dir = home / ".gemini" / "config"
+    local_bin = str(home / ".local" / "bin")
+    search_path = os.pathsep.join([local_bin, os.environ.get("PATH", "")])
+
+    print("\n=== Antigravity stack guards ===")
+    cfg = _read_json_quiet(cfg_dir / "config.json") or {}
+    use_credits = (cfg.get("userSettings") or {}).get("useAiCredits")
+    if use_credits is False:
+        print("  useAiCredits    : False (OK, $0 overage)")
+    elif use_credits is None:
+        print("  useAiCredits    : unset")
+    else:
+        print(f"  useAiCredits    : {use_credits} (CHECK!)")
+
+    byok_path = home / ".config" / "antigravity" / "byok-secrets.json"
+    if byok_path.is_file():
+        byok_size = byok_path.stat().st_size
+        byok_obj = _read_json_quiet(byok_path)
+        byok_empty = byok_size <= 2 or byok_obj in ({}, [], None)
+        print(f"  byok-secrets    : {'EMPTY (OK)' if byok_empty else f'ACTIVE ({byok_size} B)'}")
+    else:
+        print("  byok-secrets    : absent (OK)")
+
+    gemini_md = cfg_dir / "GEMINI.md"
+    if gemini_md.is_file():
+        gb = gemini_md.stat().st_size
+        print(f"  GEMINI.md       : {gb} B (~{gb // 4} tok/turn)")
+    else:
+        print("  GEMINI.md       : MISSING")
+
+    mcp = _read_json_quiet(cfg_dir / "mcp_config.json") or {}
+    mcp_servers = list((mcp.get("mcpServers") or {}).keys())
+    print(f"  global MCP      : {len(mcp_servers)} ({', '.join(mcp_servers) if mcp_servers else 'none'})")
+
+    hooks = _read_json_quiet(cfg_dir / "hooks.json") or {}
+    active_hooks = [k for k, v in hooks.items() if isinstance(v, dict) and v.get("enabled", True)]
+    print(f"  global hooks    : {len(active_hooks)} ({', '.join(active_hooks) if active_hooks else 'none'})")
+
+    ag_plugin = (cfg_dir / "plugins" / "antigravity-quota-guard" / "plugin.json").is_file()
+    ag_cfg = _read_json_quiet(cfg_dir / "agy-guard.json")
+    ag_caps = ""
+    if isinstance(ag_cfg, dict):
+        cap = ag_cfg.get("contextCapTokens")
+        mid = ag_cfg.get("contextCapMidTurnTokens")
+        if cap or mid:
+            ag_caps = f", caps={cap}/{mid}"
+    print(f"  agy-guard       : {'OK' if (ag_plugin and ag_cfg) else 'CHECK'} (plugin={'OK' if ag_plugin else 'MISSING'}, cfg={'OK' if ag_cfg else 'MISSING'}{ag_caps})")
+
+    tools = ["bg-build", "bench-run", "rtk", "ast-grep", "codegraph", "sccache", "mold"]
+    present = [t for t in tools if shutil.which(t, path=search_path)]
+    missing = [t for t in tools if t not in present]
+    tool_line = f"{len(present)}/{len(tools)} OK"
+    if missing:
+        tool_line += f" (missing: {', '.join(missing)})"
+    print(f"  local toolchain : {tool_line}")
+
+
+def run_health(check_budget: bool = False) -> int:
+    """Print concise freshness, model-health, stack-guard, and optional OpenRouter budget dashboard."""
     import qualify as ds_qualify
 
     mstate: dict[str, Any] = {}
@@ -944,10 +1071,16 @@ def run_health() -> int:
         summary = ", ".join(f"{k}={v}" for k, v in sorted(c_counts.items()))
         print(f"\nCandidate qualification cache: {len(cache)} tracked ({summary}; {active_ttl} within TTL)")
 
+    _print_stack_guards()
+
+    if check_budget:
+        print("\n=== OpenRouter live budget ===")
+        print(f"  {_check_openrouter_budget()}")
+
     # Show systemd timers if available
     if shutil.which("systemctl"):
         proc = subprocess.run(
-            ["systemctl", "--user", "list-timers", "free-router-*", "--all", "--no-pager", "--no-legend"],
+            ["systemctl", "--user", "list-timers", "free-router-*", "ai-config-sync*", "--all", "--no-pager", "--no-legend"],
             capture_output=True,
             text=True,
             check=False,

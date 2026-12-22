@@ -742,11 +742,40 @@ def call_llm(
     )
 
 
+PROTECTED_SECRET_REL_PATHS = (
+    ".gemini/config/free-router.env",
+    ".gemini/.env",
+    ".config/opencode/service.json",
+    ".dsh/.credentials.yaml",
+    ".config/antigravity/byok-secrets.json",
+    ".netrc",
+)
+
+
+def _is_protected_secret_path(path: Path) -> bool:
+    """Return True if path resolves to a protected local credential/secret file."""
+    home = Path.home()
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except OSError:
+        resolved = path.expanduser()
+    for rel in PROTECTED_SECRET_REL_PATHS:
+        target = (home / rel).resolve(strict=False)
+        if resolved == target:
+            return True
+    ssh_dir = (home / ".ssh").resolve(strict=False)
+    if resolved.parent == ssh_dir and resolved.name.startswith("id_") and not resolved.name.endswith(".pub"):
+        return True
+    return False
+
+
 def total_files_bytes(paths: list) -> int:
     total = 0
     for p in paths:
         try:
             path = Path(p).expanduser()
+            if _is_protected_secret_path(path):
+                continue
             if path.is_file():
                 total += path.stat().st_size
         except OSError:
@@ -759,6 +788,10 @@ def read_files_bundle(paths: list, max_bytes: int, line_numbers: bool = False) -
     total = 0
     for p in paths:
         path = Path(p).expanduser()
+        if _is_protected_secret_path(path):
+            raise RuntimeError(
+                f"Sécurité: lecture refusée pour le fichier de secrets protégé ({p})."
+            )
         if not path.is_file():
             chunks.append(f"=== {p} (NOT FOUND) ===\n")
             continue
@@ -927,6 +960,10 @@ def handle_tool_call(name: str, args: dict) -> dict:
 
         if name in ("free_write_draft", "deepseek_write_draft"):
             out_path = Path(args["output_path"]).expanduser()
+            if _is_protected_secret_path(out_path):
+                raise RuntimeError(
+                    f"Sécurité: écriture refusée sur le fichier de secrets protégé ({out_path})."
+                )
             context_paths = args.get("context_paths") or []
             bundle = read_files_bundle(context_paths, max_bytes=max_bytes) if context_paths else ""
             user_msg = args["instruction"]

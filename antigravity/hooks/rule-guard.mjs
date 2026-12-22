@@ -1,13 +1,14 @@
 #!/usr/bin/env node
 // Deterministic rule-enforcement hook for Antigravity (PreToolUse + PreInvocation).
 // Strictly fail-open (< 30 ms). Enforces:
-//   1. PreToolUse(read_file|view_file): blocks unsliced reads and huge slices > 300 lines
-//      (tightened to 150 lines when context >= 130K), redirecting to free-router analyze,
-//      with 1-retry escape hatch.
+//   1. PreToolUse(read_file|view_file): hard-blocks protected secret files (no escape hatch);
+//      blocks unsliced reads and huge slices > 300 lines (tightened to 150 lines when context >= 130K),
+//      redirecting to free-router analyze, with 1-retry escape hatch.
 //   2. PreToolUse(write_file|write_to_file): blocks creating new standalone files > 60 lines
 //      (tests/docs/scripts/fixtures) or > 100 lines (other new files), redirecting to
 //      free-router draft, with 1-retry escape hatch.
-//   3. PreToolUse(run_command): auto-wraps unwrapped heavy build/test/lint commands with
+//   3. PreToolUse(run_command): hard-blocks shell commands reading protected secret files or printing
+//      API key/token env vars; auto-wraps unwrapped heavy build/test/lint commands with
 //      ~/.local/bin/bg-build (or bench-run for benchmarks) and caps -j / --maxWorkers > 4.
 //   4. PreToolUse(swarm): auto-appends mandatory rule footer (exact free-router CLI syntax,
 //      codegraph, bg-build/bench-run, 140K cap) to non-monitor worker briefs; blocks forbidden models.
@@ -52,6 +53,60 @@ const BENCH_SEGMENT_RE = /^(?:(?:[\w./-]*\/)?vitest\b[^\n]*\bbench\b|cargo\s+ben
 const HEAVY_BUILD_SEGMENT_RE = /^(?:(?:[\w./-]*\/)?(?:vitest|jest|pytest|tsdown|tsc|gradle|gradlew|ninja|oxlint|jscpd|esbuild|rollup|webpack|turbo)\b|cargo\s+(?:build|test|clippy|check)\b|cmake\s+--build\b|make(?:\s+|$)|vite\s+build\b|(?:pnpm|npm|yarn|bun)\s+(?:run\s+)?(?:build(?::[\w-]+)?|test(?::[\w-]+)?|check(?::[\w-]+)?|lint(?::[\w-]+)?|typecheck(?::[\w-]+)?|bundle(?::[\w-]+)?|duplication|--filter\b[^\n]*\b(?:build|test|bundle|check|lint)\b)|go\s+(?:build|test)\b)/i;
 
 const ALREADY_WRAPPED_RE = /(?:^|[\s;&|(])(?:~\/\.local\/bin\/|\/home\/[^/\s]+\/\.local\/bin\/)?(?:bg-build|bench-run)\b|BG_BUILD_DISABLE=1|BENCH_RUN_NO_LOCK=1/;
+
+const HOME_DIR = os.homedir();
+const PROTECTED_SECRET_REL_PATHS = [
+  '.gemini/config/free-router.env',
+  '.gemini/.env',
+  '.config/opencode/service.json',
+  '.dsh/.credentials.yaml',
+  '.config/antigravity/byok-secrets.json',
+  '.netrc',
+];
+
+function realpathSafe(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.normalize(p);
+  }
+}
+
+const PROTECTED_SECRET_ABS_SET = new Set(
+  PROTECTED_SECRET_REL_PATHS.flatMap((rel) => {
+    const joined = path.join(HOME_DIR, rel);
+    return [path.normalize(joined), realpathSafe(joined)];
+  })
+);
+const SSH_DIR_ABS = realpathSafe(path.join(HOME_DIR, '.ssh'));
+
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const HOME_PREFIX_PATTERN = `(?:~|\\$HOME|\\$\\{HOME\\}|${escapeRegExp(HOME_DIR)})`;
+const PROTECTED_SECRET_CMD_RE = new RegExp(
+  `(?:^|[\\s"'=:(<])(?:` +
+    `${HOME_PREFIX_PATTERN}\\/(?:` +
+    `\\.gemini\\/config\\/free-router\\.env|` +
+    `\\.gemini\\/\\.env|` +
+    `\\.config\\/opencode\\/service\\.json|` +
+    `\\.dsh\\/\\.credentials\\.yaml|` +
+    `\\.config\\/antigravity\\/byok-secrets\\.json|` +
+    `\\.netrc|` +
+    `\\.ssh\\/id_[A-Za-z0-9._-]+(?<!\\.pub)` +
+    `)|` +
+    `(?:\\/|^)\\.gemini\\/(?:config\\/free-router\\.env|\\.env)|` +
+    `(?:\\/|^)\\.config\\/opencode\\/service\\.json|` +
+    `(?:\\/|^)\\.dsh\\/\\.credentials\\.yaml|` +
+    `(?:\\/|^)\\.config\\/antigravity\\/byok-secrets\\.json` +
+    `)(?=$|[\\s"'\\);|&>])`
+);
+
+const SAFE_SECRET_FILE_VERB_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:ls|stat|chmod|chown|test|\[|\[\[|source|\.)(?:\s|$)/;
+const SECRET_ENV_VAR_EXPANSION_RE = /\$(?:\{)?[A-Z0-9_]*(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|GH_TOKEN|GITHUB_TOKEN)\b/;
+const SECRET_ENV_NAME_RE = /(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|GH_TOKEN|GITHUB_TOKEN|PASSWORD|PASSWD|CREDENTIAL)/i;
+const ENV_PRINT_CMD_RE = /\b(?:echo|printf|printenv|env|export\s+-p|declare\s+-[a-zA-Z]*x[a-zA-Z]*)\b/;
 
 const SWARM_BRIEF_FOOTER =
   '\n\n[Mandatory rules — auto-enforced]\n' +
@@ -108,7 +163,66 @@ function saveState(convId, state) {
 
 function resolveFilePath(rawPath, cwd) {
   if (!rawPath || typeof rawPath !== 'string') return '';
-  return path.isAbsolute(rawPath) ? path.normalize(rawPath) : path.resolve(cwd || process.cwd(), rawPath);
+  const expanded =
+    rawPath === '~'
+      ? HOME_DIR
+      : rawPath.startsWith('~/')
+        ? path.join(HOME_DIR, rawPath.slice(2))
+        : rawPath;
+  return path.isAbsolute(expanded) ? path.normalize(expanded) : path.resolve(cwd || process.cwd(), expanded);
+}
+
+export function isProtectedSecretPath(rawPath, cwd) {
+  const resolved = resolveFilePath(rawPath, cwd);
+  if (!resolved) return false;
+  const real = realpathSafe(resolved);
+  for (const candidate of [resolved, real]) {
+    if (PROTECTED_SECRET_ABS_SET.has(candidate)) return true;
+    const dir = path.dirname(candidate);
+    const base = path.basename(candidate);
+    if ((dir === SSH_DIR_ABS || dir === path.join(HOME_DIR, '.ssh')) && /^id_[A-Za-z0-9._-]+$/.test(base) && !base.endsWith('.pub')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function checkSecretCommand(cmdLine) {
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return null;
+  const rawSegments = cmdLine
+    .split(/(?:&&|\|\||[;\n|])+/)
+    .map((s) => s.trim().replace(/^\(+\s*/, '').replace(/\s*\)+$/, ''))
+    .filter(Boolean);
+
+  for (const seg of rawSegments) {
+    if (PROTECTED_SECRET_CMD_RE.test(seg)) {
+      const hasSubshell = /\$\(|`|<[(]/.test(seg);
+      if (!SAFE_SECRET_FILE_VERB_RE.test(seg) || hasSubshell) {
+        return '[rule-guard] Blocked shell command accessing a protected secret/credential file. Use sanitized templates or `free-router status`/`health` instead.';
+      }
+    }
+
+    if (SECRET_ENV_VAR_EXPANSION_RE.test(seg) && ENV_PRINT_CMD_RE.test(seg)) {
+      return '[rule-guard] Blocked shell command printing an API key or secret environment variable.';
+    }
+
+    // Block full-environment dumps (bare env/printenv/export -p/declare -x/bare set)
+    const stripped = seg.replace(/^(?:command\s+|builtin\s+)/, '').trim();
+    if (/^printenv(?:\s+(?:-[0a-zA-Z]+\s*)*)?$/.test(stripped)) {
+      return '[rule-guard] Blocked bare `printenv` dump (can leak API keys in environment). Query a specific non-secret variable instead.';
+    }
+    const printenvArg = stripped.match(/^printenv(?:\s+-[0a-zA-Z]+)*\s+(.+)$/);
+    if (printenvArg && SECRET_ENV_NAME_RE.test(printenvArg[1])) {
+      return '[rule-guard] Blocked `printenv` on a secret/API-key environment variable.';
+    }
+    if (/^env(?:\s+(?:-0|--null|-u\s+\S+))*$/.test(stripped)) {
+      return '[rule-guard] Blocked bare `env` dump (can leak API keys in environment).';
+    }
+    if (/^export(?:\s+-p)?$/.test(stripped) || /^declare\s+-[a-zA-Z]*x[a-zA-Z]*$/.test(stripped) || /^set$/.test(stripped)) {
+      return '[rule-guard] Blocked shell environment dump (`export -p`/`declare -x`/`set`) that can leak API keys.';
+    }
+  }
+  return null;
 }
 
 function countLinesFast(filePath, maxCheckBytes = 2 * 1024 * 1024) {
@@ -217,12 +331,21 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
   const rawPath = args.Path ?? args.AbsolutePath ?? args.path ?? args.file_path ?? '';
   if (typeof rawPath !== 'string' || !rawPath.trim()) return { decision: 'allow' };
 
+  const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
+  if (isProtectedSecretPath(rawPath, cwd)) {
+    return {
+      decision: 'deny',
+      reason:
+        `[rule-guard] Blocked direct read of protected secret file (${path.basename(rawPath)}). ` +
+        `Never read live credential files; inspect sanitized *.template files or run \`free-router status\` / \`free-router health\`.`,
+    };
+  }
+
   const hasStart = args.StartLine !== undefined && args.StartLine !== null;
   const hasEnd = args.EndLine !== undefined && args.EndLine !== null;
   const hasByteOffset = Number(args.ByteOffset ?? 0) > 0;
   if (hasByteOffset) return { decision: 'allow' };
 
-  const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
   const resolved = resolveFilePath(rawPath, cwd);
   const base = path.basename(resolved);
   const ext = path.extname(resolved).toLowerCase();
@@ -392,6 +515,14 @@ export function handleRunCommandGuard(payload) {
   const cmdKey = 'CommandLine' in args ? 'CommandLine' : 'command' in args ? 'command' : 'CommandLine';
   const cmdVal = args[cmdKey];
   if (typeof cmdVal !== 'string') return { decision: 'allow' };
+
+  const secretDeny = checkSecretCommand(cmdVal);
+  if (secretDeny) {
+    return {
+      decision: 'deny',
+      reason: secretDeny,
+    };
+  }
 
   const rewritten = rewriteBuildOrBenchCommand(cmdVal);
   if (rewritten && rewritten !== cmdVal) {

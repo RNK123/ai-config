@@ -7,8 +7,11 @@ to invoke the exact same Tier 0 model chains via run_command.
 
 import argparse
 import os
+import subprocess
 import sys
 from pathlib import Path
+
+DIFF_CHAR_CAP = 120_000
 
 MCP_DIR = Path.home() / ".gemini" / "config" / "free-router"
 if str(MCP_DIR) not in sys.path:
@@ -120,8 +123,29 @@ def cmd_agent(ns: argparse.Namespace) -> None:
     )
 
 
+def read_git_diff(staged_only: bool = False) -> str:
+    cmds = [["git", "diff", "--cached"]] if staged_only else [["git", "diff"], ["git", "diff", "--cached"]]
+    for cmd in cmds:
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+            if proc.returncode == 0 and proc.stdout.strip():
+                diff = proc.stdout
+                if len(diff) > DIFF_CHAR_CAP:
+                    return diff[:DIFF_CHAR_CAP] + "\n...[DIFF TRUNCATED]..."
+                return diff
+        except Exception:
+            continue
+    return ""
+
+
 def cmd_ask(ns: argparse.Namespace) -> None:
     prompt = resolve_text(ns.prompt, ns.prompt_file, "prompt")
+    if ns.diff or ns.staged:
+        diff_text = read_git_diff(staged_only=bool(ns.staged))
+        if not diff_text:
+            sys.stderr.write("free-router: warning: git diff is empty; sending prompt without diff.\n")
+        else:
+            prompt = f"{prompt}\n\n```diff\n{diff_text}\n```"
     args = {"prompt": prompt, "max_tokens": ns.max_tokens}
     if ns.system:
         args["system"] = ns.system
@@ -235,10 +259,10 @@ def cmd_maintain(ns: argparse.Namespace) -> None:
     sys.exit(rc)
 
 
-def cmd_health(_ns: argparse.Namespace) -> None:
+def cmd_health(ns: argparse.Namespace) -> None:
     import optimize as ds_optimize
 
-    sys.exit(ds_optimize.run_health())
+    sys.exit(ds_optimize.run_health(check_budget=bool(ns.budget)))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -277,6 +301,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask.add_argument("-s", "--system", help="Optional system prompt")
     p_ask.add_argument("--max-tokens", type=int, default=2048)
     p_ask.add_argument("--prompt-file", help="Read prompt from file")
+    p_ask.add_argument("--diff", action="store_true", help="Attach current git diff (falls back to --cached, capped at 120K chars)")
+    p_ask.add_argument("--staged", action="store_true", help="Attach staged git diff (--cached, capped at 120K chars)")
     p_ask.add_argument("prompt", nargs="?", help="Prompt text (or '-' / stdin)")
     p_ask.set_defaults(func=cmd_ask)
 
@@ -341,7 +367,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_maint.add_argument("--notify", action="store_true", help="Send desktop notification when models/chains change")
     p_maint.set_defaults(func=cmd_maintain)
 
-    p_health = sub.add_parser("health", help="Show freshness dashboard, model health, candidate cache, and timer schedule")
+    p_health = sub.add_parser("health", help="Show freshness dashboard, model health, stack guards, optional OpenRouter budget, and timer schedule")
+    p_health.add_argument("--budget", action="store_true", help="Query OpenRouter /api/v1/auth/key for live spend & remaining cap")
     p_health.set_defaults(func=cmd_health)
 
     return parser
