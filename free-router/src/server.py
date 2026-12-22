@@ -93,7 +93,7 @@ def load_config() -> dict:
             "DEEPSEEK_OPENCODE_GO_PRIMARY_RPD",
             str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["opencode-go"]),
         ),
-        "DEEPSEEK_OPENCODE_GO_RPD": os.environ.get("DEEPSEEK_OPENCODE_GO_RPD", str(common.DEFAULT_PROVIDER_HARD_RPD_CAPS["opencode-go"])),
+        "DEEPSEEK_OPENCODE_GO_RPD": os.environ.get("DEEPSEEK_OPENCODE_GO_RPD", str(common.DEFAULT_PROVIDER_HARD_RPD_CAPS.get("opencode-go", 0))),
         "DEEPSEEK_OPENCODE_GO_ALLOWLIST": os.environ.get(
             "DEEPSEEK_OPENCODE_GO_ALLOWLIST",
             "deepseek-v4.1-flash,muse-ember-1.1,hy4-flash,mimo-v2.6-flash,gpt-6-luna,claude-haiku-5-5,qwen3.8-flash,glm-5.3-flash,minimax-m3.1-flash,subq-savant-1.4-free,mimo-v2.6-pro,deepseek-v4-pro,minimax-m4",
