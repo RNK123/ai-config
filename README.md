@@ -10,7 +10,7 @@ Nothing here contains live credentials. Config files are exported as templates a
 antigravity/
   GEMINI.md                    Global agent rules
   agy-guard.json               Quota-guard configuration
-  mcp_config.free-router.json  MCP server entry (free-router only)
+  mcp_config.free-router.json  MCP server entries (free-router + codegraph)
   plugins.json                 Reference manifest of public plugin remotes
 
 free-router/
@@ -69,7 +69,7 @@ python3 scripts/apply-config.py --only free-router,opencode
 python3 scripts/apply-config.py --enable-systemd
 ```
 
-`apply-config.py` merges template values into your existing configs and keeps any local API keys, tokens, and passwords intact.
+`apply-config.py` merges template values into your existing configs and keeps any local API keys, tokens, and passwords intact. It also automatically installs [CodeGraph](https://github.com/colbymchenry/codegraph) (100% local SQLite code graph, telemetry disabled, `.codegraph/` added to global Git ignore) and wires it into Antigravity & OpenCode; agents then auto-index any medium/large Git repo (50–5,000 tracked files) on first use without touching `git status`.
 
 After applying, the summary lists every unresolved placeholder. Fill those in on the target machine:
 

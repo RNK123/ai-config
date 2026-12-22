@@ -29,7 +29,8 @@ PLACEHOLDER_RE = re.compile(r"^__YOUR_")
 DSH_ACCOUNT_RE = re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")
 DSH_PLACEHOLDER = "DSH_OPENCODE_GO_ACCOUNT_<YOUR_ACCOUNT_ID>"
 
-ALL_COMPONENTS = ("antigravity", "free-router", "opencode", "dsh", "bin", "systemd")
+ALL_COMPONENTS = ("codegraph", "antigravity", "free-router", "opencode", "dsh", "bin", "systemd")
+CODEGRAPH_INSTALL_URL = "https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -98,9 +99,10 @@ def files_identical(a: Path, b: Path) -> bool:
 
 
 class Tracker:
-    def __init__(self, dry_run: bool, no_backup: bool) -> None:
+    def __init__(self, dry_run: bool, no_backup: bool, *, codegraph_planned: bool = False) -> None:
         self.dry_run = dry_run
         self.no_backup = no_backup
+        self.codegraph_planned = codegraph_planned
         self.created = 0
         self.updated = 0
         self.unchanged = 0
@@ -171,6 +173,86 @@ class Tracker:
 
 
 # ---------------------------------------------------------------------------
+# Component: codegraph
+# ---------------------------------------------------------------------------
+
+
+def find_codegraph_bin() -> str | None:
+    local_bin = HOME / ".local/bin/codegraph"
+    if local_bin.is_file() and os.access(local_bin, os.X_OK):
+        return str(local_bin)
+    return shutil.which("codegraph")
+
+
+def ensure_global_gitignore(tr: Tracker) -> None:
+    """Ensure `.codegraph/` is globally ignored by Git so no repo ever shows dirty status."""
+    ignore_path = HOME / ".config/git/ignore"
+    try:
+        out = subprocess.check_output(
+            ["git", "config", "--global", "--path", "core.excludesfile"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+        if out:
+            ignore_path = Path(out).expanduser()
+    except Exception:
+        pass
+
+    current = read_text_safe(ignore_path) or ""
+    lines = [l.strip() for l in current.splitlines()]
+    if ".codegraph/" in lines or ".codegraph" in lines:
+        tr._record("unchanged", ignore_path)
+        return
+
+    sep = "\n" if current and not current.endswith("\n") else ""
+    spacer = "\n" if current.strip() else ""
+    updated = f"{current}{sep}{spacer}# CodeGraph local SQLite index (never commit)\n.codegraph/\n"
+    tr.write(ignore_path, updated)
+
+
+def apply_codegraph(tr: Tracker) -> None:
+    """Install local CodeGraph CLI (free, local SQLite), disable telemetry, and set global gitignore."""
+    ensure_global_gitignore(tr)
+
+    existing = find_codegraph_bin()
+    if existing:
+        print(f"{tr.prefix}[UNCHANGED] codegraph CLI ({existing})")
+        tr.unchanged += 1
+        return
+
+    if tr.dry_run:
+        print(f"{tr.prefix}[INSTALL] codegraph CLI -> {HOME / '.local/bin/codegraph'} (+ disable telemetry)")
+        tr.created += 1
+        return
+
+    print(f"[INSTALL] Installing CodeGraph CLI from {CODEGRAPH_INSTALL_URL} ...")
+    try:
+        res = subprocess.run(
+            ["sh", "-c", f"curl -fsSL {CODEGRAPH_INSTALL_URL} | sh"],
+            check=False,
+            timeout=120,
+        )
+    except Exception as exc:
+        print(f"[WARN] CodeGraph install failed ({exc}); skipping MCP wiring.", file=sys.stderr)
+        return
+
+    cg_bin = find_codegraph_bin()
+    if res.returncode != 0 or not cg_bin:
+        print(
+            "[WARN] CodeGraph install did not complete; skipping MCP wiring. "
+            f"Retry manually: curl -fsSL {CODEGRAPH_INSTALL_URL} | sh && codegraph telemetry off",
+            file=sys.stderr,
+        )
+        return
+
+    tr.created += 1
+    try:
+        subprocess.run([cg_bin, "telemetry", "off"], check=False, timeout=15)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
 # Component: antigravity
 # ---------------------------------------------------------------------------
 
@@ -223,8 +305,21 @@ def apply_antigravity(tr: Tracker) -> None:
                 existing = {}
 
         existing_servers = existing.get("mcpServers", {})
-        # Preserve all other entries, only set/update "free-router"
+        cg_bin = find_codegraph_bin()
+        # Preserve all other entries, only set/update managed servers
         for key, val in template_servers.items():
+            if key == "codegraph":
+                if cg_bin:
+                    val = dict(val)
+                    val["command"] = cg_bin
+                elif tr.dry_run and tr.codegraph_planned:
+                    pass
+                else:
+                    print(
+                        f"{tr.prefix}[WARN] codegraph binary not found; skipping Antigravity MCP entry.",
+                        file=sys.stderr,
+                    )
+                    continue
             existing_servers[key] = val
         existing["mcpServers"] = existing_servers
 
@@ -349,7 +444,7 @@ def _merge_dict(
                 lval if isinstance(lval, dict) else {},
                 tr,
                 prefix=path,
-                preserve_extra_local=(key == "provider"),
+                preserve_extra_local=(key in ("provider", "mcp")),
             )
         elif isinstance(tval, list):
             result[key] = tval
@@ -382,6 +477,23 @@ def apply_opencode(tr: Tracker) -> None:
             print(f"{tr.prefix}[WARN] failed to parse {template_path}", file=sys.stderr)
             return
         template = _expand_json(template)
+
+        # Resolve or skip codegraph MCP entry depending on binary availability
+        mcp_block = template.get("mcp")
+        if isinstance(mcp_block, dict) and isinstance(mcp_block.get("codegraph"), dict):
+            cg_bin = find_codegraph_bin()
+            if cg_bin:
+                cmd = mcp_block["codegraph"].get("command")
+                if isinstance(cmd, list) and cmd:
+                    cmd[0] = cg_bin
+            elif not (tr.dry_run and tr.codegraph_planned):
+                print(
+                    f"{tr.prefix}[WARN] codegraph binary not found; skipping OpenCode MCP entry.",
+                    file=sys.stderr,
+                )
+                mcp_block.pop("codegraph", None)
+                if not mcp_block:
+                    template.pop("mcp", None)
 
         local: dict[str, Any] = {}
         if dst_json.is_file():
@@ -534,10 +646,16 @@ def main() -> int:
     args = parser.parse_args()
 
     components = parse_components(args.only)
-    tr = Tracker(dry_run=args.dry_run, no_backup=args.no_backup)
+    tr = Tracker(
+        dry_run=args.dry_run,
+        no_backup=args.no_backup,
+        codegraph_planned=("codegraph" in components),
+    )
 
     for comp in components:
-        if comp == "antigravity":
+        if comp == "codegraph":
+            apply_codegraph(tr)
+        elif comp == "antigravity":
             apply_antigravity(tr)
         elif comp == "free-router":
             apply_free_router(tr)
