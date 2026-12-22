@@ -329,6 +329,10 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
 
     per_attempt_timeout = max(10, int(timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "120") or "120"))
     total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "145") or "145"))
+    min_remaining = min(
+        per_attempt_timeout,
+        max(8, int(cfg.get("DEEPSEEK_MIN_REMAINING_TIMEOUT", "18") or "18")),
+    )
     deadline = time.monotonic() + total_timeout
     primary_models = [
         m.strip() for m in (cfg.get("OPENCODE_PRIMARY_MODELS") or "").split(",")
@@ -355,8 +359,11 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
     errors = []
     for idx, (model, is_primary_slot, is_deferred_slot) in enumerate(plan):
         remaining = deadline - time.monotonic()
-        if remaining < 8:
-            errors.append(f"Budget global ({total_timeout}s) atteint avant {model}")
+        min_needed = 8 if idx == 0 else min_remaining
+        if remaining < min_needed:
+            errors.append(
+                f"Budget global ({total_timeout}s) atteint avant {model} ({int(max(0, remaining))}s restantes < {min_needed}s)"
+            )
             break
         if smart and idx > 0:
             if not smart_router.try_claim_candidate(
@@ -628,19 +635,26 @@ def _read_openai_sse_with_deadline(
     model: str,
     idle_timeout: float = 20.0,
     require_content: bool = False,
+    content_ttft_timeout: float | None = None,
 ) -> dict:
     ctype = (resp.headers.get("Content-Type") or "").lower()
     if "text/event-stream" not in ctype:
         return _read_http_json_with_deadline(resp, req_deadline, timeout)
 
     t_start = time.monotonic()
-    first_token_deadline = min(req_deadline, t_start + max(5.0, float(ttft_timeout)))
+    eff_ttft_s = max(5.0, float(ttft_timeout))
+    eff_content_ttft_s = (
+        max(eff_ttft_s, float(content_ttft_timeout))
+        if content_ttft_timeout is not None
+        else max(5.0, eff_ttft_s + 20.0)
+    )
+    first_token_deadline = min(req_deadline, t_start + eff_ttft_s)
     first_content_deadline = (
-        min(req_deadline, t_start + max(5.0, float(ttft_timeout) + 5.0))
+        min(req_deadline, t_start + eff_content_ttft_s)
         if require_content
         else req_deadline
     )
-    idle_s = max(5.0, min(float(idle_timeout), float(ttft_timeout)))
+    idle_s = max(5.0, min(float(idle_timeout), eff_ttft_s))
     got_token = False
     got_content = False
     content_parts: list[str] = []
@@ -660,7 +674,7 @@ def _read_openai_sse_with_deadline(
         elif require_content and not got_content:
             rem_content = first_content_deadline - now
             if rem_content <= 0:
-                raise TimeoutError(f"Content TTFT timeout ({int(ttft_timeout + 5)}s thinking without visible content)")
+                raise TimeoutError(f"Content TTFT timeout ({int(eff_content_ttft_s)}s thinking without visible content)")
             rem_step = min(rem_total, idle_s, rem_content)
         else:
             rem_step = min(rem_total, idle_s)
@@ -798,6 +812,7 @@ def _call_anthropic_once(
     usage_out: dict | None = None,
     ttft_timeout: int | None = None,
     reasoning_effort: str | None = None,
+    content_ttft_timeout: int | None = None,
 ) -> str:
     if not ds_autoconfig._is_local_url(base) and _is_placeholder_key(api_key):
         raise RuntimeError(
@@ -932,6 +947,7 @@ def _call_openai_once(
     usage_out: dict | None = None,
     ttft_timeout: int | None = None,
     reasoning_effort: str | None = None,
+    content_ttft_timeout: int | None = None,
 ) -> str:
     is_local = ds_autoconfig._is_local_url(base)
     if not is_local and _is_placeholder_key(api_key):
@@ -977,6 +993,11 @@ def _call_openai_once(
     eff_prov = _infer_effective_provider(base, model, provider_name)
     req_deadline = time.monotonic() + max(5, int(timeout))
     eff_ttft = max(5, min(int(timeout), int(ttft_timeout or timeout)))
+    eff_content_ttft = (
+        max(eff_ttft, min(int(timeout), int(content_ttft_timeout)))
+        if content_ttft_timeout is not None
+        else None
+    )
 
     data: dict | None = None
     for _retry in range(3):
@@ -998,13 +1019,19 @@ def _call_openai_once(
                     except Exception:
                         pass
                 if payload.get("stream"):
+                    rem_after_open = max(5.0, req_deadline - time.monotonic())
                     data = _read_openai_sse_with_deadline(
                         resp,
                         req_deadline,
                         timeout,
-                        ttft_timeout=min(float(eff_ttft), max(5.0, req_deadline - time.monotonic())),
+                        ttft_timeout=min(float(eff_ttft), rem_after_open),
                         model=model,
                         require_content=not allow_reasoning_fallback,
+                        content_ttft_timeout=(
+                            min(float(eff_content_ttft), rem_after_open)
+                            if eff_content_ttft is not None
+                            else None
+                        ),
                     )
                 else:
                     data = _read_http_json_with_deadline(resp, req_deadline, timeout)
@@ -1092,6 +1119,21 @@ def call_openai_http(
             int(cfg.get("DEEPSEEK_TTFT_TIMEOUT", str(default_ttft)) or str(default_ttft)),
         ),
     )
+    default_content_ttft = min(
+        per_attempt_timeout,
+        70 if (per_attempt_timeout_override and per_attempt_timeout_override >= 75) else 45,
+    )
+    content_ttft_timeout = max(
+        ttft_timeout,
+        min(
+            per_attempt_timeout,
+            int(cfg.get("DEEPSEEK_CONTENT_TTFT_TIMEOUT", str(default_content_ttft)) or str(default_content_ttft)),
+        ),
+    )
+    min_remaining = min(
+        per_attempt_timeout,
+        max(8, int(cfg.get("DEEPSEEK_MIN_REMAINING_TIMEOUT", "18") or "18")),
+    )
     deadline = time.monotonic() + total_timeout
     primaries, fallbacks = _resolve_http_pools(cfg, chain_key=chain_key, primary_key=primary_key)
     est_input_tokens = _estimate_messages_tokens(messages)
@@ -1122,8 +1164,11 @@ def call_openai_http(
         if not target:
             continue
         remaining = deadline - time.monotonic()
-        if remaining < 8:
-            errors.append(f"Budget global ({total_timeout}s) atteint avant {label}")
+        min_needed = 8 if idx == 0 else min_remaining
+        if remaining < min_needed:
+            errors.append(
+                f"Budget global ({total_timeout}s) atteint avant {label} ({int(max(0, remaining))}s restantes < {min_needed}s)"
+            )
             break
         if use_smart and idx > 0:
             if not smart_router.try_claim_candidate(
@@ -1133,6 +1178,7 @@ def call_openai_http(
         base, api_key, model, _lbl = target
         attempt_timeout = min(per_attempt_timeout, max(8, int(remaining)))
         attempt_ttft = min(ttft_timeout, attempt_timeout)
+        attempt_content_ttft = min(content_ttft_timeout, attempt_timeout)
         attempt_max_tokens = int(max_tokens)
         if smart_router.provider_from_label(label) == "groq" and groq_max_tpm > 0:
             avail = max(groq_min_out, groq_max_tpm - est_input_tokens)
@@ -1155,6 +1201,7 @@ def call_openai_http(
                 usage_out=usage_out,
                 ttft_timeout=attempt_ttft,
                 reasoning_effort=reasoning_effort,
+                content_ttft_timeout=attempt_content_ttft,
             )
             if use_smart:
                 smart_router.record_success(

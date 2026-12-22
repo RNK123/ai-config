@@ -214,7 +214,19 @@ class ServerStreamingTests(unittest.TestCase):
             with self.assertRaises(TimeoutError) as ctx:
                 server._read_openai_sse_with_deadline(resp, 1050.0, 50, 10, "m1", require_content=True)
         self.assertIn("Content TTFT timeout", str(ctx.exception))
-        self.assertLess(clock[0] - 1000.0, 25.0)
+        # Default content_ttft_timeout is ttft_timeout + 20s (=30s), well before 50s wall-clock
+        self.assertGreaterEqual(clock[0] - 1000.0, 30.0)
+        self.assertLess(clock[0] - 1000.0, 40.0)
+
+        # Explicit content_ttft_timeout override (e.g. 45s on 50s attempt) lets 34s reasoning finish once content arrives
+        clock_ok = [1000.0]
+        cline = b'data: {"choices":[{"delta":{"content":"final answer"}}]}\n'
+        resp_ok = FakeResp([rline] * 17 + [cline, b"data: [DONE]\n"], clock=clock_ok, step_s=2.0)
+        with mock.patch("server.time.monotonic", side_effect=lambda: clock_ok[0]):
+            data_ok = server._read_openai_sse_with_deadline(
+                resp_ok, 1050.0, 50, 25, "m1", require_content=True, content_ttft_timeout=45.0
+            )
+        self.assertEqual(data_ok["choices"][0]["message"]["content"], "final answer")
 
         # With require_content=False, reasoning-only stream finishes cleanly before req_deadline
         clock2 = [1000.0]
@@ -281,9 +293,44 @@ class ServerStreamingTests(unittest.TestCase):
                 per_attempt_timeout_override=90, reasoning_effort="low",
             )
         self.assertEqual(captured[0]["ttft_timeout"], 25)
+        self.assertEqual(captured[0]["content_ttft_timeout"], 45)
         self.assertEqual(captured[0]["reasoning_effort"], "low")
         self.assertEqual(captured[1]["ttft_timeout"], 40)
+        self.assertEqual(captured[1]["content_ttft_timeout"], 70)
         self.assertEqual(captured[1]["reasoning_effort"], "low")
+
+    def test_call_openai_http_skips_fallback_when_remaining_below_min_budget(self) -> None:
+        clock = [1000.0]
+        attempted: list[str] = []
+
+        def fake_call_once(_base, _key, model, *_args, **_kwargs):
+            attempted.append(model)
+            # First attempt consumes 133s out of 145s, leaving only 12s (< 18s min_remaining)
+            clock[0] += 133.0
+            raise server.LLMCallError("timeout", kind="timeout")
+
+        cfg = {
+            "DEEPSEEK_TIMEOUT": "50",
+            "DEEPSEEK_TOTAL_TIMEOUT": "145",
+            "DEEPSEEK_SMART_ROUTING": "0",
+        }
+        pool = (
+            [
+                ("http://127.0.0.1:11434/v1", "local", "m1", "local/m1"),
+                ("http://127.0.0.1:11434/v1", "local", "m2", "local/m2"),
+            ],
+            [],
+        )
+        with (
+            mock.patch("server.time.monotonic", side_effect=lambda: clock[0]),
+            mock.patch.object(server, "_resolve_http_pools", return_value=pool),
+            mock.patch.object(server, "load_opencode_providers", return_value={}),
+            mock.patch.object(server, "_call_openai_once", side_effect=fake_call_once),
+        ):
+            with self.assertRaises(RuntimeError) as ctx:
+                server.call_openai_http([{"role": "user", "content": "hi"}], 4096, cfg)
+        self.assertEqual(attempted, ["m1"])
+        self.assertIn("Budget global (145s) atteint avant local/m2", str(ctx.exception))
 
 
 if __name__ == "__main__":
