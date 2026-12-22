@@ -52,6 +52,7 @@ ENV_SECRET_KEY_RE = re.compile(
 # High-confidence secret patterns that must NEVER appear in the public repo
 HARD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("OpenRouter key", re.compile(r"sk-or-v1-[A-Za-z0-9]{20,}")),
+    ("OpenCode API key", re.compile(r"oc_sk_[A-Za-z0-9_-]{20,}")),
     ("Anthropic key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
     ("OpenAI key", re.compile(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}")),
     ("Groq key", re.compile(r"gsk_[A-Za-z0-9]{20,}")),

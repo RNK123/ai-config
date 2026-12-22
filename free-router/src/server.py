@@ -7,6 +7,7 @@ Supports:
   - DEEPSEEK_BACKEND=opencode: runs autonomous tasks via local `opencode run`.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -65,6 +66,8 @@ def load_config() -> dict:
         "OPENCODE_MODEL": os.environ.get("OPENCODE_MODEL", "tokenlab/DeepSeek-V4.1-Flash"),
         "OPENCODE_PRIMARY_MODELS": os.environ.get("OPENCODE_PRIMARY_MODELS", ""),
         "OPENCODE_FALLBACK_MODELS": os.environ.get("OPENCODE_FALLBACK_MODELS", ""),
+        "OPENCODE_GO_API_BASE": os.environ.get("OPENCODE_GO_API_BASE", "https://opencode.ai/zen/go/v1"),
+        "OPENCODE_GO_API_KEY": os.environ.get("OPENCODE_GO_API_KEY", ""),
         "DEEPSEEK_API_BASE": os.environ.get("DEEPSEEK_API_BASE", "https://api.tokenlab.amd.com/v1"),
         "DEEPSEEK_API_KEY": os.environ.get("DEEPSEEK_API_KEY", ""),
         "DEEPSEEK_MODEL": os.environ.get("DEEPSEEK_MODEL", "DeepSeek-V4.1-Flash"),
@@ -119,6 +122,9 @@ def load_config() -> dict:
         cfg["DEEPSEEK_API_KEY"] = resolve_dsh_credential(api_key[4:].strip())
     elif not api_key and "tokenlab.amd.com" in cfg["DEEPSEEK_API_BASE"]:
         cfg["DEEPSEEK_API_KEY"] = resolve_dsh_credential("TOKENLAB_API_KEY")
+    go_key = cfg.get("OPENCODE_GO_API_KEY", "")
+    if go_key.startswith("dsh:"):
+        cfg["OPENCODE_GO_API_KEY"] = resolve_dsh_credential(go_key[4:].strip())
     return cfg
 
 
@@ -177,7 +183,7 @@ def _is_zero_cost_allowed(prov_or_base: str, model_id: str, cfg: dict | None = N
         if mid.endswith(":free") or mid == "openrouter/free":
             return True
         return mid in _openrouter_paid_allowlist(cfg)
-    if target == "opencode-go":
+    if target == "opencode-go" or "opencode.ai/" in target:
         return mid in _opencode_go_allowlist(cfg)
     return True
 
@@ -360,12 +366,28 @@ def _resolve_spec_list(raw_specs: str, cfg: dict, providers: dict) -> list[tuple
     return resolved
 
 
+def _opencode_session_id() -> str:
+    """Stable per-session identifier required by OpenCode Go HTTP gateway for routing & prompt caching."""
+    explicit = os.environ.get("OPENCODE_SESSION_ID", "").strip()
+    if explicit:
+        return explicit
+    day = time.strftime("%Y%m%d", time.gmtime())
+    cwd = os.getcwd()
+    digest = hashlib.sha256(f"{cwd}:{day}".encode("utf-8", errors="replace")).hexdigest()[:16]
+    return f"agy-fr-{digest}"
+
+
 def _resolve_http_pools(
     cfg: dict,
     chain_key: str | None = None,
     primary_key: str | None = None,
 ) -> tuple[list[tuple[str, str, str, str]], list[tuple[str, str, str, str]]]:
-    providers = load_opencode_providers()
+    providers = dict(load_opencode_providers())
+    if "opencode-go" not in providers:
+        go_key = (cfg.get("OPENCODE_GO_API_KEY") or "").strip()
+        go_base = (cfg.get("OPENCODE_GO_API_BASE") or "https://opencode.ai/zen/go/v1").strip().rstrip("/")
+        if go_key and go_base and go_key not in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY") and not go_key.startswith("__YOUR_"):
+            providers["opencode-go"] = {"options": {"baseURL": go_base, "apiKey": go_key}}
     primaries: list[tuple[str, str, str, str]] = []
     fallbacks: list[tuple[str, str, str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -488,7 +510,7 @@ def _call_openai_once(
     cfg: dict | None = None,
     provider_name: str | None = None,
 ) -> str:
-    if not api_key or api_key in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY"):
+    if not api_key or api_key in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY") or api_key.startswith("__YOUR_"):
         raise RuntimeError(
             f"Clé API non configurée. Ouvre {ENV_PATH} et remplace COLLE_TA_CLE_ICI par ta clé API."
         )
@@ -517,6 +539,8 @@ def _call_openai_once(
     if "openrouter.ai" in base:
         headers["HTTP-Referer"] = "https://antigravity.google"
         headers["X-Title"] = "Antigravity DeepSeek MCP"
+    if provider_name == "opencode-go" or "opencode.ai/" in base:
+        headers["x-opencode-session"] = _opencode_session_id()
 
     req = urllib.request.Request(
         url,
