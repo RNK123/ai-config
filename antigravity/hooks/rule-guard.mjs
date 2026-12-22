@@ -2,7 +2,7 @@
 // Deterministic rule-enforcement hook for Antigravity (PreToolUse + PreInvocation).
 // Strictly fail-open (< 30 ms). Enforces:
 //   1. PreToolUse(read_file|view_file): hard-blocks protected secret files (no escape hatch);
-//      blocks unsliced reads and huge slices > 300 lines (tightened to 150 lines when context >= 130K),
+//      blocks unsliced reads and huge slices > 300 lines (tightened to 150 lines when context >= 155K),
 //      redirecting to free-router analyze, with 1-retry escape hatch.
 //   2. PreToolUse(write_file|write_to_file): blocks creating new standalone files > 60 lines
 //      (tests/docs/scripts/fixtures) or > 100 lines (other new files), redirecting to
@@ -11,8 +11,8 @@
 //      API key/token env vars; auto-wraps unwrapped heavy build/test/lint commands with
 //      ~/.local/bin/bg-build (or bench-run for benchmarks) and caps -j / --maxWorkers > 4.
 //   4. PreToolUse(swarm): auto-appends mandatory rule footer (exact free-router CLI syntax,
-//      codegraph, bg-build/bench-run, 140K cap) to non-monitor worker briefs; blocks forbidden models.
-//   5. PreInvocation: tracks latest context size and injects warnings at 115K / 130K / 140K / 160K.
+//      codegraph, bg-build/bench-run, 170K cap) to non-monitor worker briefs; blocks forbidden models.
+//   5. PreInvocation: tracks latest context size and injects warnings at 140K / 155K / 170K / 185K.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -22,7 +22,7 @@ import { pathToFileURL } from 'node:url';
 
 const MAX_UNSLICED_LINES = 300;
 const HIGH_CTX_MAX_READ_LINES = 150;
-const HIGH_CTX_THRESHOLD = 130_000;
+const HIGH_CTX_THRESHOLD = 155_000;
 const MAX_NEW_DRAFTABLE_LINES = 60;
 const MAX_NEW_GENERAL_LINES = 100;
 const ESCAPE_TTL_MS = 3 * 60 * 1000;
@@ -115,7 +115,7 @@ const SWARM_BRIEF_FOOTER =
   '  • Draft new standalone files >60L (tests/docs/scripts/boilerplate): `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
   '- CodeGraph: run `codegraph explore "<query>"` BEFORE grep/find/read_file whenever `.codegraph/` exists.\n' +
   '- Builds/tests/benchmarks: wrap builds/tests/linters with `~/.local/bin/bg-build` (cap `-j4`/`--maxWorkers=4`; serialized via lock) and benchmarks with `~/.local/bin/bench-run`.\n' +
-  '- Context cap: stay < 140K tokens (slices <= 250L; tightened to <= 150L above 130K); wrap up and post if nearing 115K.';
+  '- Context cap: stay < 170K tokens (slices <= 250L; tightened to <= 150L above 155K); wrap up and post if nearing 140K.';
 
 function readStdin() {
   try {
@@ -395,7 +395,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
   if (!saveState(convId, state)) return { decision: 'allow' }; // fail-open if escape hatch cannot persist
 
   const isSlice = hasStart || hasEnd;
-  const ctxNote = highCtx ? ` (tightened to ${maxLines}L because context >= 130K)` : '';
+  const ctxNote = highCtx ? ` (tightened to ${maxLines}L because context >= 155K)` : '';
   const targetDesc = isSlice
     ? `Slice of ${base} requests ${requestedLines} lines (> ${maxLines}L cap${ctxNote}).`
     : `Whole-file read of ${base} has ~${lineCount} lines (> ${maxLines}L cap${ctxNote}).`;
@@ -486,7 +486,7 @@ export function handleSwarmGuard(payload) {
     if (name !== 'monitor' && brief.trim()) {
       const hasFrSyntax = /free-router\s+analyze\s+-i\b/i.test(brief);
       const hasBg = /bg-build|bench-run/i.test(brief);
-      const hasCap = /140k|140,000|context cap/i.test(brief);
+      const hasCap = /140k|140,000|170k|170,000|context cap/i.test(brief);
       const cwd = typeof payload?.cwd === 'string' ? payload.cwd : '';
       let needsCg = false;
       if (cwd) {
@@ -603,7 +603,7 @@ export function handlePreInvocationGuard(payload) {
     stateDirty = true;
   }
 
-  if (totalCtx < 115_000) {
+  if (totalCtx < 140_000) {
     if ((state.lastCtxBucket || 0) > 0) {
       state.lastCtxBucket = 0;
       stateDirty = true;
@@ -613,7 +613,7 @@ export function handlePreInvocationGuard(payload) {
   }
 
   const bucket =
-    totalCtx >= 160_000 ? 160 : totalCtx >= 140_000 ? 140 : totalCtx >= 130_000 ? 130 : 115;
+    totalCtx >= 185_000 ? 185 : totalCtx >= 170_000 ? 170 : totalCtx >= 155_000 ? 155 : 140;
   if ((state.lastCtxBucket || 0) >= bucket) {
     if (stateDirty) saveState(convId, state);
     return {};
@@ -624,15 +624,15 @@ export function handlePreInvocationGuard(payload) {
 
   const kLabel = `${Math.round(totalCtx / 1000)}K`;
   const urgency =
-    bucket >= 140
-      ? `CONTEXT CAP REACHED (${kLabel} >= 140K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to 150L). ` +
+    bucket >= 170
+      ? `CONTEXT CAP REACHED (${kLabel} >= 170K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to 150L). ` +
         `If you are a /swarm worker or subagent: do NOT run agy-guard rollover; finish your current edit/check and report back NOW. ` +
         `If you are a main session: execute AUTO-ROLLOVER NOW — (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Next), ` +
         `(2) run \`agy-guard rollover --archive --prompt "<concise next step from HANDOFF.md, or 'Read HANDOFF.md, confirm ready in 1 line, and wait for user.' if done>"\` via run_command, ` +
         `(3) reply with the clickable \`[Ouvrir le nouveau fil](conversation://<new-id>)\` link + brief summary and STOP (no further tool calls). If rollover fails, tell the user to run /compact.`
-      : bucket >= 130
-        ? `Context is at ${kLabel} / 140K (read cap tightened to 150L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 140K.`
-        : `Context is approaching the 140K hard limit (${kLabel} / 140K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 140K.`;
+      : bucket >= 155
+        ? `Context is at ${kLabel} / 170K (read cap tightened to 150L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 170K.`
+        : `Context is approaching the 170K hard limit (${kLabel} / 170K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 170K.`;
 
   return {
     injectSteps: [

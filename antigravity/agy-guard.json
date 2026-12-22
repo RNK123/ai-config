@@ -4,7 +4,7 @@
   "observeOnly": false,
   "contextWarnTokens": 80000,
   "contextWarnStepTokens": 30000,
-  "contextCapTokens": 140000,
+  "contextCapTokens": 170000,
   "contextCapMidTurnTokens": 195000,
   "contextCapMode": "auto",
   "contextCapOldAction": "archive",
@@ -19,7 +19,7 @@
   "loopWarnThreshold": 3,
   "hardLoopLimit": 5,
   "coldResumeEnabled": true,
-  "coldResumeIdleMinutes": 20,
+  "coldResumeIdleMinutes": 45,
   "coldResumeMinTokens": 50000,
   "coldResumeMode": "auto",
   "coldResumeOldAction": "delete"
