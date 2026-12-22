@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+import autoconfig
 import common
 
 try:
@@ -78,10 +79,20 @@ PAID_SKIP_SUFFIXES = (":free", ":batch", ":tee", ":exacto", ":extended", ":think
 USER_AGENT = "free-router-check/2.0"
 
 
-def _http_get_json(url: str, api_key: str = "", timeout: float = 10.0) -> Any:
+def _http_get_json(
+    url: str,
+    api_key: str = "",
+    timeout: float = 10.0,
+    *,
+    anthropic_auth: bool = False,
+) -> Any:
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
+    if api_key and not autoconfig.is_placeholder_key(api_key):
+        if anthropic_auth:
+            headers["x-api-key"] = api_key
+            headers["anthropic-version"] = "2023-06-01"
+        else:
+            headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -92,15 +103,26 @@ def fetch_provider_models(
     base_url: str,
     api_key: str,
     timeout: float = 10.0,
+    *,
+    protocol: str = "openai",
 ) -> tuple[dict[str, dict[str, Any]], str | None]:
     if not base_url:
         return {}, "missing baseURL"
     url = base_url.rstrip("/") + "/models"
+    anthropic_auth = (
+        protocol == "anthropic"
+        or provider_name.lower() == "anthropic"
+        or "api.anthropic.com" in base_url.lower()
+    )
     try:
-        payload = _http_get_json(url, api_key=api_key, timeout=timeout)
+        payload = _http_get_json(url, api_key=api_key, timeout=timeout, anthropic_auth=anthropic_auth)
     except Exception as exc:
         return {}, f"{type(exc).__name__}: {str(exc)[:100]}"
-    items = payload.get("data", payload) if isinstance(payload, dict) else payload
+    items = (
+        payload.get("data", payload.get("models", payload))
+        if isinstance(payload, dict)
+        else payload
+    )
     if not isinstance(items, list):
         return {}, f"unexpected /models response type: {type(items).__name__}"
     by_id: dict[str, dict[str, Any]] = {}
@@ -134,11 +156,36 @@ def fetch_all_catalogs(
     with ThreadPoolExecutor(max_workers=9) as pool:
         futs = {}
         for pname, pdata in providers.items():
+            if not isinstance(pdata, dict):
+                continue
             opts = pdata.get("options") or {}
-            base_url = str(opts.get("baseURL") or "")
+            base_url = str(opts.get("baseURL") or opts.get("baseUrl") or "")
             api_key = str(opts.get("apiKey") or "")
-            futs[pool.submit(fetch_provider_models, pname, base_url, api_key, timeout)] = ("prov", pname)
-            if pname == "openrouter" and api_key:
+            is_local = autoconfig._is_local_url(base_url)
+            explicit_placeholder = bool(api_key.strip()) and autoconfig.is_placeholder_key(api_key)
+            if not base_url or explicit_placeholder or (not is_local and autoconfig.is_placeholder_key(api_key)):
+                continue
+            npm = str(pdata.get("npm") or "")
+            protocol = (
+                "anthropic"
+                if (
+                    "anthropic" in npm.lower()
+                    or pname.lower() == "anthropic"
+                    or "api.anthropic.com" in base_url.lower()
+                )
+                else "openai"
+            )
+            futs[
+                pool.submit(
+                    fetch_provider_models,
+                    pname,
+                    base_url,
+                    api_key,
+                    timeout,
+                    protocol=protocol,
+                )
+            ] = ("prov", pname)
+            if pname == "openrouter" and not autoconfig.is_placeholder_key(api_key):
                 futs[pool.submit(fetch_openrouter_key_info, api_key, 8.0)] = ("or_key", pname)
 
         for fut in as_completed(futs):

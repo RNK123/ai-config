@@ -287,6 +287,40 @@ def cmd_health(ns: argparse.Namespace) -> None:
     sys.exit(ds_optimize.run_health(check_budget=bool(ns.budget)))
 
 
+def cmd_autoconfig(ns: argparse.Namespace) -> None:
+    import json
+    import autoconfig as ds_autoconfig
+
+    summary = ds_autoconfig.run_autoconfig(
+        dry_run=bool(ns.dry_run),
+        probe_live=not bool(ns.no_probe),
+        probe_local=not bool(ns.no_local),
+        include_paid_fallback=bool(ns.include_paid_fallback),
+        force_rewire=bool(ns.force_rewire),
+    )
+    if ns.json:
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+        sys.exit(0)
+    mode = "DRY-RUN" if ns.dry_run else "APPLIED"
+    provs = summary.get("discovered_providers") or {}
+    print(f"free-router autoconfig ({mode}): {len(provs)} provider(s), {summary.get('models_count', 0)} model(s)")
+    for pid, info in provs.items():
+        tag = "custom" if info.get("custom") else f"tier={info.get('cost_tier')}"
+        print(f"  - {pid:<18} ({tag}, via {info.get('source')})")
+    if summary.get("probe_errors"):
+        print("\nProbe fallbacks (used curated/existing models):")
+        for pid, err in sorted(summary["probe_errors"].items()):
+            print(f"  - {pid}: {err}")
+    changes = summary.get("changes") or []
+    print("\nChanges:")
+    if changes:
+        for ch in changes:
+            print(f"  * {ch}")
+    else:
+        print("  (already configured — no changes needed)")
+    sys.exit(0)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="free-router",
@@ -398,6 +432,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_health = sub.add_parser("health", help="Show freshness dashboard, model health, stack guards, optional OpenRouter budget, and timer schedule")
     p_health.add_argument("--budget", action="store_true", help="Query OpenRouter /api/v1/auth/key for live spend & remaining cap")
     p_health.set_defaults(func=cmd_health)
+
+    p_auto = sub.add_parser(
+        "autoconfig",
+        help="Auto-discover local API keys/servers, probe live /models, and adapt opencode.json & free-router.env intelligently",
+    )
+    p_auto.add_argument("--dry-run", action="store_true", help="Preview detected providers and planned config changes without writing files")
+    p_auto.add_argument("--no-probe", action="store_true", help="Skip live HTTP /models probing and use existing/curated model lists")
+    p_auto.add_argument("--no-local", action="store_true", help="Skip probing local Ollama / LM Studio ports")
+    p_auto.add_argument("--include-paid-fallback", action="store_true", help="Also append discovered paid providers (OpenAI/Anthropic/xAI) to free-router fallback tail")
+    p_auto.add_argument("--force-rewire", action="store_true", help="Re-rank all chains and OpenCode agent defaults from scratch")
+    p_auto.add_argument("--json", action="store_true", help="Output discovery & change summary as JSON")
+    p_auto.set_defaults(func=cmd_autoconfig)
 
     return parser
 

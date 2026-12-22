@@ -22,6 +22,7 @@ from pathlib import Path
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+import autoconfig as ds_autoconfig  # noqa: E402
 import common  # noqa: E402
 import quota as quota_tracker  # noqa: E402
 import router as smart_router  # noqa: E402
@@ -41,136 +42,16 @@ MAX_CONTEXT_BYTES_CLI = 250_000
 
 
 def _is_placeholder_key(val: str) -> bool:
-    s = (val or "").strip().strip('"').strip("'")
-    return (
-        not s
-        or s.startswith("__YOUR_")
-        or s in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY")
-        or s.startswith("dsh:")
-    )
-
-
-_PROVIDER_KEY_ALIASES: dict[str, tuple[str, ...]] = {
-    "opencode-go": ("opencode-go", "opencode_go", "opencode.ai/zen/go", "opencode.ai/inference/go"),
-    "openrouter": ("openrouter", "openrouter.ai"),
-    "infron": ("infron", "infron.ai"),
-    "groq": ("groq", "api.groq.com"),
-    "tokenlab": ("tokenlab", "tokenlab.amd.com"),
-    "apinex": ("apinex",),
-    "routeway": ("routeway",),
-    "cheapllm": ("cheapllm",),
-}
-
-_PROVIDER_ENV_NAMES: dict[str, tuple[str, ...]] = {
-    "opencode-go": ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"),
-    "openrouter": ("OPENROUTER_API_KEY",),
-    "infron": ("INFRON_API_KEY",),
-    "groq": ("GROQ_API_KEY",),
-    "tokenlab": ("TOKENLAB_API_KEY",),
-    "apinex": ("APINEX_API_KEY",),
-    "routeway": ("ROUTEWAY_API_KEY",),
-    "cheapllm": ("CHEAPLLM_API_KEY",),
-}
-
-_KEY_FIELD_NAMES = ("apiKey", "api_key", "key", "token", "access", "secret")
+    return ds_autoconfig.is_placeholder_key(val)
 
 
 def _match_provider_alias(hint: str) -> str | None:
-    low = hint.strip().lower()
-    if not low:
-        return None
-    for canonical, aliases in _PROVIDER_KEY_ALIASES.items():
-        if low == canonical or low in aliases:
-            return canonical
-    for canonical, aliases in _PROVIDER_KEY_ALIASES.items():
-        for alias in aliases:
-            if alias in low:
-                return canonical
-    return None
-
-
-def _scan_byok_object(obj: object, found: dict[str, str], hint: str = "") -> None:
-    if isinstance(obj, dict):
-        parts = [
-            str(obj.get(k) or "")
-            for k in ("provider", "providerId", "provider_id", "id", "name", "baseUrl", "baseURL", "base_url", "url", "endpoint")
-            if isinstance(obj.get(k), str)
-        ]
-        matched = _match_provider_alias(" ".join(parts)) or _match_provider_alias(hint)
-        if matched and matched not in found:
-            for kf in _KEY_FIELD_NAMES:
-                val = obj.get(kf)
-                if isinstance(val, str) and not _is_placeholder_key(val):
-                    found[matched] = val.strip()
-                    break
-        for k, v in obj.items():
-            if isinstance(v, str):
-                prov = _match_provider_alias(str(k))
-                if prov and prov not in found and not _is_placeholder_key(v):
-                    vs = v.strip()
-                    if not vs.startswith(("http://", "https://")) and len(vs) >= 12:
-                        found[prov] = vs
-            elif isinstance(v, (dict, list)):
-                _scan_byok_object(v, found, hint=f"{hint} {k}".strip())
-    elif isinstance(obj, list):
-        for item in obj:
-            _scan_byok_object(item, found, hint=hint)
+    return ds_autoconfig.match_provider_alias(hint)
 
 
 def discover_local_provider_keys() -> dict[str, str]:
-    """Auto-discover local API keys across env, OpenCode auth.json, dsh credentials, and Antigravity BYOK."""
-    found: dict[str, str] = {}
-
-    def _put(provider: str, value: object) -> None:
-        if provider in found or not isinstance(value, str):
-            return
-        v = value.strip().strip('"').strip("'")
-        if not _is_placeholder_key(v):
-            found[provider] = v
-
-    for prov, env_names in _PROVIDER_ENV_NAMES.items():
-        for ename in env_names:
-            _put(prov, os.environ.get(ename, ""))
-    if "tokenlab.amd.com" in os.environ.get("DEEPSEEK_API_BASE", "").lower():
-        _put("tokenlab", os.environ.get("DEEPSEEK_API_KEY", ""))
-
-    auth_path = Path.home() / ".local" / "share" / "opencode" / "auth.json"
-    if auth_path.is_file():
-        try:
-            auth = json.loads(auth_path.read_text(encoding="utf-8", errors="replace"))
-            if isinstance(auth, dict):
-                def _put_auth_entry(canonical: str, entry: object) -> None:
-                    if isinstance(entry, dict):
-                        for kf in _KEY_FIELD_NAMES:
-                            _put(canonical, entry.get(kf, ""))
-                    elif isinstance(entry, str):
-                        _put(canonical, entry)
-
-                for pname, entry in auth.items():
-                    canonical = _match_provider_alias(str(pname))
-                    if canonical:
-                        _put_auth_entry(canonical, entry)
-                if "opencode-go" not in found and "opencode" in auth:
-                    _put_auth_entry("opencode-go", auth["opencode"])
-        except Exception:
-            pass
-
-    for prov, env_names in _PROVIDER_ENV_NAMES.items():
-        if prov in found:
-            continue
-        for ename in env_names:
-            val = resolve_dsh_credential(ename)
-            if val:
-                _put(prov, val)
-
-    byok_path = Path.home() / ".config" / "antigravity" / "byok-secrets.json"
-    if byok_path.is_file():
-        try:
-            _scan_byok_object(json.loads(byok_path.read_text(encoding="utf-8", errors="replace")), found)
-        except Exception:
-            pass
-
-    return found
+    """Auto-discover local API keys across env, opencode.json, auth.json, free-router.env, dsh, BYOK, and codex."""
+    return ds_autoconfig.discover_local_api_keys(include_meta=True, probe_local=False)
 
 
 def resolve_dsh_credential(ref_name: str) -> str:
@@ -297,10 +178,16 @@ def load_config() -> dict:
                 cfg[key] = val
     api_key = cfg["DEEPSEEK_API_KEY"]
     discovered = discover_local_provider_keys()
+    ds_base = cfg["DEEPSEEK_API_BASE"].lower()
     if api_key.startswith("dsh:"):
         cfg["DEEPSEEK_API_KEY"] = resolve_dsh_credential(api_key[4:].strip())
-    elif _is_placeholder_key(api_key) and "tokenlab.amd.com" in cfg["DEEPSEEK_API_BASE"]:
-        cfg["DEEPSEEK_API_KEY"] = discovered.get("tokenlab", "") or resolve_dsh_credential("TOKENLAB_API_KEY")
+    elif _is_placeholder_key(api_key):
+        if "tokenlab.amd.com" in ds_base:
+            cfg["DEEPSEEK_API_KEY"] = discovered.get("tokenlab", "") or resolve_dsh_credential("TOKENLAB_API_KEY")
+        else:
+            canonical = _match_provider_alias(ds_base)
+            if canonical and discovered.get(canonical):
+                cfg["DEEPSEEK_API_KEY"] = discovered[canonical]
     go_key = cfg.get("OPENCODE_GO_API_KEY", "")
     if go_key.startswith("dsh:"):
         cfg["OPENCODE_GO_API_KEY"] = resolve_dsh_credential(go_key[4:].strip())
@@ -514,15 +401,17 @@ def _resolve_spec_list(raw_specs: str, cfg: dict, providers: dict) -> list[tuple
                 key = str(opts.get("_auto_apiKey") or "")
             if not (_is_zero_cost_allowed(prov_name, model_id, cfg=cfg) and _is_zero_cost_allowed(base, model_id, cfg=cfg)):
                 continue
-            if not base or _is_placeholder_key(key):
+            is_local = ds_autoconfig._is_local_url(base)
+            if not base or (not is_local and _is_placeholder_key(key)):
                 sys.stderr.write(f"free-router: skipping unconfigured provider '{prov_name}' for spec '{spec}'\n")
                 continue
             resolved.append((base, key, model_id, f"{prov_name}/{model_id}"))
             continue
         # Otherwise treat as another model on the primary base URL
-        if _is_placeholder_key(cfg.get("DEEPSEEK_API_KEY", "")):
+        primary_base = cfg["DEEPSEEK_API_BASE"].rstrip("/")
+        if not ds_autoconfig._is_local_url(primary_base) and _is_placeholder_key(cfg.get("DEEPSEEK_API_KEY", "")):
             continue
-        resolved.append((cfg["DEEPSEEK_API_BASE"].rstrip("/"), cfg["DEEPSEEK_API_KEY"], spec, spec))
+        resolved.append((primary_base, cfg["DEEPSEEK_API_KEY"], spec, spec))
     return resolved
 
 
@@ -587,19 +476,33 @@ def _resolve_http_pools(
             return primaries, fallbacks
 
     # Default primary + DEEPSEEK_FALLBACKS when no task-specific chain is set
-    _add(
-        primaries,
-        (
-            cfg["DEEPSEEK_API_BASE"].rstrip("/"),
-            cfg["DEEPSEEK_API_KEY"],
-            cfg["DEEPSEEK_MODEL"],
-            cfg["DEEPSEEK_MODEL"],
-        ),
-    )
+    primary_base = cfg["DEEPSEEK_API_BASE"].rstrip("/")
+    primary_key_val = cfg["DEEPSEEK_API_KEY"]
+    if primary_base and (ds_autoconfig._is_local_url(primary_base) or not _is_placeholder_key(primary_key_val)):
+        _add(
+            primaries,
+            (
+                primary_base,
+                primary_key_val,
+                cfg["DEEPSEEK_MODEL"],
+                cfg["DEEPSEEK_MODEL"],
+            ),
+        )
     raw_fb = (cfg.get("DEEPSEEK_FALLBACKS") or "").strip()
     if raw_fb:
         for item in _resolve_spec_list(raw_fb, cfg, providers):
             _add(fallbacks, item)
+
+    if not primaries and not fallbacks:
+        for b, k, m, lbl in ds_autoconfig.synthesize_runtime_fallback_pool(providers, probe_local=True):
+            pname = lbl.split("/", 1)[0] if "/" in lbl else ""
+            if not _is_zero_cost_allowed(b, m, cfg=cfg):
+                continue
+            if pname and not _is_zero_cost_allowed(pname, m, cfg=cfg):
+                continue
+            if not ds_autoconfig._is_local_url(b) and _is_placeholder_key(k):
+                continue
+            _add(primaries, (b, k, m, lbl))
     return primaries, fallbacks
 
 
@@ -674,6 +577,210 @@ def _estimate_messages_tokens(messages: list) -> int:
     return (chars // 3) + 200
 
 
+def _is_anthropic_target(base: str, provider_name: str | None = None, providers: dict | None = None) -> bool:
+    pname = (provider_name or "").strip().lower()
+    if pname == "anthropic" or "api.anthropic.com" in (base or "").lower():
+        return True
+    if providers and provider_name and isinstance(providers.get(provider_name), dict):
+        npm = str(providers[provider_name].get("npm") or "").lower()
+        if "anthropic" in npm:
+            return True
+    return False
+
+
+def _infer_effective_provider(base: str, model: str, provider_name: str | None = None) -> str:
+    if provider_name:
+        return smart_router.provider_from_label(f"{provider_name}/{model}")
+    low = (base or "").lower()
+    if "openrouter.ai" in low:
+        return "openrouter" if model.lower().endswith(":free") else "openrouter_paid"
+    return _match_provider_alias(low) or ""
+
+
+def _read_http_json_with_deadline(resp, req_deadline: float, timeout: int) -> dict:
+    chunks: list[bytes] = []
+    while True:
+        rem = req_deadline - time.monotonic()
+        if rem <= 0:
+            raise TimeoutError(f"Wall-clock timeout ({timeout}s)")
+        try:
+            raw_sock = getattr(resp.fp, "raw", None)
+            if raw_sock is not None and hasattr(raw_sock, "_sock") and raw_sock._sock is not None:
+                raw_sock._sock.settimeout(max(1.0, rem))
+        except Exception:
+            pass
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+
+
+def _raise_for_http_error(exc: urllib.error.HTTPError, eff_prov: str, model: str) -> None:
+    if eff_prov:
+        try:
+            quota_tracker.record_response_headers(eff_prov, exc.headers, status_code=exc.code)
+        except Exception:
+            pass
+    body = exc.read().decode("utf-8", errors="replace")[:400]
+    if exc.code == 413:
+        raise LLMCallError(
+            f"Payload/TPM dépassé (HTTP 413) sur {model}: {body}",
+            status_code=413,
+            kind="payload_too_large",
+        ) from exc
+    if exc.code == 429:
+        raise LLMCallError(
+            f"Rate limit atteint (HTTP 429) sur {model}: {body}",
+            status_code=429,
+            kind="rate_limit",
+        ) from exc
+    if exc.code == 402:
+        raise LLMCallError(
+            f"Crédit épuisé (HTTP 402) sur {model}: {body}",
+            status_code=402,
+            kind="payment_required",
+        ) from exc
+    if exc.code in (401, 403, 404):
+        raise LLMCallError(
+            f"Erreur API HTTP {exc.code} ({model}): {body}",
+            status_code=exc.code,
+            kind="forbidden",
+        ) from exc
+    kind = "server_error" if exc.code >= 500 else "error"
+    raise LLMCallError(
+        f"Erreur API HTTP {exc.code} ({model}): {body}",
+        status_code=exc.code,
+        kind=kind,
+    ) from exc
+
+
+def _call_anthropic_once(
+    base: str,
+    api_key: str,
+    model: str,
+    messages: list,
+    max_tokens: int,
+    timeout: int,
+    allow_reasoning_fallback: bool = True,
+    cfg: dict | None = None,
+    provider_name: str | None = None,
+) -> str:
+    if not ds_autoconfig._is_local_url(base) and _is_placeholder_key(api_key):
+        raise RuntimeError(
+            f"Clé API Anthropic non configurée. Configure ANTHROPIC_API_KEY ou {ENV_PATH}."
+        )
+    if (provider_name and not _is_zero_cost_allowed(provider_name, model, cfg=cfg)) or not _is_zero_cost_allowed(base, model, cfg=cfg):
+        raise LLMCallError(
+            f"Sécurité budget: modèle bloqué en routage auto ({model} sur {provider_name or base})",
+            status_code=403,
+            kind="forbidden",
+        )
+
+    system_parts: list[str] = []
+    anth_messages: list[dict[str, str]] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "user").lower()
+        content = msg.get("content")
+        if isinstance(content, list):
+            text = "\n".join(
+                str(b.get("text") or "")
+                for b in content
+                if isinstance(b, dict) and b.get("type") == "text"
+            ).strip()
+        else:
+            text = str(content or "").strip()
+        if not text:
+            continue
+        if role == "system":
+            system_parts.append(text)
+            continue
+        norm_role = "assistant" if role == "assistant" else "user"
+        if anth_messages and anth_messages[-1]["role"] == norm_role:
+            anth_messages[-1]["content"] += "\n\n" + text
+        else:
+            anth_messages.append({"role": norm_role, "content": text})
+    if not anth_messages:
+        anth_messages.append({"role": "user", "content": "Hello."})
+    elif anth_messages[0]["role"] != "user":
+        anth_messages.insert(0, {"role": "user", "content": "Continue."})
+
+    payload: dict = {
+        "model": model,
+        "max_tokens": max(256, min(int(max_tokens), 8192)),
+        "messages": anth_messages,
+    }
+    if system_parts:
+        payload["system"] = "\n\n".join(system_parts)
+
+    headers = {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+        "User-Agent": "antigravity-free-router/1.2",
+    }
+    if api_key and not _is_placeholder_key(api_key):
+        headers["x-api-key"] = api_key
+
+    url = f"{base.rstrip('/')}/messages"
+    eff_prov = _infer_effective_provider(base, model, provider_name) or "anthropic"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    req_deadline = time.monotonic() + max(5, int(timeout))
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            try:
+                quota_tracker.record_response_headers(eff_prov, resp.headers, status_code=getattr(resp, "status", 200))
+            except Exception:
+                pass
+            data = _read_http_json_with_deadline(resp, req_deadline, timeout)
+    except urllib.error.HTTPError as exc:
+        _raise_for_http_error(exc, eff_prov, model)
+    except TimeoutError as exc:
+        raise LLMCallError(f"Timeout réseau vers {url} ({model}): {exc}", kind="timeout") from exc
+    except Exception as exc:
+        kind = "timeout" if "timed out" in str(exc).lower() else "network"
+        raise LLMCallError(f"Erreur réseau vers {url} ({model}): {exc}", kind=kind) from exc
+
+    blocks = data.get("content") or []
+    texts = [
+        str(b.get("text") or "")
+        for b in blocks
+        if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
+    ]
+    content = "\n".join(texts).strip()
+    if content:
+        banner = _is_upstream_error_banner(content)
+        if banner:
+            raise LLMCallError(
+                f"Erreur upstream en HTTP 200 ({banner}) sur {model}: {content[:160]}",
+                kind="upstream_error",
+            )
+        if _is_degenerate_repetition(content):
+            raise LLMCallError(f"Sortie dégénérée (boucle de répétition) sur {model}", kind="degenerate")
+        return content
+    if allow_reasoning_fallback:
+        thinking = "\n".join(
+            str(b.get("thinking") or "")
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") == "thinking" and b.get("thinking")
+        ).strip()
+        if thinking:
+            banner = _is_upstream_error_banner(thinking)
+            if banner:
+                raise LLMCallError(
+                    f"Erreur upstream en HTTP 200 ({banner}) sur {model}: {thinking[:160]}",
+                    kind="upstream_error",
+                )
+            return thinking
+    raise LLMCallError(f"Réponse Anthropic vide ({model}): {json.dumps(data)[:300]}", kind="empty")
+
+
 def _call_openai_once(
     base: str,
     api_key: str,
@@ -685,7 +792,8 @@ def _call_openai_once(
     cfg: dict | None = None,
     provider_name: str | None = None,
 ) -> str:
-    if not api_key or api_key in ("COLLE_TA_CLE_ICI", "YOUR_API_KEY") or api_key.startswith("__YOUR_"):
+    is_local = ds_autoconfig._is_local_url(base)
+    if not is_local and _is_placeholder_key(api_key):
         raise RuntimeError(
             f"Clé API non configurée. Ouvre {ENV_PATH} et remplace COLLE_TA_CLE_ICI par ta clé API."
         )
@@ -708,27 +816,17 @@ def _call_openai_once(
     }
     headers = {
         "Content-Type": "application/json",
-        "Authorization": f"Bearer {api_key}",
         "User-Agent": "antigravity-free-router/1.2",
     }
+    if api_key and not _is_placeholder_key(api_key):
+        headers["Authorization"] = f"Bearer {api_key}"
     if "openrouter.ai" in base:
         headers["HTTP-Referer"] = "https://antigravity.google"
         headers["X-Title"] = "Antigravity DeepSeek MCP"
     if provider_name == "opencode-go" or "opencode.ai/" in base:
         headers["x-opencode-session"] = _opencode_session_id()
 
-    eff_prov = smart_router.provider_from_label(f"{provider_name}/{model}") if provider_name else ""
-    if not eff_prov:
-        if "openrouter.ai" in base:
-            eff_prov = "openrouter" if model.lower().endswith(":free") else "openrouter_paid"
-        elif "api.groq.com" in base:
-            eff_prov = "groq"
-        elif "infron.ai" in base:
-            eff_prov = "infron"
-        elif "tokenlab.amd.com" in base:
-            eff_prov = "tokenlab"
-        elif "opencode.ai" in base:
-            eff_prov = "opencode-go"
+    eff_prov = _infer_effective_provider(base, model, provider_name)
 
     req = urllib.request.Request(
         url,
@@ -744,59 +842,9 @@ def _call_openai_once(
                     quota_tracker.record_response_headers(eff_prov, resp.headers, status_code=getattr(resp, "status", 200))
                 except Exception:
                     pass
-            chunks: list[bytes] = []
-            while True:
-                rem = req_deadline - time.monotonic()
-                if rem <= 0:
-                    raise TimeoutError(f"Wall-clock timeout ({timeout}s)")
-                try:
-                    raw_sock = getattr(resp.fp, "raw", None)
-                    if raw_sock is not None and hasattr(raw_sock, "_sock") and raw_sock._sock is not None:
-                        raw_sock._sock.settimeout(max(1.0, rem))
-                except Exception:
-                    pass
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            data = json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
+            data = _read_http_json_with_deadline(resp, req_deadline, timeout)
     except urllib.error.HTTPError as exc:
-        if eff_prov:
-            try:
-                quota_tracker.record_response_headers(eff_prov, exc.headers, status_code=exc.code)
-            except Exception:
-                pass
-        body = exc.read().decode("utf-8", errors="replace")[:400]
-        if exc.code == 413:
-            raise LLMCallError(
-                f"Payload/TPM dépassé (HTTP 413) sur {model}: {body}",
-                status_code=413,
-                kind="payload_too_large",
-            ) from exc
-        if exc.code == 429:
-            raise LLMCallError(
-                f"Rate limit atteint (HTTP 429) sur {model}: {body}",
-                status_code=429,
-                kind="rate_limit",
-            ) from exc
-        if exc.code == 402:
-            raise LLMCallError(
-                f"Crédit épuisé (HTTP 402) sur {model}: {body}",
-                status_code=402,
-                kind="payment_required",
-            ) from exc
-        if exc.code in (401, 403, 404):
-            raise LLMCallError(
-                f"Erreur API HTTP {exc.code} ({model}): {body}",
-                status_code=exc.code,
-                kind="forbidden",
-            ) from exc
-        kind = "server_error" if exc.code >= 500 else "error"
-        raise LLMCallError(
-            f"Erreur API HTTP {exc.code} ({model}): {body}",
-            status_code=exc.code,
-            kind=kind,
-        ) from exc
+        _raise_for_http_error(exc, eff_prov, model)
     except TimeoutError as exc:
         raise LLMCallError(f"Timeout réseau vers {url} ({model}): {exc}", kind="timeout") from exc
     except Exception as exc:
@@ -865,6 +913,7 @@ def call_openai_http(
     else:
         plan = [(item[3], False, True) for item in primaries + fallbacks]
 
+    oc_providers = load_opencode_providers()
     errors = []
     for idx, (label, is_primary_slot, is_deferred_slot) in enumerate(plan):
         target = by_label.get(label)
@@ -885,9 +934,11 @@ def call_openai_http(
         if smart_router.provider_from_label(label) == "groq" and groq_max_tpm > 0:
             avail = max(groq_min_out, groq_max_tpm - est_input_tokens)
             attempt_max_tokens = min(attempt_max_tokens, avail)
+        prov_name = label.split("/", 1)[0] if "/" in label else None
+        caller = _call_anthropic_once if _is_anthropic_target(base, prov_name, oc_providers) else _call_openai_once
         t0 = time.monotonic()
         try:
-            text = _call_openai_once(
+            text = caller(
                 base,
                 api_key,
                 model,
@@ -896,7 +947,7 @@ def call_openai_http(
                 attempt_timeout,
                 allow_reasoning_fallback=allow_reasoning_fallback,
                 cfg=cfg,
-                provider_name=(label.split("/", 1)[0] if "/" in label else None),
+                provider_name=prov_name,
             )
             if use_smart:
                 smart_router.record_success(label, time.monotonic() - t0)

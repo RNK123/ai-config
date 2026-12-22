@@ -24,6 +24,10 @@ from typing import Any
 HOME = Path.home()
 HOME_STR = str(HOME)
 REPO_DIR = Path(__file__).resolve().parent.parent
+_FR_SRC = str(REPO_DIR / "free-router" / "src")
+if _FR_SRC not in sys.path:
+    sys.path.insert(0, _FR_SRC)
+import autoconfig as ds_autoconfig  # noqa: E402
 
 PLACEHOLDER_RE = re.compile(r"^__YOUR_")
 DSH_ACCOUNT_RE = re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")
@@ -83,192 +87,24 @@ def _is_usable_secret(value: Any) -> bool:
     return bool(s) and not is_placeholder(s) and not s.startswith("dsh:")
 
 
-_PROVIDER_ALIASES: dict[str, tuple[str, ...]] = {
-    "opencode-go": ("opencode-go", "opencode_go", "opencode.ai/zen/go", "opencode.ai/inference/go"),
-    "openrouter": ("openrouter", "openrouter.ai"),
-    "infron": ("infron", "infron.ai"),
-    "groq": ("groq", "api.groq.com"),
-    "tokenlab": ("tokenlab", "tokenlab.amd.com"),
-    "apinex": ("apinex",),
-    "routeway": ("routeway",),
-    "cheapllm": ("cheapllm",),
-    "artificial-analysis": ("artificial-analysis", "artificial_analysis", "artificialanalysis"),
-}
-
-_PROVIDER_ENV_VARS: dict[str, tuple[str, ...]] = {
-    "opencode-go": ("OPENCODE_GO_API_KEY", "OPENCODE_API_KEY"),
-    "openrouter": ("OPENROUTER_API_KEY",),
-    "infron": ("INFRON_API_KEY",),
-    "groq": ("GROQ_API_KEY",),
-    "tokenlab": ("TOKENLAB_API_KEY",),
-    "apinex": ("APINEX_API_KEY",),
-    "routeway": ("ROUTEWAY_API_KEY",),
-    "cheapllm": ("CHEAPLLM_API_KEY",),
-    "artificial-analysis": ("ARTIFICIAL_ANALYSIS_API_KEY",),
-}
-
 _ENV_KEY_TO_PROVIDER: dict[str, str] = {
     "OPENCODE_GO_API_KEY": "opencode-go",
     "DEEPSEEK_API_KEY": "tokenlab",
     "ARTIFICIAL_ANALYSIS_API_KEY": "artificial-analysis",
 }
 
-_KEY_FIELD_NAMES = ("apiKey", "api_key", "key", "token", "access", "secret")
-
 
 def _match_provider_hint(hint: str) -> str | None:
-    low = hint.strip().lower()
-    if not low:
-        return None
-    for canonical, aliases in _PROVIDER_ALIASES.items():
-        if low == canonical or low in aliases:
-            return canonical
-    for canonical, aliases in _PROVIDER_ALIASES.items():
-        for alias in aliases:
-            if alias in low:
-                return canonical
-    return None
-
-
-def _extract_byok_keys(obj: Any, found: dict[str, str], hint: str = "") -> None:
-    """Recursively scan arbitrary BYOK JSON structures without ever logging secret values."""
-    if isinstance(obj, dict):
-        # Identify provider from explicit id/name/provider/baseUrl fields on this object
-        obj_hint_parts = [
-            str(obj.get(k) or "")
-            for k in ("provider", "providerId", "provider_id", "id", "name", "baseUrl", "baseURL", "base_url", "url", "endpoint")
-            if isinstance(obj.get(k), str)
-        ]
-        matched = _match_provider_hint(" ".join(obj_hint_parts)) or _match_provider_hint(hint)
-        if matched and matched not in found:
-            for kf in _KEY_FIELD_NAMES:
-                val = obj.get(kf)
-                if _is_usable_secret(val):
-                    found[matched] = val.strip()
-                    break
-        for k, v in obj.items():
-            if isinstance(v, str):
-                prov = _match_provider_hint(str(k))
-                if prov and prov not in found and _is_usable_secret(v):
-                    # Avoid mistaking URLs or short labels for API keys
-                    vs = v.strip()
-                    if not vs.startswith(("http://", "https://")) and len(vs) >= 12:
-                        found[prov] = vs
-            elif isinstance(v, (dict, list)):
-                _extract_byok_keys(v, found, hint=f"{hint} {k}".strip())
-    elif isinstance(obj, list):
-        for item in obj:
-            _extract_byok_keys(item, found, hint=hint)
+    return ds_autoconfig.match_provider_alias(hint)
 
 
 def discover_local_api_keys() -> dict[str, str]:
     """Auto-discover existing user API keys across local tools (never prints or logs values).
 
-    Returns a mapping of canonical provider name -> API key.
+    Delegates to free-router/src/autoconfig.py so provider aliases and DEEPSEEK_API_KEY
+    vs tokenlab disambiguation share one source of truth.
     """
-    found: dict[str, str] = {}
-
-    def _put(provider: str, value: Any) -> None:
-        if provider in found or not _is_usable_secret(value):
-            return
-        found[provider] = value.strip().strip('"').strip("'")
-
-    # 1) Process environment variables
-    for prov, env_names in _PROVIDER_ENV_VARS.items():
-        for ename in env_names:
-            _put(prov, os.environ.get(ename, ""))
-    if "tokenlab.amd.com" in os.environ.get("DEEPSEEK_API_BASE", "").lower():
-        _put("tokenlab", os.environ.get("DEEPSEEK_API_KEY", ""))
-
-    # 2) Existing ~/.config/opencode/opencode.json
-    oc_path = HOME / ".config/opencode/opencode.json"
-    if oc_path.is_file():
-        raw = read_text_safe(oc_path)
-        if raw:
-            try:
-                data = json.loads(raw)
-                providers = data.get("provider") if isinstance(data, dict) else None
-                if isinstance(providers, dict):
-                    for pname, pcfg in providers.items():
-                        if not isinstance(pcfg, dict):
-                            continue
-                        opts = pcfg.get("options") if isinstance(pcfg.get("options"), dict) else {}
-                        canonical = _match_provider_hint(f"{pname} {opts.get('baseURL', '')}")
-                        if canonical:
-                            _put(canonical, opts.get("apiKey", ""))
-            except json.JSONDecodeError:
-                pass
-
-    # 3) OpenCode CLI auth store (~/.local/share/opencode/auth.json)
-    auth_path = HOME / ".local/share/opencode/auth.json"
-    if auth_path.is_file():
-        raw = read_text_safe(auth_path)
-        if raw:
-            try:
-                auth = json.loads(raw)
-                if isinstance(auth, dict):
-                    def _put_auth_entry(canonical: str, entry: Any) -> None:
-                        if isinstance(entry, dict):
-                            for kf in _KEY_FIELD_NAMES:
-                                _put(canonical, entry.get(kf, ""))
-                        elif isinstance(entry, str):
-                            _put(canonical, entry)
-
-                    for pname, entry in auth.items():
-                        canonical = _match_provider_hint(str(pname))
-                        if canonical:
-                            _put_auth_entry(canonical, entry)
-                    # Fallback: OpenCode CLI stores shared Zen/Go key under exact "opencode"
-                    if "opencode-go" not in found and "opencode" in auth:
-                        _put_auth_entry("opencode-go", auth["opencode"])
-            except json.JSONDecodeError:
-                pass
-
-    # 4) Existing ~/.gemini/config/free-router.env
-    env_path = HOME / ".gemini/config/free-router.env"
-    if env_path.is_file():
-        raw = read_text_safe(env_path)
-        if raw:
-            env_map: dict[str, str] = {}
-            for line in raw.splitlines():
-                s = line.strip()
-                if not s or s.startswith("#") or "=" not in s:
-                    continue
-                k, v = s.split("=", 1)
-                k = k.strip()
-                env_map[k] = v.strip()
-                for prov, env_names in _PROVIDER_ENV_VARS.items():
-                    if k in env_names:
-                        _put(prov, v)
-            if "tokenlab.amd.com" in env_map.get("DEEPSEEK_API_BASE", "").lower():
-                _put("tokenlab", env_map.get("DEEPSEEK_API_KEY", ""))
-
-    # 5) ~/.dsh/.credentials.yaml
-    cred_path = HOME / ".dsh/.credentials.yaml"
-    if cred_path.is_file():
-        raw = read_text_safe(cred_path)
-        if raw:
-            for line in raw.splitlines():
-                s = line.strip()
-                if not s or s.startswith("#") or ":" not in s:
-                    continue
-                k, v = s.split(":", 1)
-                k = k.strip()
-                for prov, env_names in _PROVIDER_ENV_VARS.items():
-                    if k in env_names:
-                        _put(prov, v)
-
-    # 6) Antigravity BYOK secrets (~/.config/antigravity/byok-secrets.json)
-    byok_path = HOME / ".config/antigravity/byok-secrets.json"
-    if byok_path.is_file():
-        raw = read_text_safe(byok_path)
-        if raw:
-            try:
-                _extract_byok_keys(json.loads(raw), found)
-            except json.JSONDecodeError:
-                pass
-
-    return found
+    return ds_autoconfig.discover_local_api_keys(home=HOME, include_meta=True, probe_local=False)
 
 
 def read_text_safe(path: Path) -> str | None:
@@ -879,7 +715,16 @@ def apply_free_router(tr: Tracker) -> None:
                     out_lines.append(f"{key}={val}")
                     tr.note_missing(f"free-router.env:{key}")
             else:
-                out_lines.append(f"{key}={expand_home(val)}")
+                local_ds_key = local_values.get("DEEPSEEK_API_KEY", "")
+                if (
+                    key in ("DEEPSEEK_API_BASE", "DEEPSEEK_MODEL")
+                    and local_ds_key
+                    and not is_placeholder(local_ds_key)
+                    and local_values.get(key)
+                ):
+                    out_lines.append(f"{key}={local_values[key]}")
+                else:
+                    out_lines.append(f"{key}={expand_home(val)}")
 
         # Append local-only keys
         local_only = {k: v for k, v in local_values.items() if k not in template_keys}
@@ -1213,6 +1058,16 @@ def main() -> int:
         action="store_true",
         help="Reload systemd --user and enable/start free-router and ai-config-sync timers after installing units.",
     )
+    parser.add_argument(
+        "--no-probe",
+        action="store_true",
+        help="Skip live HTTP /models and local Ollama/LM Studio probing during post-apply autoconfig.",
+    )
+    parser.add_argument(
+        "--include-paid-fallback",
+        action="store_true",
+        help="Append discovered paid providers (OpenAI/Anthropic/xAI) to free-router fallback tail during autoconfig.",
+    )
     args = parser.parse_args()
 
     components = parse_components(args.only)
@@ -1241,6 +1096,23 @@ def main() -> int:
             apply_bin(tr)
         elif comp == "systemd":
             apply_systemd(tr, enable=args.enable_systemd)
+
+    if "free-router" in components or "opencode" in components:
+        ac = ds_autoconfig.run_autoconfig(
+            home=HOME,
+            dry_run=tr.dry_run,
+            probe_live=not args.no_probe,
+            probe_local=not args.no_probe,
+            include_paid_fallback=args.include_paid_fallback,
+        )
+        provs = ac.get("discovered_providers") or {}
+        changes = ac.get("changes") or []
+        print(
+            f"{tr.prefix}autoconfig: {len(provs)} provider(s), "
+            f"{ac.get('models_count', 0)} model(s), {len(changes)} change(s)"
+        )
+        for ch in changes:
+            print(f"{tr.prefix}  * {ch}")
 
     tr.summary()
     return 0
