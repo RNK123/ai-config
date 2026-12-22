@@ -10,6 +10,9 @@ Nothing here contains live credentials. Config files are exported as templates a
 antigravity/
   GEMINI.md                    Global agent rules
   agy-guard.json               Quota-guard configuration
+  hooks.json                   Lifecycle hooks (RTK, rule-guard, fast-syntax-check)
+  hooks/                       PreToolUse/PreInvocation/PostToolUse hook scripts
+  skills/                      On-demand skills (swarm-routing, budget-models)
   mcp_config.free-router.json  MCP server entries (free-router + codegraph)
   plugins.json                 Reference manifest of public plugin remotes
 
@@ -103,7 +106,7 @@ Behavior notes:
 - Exit code `0` means clean and (when applicable) synced; `2` means the leak scan aborted the run.
 - Commit messages are derived from changed top-level directories (e.g. `sync: update free-router, opencode`).
 - Pushes are never forced; on a rejected push it rebases onto `origin/<branch>` and retries once (aborting cleanly on rebase conflicts and refusing automatic rebase on detached `HEAD`).
-- `bg-build` (shared `flock -o -s`) and `bench-run` (exclusive `flock -o -x`) coordinate via `${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agy-perf.lock` so builds and benchmarks never overlap.
+- `bg-build` (exclusive `flock -o -x`, opt-in parallel via `BG_BUILD_ALLOW_PARALLEL=1`) and `bench-run` (exclusive `flock -o -x`) coordinate via `${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agy-perf.lock` so heavy builds, tests, and benchmarks never overlap.
 
 ### Optional auto-sync timer
 

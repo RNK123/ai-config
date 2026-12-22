@@ -49,9 +49,10 @@ if [[ "${BG_BUILD_ACTIVE:-0}" == "1" ]]; then
     exec "$@"
 fi
 
-# Coordinate with bench-run via a shared RW lock (flock -o -s): multiple bg-build
-# jobs may run concurrently, while blocking against exclusive bench-run runs
-# (skipped if already inside bench-run to prevent deadlock).
+# Serialize heavy builds/tests with benchmarks via an exclusive OS-level flock
+# (flock -o -x) so concurrent subagents/swarm workers never overlap heavy builds
+# or benchmarks on the 6C/12T host. Set BG_BUILD_ALLOW_PARALLEL=1 only to opt in
+# to shared locking (still blocks against exclusive bench-run).
 if [[ "${BENCH_RUN_ACTIVE:-0}" != "1" && "${BG_BUILD_NO_LOCK:-0}" != "1" && "${BG_BUILD_LOCKED:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
     RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     if [[ -d "$RUNTIME_DIR" && -w "$RUNTIME_DIR" ]]; then
@@ -59,11 +60,15 @@ if [[ "${BENCH_RUN_ACTIVE:-0}" != "1" && "${BG_BUILD_NO_LOCK:-0}" != "1" && "${B
     else
         LOCK_FILE="${AGY_PERF_LOCK:-/tmp/agy-perf-$(id -u).lock}"
     fi
-    if ! flock -n -s "$LOCK_FILE" true 2>/dev/null; then
-        echo "[bg-build] Waiting for active benchmark to finish..." >&2
+    LOCK_MODE="-x"
+    if [[ "${BG_BUILD_ALLOW_PARALLEL:-0}" == "1" ]]; then
+        LOCK_MODE="-s"
+    fi
+    if ! flock -n "$LOCK_MODE" "$LOCK_FILE" true 2>/dev/null; then
+        echo "[bg-build] Waiting for active build/benchmark to finish..." >&2
     fi
     export BG_BUILD_LOCKED=1
-    exec flock -o -s -- "$LOCK_FILE" "$0" "$@"
+    exec flock -o "$LOCK_MODE" -- "$LOCK_FILE" "$0" "$@"
 fi
 
 if [[ "${BENCH_RUN_ACTIVE:-0}" != "1" ]] && command -v systemd-run >/dev/null 2>&1 && [[ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then

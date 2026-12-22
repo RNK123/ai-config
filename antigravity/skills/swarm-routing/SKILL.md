@@ -11,10 +11,11 @@ description: >-
 
 ## Coordinator
 - Prefer `Neon (High)` — never `Carbon`/`Opus`. If started on `Neon (xHigh)` for a non-extreme task, switch self to `Neon (High)` via `swarm(action="model")`.
-- Write tight briefs reminding workers to use `~/.local/bin/free-router` CLI via `run_command` (workers have no `call_mcp_tool`).
+- **Start & finish hygiene**: On repos with `origin` and a clean tracked tree, run `git pull --ff-only` before spawning authors. Before concluding, review final `git diff`, commit/push verified milestones, update `<project>/HANDOFF.md` (< 40 lines), and kill **all** workers (including `monitor` and `bench`).
+- **Briefs (ALL phases — audits, editors, AND `verifier`)**: Remind every non-monitor worker to use `~/.local/bin/free-router` CLI (`analyze` for > 300L files/logs, `draft` for > 60L new files), `codegraph explore` if `.codegraph/` exists, `~/.local/bin/bg-build` (serialized via exclusive lock, cap `-j4`/`--maxWorkers=4`) / `~/.local/bin/bench-run`, and stay under the **140K** context cap.
+- **Workspaces & build serialization**: Use `workspace: "share"` when ≥ 2 workers edit or build concurrently, or centralize full builds/tests on `bench`/`integrator` so workers do not fight for CPU/IO.
 - Avoid empty board-poll turns.
 - Kill finished `Neon` workers promptly instead of leaving them idle in `swarm_wait` > 3 min (avoids 100K+ KV cache-miss spikes on wake).
-- Review final diffs and kill **all** workers (including `monitor`) when done.
 
 ## Monitor & Forking
 - **Monitor**: skip on short swarms (< ~15 min); when used, pin strictly to `Helium (Low)`.
