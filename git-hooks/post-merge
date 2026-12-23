@@ -4,13 +4,18 @@ set -u
 
 hook_name="post-merge"
 git_dir="$(git rev-parse --git-dir 2>/dev/null || true)"
+git_common_dir="$(git rev-parse --git-common-dir 2>/dev/null || true)"
 self_path="$(readlink -f "$0" 2>/dev/null || echo "$0")"
-if [[ -n "$git_dir" && -x "$git_dir/hooks/$hook_name" ]]; then
-    local_path="$(readlink -f "$git_dir/hooks/$hook_name" 2>/dev/null || echo "$git_dir/hooks/$hook_name")"
+for dir in "$git_dir" "$git_common_dir"; do
+    [[ -z "$dir" ]] && continue
+    candidate="$dir/hooks/$hook_name"
+    [[ -x "$candidate" ]] || continue
+    local_path="$(readlink -f "$candidate" 2>/dev/null || echo "$candidate")"
     if [[ "$local_path" != "$self_path" ]]; then
-        "$git_dir/hooks/$hook_name" "$@" || exit $?
+        "$candidate" "$@" || exit $?
+        break
     fi
-fi
+done
 
 helper="$(dirname "$self_path")/codegraph-auto-sync.sh"
 [[ -x "$helper" ]] && "$helper" || true

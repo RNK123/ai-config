@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,9 +16,15 @@ import {
   handleInvokeSubagentGuard,
   checkSecretCommand,
   checkForcePushCommand,
+  isProtectedSecretPath,
   capParallelismFlags,
   rewriteBuildOrBenchCommand,
 } from '../antigravity/hooks/rule-guard.mjs';
+import {
+  splitShellChains,
+  splitShellPipes,
+  extractVerifiedCliToolUsage,
+} from '../antigravity/hooks/rule-guard-shell.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rule-guard-test-'));
 const home = os.homedir();
@@ -322,4 +329,207 @@ test('swarm/subagent model blocks', () => {
   assert.equal(second.decision, 'deny');
   const flash = handleInvokeSubagentGuard({ conversationId: cid, toolCall: { name: 'invoke_subagent', args: { TypeName: 'general', Model: 'flash' } } });
   assert.equal(flash.decision, 'allow');
+});
+
+// 6. Phase 2 regression tests
+function stateFileForTest(cid) {
+  const safe = crypto.createHash('sha256').update(String(cid || 'default')).digest('hex').slice(0, 16);
+  return path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`, `${safe}.json`);
+}
+
+test('stale lock takeover succeeds; contended live lock fails closed without mutating state', () => {
+  const f = path.join(tmpDir, 'lock_test.txt');
+  writeFile(f, 350);
+
+  // Stale lock with dead PID + old mtime should be reaped cleanly.
+  const cidStale = convId();
+  const statePathStale = stateFileForTest(cidStale);
+  const lockPathStale = `${statePathStale}.lock`;
+  fs.mkdirSync(path.dirname(statePathStale), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(lockPathStale, `99999999:${Date.now() - 20_000}:deadbeef\n`, { mode: 0o600 });
+  const oldTime = new Date(Date.now() - 15_000);
+  fs.utimesSync(lockPathStale, oldTime, oldTime);
+  const okSlice = handleReadGuard({
+    conversationId: cidStale,
+    cwd: tmpDir,
+    toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 60 } },
+  });
+  assert.equal(okSlice.decision, 'allow');
+  assert.equal(fs.existsSync(lockPathStale), false);
+
+  // Fresh lock held by live PID must NOT be stolen and must fail closed without creating/mutating state.
+  const cidLive = convId();
+  const statePathLive = stateFileForTest(cidLive);
+  const lockPathLive = `${statePathLive}.lock`;
+  fs.mkdirSync(path.dirname(statePathLive), { recursive: true, mode: 0o700 });
+  const liveToken = `${process.pid}:${Date.now()}:livetoken\n`;
+  fs.writeFileSync(lockPathLive, liveToken, { mode: 0o600 });
+  try {
+    const blocked = handleReadGuard({
+      conversationId: cidLive,
+      cwd: tmpDir,
+      toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 60 } },
+    });
+    assert.equal(blocked.decision, 'deny');
+    assert.match(blocked.reason, /lock/i);
+    assert.equal(fs.existsSync(statePathLive), false);
+    assert.equal(fs.readFileSync(lockPathLive, 'utf8'), liveToken);
+  } finally {
+    fs.rmSync(lockPathLive, { force: true });
+    fs.rmSync(statePathLive, { force: true });
+  }
+});
+
+test('chained failing command after free-router analyze does not unlock fallback', () => {
+  const f = path.join(tmpDir, 'chain_fail.txt');
+  writeFile(f, 350);
+  const cid = convId();
+  // Chained && false must NOT mark freeRouterFailed.
+  handlePostToolUse({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: {
+      name: 'run_command',
+      args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} && false` },
+    },
+    error: 'exit code 1',
+  });
+  const r1 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } });
+  const r2 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } });
+  assert.equal(r1.decision, 'deny');
+  assert.equal(r2.decision, 'deny');
+
+  // Standalone failing free-router command MUST unlock 1-repeat fallback.
+  const cid2 = convId();
+  handlePostToolUse({
+    conversationId: cid2,
+    cwd: tmpDir,
+    toolCall: {
+      name: 'run_command',
+      args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f}` },
+    },
+    error: 'rate limit',
+  });
+  const s1 = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } });
+  const s2 = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } });
+  assert.equal(s1.decision, 'deny');
+  assert.equal(s2.decision, 'allow');
+});
+
+test('single & backgrounding and |& pipes split cleanly without bypassing read guard', () => {
+  const f = path.join(tmpDir, 'amp_pipe.txt');
+  writeFile(f, 350);
+
+  assert.deepEqual(splitShellChains(`free-router analyze -i "q" ${f} & cat ${f}`), [
+    `free-router analyze -i "q" ${f}`,
+    `cat ${f}`,
+  ]);
+  assert.deepEqual(splitShellChains(`cmd 2>&1 &>/dev/null &>>out.log & cat ${f}`), [
+    'cmd 2>&1 &>/dev/null &>>out.log',
+    `cat ${f}`,
+  ]);
+  assert.deepEqual(splitShellPipes(`free-router analyze -i "q" ${f} |& cat ${f}`), [
+    `free-router analyze -i "q" ${f}`,
+    `cat ${f}`,
+  ]);
+
+  const cid = convId();
+  const bg = handleRunCommandGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} & cat ${f}` } },
+  });
+  assert.equal(bg.decision, 'deny');
+
+  const pipeAmp = handleRunCommandGuard({
+    conversationId: convId(),
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} |& cat ${f}` } },
+  });
+  assert.equal(pipeAmp.decision, 'deny');
+
+  const redirOk = handleRunCommandGuard({
+    conversationId: convId(),
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} 2>&1` } },
+  });
+  assert.equal(redirOk.decision, 'allow');
+});
+
+test('free_analyze_files denies secrets and nonexistent files', () => {
+  const cid = convId();
+  const secret = path.join(home, '.gemini/config/free-router.env');
+  const missing = path.join(tmpDir, 'does_not_exist_999.txt');
+  const rSecret = handleMcpToolTracker({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: {
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'free-router',
+        ToolName: 'free_analyze_files',
+        Arguments: JSON.stringify({ paths: [secret], instruction: 'inspect secret file contents' }),
+      },
+    },
+  });
+  assert.equal(rSecret.decision, 'deny');
+
+  const rMissing = handleMcpToolTracker({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: {
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'free-router',
+        ToolName: 'free_analyze_files',
+        Arguments: JSON.stringify({ paths: [missing], instruction: 'inspect missing file contents' }),
+      },
+    },
+  });
+  assert.equal(rMissing.decision, 'deny');
+});
+
+test('secret backup/temp suffixes and CLI free-router draft secret path blocked', () => {
+  const variants = [
+    path.join(home, '.gemini/config/free-router.env.bak'),
+    path.join(home, '.gemini/config/free-router.env~'),
+    path.join(home, '.config/opencode/service.json.tmp'),
+    path.join(home, '.gemini/.env.old'),
+    path.join(home, '.netrc.orig'),
+    path.join(home, '.ssh/id_ed25519~'),
+    path.join(home, '.ssh/id_ed25519.bak'),
+  ];
+  for (const p of variants) {
+    assert.equal(isProtectedSecretPath(p, tmpDir), true, `expected protected: ${p}`);
+    const r = handleReadGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: p } } });
+    assert.equal(r.decision, 'deny', `read_file should deny ${p}`);
+  }
+  assert.equal(isProtectedSecretPath(path.join(home, '.ssh/id_ed25519.pub~'), tmpDir), false);
+
+  const secretBak = path.join(home, '.gemini/config/free-router.env.bak');
+  const cli = extractVerifiedCliToolUsage(
+    `free-router draft -o ${secretBak} -i "write backup secret configuration content"`,
+    tmpDir
+  );
+  assert.deepEqual(cli.draftPaths, []);
+});
+
+test('201-250L file allows whole first read', () => {
+  const f = path.join(tmpDir, 'mid230.txt');
+  writeFile(f, 230);
+  const r = handleReadGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } });
+  assert.equal(r.decision, 'allow');
+});
+
+test('fast-syntax-check omits raw Python SyntaxError line text', () => {
+  const badPy = path.join(tmpDir, 'bad_secret.py');
+  fs.writeFileSync(badPy, 'SECRET_TOKEN = "super_secret_xyz" (\n');
+  const r = spawnSync(process.execPath, ['antigravity/hooks/fast-syntax-check.mjs'], {
+    input: JSON.stringify({ cwd: tmpDir, toolCall: { args: { Path: badPy } } }),
+    encoding: 'utf8',
+    cwd: process.cwd(),
+  });
+  const out = JSON.parse(r.stdout || '{}');
+  assert.match(out.overwriteResult || '', /SyntaxError/);
+  assert.doesNotMatch(out.overwriteResult || '', /super_secret_xyz/);
 });

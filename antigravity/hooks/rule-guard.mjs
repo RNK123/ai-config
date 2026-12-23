@@ -34,6 +34,7 @@ import {
   checkForcePushCommand,
   checkSecretCommand,
   countLinesFast,
+  extractStandaloneFreeRouterTargets,
   extractVerifiedCliToolUsage,
   inspectShellReadBypass,
   inspectShellWriteBypass,
@@ -116,6 +117,16 @@ function sleepMs(ms) {
   }
 }
 
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
 function acquireLock(convId) {
   ensureStateDir();
   const lockPath = `${stateFileFor(convId)}.lock`;
@@ -123,44 +134,89 @@ function acquireLock(convId) {
   while (Date.now() <= deadline) {
     try {
       const fd = fs.openSync(lockPath, 'wx', 0o600);
+      const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString('hex')}`;
+      let ino = null;
       try {
-        fs.writeSync(fd, `${process.pid}\n`);
+        fs.writeSync(fd, `${token}\n`);
+        ino = fs.fstatSync(fd).ino;
       } finally {
         fs.closeSync(fd);
       }
-      return lockPath;
+      return { lockPath, token, ino };
     } catch (err) {
       if (err?.code !== 'EEXIST') return null;
       try {
         const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > LOCK_STALE_MS) {
-          fs.unlinkSync(lockPath);
-          continue;
+        const raw = fs.readFileSync(lockPath, 'utf8').trim();
+        const ageMs = Date.now() - st.mtimeMs;
+        if (ageMs > LOCK_STALE_MS) {
+          const pid = Number(raw.split(':')[0]);
+          const veryStale = ageMs > LOCK_STALE_MS * 2;
+          if (!veryStale && Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) {
+            sleepMs(10 + Math.floor(Math.random() * 10));
+            continue;
+          }
+          // Verify inode + token, rename to unique tombstone, and restore if a fresh lock slipped in.
+          const st2 = fs.statSync(lockPath);
+          const raw2 = fs.readFileSync(lockPath, 'utf8').trim();
+          if (st2.ino === st.ino && raw2 === raw) {
+            const tombstone = `${lockPath}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
+            fs.renameSync(lockPath, tombstone);
+            try {
+              const tst = fs.statSync(tombstone);
+              const traw = fs.readFileSync(tombstone, 'utf8').trim();
+              if (tst.ino !== st.ino || traw !== raw) {
+                try {
+                  fs.linkSync(tombstone, lockPath);
+                } catch {
+                  // another process already created a new lock
+                }
+              }
+            } finally {
+              try {
+                fs.unlinkSync(tombstone);
+              } catch {
+                // ignore
+              }
+            }
+            continue;
+          }
         }
       } catch {
         continue;
       }
-      sleepMs(10);
+      sleepMs(10 + Math.floor(Math.random() * 10));
     }
   }
   return null;
 }
 
-function releaseLock(lockPath) {
-  if (!lockPath) return;
+function releaseLock(lock) {
+  if (!lock?.lockPath) return;
   try {
-    fs.unlinkSync(lockPath);
+    const st = fs.statSync(lock.lockPath);
+    const raw = fs.readFileSync(lock.lockPath, 'utf8').trim();
+    if (st.ino === lock.ino && raw === lock.token) {
+      fs.unlinkSync(lock.lockPath);
+    }
   } catch {
     // ignore
   }
 }
 
-function withSessionLock(convId, fn) {
-  const lockPath = acquireLock(convId);
+function withSessionLock(convId, fn, onLockTimeout) {
+  const lock = acquireLock(convId);
+  if (!lock) {
+    if (typeof onLockTimeout === 'function') return onLockTimeout();
+    return {
+      decision: 'deny',
+      reason: '[rule-guard] Session state lock is busy; retry this call.',
+    };
+  }
   try {
     return fn();
   } finally {
-    releaseLock(lockPath);
+    releaseLock(lock);
   }
 }
 
@@ -284,7 +340,7 @@ function evaluateReadBudget(state, opts, nowMs) {
   const hasFailed = Boolean(state.freeRouterFailed[resolved]);
   const frInstalled = hasFreeRouterInstalled();
 
-  // Small files (<= 200L) always pass
+  // Files <= 200L always pass whole reads (single cap applies only to > 250L files)
   if (!isMultiEligible && requestedLines <= MAX_ANALYZED_SINGLE_LINES) {
     return { allowed: true, dirty: false };
   }
@@ -362,7 +418,7 @@ function evaluateReadBudget(state, opts, nowMs) {
   // Allow 1-repeat override ONLY when:
   //   - free-router is NOT installed, OR
   //   - free-router genuinely failed on this file (fallback), OR
-  //   - file was ALREADY analyzed via free_analyze_files (for deep audits needing extra slices).
+  //   - file was ALREADY analyzed via free_analyze_files AND read via read_file (not shell; for deep audits needing extra slices).
   // NEVER allow blind 2x repeat bypass on unanalyzed files when free-router is installed!
   const escapePermitted = !frInstalled || hasFailed || (wasAnalyzed && channel === 'read_file');
   if (escapePermitted) {
@@ -468,19 +524,43 @@ export function handleMcpToolTracker(payload, nowMs = Date.now()) {
             '[rule-guard] Invalid free_analyze_files call: provide non-empty `paths` array and a concrete `instruction` (>= 10 chars).',
         };
       }
+      for (const p of paths) {
+        if (isProtectedSecretPath(p, cwd)) {
+          return {
+            decision: 'deny',
+            reason: `[rule-guard] Blocked free_analyze_files targeting protected secret file (${path.basename(p)}).`,
+          };
+        }
+      }
       return withSessionLock(convId, () => {
         const state = loadState(convId);
-        state.lastFreeAnalyzeAt = nowMs;
-        state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
-        state.fileReadRanges = state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
-        state.recentLargeReads = {};
+        const nextAnalyzed = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+        const nextRanges =
+          state.fileReadRanges && typeof state.fileReadRanges === 'object' ? { ...state.fileReadRanges } : {};
+        let recorded = 0;
         for (const p of paths) {
           const res = resolveCanonicalPath(p, cwd);
-          if (res) {
-            state.analyzedFiles[res] = nowMs;
-            delete state.fileReadRanges[res];
+          try {
+            if (res && fs.existsSync(res) && fs.statSync(res).isFile()) {
+              nextAnalyzed[res] = nowMs;
+              delete nextRanges[res];
+              recorded += 1;
+            }
+          } catch {
+            // ignore inaccessible/nonexistent paths
           }
         }
+        if (recorded === 0) {
+          return {
+            decision: 'deny',
+            reason:
+              '[rule-guard] Invalid free_analyze_files call: none of the provided `paths` exist as regular files.',
+          };
+        }
+        state.lastFreeAnalyzeAt = nowMs;
+        state.analyzedFiles = nextAnalyzed;
+        state.fileReadRanges = nextRanges;
+        state.recentLargeReads = {};
         saveState(convId, state);
         return { decision: 'allow' };
       });
@@ -553,42 +633,56 @@ export function handlePostToolUse(payload, nowMs = Date.now()) {
     const targets = [];
     if (mcpTool === 'free_analyze_files' && Array.isArray(toolArgs.paths)) {
       for (const p of toolArgs.paths) {
-        if (typeof p === 'string' && p.trim()) targets.push(resolveCanonicalPath(p, cwd));
+        if (typeof p === 'string' && p.trim() && !isProtectedSecretPath(p, cwd)) {
+          targets.push(resolveCanonicalPath(p, cwd));
+        }
       }
-    } else if (mcpTool === 'free_write_draft' && typeof toolArgs.output_path === 'string' && toolArgs.output_path.trim()) {
+    } else if (
+      mcpTool === 'free_write_draft' &&
+      typeof toolArgs.output_path === 'string' &&
+      toolArgs.output_path.trim() &&
+      !isProtectedSecretPath(toolArgs.output_path, cwd)
+    ) {
       targets.push(resolveCanonicalPath(toolArgs.output_path, cwd));
     }
     if (targets.length === 0) return {};
 
-    withSessionLock(convId, () => {
-      const state = loadState(convId);
-      state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
-      for (const res of targets) {
-        if (!res) continue;
-        if (errorText) {
-          state.freeRouterFailed[res] = nowMs;
-        } else {
-          delete state.freeRouterFailed[res];
+    withSessionLock(
+      convId,
+      () => {
+        const state = loadState(convId);
+        state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
+        for (const res of targets) {
+          if (!res) continue;
+          if (errorText) {
+            state.freeRouterFailed[res] = nowMs;
+          } else {
+            delete state.freeRouterFailed[res];
+          }
         }
-      }
-      saveState(convId, state);
-    });
+        saveState(convId, state);
+      },
+      () => ({})
+    );
     return {};
   }
 
   if (toolName === 'run_command' && errorText) {
     const cmdVal = args.CommandLine ?? args.command ?? '';
-    const cli = extractVerifiedCliToolUsage(cmdVal, cwd);
-    const targets = [...cli.analyzePaths, ...cli.draftPaths];
+    const targets = extractStandaloneFreeRouterTargets(cmdVal, cwd);
     if (targets.length === 0) return {};
-    withSessionLock(convId, () => {
-      const state = loadState(convId);
-      state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
-      for (const res of targets) {
-        if (res) state.freeRouterFailed[res] = nowMs;
-      }
-      saveState(convId, state);
-    });
+    withSessionLock(
+      convId,
+      () => {
+        const state = loadState(convId);
+        state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
+        for (const res of targets) {
+          if (res) state.freeRouterFailed[res] = nowMs;
+        }
+        saveState(convId, state);
+      },
+      () => ({})
+    );
   }
 
   return {};
@@ -1138,7 +1232,7 @@ export function handlePreInvocationGuard(payload) {
         },
       ],
     };
-  });
+  }, () => ({}));
 }
 
 function main() {

@@ -66,7 +66,7 @@ function checkFile(filePath) {
   if (ext === '.py') {
     return runCheck('python3', [
       '-c',
-      'import ast, sys\ntry:\n  ast.parse(open(sys.argv[1], "rb").read(), filename=sys.argv[1])\nexcept SyntaxError as e:\n  print(f"{e.__class__.__name__}: {e.msg} (line {e.lineno}, col {e.offset})", file=sys.stderr)\n  if e.text: print(e.text.rstrip(), file=sys.stderr)\n  sys.exit(1)',
+      'import ast, sys\ntry:\n  with open(sys.argv[1], "rb") as f:\n    ast.parse(f.read(), filename=sys.argv[1])\nexcept SyntaxError as e:\n  print(f"{e.__class__.__name__}: {e.msg} (line {e.lineno}, col {e.offset})", file=sys.stderr)\n  sys.exit(1)',
       filePath,
     ]);
   }

@@ -72,6 +72,7 @@ export const PROTECTED_SECRET_ABS_SET = new Set(
   })
 );
 export const SSH_DIR_ABS = realpathSafe(path.join(HOME_DIR, '.ssh'));
+const SECRET_BACKUP_SUFFIX_RE = /(?:\.(?:bak|old|tmp|orig)|~)+$/i;
 
 export function isProtectedSecretPath(rawPath, cwd) {
   if (!rawPath || typeof rawPath !== 'string') return false;
@@ -87,12 +88,15 @@ export function isProtectedSecretPath(rawPath, cwd) {
   const canonical = realpathSafe(normalized);
   for (const candidate of [normalized, canonical]) {
     if (PROTECTED_SECRET_ABS_SET.has(candidate)) return true;
+    const stripped = candidate.replace(SECRET_BACKUP_SUFFIX_RE, '');
+    if (stripped !== candidate && PROTECTED_SECRET_ABS_SET.has(stripped)) return true;
     const dir = path.dirname(candidate);
     const base = path.basename(candidate);
+    const baseStripped = base.replace(SECRET_BACKUP_SUFFIX_RE, '');
     if (
       (dir === SSH_DIR_ABS || dir === path.join(HOME_DIR, '.ssh')) &&
-      /^id_[A-Za-z0-9._-]+$/.test(base) &&
-      !base.endsWith('.pub')
+      /^id_[A-Za-z0-9._-]+$/.test(baseStripped) &&
+      !baseStripped.endsWith('.pub')
     ) {
       return true;
     }
@@ -324,6 +328,16 @@ export function splitShellChains(cmd) {
         i += 1;
         continue;
       }
+      if (ch === '&') {
+        const prev = i > 0 ? cleaned[i - 1] : '';
+        const next = cleaned[i + 1] || '';
+        const isRedirectOrPipe = prev === '>' || prev === '<' || prev === '|' || next === '>';
+        if (!isRedirectOrPipe) {
+          if (cur.trim()) out.push(cur.trim());
+          cur = '';
+          continue;
+        }
+      }
       if (ch === ';' || ch === '\n') {
         if (cur.trim()) out.push(cur.trim());
         cur = '';
@@ -377,6 +391,7 @@ export function splitShellPipes(chain) {
     if (parenDepth === 0 && ch === '|' && chain[i + 1] !== '|') {
       if (cur.trim()) out.push(cur.trim());
       cur = '';
+      if (chain[i + 1] === '&') i += 1;
       continue;
     }
     cur += ch;
@@ -1011,7 +1026,12 @@ export function extractVerifiedCliToolUsage(cmdLine, cwd = process.cwd()) {
             for (const f of candidateFiles) {
               const resolved = resolveCanonicalPath(f, effectiveCwd);
               try {
-                if (resolved && fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+                if (
+                  resolved &&
+                  !isProtectedSecretPath(resolved, effectiveCwd) &&
+                  fs.existsSync(resolved) &&
+                  fs.statSync(resolved).isFile()
+                ) {
                   result.analyzePaths.push(resolved);
                 }
               } catch {
@@ -1038,7 +1058,9 @@ export function extractVerifiedCliToolUsage(cmdLine, cwd = process.cwd()) {
           }
           if (outPath && instr.trim().length >= 15) {
             const resolved = resolveCanonicalPath(outPath, effectiveCwd);
-            if (resolved) result.draftPaths.push(resolved);
+            if (resolved && !isProtectedSecretPath(resolved, effectiveCwd)) {
+              result.draftPaths.push(resolved);
+            }
           }
         } else if (sub === 'agent') {
           result.usedAgent = true;
@@ -1055,6 +1077,20 @@ export function extractVerifiedCliToolUsage(cmdLine, cwd = process.cwd()) {
     }
   }
   return result;
+}
+
+export function extractStandaloneFreeRouterTargets(cmdLine, cwd = process.cwd()) {
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return [];
+  const { commandWithoutBodies } = extractHeredocs(cmdLine);
+  const chains = splitShellChains(commandWithoutBodies);
+  if (chains.length !== 1) return [];
+  const pipes = splitShellPipes(chains[0]);
+  if (pipes.length !== 1) return [];
+  const { tokens } = tokenizeShellSegment(pipes[0]);
+  const { bin, rest } = unwrapCommandTokens(tokens);
+  if (bin !== 'free-router' || (rest[0] !== 'analyze' && rest[0] !== 'draft')) return [];
+  const cli = extractVerifiedCliToolUsage(commandWithoutBodies, cwd);
+  return [...cli.analyzePaths, ...cli.draftPaths];
 }
 
 export function isRepoWideSearchCommand(cmdVal, cwd, repoRoot) {
