@@ -1088,7 +1088,8 @@ export function extractStandaloneFreeRouterTargets(cmdLine, cwd = process.cwd())
   if (pipes.length !== 1) return [];
   const { tokens } = tokenizeShellSegment(pipes[0]);
   const { bin, rest } = unwrapCommandTokens(tokens);
-  if (bin !== 'free-router' || (rest[0] !== 'analyze' && rest[0] !== 'draft')) return [];
+  if (bin !== 'free-router' || (rest[0] !== 'analyze' && rest[0] !== 'draft' && rest[0] !== 'agent')) return [];
+  if (rest[0] === 'agent') return ['__agent__'];
   const cli = extractVerifiedCliToolUsage(commandWithoutBodies, cwd);
   return [...cli.analyzePaths, ...cli.draftPaths];
 }

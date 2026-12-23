@@ -12,7 +12,11 @@ description: >-
 ## Coordinator
 - Prefer `Neon (High)` — never `Carbon`/`Opus`. If started on `Neon (xHigh)` for a non-extreme task, switch self to `Neon (High)` via `swarm(action="model")`.
 - **Start & finish hygiene**: On repos with `origin` and a clean tracked tree, run `git pull --ff-only` before spawning authors. Before concluding, review final `git diff`, commit/push verified milestones, update `<project>/HANDOFF.md` (< 40 lines), and kill **all** workers (including `monitor` and `bench`).
-- **Briefs (ALL phases — audits, editors, AND `verifier`)**: Give exact Tier 0 CLI syntax (`~/.local/bin/free-router analyze -i "<q>" <files...>` for > 250L files/logs or ≥ 2 files > 200L; `~/.local/bin/free-router draft -o <out> -i "<spec>" -c <refs...>` for > 60L draftable / > 100L general new files), `codegraph explore "<q>"` first if `.codegraph/` exists, `~/.local/bin/bg-build` (serialized via exclusive lock, cap `-j4`/`--maxWorkers=4`) / `~/.local/bin/bench-run`, and stay under the **200K** context cap (read cap tightens to 140L at 185K).
+- **Briefs (ALL phases — audits, editors, AND `verifier`)**: Mandate maximum Tier 0 (`~/.local/bin/free-router`) offloading without lowering quality:
+  - **Phase 1 audits**: batch files into `~/.local/bin/free-router analyze -i "<q>" <files...>` (> 180L files/logs or ≥ 2 files > 120L); ask follow-ups instead of dumping > 160L slices directly.
+  - **Phase 2 authors/fixers**: use `~/.local/bin/free-router draft -o <out> -i "<spec>" -c <refs...>` for new files (> 45L tests/docs/scripts, > 75L general) AND `~/.local/bin/free-router agent -w "<worktree>" -T "<spec>"` for bounded multi-file / > 150L edits, refactors, test suites, or doc updates (always review `git diff` + fix subtle edge cases + run tests).
+  - **Phase 3 `verifier`**: run a Tier-0 first-pass diff review via `~/.local/bin/free-router ask --diff-range <base>..HEAD "<review prompt>"` (or `free-router analyze` on touched files) BEFORE reading targeted slices.
+  - Include `codegraph explore "<q>"` first if `.codegraph/` exists, `~/.local/bin/bg-build` (serialized via exclusive lock, cap `-j4`/`--maxWorkers=4`) / `~/.local/bin/bench-run`, and stay under the **200K** context cap (read cap tightens to 110L at 185K).
 - **Workspaces & build serialization**: Use `workspace: "share"` when ≥ 2 workers edit or build concurrently, or centralize full builds/tests on `bench`/`integrator` so workers do not fight for CPU/IO.
 - Avoid empty board-poll turns.
 - Kill finished workers promptly (`Neon` workers before 3 min idle; `integrator` once merged) instead of leaving them idling in `swarm_wait`.
@@ -21,8 +25,8 @@ description: >-
 - **Monitor**: skip on short swarms (< ~15 min); when used, pin strictly to `Helium (Low)`.
 - **No cross-phase `fork`**: spawn fresh workers from concise briefs instead of `fork`ing large audit workers (avoids 150K+ cache-miss spikes).
 
-## Worker Tier Ladder (Default to `Helium (Low)`; Escalate Only When Justified)
-- **`Helium (Low)` *(default)***: `monitor`, `bench`, recon/mapping, log triage, docs, `HANDOFF.md`, dedicated test-writing/boilerplate/lint/simple-integration workers (paired with `free-router draft`). Do **not** escalate these to `Helium (High)`/`Neon` or bundle 400-line test suites inside `Neon` feature workers.
-- **`Helium (Medium)` *(or `Helium (High)` for bounded multi-file scope)***: standard bugfixes/features, Phase 1 repo audits (starting with `free-router analyze`), and `integrator` (config parity + merge/build verification).
-- **`Neon (Low/Medium)` *(cap ≤ 2 `Neon` workers/swarm)***: complex core logic, non-trivial refactors, subtle debugging, independent `verifier` / security-perf review (offload > 60-line new test files to `free-router draft` or a `Helium (Low)` test worker).
+## Worker Tier Ladder (Default to `Helium (Low)` + `free-router`; Escalate Only When Justified)
+- **`Helium (Low)` *(default)***: `monitor`, `bench`, recon/mapping, log triage, docs, `HANDOFF.md`, dedicated test-writing/boilerplate/lint/simple-integration workers (paired with `free-router analyze` / `draft` / `agent`). Do **not** escalate these to `Helium (High)`/`Neon` or bundle 400-line test suites inside `Neon` feature workers.
+- **`Helium (Medium)` *(prefer over `Helium (High)` when `free-router` handles heavy reading/drafting/bulk edits)***: standard bugfixes/features, Phase 1 repo audits (starting with `free-router analyze`), and `integrator` (config parity + merge/build verification).
+- **`Neon (Low/Medium)` *(cap ≤ 2 `Neon` workers/swarm)***: complex core logic, non-trivial refactors, subtle debugging, independent `verifier` / security-perf review (start with `free-router ask --diff-range` / `analyze`; offload > 45L new test files to `free-router draft` or a `Helium (Low)` test worker).
 - **`Neon (High/xHigh)`**: coordinator only, or ≤ 1 deep architecture/bug worker (never parallel heavy workers, never `Neon (xHigh)` idling in `swarm_wait`).

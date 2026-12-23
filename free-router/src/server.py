@@ -1486,6 +1486,8 @@ def handle_tool_call(name: str, args: dict) -> dict:
                     "content": (
                         "You are a concise, precise code & document analyst. "
                         "Lines are prefixed with 1-based line numbers (`N: ...`); cite those exact line numbers. "
+                        "Strictly ground every symbol, path, constant, and line number in the provided files—never invent unseen names. "
+                        "Keep output concise and structured. "
                         "Do NOT run tools or modify files; answer directly from the provided content."
                     ),
                 },
@@ -1576,8 +1578,8 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 {"role": "system", "content": guardrails},
                 {"role": "user", "content": str(args["task"])},
             ]
-            reply, _model_used = call_opencode(messages, cfg, cwd=str(ws), auto_approve=True, timeout_override=timeout_s)
-            return {"content": [{"type": "text", "text": reply}], "isError": False}
+            reply, model_used = call_opencode(messages, cfg, cwd=str(ws), auto_approve=True, timeout_override=timeout_s)
+            return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
         return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
     except Exception as exc:

@@ -784,5 +784,40 @@ class CatalogParityTests(unittest.TestCase):
             self.assertEqual(env_path.read_text(encoding="utf-8").strip(), "DEEPSEEK_ASK_MODELS=infron/live:free")
 
 
+class AgentAndCliAskTests(unittest.TestCase):
+    def test_free_agent_task_includes_model_footer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(server, "call_opencode", return_value=("Applied fix", "opencode-go/glm-5.3")):
+                res = server.handle_tool_call(
+                    "free_agent_task",
+                    {"workspace_dir": tmp, "task": "Update module"},
+                )
+        self.assertFalse(res["isError"])
+        self.assertIn("Applied fix", res["content"][0]["text"])
+        self.assertIn("[free-router: opencode-go/glm-5.3]", res["content"][0]["text"])
+
+    def test_cli_ask_diff_range_and_cwd_flags(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        cli_path = Path(__file__).resolve().parent.parent / "free-router" / "bin" / "free-router"
+        loader = importlib.machinery.SourceFileLoader("free_router_cli", str(cli_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        cli = importlib.util.module_from_spec(spec)
+        loader.exec_module(cli)
+
+        parser = cli.build_parser()
+        ns = parser.parse_args(["ask", "--diff-range", "main..HEAD", "-C", "/tmp", "Review changes"])
+        self.assertEqual(ns.diff_range, "main..HEAD")
+        self.assertEqual(ns.cwd, "/tmp")
+        self.assertEqual(ns.max_tokens, 4096)
+
+        with mock.patch.object(cli.subprocess, "run") as run_mock:
+            run_mock.return_value = mock.Mock(returncode=0, stdout="diff --git a/x b/x\n+ok\n")
+            out = cli.read_git_diff(diff_range="main..HEAD", cwd="/tmp")
+            self.assertIn("diff --git", out)
+            self.assertEqual(run_mock.call_args[0][0], ["git", "-C", "/tmp", "diff", "main..HEAD"])
+
+
 if __name__ == "__main__":
     unittest.main()

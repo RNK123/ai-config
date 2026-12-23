@@ -123,11 +123,17 @@ def cmd_agent(ns: argparse.Namespace) -> None:
     )
 
 
-def read_git_diff(staged_only: bool = False) -> str:
-    cmds = [["git", "diff", "--cached"]] if staged_only else [["git", "diff"], ["git", "diff", "--cached"]]
+def read_git_diff(staged_only: bool = False, diff_range: str | None = None, cwd: str | None = None) -> str:
+    base_cmd = ["git", "-C", resolve_path(cwd)] if cwd else ["git"]
+    if diff_range:
+        cmds = [[*base_cmd, "diff", diff_range]]
+    elif staged_only:
+        cmds = [[*base_cmd, "diff", "--cached"]]
+    else:
+        cmds = [[*base_cmd, "diff"], [*base_cmd, "diff", "--cached"]]
     for cmd in cmds:
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=10, check=False)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=15, check=False)
             if proc.returncode == 0 and proc.stdout.strip():
                 diff = proc.stdout
                 if len(diff) > DIFF_CHAR_CAP:
@@ -140,8 +146,12 @@ def read_git_diff(staged_only: bool = False) -> str:
 
 def cmd_ask(ns: argparse.Namespace) -> None:
     prompt = resolve_text(ns.prompt, ns.prompt_file, "prompt")
-    if ns.diff or ns.staged:
-        diff_text = read_git_diff(staged_only=bool(ns.staged))
+    if ns.diff or ns.staged or ns.diff_range:
+        diff_text = read_git_diff(
+            staged_only=bool(ns.staged),
+            diff_range=ns.diff_range,
+            cwd=ns.cwd,
+        )
         if not diff_text:
             sys.stderr.write("free-router: warning: git diff is empty; sending prompt without diff.\n")
         else:
@@ -328,20 +338,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_analyze = sub.add_parser("analyze", help="Summarize/map files (>300 lines or multiple >200 lines)")
+    p_analyze = sub.add_parser("analyze", help="Summarize/map files (>180 lines or multiple >120 lines)")
     p_analyze.add_argument("-i", "--instruction", help="Analysis instruction (or '-' / stdin, or trailing positional text)")
     p_analyze.add_argument("--instruction-file", help="Read instruction from file")
     p_analyze.add_argument("-p", "--paths", dest="flag_paths", action="extend", nargs="+", help="Alias for file paths to analyze")
-    p_analyze.add_argument("--max-tokens", type=int, default=4096)
+    p_analyze.add_argument("--max-tokens", type=int, default=6144)
     p_analyze.add_argument("paths", nargs="*", help="File paths to analyze (plus optional trailing instruction)")
     p_analyze.set_defaults(func=cmd_analyze)
 
-    p_draft = sub.add_parser("draft", help="Generate a standalone file (>60 lines) directly to disk")
+    p_draft = sub.add_parser("draft", help="Generate a standalone file (>45L tests/docs/scripts, >75L general) directly to disk")
     p_draft.add_argument("-o", "--output", required=True, help="Output file path")
     p_draft.add_argument("-c", "--context", action="extend", nargs="+", help="Reference/context file paths")
     p_draft.add_argument("-i", "--instruction", help="Generation instruction (or '-' / stdin, or positional text)")
     p_draft.add_argument("--instruction-file", help="Read instruction from file")
-    p_draft.add_argument("--max-tokens", type=int, default=4096)
+    p_draft.add_argument("--max-tokens", type=int, default=8192)
     p_draft.add_argument("extra", nargs="*", help="Optional positional instruction and/or context file paths")
     p_draft.set_defaults(func=cmd_draft)
 
@@ -353,12 +363,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("task_pos", nargs="?", help="Optional positional task description")
     p_agent.set_defaults(func=cmd_agent)
 
-    p_ask = sub.add_parser("ask", help="Long-form drafting or independent second opinion")
+    p_ask = sub.add_parser("ask", help="Long-form drafting, diff review, or independent second opinion")
     p_ask.add_argument("-s", "--system", help="Optional system prompt")
-    p_ask.add_argument("--max-tokens", type=int, default=2048)
+    p_ask.add_argument("--max-tokens", type=int, default=4096)
     p_ask.add_argument("--prompt-file", help="Read prompt from file")
     p_ask.add_argument("--diff", action="store_true", help="Attach current git diff (falls back to --cached, capped at 120K chars)")
     p_ask.add_argument("--staged", action="store_true", help="Attach staged git diff (--cached, capped at 120K chars)")
+    p_ask.add_argument("--diff-range", help="Attach git diff for a revision range (e.g. main..HEAD or HEAD~3..HEAD)")
+    p_ask.add_argument("-C", "--cwd", help="Repository directory for --diff/--staged/--diff-range")
     p_ask.add_argument("prompt", nargs="?", help="Prompt text (or '-' / stdin)")
     p_ask.set_defaults(func=cmd_ask)
 
