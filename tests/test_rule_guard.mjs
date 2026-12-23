@@ -132,9 +132,9 @@ test('two distinct 150L files second denied even after analyzing a different fil
   // Analyzing f0 must NOT exempt unanalyzed f1 + f2 from multi-file gating
   const an = handleMcpToolTracker({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_analyze_files', Arguments: JSON.stringify({ paths: [f0], instruction: 'map functions with line numbers' }) } } });
   assert.equal(an.decision, 'allow');
-  const r1 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f1, StartLine: 1, EndLine: 60 } } });
+  const r1 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f1, StartLine: 1, EndLine: 65 } } });
   assert.equal(r1.decision, 'allow');
-  const r2 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f2, StartLine: 1, EndLine: 60 } } });
+  const r2 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f2, StartLine: 1, EndLine: 65 } } });
   assert.equal(r2.decision, 'deny');
 });
 
@@ -796,4 +796,173 @@ test('analyzed file shell read gives accurate message and allows 1-repeat overri
     toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
   });
   assert.equal(a3.decision, 'deny', '1-repeat override must be consumed after one use');
+});
+
+test('4-file edit_file gate requires >= 80L total touched (tiny surgical fixes stay allowed)', () => {
+  const files = ['s1.js', 's2.js', 's3.js', 's4.js'].map((n) => {
+    const p = path.join(tmpDir, n);
+    writeFile(p, 20);
+    return p;
+  });
+  const cidTiny = convId();
+  for (const fp of files) {
+    const r = handleEditGuard({
+      conversationId: cidTiny,
+      cwd: tmpDir,
+      toolCall: { name: 'edit_file', args: { Path: fp, Edits: [{ Target: 'line1', Replacement: makeLines(10) }] } },
+    });
+    assert.equal(r.decision, 'allow', `tiny surgical edit on ${path.basename(fp)} (<80L total) must stay allowed`);
+  }
+
+  const cidBig = convId();
+  for (let i = 0; i < 3; i++) {
+    assert.equal(
+      handleEditGuard({
+        conversationId: cidBig,
+        cwd: tmpDir,
+        toolCall: { name: 'edit_file', args: { Path: files[i], Edits: [{ Target: 'line1', Replacement: makeLines(25) }] } },
+      }).decision,
+      'allow'
+    );
+  }
+  const r4 = handleEditGuard({
+    conversationId: cidBig,
+    cwd: tmpDir,
+    toolCall: { name: 'edit_file', args: { Path: files[3], Edits: [{ Target: 'line1', Replacement: makeLines(25) }] } },
+  });
+  assert.equal(r4.decision, 'deny', '4th file reaching >=80L total must nudge free_agent_task');
+  assert.match(r4.reason || '', /free_agent_task/);
+});
+
+test('.system_generated/steps and .system_generated/swarm exempt from multi-file and slice read blocks', () => {
+  const swarmDir = path.join(tmpDir, '.system_generated', 'swarm');
+  const stepDir = path.join(tmpDir, '.system_generated', 'steps', '159');
+  fs.mkdirSync(swarmDir, { recursive: true });
+  fs.mkdirSync(stepDir, { recursive: true });
+  const members = path.join(swarmDir, 'members.json');
+  const stepOut = path.join(stepDir, 'output.txt');
+  writeFile(members, 150);
+  writeFile(stepOut, 150);
+
+  const cid = convId();
+  assert.equal(
+    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: members } } }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: stepOut } } }).decision,
+    'allow'
+  );
+
+  // Slices across large host-generated files also stay exempt from cumulative cap
+  const bigStep = path.join(stepDir, 'big_output.txt');
+  writeFile(bigStep, 300);
+  assert.equal(
+    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigStep, StartLine: 1, EndLine: 100 } } }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigStep, StartLine: 101, EndLine: 200 } } }).decision,
+    'allow'
+  );
+});
+
+test('narrow <= 60L surgical read_file slices with explicit bounds allowed across 2 unanalyzed files; > 60L blocked', () => {
+  const fa = path.join(tmpDir, 'surg_a.js');
+  const fb = path.join(tmpDir, 'surg_b.js');
+  writeFile(fa, 200);
+  writeFile(fb, 200);
+
+  const cidNarrow = convId();
+  assert.equal(
+    handleReadGuard({ conversationId: cidNarrow, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: fa, StartLine: 10, EndLine: 60 } } }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleReadGuard({ conversationId: cidNarrow, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: fb, StartLine: 110, EndLine: 165 } } }).decision,
+    'allow'
+  );
+
+  const cidWide = convId();
+  assert.equal(
+    handleReadGuard({ conversationId: cidWide, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: fa, StartLine: 1, EndLine: 65 } } }).decision,
+    'allow'
+  );
+  const rWide2 = handleReadGuard({ conversationId: cidWide, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: fb, StartLine: 1, EndLine: 65 } } });
+  assert.equal(rWide2.decision, 'deny', 'slices > 60L across 2 unanalyzed files must still trigger free_analyze_files');
+});
+
+test('handleSwarmGuard blocks helium-xhigh, enforces <= 2 Neon workers per swarm, and pins monitor to helium-low', () => {
+  const cid = convId();
+
+  // Helium xHigh & tiered-xhigh blocked
+  for (const badModel of ['gemini-helium-xhigh', 'gemini-helium-tiered-xhigh']) {
+    const r = handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-x', model: badModel, brief: 'Work' } },
+    });
+    assert.equal(r.decision, 'deny', `${badModel} must be blocked`);
+  }
+
+  // Monitor must be pinned strictly to helium-low
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'monitor', model: 'gemini-helium-medium', brief: 'Watch' } },
+    }).decision,
+    'deny'
+  );
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'monitor-1', brief: 'Watch' } },
+    }).decision,
+    'deny'
+  );
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'monitor', model: 'gemini-helium-low', brief: 'Watch' } },
+    }).decision,
+    'allow'
+  );
+
+  // <= 2 Neon workers per swarm; 3rd denied
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'neon-a', model: 'gemini-4-neon-low', brief: 'Core A' } },
+    }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'neon-b', model: 'gemini-4-neon-medium', brief: 'Core B' } },
+    }).decision,
+    'allow'
+  );
+  const r3 = handleSwarmGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'swarm', args: { action: 'add', name: 'neon-c', model: 'gemini-4-neon-low', brief: 'Core C' } },
+  });
+  assert.equal(r3.decision, 'deny', '3rd distinct Neon worker must be blocked');
+  assert.match(r3.reason || '', /caps Neon workers at 2/);
+
+  // Quota-recovery model switch remains allowed for non-xhigh targets
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'model', name: 'fixer', model: 'gemini-4-neon-low' } },
+    }).decision,
+    'allow'
+  );
 });

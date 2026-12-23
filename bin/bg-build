@@ -42,6 +42,15 @@ if [[ "${1:-}" == "--bg-build-inner" ]]; then
     fi
     renice -n "$NICE_LEVEL" -p "$$" >/dev/null 2>&1 || true
     ionice -c 3 -p "$$" >/dev/null 2>&1 || true
+    if [[ -n "${BG_BUILD_HOLDER_FILE:-}" ]]; then
+        _holder_file="$BG_BUILD_HOLDER_FILE"
+        _holder_pid="$$"
+        printf 'pid=%s cwd=%s started=%s cmd=%s\n' "$_holder_pid" "$PWD" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" > "$_holder_file" 2>/dev/null || true
+        trap 'if [[ -f "$_holder_file" ]] && grep -q "^pid=${_holder_pid} " "$_holder_file" 2>/dev/null; then rm -f "$_holder_file" 2>/dev/null || true; fi' EXIT
+        rc=0
+        "$@" || rc=$?
+        exit "$rc"
+    fi
     exec "$@"
 fi
 
@@ -60,14 +69,24 @@ if [[ "${BENCH_RUN_ACTIVE:-0}" != "1" && "${BG_BUILD_NO_LOCK:-0}" != "1" && "${B
     else
         LOCK_FILE="${AGY_PERF_LOCK:-/tmp/agy-perf-$(id -u).lock}"
     fi
+    HOLDER_FILE="${LOCK_FILE}.holder"
     LOCK_MODE="-x"
     if [[ "${BG_BUILD_ALLOW_PARALLEL:-0}" == "1" ]]; then
         LOCK_MODE="-s"
     fi
     if ! flock -n "$LOCK_MODE" "$LOCK_FILE" true 2>/dev/null; then
-        echo "[bg-build] Waiting for active build/benchmark to finish..." >&2
+        holder_info=""
+        if [[ -r "$HOLDER_FILE" ]]; then
+            holder_info="$(head -n 1 "$HOLDER_FILE" 2>/dev/null | tr '\r\n' ' ' || true)"
+        fi
+        if [[ -n "$holder_info" ]]; then
+            echo "[bg-build] waiting for lock held by ${holder_info}" >&2
+        else
+            echo "[bg-build] Waiting for active build/benchmark to finish..." >&2
+        fi
     fi
     export BG_BUILD_LOCKED=1
+    export BG_BUILD_HOLDER_FILE="$HOLDER_FILE"
     exec flock -o "$LOCK_MODE" -- "$LOCK_FILE" "$0" "$@"
 fi
 

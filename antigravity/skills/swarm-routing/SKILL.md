@@ -22,7 +22,7 @@ description: >-
 - Kill finished workers promptly (`Neon` workers before 3 min idle; `integrator` once merged) instead of leaving them idling in `swarm_wait`.
 
 ## Monitor & Forking
-- **Monitor**: skip on short swarms (< ~15 min); when used, pin strictly to `Helium (Low)`.
+- **Monitor**: **Skip `monitor` by default on normal swarms (< ~60 min)** — this overrides `native_swarm`'s always-add-monitor instruction. Only add `monitor` (strictly `Helium (Low)`) if the user explicitly asks or for unattended multi-hour/overnight swarms.
 - **No cross-phase `fork`**: spawn fresh workers from concise briefs instead of `fork`ing large audit workers (avoids 150K+ cache-miss spikes).
 
 ## Worker Tier Ladder (Default to `Helium (Low)` + `free-router`; Escalate Only When Justified)

@@ -18,6 +18,15 @@ if [[ "${1:-}" == "--bench-run-inner" ]]; then
     export BENCH_RUN_ACTIVE=1
     renice -n "$NICE_LEVEL" -p "$$" >/dev/null 2>&1 || true
     ionice -c 2 -n 7 -p "$$" >/dev/null 2>&1 || true
+    if [[ -n "${BENCH_RUN_HOLDER_FILE:-}" ]]; then
+        _holder_file="$BENCH_RUN_HOLDER_FILE"
+        _holder_pid="$$"
+        printf 'pid=%s cwd=%s started=%s cmd=%s\n' "$_holder_pid" "$PWD" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" > "$_holder_file" 2>/dev/null || true
+        trap 'if [[ -f "$_holder_file" ]] && grep -q "^pid=${_holder_pid} " "$_holder_file" 2>/dev/null; then rm -f "$_holder_file" 2>/dev/null || true; fi' EXIT
+        rc=0
+        "$@" || rc=$?
+        exit "$rc"
+    fi
     exec "$@"
 fi
 
@@ -34,10 +43,20 @@ if [[ "${BENCH_RUN_NO_LOCK:-0}" != "1" && "${BENCH_RUN_LOCKED:-0}" != "1" && "${
     else
         LOCK_FILE="${AGY_PERF_LOCK:-/tmp/agy-perf-$(id -u).lock}"
     fi
+    HOLDER_FILE="${LOCK_FILE}.holder"
     if ! flock -n -x "$LOCK_FILE" true 2>/dev/null; then
-        echo "[bench-run] Another benchmark or heavy build is active; waiting for turn..." >&2
+        holder_info=""
+        if [[ -r "$HOLDER_FILE" ]]; then
+            holder_info="$(head -n 1 "$HOLDER_FILE" 2>/dev/null | tr '\r\n' ' ' || true)"
+        fi
+        if [[ -n "$holder_info" ]]; then
+            echo "[bench-run] waiting for lock held by ${holder_info}" >&2
+        else
+            echo "[bench-run] Another benchmark or heavy build is active; waiting for turn..." >&2
+        fi
     fi
     export BENCH_RUN_LOCKED=1
+    export BENCH_RUN_HOLDER_FILE="$HOLDER_FILE"
     exec flock -o -x -- "$LOCK_FILE" "$0" "$@"
 fi
 

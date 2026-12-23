@@ -60,6 +60,7 @@ const HIGH_CTX_ANALYZED_CUMULATIVE_LINES = 220;
 const HIGH_CTX_THRESHOLD = 185_000;
 const MULTI_FILE_WINDOW_MS = 10 * 60 * 1000;
 const MULTI_FILE_MIN_SLICE = 40;
+const NARROW_SURGICAL_SLICE_MAX = 60;
 const MULTI_FILE_MAX_OTHER_FILES = 1; // 1st >120L file allowed (up to slice cap); 2nd triggers free_analyze_files
 const ANALYZED_TTL_MS = 30 * 60 * 1000;
 const FAILED_FALLBACK_TTL_MS = 5 * 60 * 1000;
@@ -71,6 +72,8 @@ const AGENT_EDIT_WINDOW_MS = 15 * 60 * 1000;
 const AGENT_EDIT_MIN_FILES = 3;
 const AGENT_EDIT_MIN_LINES = 150;
 const AGENT_EDIT_HARD_FILES = 4;
+const AGENT_EDIT_HARD_MIN_LINES = 80;
+const MAX_NEON_WORKERS_PER_SWARM = 2;
 const AGENT_BYPASS_TTL_MS = 15 * 60 * 1000;
 const CODEGRAPH_TTL_MS = 20 * 60 * 1000;
 const CODEGRAPH_RG_MAX_WITHOUT_CALL = 1;
@@ -82,14 +85,18 @@ const STATE_DIR = path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ??
 
 const FORBIDDEN_SWARM_MODEL_RE = /\b(carbon|opus)\b|helium.*xhigh|xhigh.*helium/i;
 const NEON_XHIGH_RE = /\bneon\b.*xhigh|xhigh.*\bneon\b/i;
+const NEON_MODEL_RE = /\bneon\b/i;
+const HELIUM_LOW_RE = /helium.*low|low.*helium/i;
+const MONITOR_NAME_RE = /^monitor(?:-|$)/;
 const STEP_OUTPUT_PATH_RE = /\/\.system_generated\/steps\/\d+\/output\.txt$/;
+const HOST_GENERATED_PATH_RE = /\/\.system_generated\/(?:steps|swarm)\//;
 
 const SWARM_BRIEF_FOOTER =
   '\n\n[Mandatory rules — auto-enforced]\n' +
   '- Tier 0 (`~/.local/bin/free-router`, $0 quota — maximize usage without lowering quality; NO shell cat/heredoc bypasses):\n' +
   '  • Analyze >180L files/logs (or >=2 files >120L) BEFORE reading: `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
   '  • Draft new files >45L (tests/docs/scripts) or >75L (general): `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
-  '  • Delegate bounded multi-file/bulk edits (>=3 files & >150L, or >=4 files of mechanical/refactor/test/doc work): `~/.local/bin/free-router agent -w "<dir>" -T "<spec>"` (always review `git diff` + run tests)\n' +
+  '  • Delegate bounded multi-file/bulk edits (>=3 files & >150L, or >=4 files & >=80L of mechanical/refactor/test/doc work): `~/.local/bin/free-router agent -w "<dir>" -T "<spec>"` (always review `git diff` + run tests)\n' +
   '  • First-pass diff/code review & synthesis: `~/.local/bin/free-router ask --diff-range <base>..HEAD "<review prompt>"` (or `--diff`)\n' +
   '- CodeGraph: run `codegraph explore "<query>"` BEFORE grep/find/read_file whenever `.codegraph/` exists.\n' +
   '- Builds/tests/benchmarks: wrap builds/tests/linters with `~/.local/bin/bg-build` (cap `-j4`/`--maxWorkers=4`; serialized via lock) and benchmarks with `~/.local/bin/bench-run`.\n' +
@@ -340,10 +347,19 @@ function evaluateReadBudget(state, opts, nowMs) {
     end,
     requestedLines,
     hasSlice,
+    hasExplicitBounds,
     hasByteOffset,
+    isHostGenerated,
     escapeKey,
     channel, // 'read_file' | 'shell'
   } = opts;
+
+  const isNarrowSurgicalSlice =
+    channel === 'read_file' &&
+    Boolean(hasExplicitBounds) &&
+    requestedLines > 0 &&
+    requestedLines <= NARROW_SURGICAL_SLICE_MAX;
+  const countsTowardMulti = !isHostGenerated && !isNarrowSurgicalSlice && requestedLines > MULTI_FILE_MIN_SLICE;
 
   const isLargeFile = lineCount > LARGE_FILE_MIN_LINES;
   const isMultiEligible = lineCount > MULTI_FILE_MIN_LINES;
@@ -391,12 +407,12 @@ function evaluateReadBudget(state, opts, nowMs) {
     targetDesc = hasSlice
       ? `${channel === 'shell' ? 'Shell read' : 'Slice'} of ${base} (${lineCount}L file) requests ${requestedLines} lines (> ${singleCap}L cap${ctxNote}).`
       : `Whole-file ${channel === 'shell' ? 'shell read' : 'read'} of ${base} has ${lineCount} lines (> ${singleCap}L cap${ctxNote}).`;
-  } else if (isLargeFile && !wasAnalyzed && !hasFailed && projectedLines > unanalyzedCumCap && existingLines > 0) {
+  } else if (!isHostGenerated && isLargeFile && !wasAnalyzed && !hasFailed && projectedLines > unanalyzedCumCap && existingLines > 0) {
     denyKind = 'cumulative';
     targetDesc =
       `Cumulative reads on unanalyzed ${base} (${lineCount}L) would reach ${projectedLines} lines ` +
       `(already read ${existingLines}L; cap ${unanalyzedCumCap}L${ctxNote}). Do NOT split large files into multiple slices.`;
-  } else if (isLargeFile && wasAnalyzed && !hasFailed && projectedLines > analyzedCumCap && existingLines > 0) {
+  } else if (!isHostGenerated && isLargeFile && wasAnalyzed && !hasFailed && projectedLines > analyzedCumCap && existingLines > 0) {
     denyKind = 'analyzed_cumulative';
     targetDesc =
       `Cumulative reads on analyzed ${base} (${lineCount}L) would reach ${projectedLines} lines ` +
@@ -405,7 +421,7 @@ function evaluateReadBudget(state, opts, nowMs) {
     isMultiEligible &&
     !wasAnalyzed &&
     !hasFailed &&
-    requestedLines > MULTI_FILE_MIN_SLICE &&
+    countsTowardMulti &&
     !state.recentLargeReads[resolved]
   ) {
     const recentOtherFiles = Object.keys(state.recentLargeReads).filter(
@@ -421,9 +437,9 @@ function evaluateReadBudget(state, opts, nowMs) {
   }
 
   const recordAllowed = () => {
-    if (isMultiEligible) {
+    if (isMultiEligible && !isHostGenerated) {
       state.fileReadRanges[resolved] = { ts: nowMs, ranges: projectedRanges };
-      if (!wasAnalyzed && requestedLines > MULTI_FILE_MIN_SLICE) {
+      if (!wasAnalyzed && countsTowardMulti) {
         state.recentLargeReads[resolved] = nowMs;
       }
       return true;
@@ -799,6 +815,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
   if (ALLOWLIST_BASENAMES.has(base) || BINARY_EXTS.has(ext) || isFreeRouterStepOutput(resolved)) {
     return { decision: 'allow' };
   }
+  const isHostGenerated = HOST_GENERATED_PATH_RE.test(resolved.replace(/\\/g, '/'));
 
   const lineCount = countLinesFast(resolved);
   const hasStart = args.StartLine !== undefined && args.StartLine !== null;
@@ -840,7 +857,9 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
         end,
         requestedLines,
         hasSlice: hasStart || hasEnd,
+        hasExplicitBounds: hasStart && hasEnd,
         hasByteOffset,
+        isHostGenerated,
         escapeKey,
         channel: 'read_file',
       },
@@ -974,7 +993,7 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
     const agentFailed = Boolean(state.freeRouterFailed.__agent__);
     const exceedsAgentThreshold =
       (fileCount >= AGENT_EDIT_MIN_FILES && totalChanged >= AGENT_EDIT_MIN_LINES) ||
-      fileCount >= AGENT_EDIT_HARD_FILES;
+      (fileCount >= AGENT_EDIT_HARD_FILES && totalChanged >= AGENT_EDIT_HARD_MIN_LINES);
 
     if (exceedsAgentThreshold && hasFreeRouterInstalled() && !recentAgent && !bypassActive && !agentFailed) {
       const escapeKey = `agent:${resolved}`;
@@ -1032,8 +1051,38 @@ export function handleSwarmGuard(payload) {
 
   if (action === 'add') {
     const name = targetName;
+    if (MONITOR_NAME_RE.test(name) && (!model || !HELIUM_LOW_RE.test(model))) {
+      return {
+        decision: 'deny',
+        reason:
+          `[rule-guard] Worker "${name}" violates swarm-routing policy: monitor workers must be pinned strictly to "gemini-helium-low" ` +
+          `(got "${model || 'default'}"). Skip monitor by default on swarms < ~60 min.`,
+      };
+    }
+
+    if (model && NEON_MODEL_RE.test(model) && name && name !== 'coordinator') {
+      const convId = payload?.conversationId || 'default';
+      const capVerdict = withSessionLock(convId, () => {
+        const state = loadState(convId);
+        const existing =
+          state.swarmNeonWorkers && typeof state.swarmNeonWorkers === 'object' ? state.swarmNeonWorkers : {};
+        if (!existing[name] && Object.keys(existing).length >= MAX_NEON_WORKERS_PER_SWARM) {
+          return {
+            decision: 'deny',
+            reason:
+              `[rule-guard] Cannot spawn Neon worker "${name}": swarm already has ${Object.keys(existing).length} Neon workers ` +
+              `(${Object.keys(existing).join(', ')}). swarm-routing caps Neon workers at ${MAX_NEON_WORKERS_PER_SWARM}/swarm — use Helium (Low/Medium) instead.`,
+          };
+        }
+        state.swarmNeonWorkers = { ...existing, [name]: Date.now() };
+        saveState(convId, state);
+        return null;
+      });
+      if (capVerdict) return capVerdict;
+    }
+
     const brief = typeof args.brief === 'string' ? args.brief : '';
-    if (name !== 'monitor' && brief.trim()) {
+    if (!MONITOR_NAME_RE.test(name) && brief.trim()) {
       const hasFrAnalyze = /free-router\s+analyze\s+-i\b/i.test(brief);
       const hasFrAgent = /free-router\s+agent\b/i.test(brief);
       const hasBg = /bg-build|bench-run/i.test(brief);
