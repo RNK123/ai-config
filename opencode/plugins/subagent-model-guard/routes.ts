@@ -23,7 +23,6 @@ export const GO_ECO_ROUTES = [
   "opencode-go/minimax-m3.1-flash",
   "opencode-go/glm-5.3",
   "opencode-go/hy4",
-  ...GO_OFF_QUOTA_ROUTES,
 ]
 
 export const GO_PRO_ROUTES = [
@@ -54,9 +53,8 @@ export const GO_HEAVY_ROUTES = [
 export const PRIMARY_ROUTES = [
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
-  "infron/deepseek/deepseek-v4.1-flash-1017:free",
-  "opencode/deepseek-v4.1-flash-free",
   "opencode/muse-ember-1.1-free",
+  "opencode/deepseek-v4.1-flash-free",
 ]
 
 export const ZEN_FREE_ROUTES = [
@@ -79,8 +77,6 @@ export const CODING_WORKER_ROUTES = [
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/glm-5.3",
-  "infron/deepseek/deepseek-v4.1-flash-1017:free",
-  "infron/qwen/qwen3.8-27b:free",
   "opencode/muse-ember-1.1-free",
   "opencode-go/hy4-flash",
   "opencode-go/mimo-v2.6-flash",
@@ -156,12 +152,11 @@ export const VISION_ROUTES = [
   "tokenlab/Gemma-4-31B-IT",
   "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
   "tokenlab/MiniCPM-V-4.7-35B-A3B",
-  "infron/deepseek/deepseek-v4.1-flash-1017:free",
   "openrouter/nvidia/nemotron-3.5-super-vl:free",
 ]
 
 export const MEGA_ROUTES = [
-  "infron/deepseek/deepseek-v4.1-flash-1017:free",
+  "opencode/muse-ember-1.1-free",
   "tokenlab/DeepSeek-V4.1-Flash",
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
@@ -169,7 +164,6 @@ export const MEGA_ROUTES = [
   "opencode-go/muse-ember-1.1",
   "opencode-go/hy4-flash",
   "opencode-go/subq-savant-1.4-free",
-  "opencode/muse-ember-1.1-free",
   "opencode/hy4-flash-free",
   "apinex/free/deepseek-v4-pro-0813",
   "apinex/free/minimax-m3.1-flash",
@@ -212,6 +206,7 @@ export const SUMMARIZER_ROUTES = [
 export const FREE_UNION_ROUTES = [
   ...PRIMARY_ROUTES,
   ...CODING_WORKER_ROUTES,
+  ...GO_OFF_QUOTA_ROUTES,
   ...GO_ECO_ROUTES,
   ...GO_PRO_ROUTES,
   ...ZEN_FREE_ROUTES,
@@ -224,8 +219,8 @@ export const FREE_UNION_ROUTES = [
   ...SUMMARIZER_ROUTES,
 ]
 
-export const PAID_P1_ROUTES = [
-  ...GO_REVIEWER_ONLY_ROUTES,
+// OpenRouter $5-capped P1 backup routes (only for `reviewer` when Go 5h pool is full).
+export const OPENROUTER_P1_ROUTES = [
   "openrouter/reflection/beam-1.0-501b-a23b",
   "openrouter/mistralai/mistral-5-flash",
   "openrouter/mistralai/mistral-5-nano",
@@ -234,6 +229,13 @@ export const PAID_P1_ROUTES = [
   "openrouter/anthropic/claude-haiku-5.5",
   "openrouter/openai/gpt-6-luna",
   "openrouter/meta/muse-glimmer-1.5",
+]
+
+// Reviewer-restricted routes (Go reviewer-only + OpenRouter P1 backups).
+// Both require `reviewer` (unless `allowPaidP1ForAll=true`) and are gated by quota pacing.
+export const PAID_P1_ROUTES = [
+  ...GO_REVIEWER_ONLY_ROUTES,
+  ...OPENROUTER_P1_ROUTES,
 ]
 
 export const PAID_P2_ROUTES = [
@@ -257,7 +259,6 @@ export const REVIEWER_FREE_ROUTES = [
   "opencode-go/hy4",
   "opencode-go/step-5",
   "opencode/muse-ember-1.1-free",
-  "infron/qwen/qwen3.8-27b:free",
   "tokenlab/DeepSeek-V4.1-Flash",
   "apinex/free/qwen-3.8-max",
   "apinex/free/deepseek-v4-pro-0813",
@@ -265,12 +266,21 @@ export const REVIEWER_FREE_ROUTES = [
 ]
 
 // Free & Go-included routes allowed per agent (own matrix row). `worker`,
-// `general` and `explore` share the coding/primary/GoEco/Zen/secondary failover
-// union so they can spread across providers and fail over cleanly on 429.
+// `general` and `explore` share the coding/primary/GoOffQuota/GoEco/Zen/secondary
+// failover union so they can spread across providers and fail over cleanly on 429.
+const WORKER_ALLOWED_ROUTES = [
+  ...CODING_WORKER_ROUTES,
+  ...PRIMARY_ROUTES,
+  ...GO_OFF_QUOTA_ROUTES,
+  ...GO_ECO_ROUTES,
+  ...ZEN_FREE_ROUTES,
+  ...SECONDARY_FREE_ROUTES,
+]
+
 export const AGENT_FREE_ROUTES: Record<string, string[]> = {
-  worker: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES],
-  general: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES],
-  explore: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES],
+  worker: WORKER_ALLOWED_ROUTES,
+  general: WORKER_ALLOWED_ROUTES,
+  explore: WORKER_ALLOWED_ROUTES,
   architect: ARCHITECT_ROUTES,
   vision: VISION_ROUTES,
   mega: MEGA_ROUTES,
@@ -283,19 +293,19 @@ export const AGENT_FREE_ROUTES: Record<string, string[]> = {
   plan: PRIMARY_ROUTES,
 }
 
-// Suggestion pools: for each agent, the routes that are valid for THAT agent,
-// grouped by provider (one suggestion per provider, best first).
+// Suggestion pools: derived strictly from AGENT_FREE_ROUTES so every suggested
+// route is guaranteed to be accepted by the guard for that agent.
 export const SUGGESTION_POOLS: Record<string, string[]> = {
-  worker: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES, ...MEGA_ROUTES, ...FAST_ROUTES],
-  general: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES, ...MEGA_ROUTES, ...FAST_ROUTES],
-  explore: [...CODING_WORKER_ROUTES, ...PRIMARY_ROUTES, ...GO_ECO_ROUTES, ...ZEN_FREE_ROUTES, ...SECONDARY_FREE_ROUTES, ...MEGA_ROUTES, ...FAST_ROUTES],
+  worker: WORKER_ALLOWED_ROUTES,
+  general: WORKER_ALLOWED_ROUTES,
+  explore: WORKER_ALLOWED_ROUTES,
   architect: ARCHITECT_ROUTES,
   vision: VISION_ROUTES,
   mega: MEGA_ROUTES,
   fast: FAST_ROUTES,
   uncensored: UNCENSORED_ROUTES,
   summarizer: SUMMARIZER_ROUTES,
-  reviewer: [...REVIEWER_FREE_ROUTES, "opencode-go/glm-5.4", "opencode-go/qwen4-max", "openrouter/reflection/beam-1.0-501b-a23b"],
+  reviewer: [...REVIEWER_FREE_ROUTES, ...PAID_P1_ROUTES],
 }
 
 export const FREE_KEYS = new Set(FREE_UNION_ROUTES.map((r) => r.toLowerCase()))
@@ -321,8 +331,8 @@ export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   general: "opencode-go/muse-ember-1.1",
   explore: "opencode-go/deepseek-v4.1-flash",
   vision: "opencode-go/mimo-v2.6-flash",
-  mega: "infron/deepseek/deepseek-v4.1-flash-1017:free",
-  boss: "infron/deepseek/deepseek-v4.1-flash-1017:free",
+  mega: "opencode/muse-ember-1.1-free",
+  boss: "opencode/muse-ember-1.1-free",
   fast: "tokenlab/Gemma-4-31B-IT",
   summarizer: "tokenlab/Qwen4-35B-A3B",
   reviewer: "opencode-go/mimo-v2.6-pro",

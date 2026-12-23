@@ -6,7 +6,8 @@
 //  1. Anti-nested spawn: a session that has a parentID (i.e. a subagent) can
 //     never spawn another subagent (defense in depth on top of the `subagent`
 //     permission deny in opencode.json). Parent lookup is cached per session;
-//     fails open (with a log) only if ctx.session.get throws.
+//     known children are always denied and lookup errors fail closed (with a
+//     log, uncached so transient blips can recover on retry).
 //  2. Route policy derived from AGENTS.md section 2 matrix:
 //       - paid Infron (infron/... without :free)   -> always denied
 //       - groq                                      -> always denied
@@ -426,19 +427,22 @@ export default {
 
     // --- primary session check (anti-nested spawn) -------------------------
     // Returns true when the session is primary (no parentID), false when it
-    // is a subagent session. Fails open (true) when the lookup throws/no
-    // session object, logging the reason.
+    // is a subagent session or lookup is ambiguous/fails (fail-closed, uncached
+    // so transient errors recover on retry).
     async function isPrimarySession(sessionID: string): Promise<boolean> {
       if (!sessionID) return true
       const cached = primaryCache.get(sessionID)
       if (cached !== undefined) return cached
+      if (parentSessionOf.has(sessionID) || childToActive.has(sessionID) || recentlyEndedChildren.has(sessionID)) {
+        return false
+      }
       if (typeof ctx?.session?.get !== "function") return true
       try {
         const res = await ctx.session.get({ sessionID })
         const session = unwrapData(res)
         if (!session || typeof session !== "object") {
-          logWarn("session lookup returned no session (fail-open)", `session=${sessionID}`)
-          return true
+          logWarn("session lookup returned no session (fail-closed)", `session=${sessionID}`)
+          return false
         }
         const parentID = stringOrEmpty(session.parentID ?? session.parentId ?? session.parent?.id)
         if (parentID) setBounded(parentSessionOf, sessionID, parentID)
@@ -446,8 +450,8 @@ export default {
         setBounded(primaryCache, sessionID, primary)
         return primary
       } catch (error) {
-        logWarn("session lookup failed (fail-open)", `session=${sessionID}`, errorMessage(error))
-        return true
+        logWarn("session lookup failed (fail-closed)", `session=${sessionID}`, errorMessage(error))
+        return false
       }
     }
 
@@ -521,7 +525,8 @@ export default {
       const hist = spawnHistory[provider]
       if (!hist) return []
       const kept = hist.filter((ts) => now - ts < openRouterWindowMs)
-      spawnHistory[provider] = kept
+      if (kept.length > 0) spawnHistory[provider] = kept
+      else delete spawnHistory[provider]
       return kept
     }
 
@@ -552,8 +557,9 @@ export default {
       const list = activeByParent.get(parentSession)
       if (list) list.push(id)
       else activeByParent.set(parentSession, [id])
-      const hist = spawnHistory[route.provider] ?? (spawnHistory[route.provider] = [])
+      const hist = pruneHistory(now, route.provider)
       hist.push(now)
+      spawnHistory[route.provider] = hist
       if (callID) {
         callToActive.set(callID, {
           activeId: id,
@@ -817,7 +823,7 @@ export default {
         const alternatives = freeAlternatives(agent, { excludeKeys: new Set([route.key]), excludeProviders: new Set([provider]) })
         logInfo("blocked", `session=${parentSession}`, `agent=${agent}`, `route=${route.display}`, `tour=${bucket.tourKey}`, `provider-cap=${current}/${cap}`)
         throw new Error(
-          `[subagent-model-guard] Cap de concurrence atteint pour le provider "${provider}" (${current}/${cap} actif(s) — ${CAPPED_PROVIDERS.has(provider) ? "5 RPM partagés, max 1 worker" : "cap provider"}) : ` +
+          `[subagent-model-guard] Cap de concurrence atteint pour le provider "${provider}" (${current}/${cap} actif(s) — ${CAPPED_PROVIDERS.has(provider) ? "max 1 worker concurrent ; limite upstream 5 RPM non fenêtrée localement" : "cap provider"}) : ` +
             `attends la fin d'un worker actif ou choisis un autre provider : ${altText(alternatives)}.`,
         )
       }
@@ -853,6 +859,15 @@ export default {
           )
         }
       }
+    }
+
+    // Synchronous check-and-commit helper: keep ZERO `await` between final
+    // capacity/window checks and mutating bucket + active registry.
+    function reserveProviderSlot(agent: string, route: ParsedRoute, sessionKey: string, bucket: any, now: number, callID: string) {
+      enforceProviderCapacity(agent, route, sessionKey, bucket, now)
+      bucket.routes.set(route.key, route.display)
+      bucket.providers.add(providerOf(route))
+      registerActive(sessionKey, agent, route, bucket.tourKey, now, callID)
     }
 
     async function beforeTool(event: any) {
@@ -976,14 +991,9 @@ export default {
         )
       }
 
-      // (c) Provider spread, active-provider exclusivity, caps, sliding window.
-      enforceProviderCapacity(agent, route, sessionKey, bucket, now)
-
-      // Commit: bucket + active registry.
+      // (c) Synchronous final check + commit (no await between check and reserve).
       const callID = callIDOf(event)
-      bucket.routes.set(route.key, route.display)
-      bucket.providers.add(providerOf(route))
-      registerActive(sessionKey, agent, route, bucket.tourKey, now, callID)
+      reserveProviderSlot(agent, route, sessionKey, bucket, now, callID)
       logInfo(
         "allow",
         `session=${sessionKey}`,

@@ -198,20 +198,33 @@ export default {
       }
     }
 
-    return Promise.all([
+    return Promise.allSettled([
       ctx.tool.hook("execute.before", beforeTool),
       ctx.tool.hook("execute.after", afterTool),
       ctx.session.hook("prompt", onPrompt),
-    ]).then((registrations) => () => {
-      counters.clear()
-      primaryCache.clear()
-      for (const r of registrations) {
-        try {
-          if (typeof r?.dispose === "function") void r.dispose()
-        } catch {
-          /* ignore */
+    ]).then((results) => {
+      const registrations: any[] = []
+      const errors: unknown[] = []
+      for (const r of results) {
+        if (r.status === "fulfilled") registrations.push(r.value)
+        else errors.push(r.reason)
+      }
+      const dispose = () => {
+        counters.clear()
+        primaryCache.clear()
+        for (const r of registrations) {
+          try {
+            if (typeof r?.dispose === "function") void r.dispose()
+          } catch {
+            /* ignore */
+          }
         }
       }
+      if (errors.length > 0) {
+        dispose()
+        throw errors[0]
+      }
+      return dispose
     })
   },
 }

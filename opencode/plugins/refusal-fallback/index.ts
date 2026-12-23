@@ -130,7 +130,7 @@ export default {
 
     // Try chain candidates from `startIndex`, handling compaction-portability
     // checks, model switches and the synthetic retry message.
-    async function tryFallback({ sessionID, messages, pending, originalModel, startIndex, detection, messageID }) {
+    async function tryFallback({ sessionID, messages, pending, originalModel, startIndex, detection, messageID, attemptedOut }) {
       const bindings = collectCompactionBindings(messages)
       let index = startIndex
 
@@ -204,9 +204,12 @@ export default {
           return true
         } catch (error) {
           logError("fallback switch/synthetic failed", sessionID, formatModel(candidate), errorMessage(error))
-          if (switched && pending) {
-            if (!(pending.attempted instanceof Set)) pending.attempted = new Set()
-            pending.attempted.add(candidateKey)
+          if (switched) {
+            if (attemptedOut instanceof Set) attemptedOut.add(candidateKey)
+            if (pending) {
+              if (!(pending.attempted instanceof Set)) pending.attempted = new Set()
+              pending.attempted.add(candidateKey)
+            }
           }
           index += 1
         }
@@ -255,6 +258,7 @@ export default {
             return
           }
           const start = startIndexFor(session.model, chain)
+          const attempted = new Set([modelKey(originalModel)])
           const started = await tryFallback({
             sessionID,
             messages,
@@ -263,20 +267,13 @@ export default {
             startIndex: start,
             detection,
             messageID,
+            attemptedOut: attempted,
           })
           markProcessed(state, messageID)
           if (started) return
 
           logWarn("chain exhausted without working fallback", sessionID, `original=${formatModel(originalModel)}`)
-          const current = await getSession(sessionID)
-          if (current && !sameModel(current.model, originalModel)) {
-            try {
-              await switchModel(sessionID, originalModel)
-              logInfo("restored model", sessionID, formatModel(originalModel), `(was ${formatModel(current.model)})`, "exhausted")
-            } catch (error) {
-              logError("restore failed", sessionID, formatModel(originalModel), errorMessage(error))
-            }
-          }
+          await restoreOriginal(sessionID, { originalModel, attempted }, "exhausted")
           return
         }
 
@@ -335,8 +332,10 @@ export default {
               const sid = data?.sessionID ?? data?.sessionId ?? data?.session?.id ?? data?.id
               if (typeof sid === "string" && sid) state.pending.delete(sid)
             }
-          } catch {
-            /* stream aborted or unsupported event type */
+          } catch (error) {
+            if (!controller.signal.aborted) {
+              logWarn("event.subscribe stream ended", errorMessage(error))
+            }
           }
         })()
       } catch (error) {

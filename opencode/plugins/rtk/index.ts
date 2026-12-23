@@ -21,24 +21,29 @@ import { basename, delimiter, dirname, isAbsolute, join } from "node:path"
 
 type Answer = { command?: string }
 
+const NEGATIVE_PROBE_TTL_MS = 30_000
 let cachedRtkPath: string | null = null
-let probedBin: { bin: string; capable: boolean } | null = null
+let probedBin: { bin: string; capable: boolean; expiresAt?: number } | null = null
 
 export function _resetCachedRtkPath(): void {
   cachedRtkPath = null
   probedBin = null
 }
 
+function isRegularRtkFile(filePath: string): boolean {
+  try {
+    return existsSync(filePath) && !statSync(filePath).isDirectory()
+  } catch {
+    return false
+  }
+}
+
 function probeDirsForRtk(dirs: string[], exts: string[]): string | null {
   for (const dir of dirs) {
     for (const ext of exts) {
       const fullPath = join(dir, `rtk${ext}`)
-      try {
-        if (existsSync(fullPath) && !statSync(fullPath).isDirectory()) {
-          return fullPath
-        }
-      } catch {
-        continue
+      if (isRegularRtkFile(fullPath)) {
+        return fullPath
       }
     }
   }
@@ -54,11 +59,7 @@ function reachableAsRtk(bin: string, exts: string[]): boolean {
   const fold = (s: string) => (process.platform === "win32" ? s.toLowerCase() : s)
   const name = fold(basename(bin))
   if (!isAbsolute(bin) || !exts.some((ext) => name === fold(`rtk${ext}`))) return false
-  try {
-    return existsSync(bin) && !statSync(bin).isDirectory()
-  } catch {
-    return false
-  }
+  return isRegularRtkFile(bin)
 }
 
 /**
@@ -78,7 +79,7 @@ function reachableAsRtk(bin: string, exts: string[]): boolean {
  * A directory named `rtk` is skipped rather than returned.
  */
 export function resolveRtkPath(): string | null {
-  if (cachedRtkPath && existsSync(cachedRtkPath)) return cachedRtkPath
+  if (cachedRtkPath && isRegularRtkFile(cachedRtkPath)) return cachedRtkPath
 
   const exts = process.platform === "win32"
     ? (process.env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM").split(";")
@@ -164,14 +165,22 @@ export function appendRtkDirToPath(env: Record<string, any>, rtkDir: string): vo
  * Cached per binary — this runs once per OpenCode session, not per tool call.
  */
 export function probeRtkHookOpencode(rtkBin: string): Promise<boolean> {
-  if (probedBin?.bin === rtkBin) return Promise.resolve(probedBin.capable)
+  if (
+    probedBin?.bin === rtkBin &&
+    (probedBin.capable || (probedBin.expiresAt !== undefined && Date.now() < probedBin.expiresAt))
+  ) {
+    return Promise.resolve(probedBin.capable)
+  }
   return new Promise((resolve) => {
     execFile(
       rtkBin,
       ["hook", "opencode", "--help"],
       { encoding: "utf8", timeout: 3000, windowsHide: true },
       (error) => {
-        if (error) return resolve(false)
+        if (error) {
+          probedBin = { bin: rtkBin, capable: false, expiresAt: Date.now() + NEGATIVE_PROBE_TTL_MS }
+          return resolve(false)
+        }
         probedBin = { bin: rtkBin, capable: true }
         resolve(true)
       }

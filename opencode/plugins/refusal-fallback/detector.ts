@@ -191,6 +191,16 @@ export function normalizeText(text) {
   return out
 }
 
+function stringifyErrorBody(body) {
+  if (typeof body === "string") return body
+  if (body === undefined || body === null) return ""
+  try {
+    return JSON.stringify(body)
+  } catch {
+    return String(body)
+  }
+}
+
 /**
  * Decide whether an assistant message is a refusal.
  *
@@ -201,12 +211,17 @@ export function detectRefusal(message) {
   if (!message || typeof message !== "object" || message.type !== "assistant") {
     return { refused: false }
   }
-  if (message.finish === "content-filter") {
-    return { refused: true, reason: "content-filter" }
-  }
   const content = Array.isArray(message.content) ? message.content : []
   const hasTool = content.some((part) => part && part.type === "tool")
   const finish = message.finish
+
+  // Tool calls are never refusals; tool-calls finish is never a refusal
+  // (takes precedence over content-filter and error heuristics).
+  if (hasTool || finish === "tool-calls") return { refused: false }
+
+  if (finish === "content-filter") {
+    return { refused: true, reason: "content-filter" }
+  }
   const text = content
     .filter((part) => part && part.type === "text" && typeof part.text === "string")
     .map((part) => part.text)
@@ -218,7 +233,7 @@ export function detectRefusal(message) {
     const errText = [
       text,
       message.error && typeof message.error === "object"
-        ? [message.error.type, message.error.message, message.error.response?.body].filter(Boolean).join(" ")
+        ? [message.error.type, message.error.message, stringifyErrorBody(message.error.response?.body)].filter(Boolean).join(" ")
         : typeof message.error === "string"
           ? message.error
           : "",
@@ -230,9 +245,6 @@ export function detectRefusal(message) {
     }
     return { refused: false }
   }
-
-  // Tool calls are never refusals; tool-calls finish is never a refusal.
-  if (hasTool || finish === "tool-calls") return { refused: false }
 
   if (!text.trim()) return { refused: false }
 
@@ -327,7 +339,7 @@ export function collectCompactionBindings(messages) {
     if (raw !== undefined && raw !== null) {
       if (typeof raw === "string") nativePresent = raw.trim().length > 0
       else if (Array.isArray(raw)) nativePresent = raw.length > 0
-      else if (typeof raw === "object") nativePresent = Object.keys(raw).length > 0
+      else if (typeof raw === "object") nativePresent = Object.values(raw).some((v) => v !== undefined)
       else nativePresent = true
     }
     if (!nativePresent) continue

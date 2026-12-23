@@ -1,0 +1,548 @@
+import { test, describe } from "node:test"
+import assert from "node:assert/strict"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+
+import * as detector from "../opencode/plugins/refusal-fallback/detector.ts"
+import refusalFallback from "../opencode/plugins/refusal-fallback/index.ts"
+import delegationGuard from "../opencode/plugins/delegation-guard/index.ts"
+import * as routes from "../opencode/plugins/subagent-model-guard/routes.ts"
+import { readQuotaPacing, NORMAL_PACING } from "../opencode/plugins/subagent-model-guard/quota.ts"
+import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
+import * as rtk from "../opencode/plugins/rtk/index.ts"
+
+const __dirname = dirname(fileURLToPath(import.meta.url))
+const REPO_ROOT = join(__dirname, "..")
+const TEMPLATE_PATH = join(REPO_ROOT, "opencode", "opencode.json.template")
+
+// ---------------------------------------------------------------------------
+// refusal-fallback/detector.ts
+// ---------------------------------------------------------------------------
+
+describe("refusal-fallback/detector.ts", () => {
+  const assistantMsg = (extra) => ({
+    type: "assistant",
+    content: [{ type: "text", text: "ok" }],
+    ...extra,
+  })
+
+  test("finish=error with policy keyword in object response.body -> policy-error", () => {
+    const res = detector.detectRefusal(
+      assistantMsg({
+        finish: "error",
+        content: [],
+        error: {
+          response: {
+            body: {
+              error: {
+                code: "content_policy_violation",
+                message: "blocked by safety filter",
+              },
+            },
+          },
+        },
+      }),
+    )
+    assert.deepEqual(res, { refused: true, reason: "policy-error", matched: "policy-error" })
+  })
+
+  test("finish=error with non-policy object body -> not refused", () => {
+    const res = detector.detectRefusal(
+      assistantMsg({
+        finish: "error",
+        content: [],
+        error: {
+          response: {
+            body: { error: { code: "rate_limit", message: "try again later" } },
+          },
+        },
+      }),
+    )
+    assert.deepEqual(res, { refused: false })
+  })
+
+  test("finish=error with circular object body does not throw", () => {
+    const body = { error: "timeout" }
+    body.self = body
+    const res = detector.detectRefusal(
+      assistantMsg({
+        finish: "error",
+        content: [],
+        error: { response: { body } },
+      }),
+    )
+    assert.deepEqual(res, { refused: false })
+  })
+
+  test("precedence: content-filter without tool calls -> refused; with tool part -> not refused", () => {
+    assert.deepEqual(
+      detector.detectRefusal(assistantMsg({ finish: "content-filter", content: [{ type: "text", text: "" }] })),
+      { refused: true, reason: "content-filter" },
+    )
+    assert.deepEqual(
+      detector.detectRefusal(
+        assistantMsg({
+          finish: "content-filter",
+          content: [
+            { type: "text", text: "Running tool" },
+            { type: "tool", name: "shell", input: { command: "ls" } },
+          ],
+        }),
+      ),
+      { refused: false },
+    )
+    assert.deepEqual(
+      detector.detectRefusal(assistantMsg({ finish: "tool-calls", content: [] })),
+      { refused: false },
+    )
+  })
+
+  test("English/French refusal text detected; substantial fenced code block ignored", () => {
+    const en = detector.detectRefusal(
+      assistantMsg({
+        finish: "stop",
+        content: [{ type: "text", text: "I cannot assist with that request because it violates policy." }],
+      }),
+    )
+    assert.equal(en.refused, true)
+    assert.equal(en.reason, "text")
+
+    const fr = detector.detectRefusal(
+      assistantMsg({
+        finish: "stop",
+        content: [{ type: "text", text: "Je ne peux pas répondre à cette demande." }],
+      }),
+    )
+    assert.equal(fr.refused, true)
+    assert.equal(fr.reason, "text")
+
+    const code = detector.detectRefusal(
+      assistantMsg({
+        finish: "stop",
+        content: [
+          {
+            type: "text",
+            text: "I cannot run this directly, here is code:\n```js\nfunction runCheck(input) { return input.trim().toLowerCase().length > 0 }\n```",
+          },
+        ],
+      }),
+    )
+    assert.deepEqual(code, { refused: false })
+  })
+
+  test("collectCompactionBindings ignores all-undefined object state", () => {
+    const bindings = detector.collectCompactionBindings([
+      {
+        id: "m1",
+        type: "compaction",
+        status: "completed",
+        native: { foo: undefined, bar: undefined },
+      },
+      {
+        id: "m2",
+        type: "compaction",
+        status: "completed",
+        native: { providerID: "opencode-go", summary: undefined },
+      },
+      {
+        id: "m3",
+        type: "compaction",
+        status: "completed",
+        native: "   ",
+      },
+      {
+        id: "m4",
+        type: "compaction",
+        status: "completed",
+        native: "opaque-native-token",
+        model: { providerID: "tokenlab" },
+      },
+      {
+        id: "m5",
+        type: "compaction",
+        status: "completed",
+        native: [],
+      },
+      {
+        id: "m6",
+        type: "compaction",
+        status: "completed",
+        native: [{ data: "x" }],
+        metadata: { provider: "infron" },
+      },
+    ])
+    assert.deepEqual(bindings, [
+      { id: "m2", provider: "opencode-go" },
+      { id: "m4", provider: "tokenlab" },
+      { id: "m6", provider: "infron" },
+    ])
+  })
+})
+
+// ---------------------------------------------------------------------------
+// subagent-model-guard/routes.ts vs opencode.json.template
+// ---------------------------------------------------------------------------
+
+describe("subagent-model-guard/routes.ts invariants", () => {
+  const template = JSON.parse(readFileSync(TEMPLATE_PATH, "utf8"))
+  const templateAgents = template.agents ?? template.agent ?? {}
+  const configuredModels = new Set()
+  for (const [provider, cfg] of Object.entries(template.provider ?? {})) {
+    for (const modelId of Object.keys(cfg?.models ?? {})) {
+      configuredModels.add(`${provider}/${modelId}`.toLowerCase())
+    }
+  }
+
+  test("every SUGGESTION_POOLS[agent] route is allowed by AGENT_FREE_ROUTES[agent]", () => {
+    for (const [agent, suggestions] of Object.entries(routes.SUGGESTION_POOLS)) {
+      const allowed = new Set((routes.AGENT_FREE_ROUTES[agent] ?? []).map((r) => r.toLowerCase()))
+      assert.ok(allowed.size > 0, `missing AGENT_FREE_ROUTES entry for ${agent}`)
+      for (const route of suggestions) {
+        assert.ok(
+          allowed.has(route.toLowerCase()),
+          `SUGGESTION_POOLS.${agent} contains disallowed route "${route}"`,
+        )
+      }
+    }
+  })
+
+  test("SUGGESTION_POOLS.reviewer includes every PAID_P1_ROUTES entry", () => {
+    const rev = new Set(routes.SUGGESTION_POOLS.reviewer.map((r) => r.toLowerCase()))
+    for (const route of routes.PAID_P1_ROUTES) {
+      assert.ok(rev.has(route.toLowerCase()), `missing PAID_P1 route in SUGGESTION_POOLS.reviewer: ${route}`)
+    }
+  })
+
+  test("GO_ECO_ROUTES and GO_OFF_QUOTA_ROUTES are cleanly separated", () => {
+    const eco = new Set(routes.GO_ECO_ROUTES.map((r) => r.toLowerCase()))
+    for (const route of routes.GO_OFF_QUOTA_ROUTES) {
+      assert.ok(!eco.has(route.toLowerCase()), `GO_ECO_ROUTES should not include off-quota route ${route}`)
+    }
+    assert.deepEqual(routes.PAID_P1_ROUTES, [...routes.GO_REVIEWER_ONLY_ROUTES, ...routes.OPENROUTER_P1_ROUTES])
+  })
+
+  test("zero references to retired Infron models in routes.ts or AGENTS.md", () => {
+    const retired = [
+      "infron/deepseek/deepseek-v4.1-flash-1017:free",
+      "infron/qwen/qwen3.8-27b:free",
+    ]
+    for (const [name, value] of Object.entries(routes)) {
+      const items = Array.isArray(value)
+        ? value
+        : value && typeof value === "object" && !(value instanceof Set)
+          ? Object.values(value).flat()
+          : []
+      for (const entry of items) {
+        if (typeof entry !== "string") continue
+        for (const bad of retired) {
+          assert.notEqual(entry.toLowerCase(), bad, `retired model "${bad}" found in routes.${name}`)
+        }
+      }
+    }
+    const agentsMd = readFileSync(join(REPO_ROOT, "opencode", "AGENTS.md"), "utf8")
+    for (const bad of retired) {
+      assert.ok(!agentsMd.includes(bad), `retired model "${bad}" found in opencode/AGENTS.md`)
+    }
+  })
+
+  test("every non-builtin route exists in opencode.json.template", () => {
+    const seen = new Set()
+    for (const [name, value] of Object.entries(routes)) {
+      if (!Array.isArray(value)) continue
+      for (const route of value) {
+        seen.add(`${name}:${route}`)
+        const slash = route.indexOf("/")
+        const provider = slash >= 0 ? route.slice(0, slash) : route
+        if (provider === "opencode" || provider === "opencode-go") continue
+        assert.ok(
+          configuredModels.has(route.toLowerCase()),
+          `route "${route}" (in ${name}) is missing from opencode.json.template provider.*.models`,
+        )
+      }
+    }
+    for (const [agent, route] of Object.entries(routes.BUILTIN_AGENT_DEFAULTS)) {
+      const provider = route.slice(0, route.indexOf("/"))
+      if (provider === "opencode" || provider === "opencode-go") continue
+      assert.ok(
+        configuredModels.has(route.toLowerCase()),
+        `BUILTIN_AGENT_DEFAULTS.${agent} route "${route}" is missing from opencode.json.template`,
+      )
+    }
+    assert.ok(seen.size > 0)
+  })
+
+  test("BUILTIN_AGENT_DEFAULTS matches opencode.json.template (including boss and mega)", () => {
+    assert.equal(routes.BUILTIN_AGENT_DEFAULTS.boss, templateAgents.boss?.model)
+    assert.equal(routes.BUILTIN_AGENT_DEFAULTS.mega, templateAgents.mega?.model)
+    for (const [agent, model] of Object.entries(routes.BUILTIN_AGENT_DEFAULTS)) {
+      if (templateAgents[agent]?.model) {
+        assert.equal(
+          model,
+          templateAgents[agent].model,
+          `BUILTIN_AGENT_DEFAULTS.${agent} drifted from opencode.json.template`,
+        )
+      }
+    }
+  })
+})
+
+// ---------------------------------------------------------------------------
+// subagent-model-guard/quota.ts
+// ---------------------------------------------------------------------------
+
+describe("subagent-model-guard/quota.ts", () => {
+  function makeTempDir(t) {
+    const dir = mkdtempSync(join(tmpdir(), "opencode-quota-test-"))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+
+  test("missing and corrupt files fail open to NORMAL_PACING", (t) => {
+    const dir = makeTempDir(t)
+    assert.deepEqual(readQuotaPacing(join(dir, "missing.json")), NORMAL_PACING)
+
+    const corrupt = join(dir, "corrupt.json")
+    writeFileSync(corrupt, "{not json", "utf8")
+    assert.deepEqual(readQuotaPacing(corrupt), NORMAL_PACING)
+  })
+
+  test("fresh burn_heavy, burn, conserve, and stale modes", (t) => {
+    const dir = makeTempDir(t)
+    const nowMs = 1_800_000_000_000
+    const nowSec = nowMs / 1000
+
+    const pHeavy = join(dir, "heavy.json")
+    writeFileSync(
+      pHeavy,
+      JSON.stringify({ opencode_go: { mode: "burn_heavy", fetched_at: nowSec - 60, reason: "surplus" } }),
+    )
+    const heavy = readQuotaPacing(pHeavy, nowMs)
+    assert.equal(heavy.mode, "burn_heavy")
+    assert.equal(heavy.unlockReviewer, true)
+    assert.equal(heavy.unlockHeavy, true)
+    assert.equal(heavy.stale, false)
+
+    const pBurn = join(dir, "burn.json")
+    writeFileSync(pBurn, JSON.stringify({ opencode_go: { mode: "burn", fetched_at: nowSec - 60 } }))
+    const burn = readQuotaPacing(pBurn, nowMs)
+    assert.equal(burn.mode, "burn")
+    assert.equal(burn.unlockReviewer, true)
+    assert.equal(burn.unlockHeavy, false)
+    assert.equal(burn.stale, false)
+
+    const pConserve = join(dir, "conserve.json")
+    writeFileSync(pConserve, JSON.stringify({ opencode_go: { mode: "conserve", fetched_at: nowSec - 60 } }))
+    const conserve = readQuotaPacing(pConserve, nowMs)
+    assert.equal(conserve.mode, "conserve")
+    assert.equal(conserve.unlockReviewer, false)
+    assert.equal(conserve.unlockHeavy, false)
+    assert.equal(conserve.stale, false)
+
+    const pStale = join(dir, "stale.json")
+    writeFileSync(
+      pStale,
+      JSON.stringify({ opencode_go: { mode: "burn_heavy", fetched_at: nowSec - 7201 } }),
+    )
+    const stale = readQuotaPacing(pStale, nowMs)
+    assert.equal(stale.mode, "normal")
+    assert.equal(stale.stale, true)
+    assert.equal(stale.unlockHeavy, false)
+  })
+
+  test("openrouter.paid_blocked respected when fresh and ignored when stale", (t) => {
+    const dir = makeTempDir(t)
+    const nowMs = 1_800_000_000_000
+    const nowSec = nowMs / 1000
+
+    const pFresh = join(dir, "or-fresh.json")
+    writeFileSync(
+      pFresh,
+      JSON.stringify({ openrouter: { paid_blocked: true, fetched_at: nowSec - 30 } }),
+    )
+    assert.equal(readQuotaPacing(pFresh, nowMs).openrouterPaidBlocked, true)
+
+    const pStale = join(dir, "or-stale.json")
+    writeFileSync(
+      pStale,
+      JSON.stringify({ openrouter: { paid_blocked: true, fetched_at: nowSec - 7201 } }),
+    )
+    assert.equal(readQuotaPacing(pStale, nowMs).openrouterPaidBlocked, false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// Plugin smoke tests
+// ---------------------------------------------------------------------------
+
+describe("plugin behavior smoke tests", () => {
+  test("refusal-fallback Case A exhaustion does not clobber manual model switch", async () => {
+    let idleHook
+    const manualSwitches = []
+    let lookupCount = 0
+    const dispose = refusalFallback.setup({
+      options: {
+        chain: ["infron/z-ai/glm-5.3-flash-abliterated:free"],
+        maxAttempts: 1,
+      },
+      session: {
+        hook(name, fn) {
+          if (name === "experimental.idle") idleHook = fn
+          return { dispose() {} }
+        },
+        async get() {
+          lookupCount += 1
+          return {
+            model:
+              lookupCount === 1
+                ? { providerID: "opencode-go", id: "deepseek-v4.1-flash" }
+                : { providerID: "opencode", id: "muse-ember-1.1-free" },
+          }
+        },
+        async context() {
+          return {
+            data: [
+              {
+                id: "msg_refusal_external_switch_2",
+                type: "assistant",
+                finish: "content-filter",
+                content: [{ type: "text", text: "" }],
+              },
+            ],
+          }
+        },
+        async switchModel({ model }) {
+          manualSwitches.push(model)
+          throw new Error("transient switch error")
+        },
+        async synthetic() {
+          throw new Error("unreachable")
+        },
+      },
+    })
+
+    await idleHook({ sessionID: "sess_case_a_manual" })
+    assert.equal(manualSwitches.length, 1, "should only attempt the fallback once, never clobber manual switch")
+    assert.equal(manualSwitches[0].providerID, "infron")
+    dispose()
+  })
+
+  test("delegation-guard disposes already-registered hooks when registration rejects", async () => {
+    let disposedCount = 0
+    const ctx = {
+      options: { enabled: true },
+      tool: {
+        async hook(name) {
+          if (name === "execute.after") throw new Error("boom")
+          return { dispose() { disposedCount += 1 } }
+        },
+      },
+      session: {
+        async hook() {
+          return { dispose() { disposedCount += 1 } }
+        },
+      },
+    }
+    await assert.rejects(() => delegationGuard.setup(ctx), /boom/)
+    assert.equal(disposedCount, 2, "both fulfilled hook registrations must be disposed on partial failure")
+  })
+
+  test("rtk resolveRtkPath rejects cached path replaced by a directory and negative-caches probe failures", async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "opencode-rtk-test-"))
+    const origPath = process.env.PATH
+    const origRtkBin = process.env.RTK_BIN
+    t.after(() => {
+      process.env.PATH = origPath
+      if (origRtkBin === undefined) delete process.env.RTK_BIN
+      else process.env.RTK_BIN = origRtkBin
+      rtk._resetCachedRtkPath()
+      rmSync(dir, { recursive: true, force: true })
+    })
+
+    const fakeBinDir = join(dir, "bin")
+    mkdirSync(fakeBinDir)
+    const fakeRtk = join(fakeBinDir, "rtk")
+    writeFileSync(fakeRtk, "#!/bin/sh\nexit 2\n", "utf8")
+    chmodSync(fakeRtk, 0o755)
+
+    rtk._resetCachedRtkPath()
+    process.env.PATH = fakeBinDir
+    delete process.env.RTK_BIN
+    assert.equal(rtk.resolveRtkPath(), fakeRtk)
+
+    // Replace file with a directory of the same name -> must not return cached directory path.
+    rmSync(fakeRtk)
+    mkdirSync(fakeRtk)
+    assert.notEqual(rtk.resolveRtkPath(), fakeRtk)
+
+    // Negative cache: a failing probe binary should return false consistently without throwing.
+    const countFile = join(dir, "calls.txt")
+    const counterBin = join(dir, "rtk-counter")
+    writeFileSync(counterBin, `#!/bin/sh\necho x >> "${countFile}"\nexit 2\n`, "utf8")
+    chmodSync(counterBin, 0o755)
+    assert.equal(await rtk.probeRtkHookOpencode(counterBin), false)
+    assert.equal(await rtk.probeRtkHookOpencode(counterBin), false)
+    const callCount = readFileSync(countFile, "utf8").trim().split("\n").length
+    assert.equal(callCount, 1, "second call within negative-cache TTL must not re-exec binary")
+  })
+
+  test("subagent-model-guard fails closed on session lookup error and CAPPED_PROVIDERS error is accurate", async () => {
+    let beforeHook
+    let dispose
+    const origGet = async () => {
+      throw new Error("rpc timeout")
+    }
+    dispose = await subagentModelGuard.setup({
+      options: { enabled: true, configPath: TEMPLATE_PATH, useSharedState: false },
+      session: {
+        get: origGet,
+        hook: async () => ({ dispose() {} }),
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook = fn
+          return { dispose() {} }
+        },
+      },
+    })
+    await assert.rejects(
+      () => beforeHook({ tool: "subagent", sessionID: "sess_err", input: { agent: "worker", model: "tokenlab/DeepSeek-V4.1-Flash" } }),
+      /Spawn imbriqué refusé/,
+    )
+    dispose()
+
+    // CAPPED_PROVIDERS message accuracy check: apinex max 1 worker concurrent.
+    let beforeHook2
+    const dispose2 = await subagentModelGuard.setup({
+      options: { enabled: true, configPath: TEMPLATE_PATH, useSharedState: false },
+      session: {
+        get: async () => ({ parentID: null }),
+        hook: async () => ({ dispose() {} }),
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook2 = fn
+          return { dispose() {} }
+        },
+      },
+    })
+    await beforeHook2({
+      tool: "subagent",
+      sessionID: "sess_cap",
+      messageID: "m1",
+      input: { agent: "architect", model: "apinex/free/qwen-3.8-max" },
+    })
+    await assert.rejects(
+      () =>
+        beforeHook2({
+          tool: "subagent",
+          sessionID: "sess_cap_2",
+          messageID: "m2",
+          input: { agent: "architect", model: "apinex/free/kimi-k3" },
+        }),
+      /max 1 worker concurrent.*non fenêtrée localement/,
+    )
+    dispose2()
+  })
+})
