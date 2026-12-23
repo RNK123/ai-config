@@ -43,11 +43,7 @@ OPENCODE_JSON_PATH = Path.home() / ".config" / "opencode" / "opencode.json"
 OPENCODE_AUTH_PATH = Path.home() / ".local" / "share" / "opencode" / "auth.json"
 ENV_PATH = Path.home() / ".gemini" / "config" / "free-router.env"
 
-OPENCODE_GO_OFF_QUOTA_MODELS = frozenset({
-    "subq-savant-1.4-free",
-    "beam-contributor",
-    "iceman-contributor-free",
-})
+OPENCODE_GO_OFF_QUOTA_MODELS = common.OPENCODE_GO_OFF_QUOTA_DEFAULT
 
 OPENCODE_GO_TTL_S = 300.0
 OPENROUTER_TTL_S = 600.0
@@ -668,7 +664,14 @@ def is_opencode_go_off_quota(label: str) -> bool:
     if "/" not in label:
         return False
     prov, mid = label.split("/", 1)
-    return prov.strip().lower() == "opencode-go" and mid.strip().lower() in OPENCODE_GO_OFF_QUOTA_MODELS
+    if prov.strip().lower() != "opencode-go":
+        return False
+    try:
+        import opencode_catalog as _oc_cat
+        off_quota = _oc_cat.get_go_off_quota_ids()
+    except Exception:
+        off_quota = OPENCODE_GO_OFF_QUOTA_MODELS
+    return mid.strip().lower() in off_quota
 
 
 def get_provider_pacing(

@@ -74,44 +74,10 @@ def load_opencode_providers() -> dict:
         return {}
 
 
-ZERO_COST_FREE_ONLY_PROVIDERS = {"infron"}
-ZERO_COST_FREE_ONLY_HOSTS = ("infron.ai",)
-OPENROUTER_DEFAULT_PAID_ALLOWLIST = frozenset({
-    "deepseek/deepseek-v4.1-flash-1214",
-    "anthropic/claude-haiku-5.5",
-    "openai/gpt-6-luna",
-    "mistralai/mistral-5-flash",
-})
-OPENCODE_GO_DEFAULT_ALLOWLIST = frozenset({
-    # Free-on-Go ($0, off-quota)
-    "subq-savant-1.4-free",
-    "beam-contributor",
-    "iceman-contributor-free",
-    # Go Eco (>= 1,000 turns / 5h window)
-    "hy4-flash",
-    "muse-ember-1.1",
-    "deepseek-v4.1-flash",
-    "mimo-v2.6-flash",
-    "glm-5.3-flash",
-    "longcat-2.5",
-    "qwen3.8-flash",
-    "minimax-m3",
-    "qwen3.7-plus",
-    "claude-haiku-5-5",
-    "gpt-6-luna",
-    "minimax-m3.1-flash",
-    "glm-5.3",
-    "hy4",
-    # Go Pro (~195-950 turns / 5h window)
-    "deepseek-v4.1-flash-fast",
-    "mimo-v2.6-pro",
-    "kimi-k3.2-flash",
-    "gpt-5.6-luna",
-    "deepseek-v4-pro",
-    "kimi-k3.1-pro",
-    "minimax-m4",
-    "step-5",
-})
+ZERO_COST_FREE_ONLY_PROVIDERS = common.ZERO_COST_FREE_ONLY_PROVIDERS
+ZERO_COST_FREE_ONLY_HOSTS = common.ZERO_COST_FREE_ONLY_HOSTS
+OPENROUTER_DEFAULT_PAID_ALLOWLIST = common.OPENROUTER_DEFAULT_PAID_ALLOWLIST
+OPENCODE_GO_DEFAULT_ALLOWLIST = common.OPENCODE_GO_DEFAULT_ALLOWLIST
 
 
 def load_config() -> dict:
@@ -206,7 +172,11 @@ def _openrouter_paid_allowlist(cfg: dict | None = None) -> set[str]:
 def _opencode_go_allowlist(cfg: dict | None = None) -> set[str]:
     raw = (cfg or {}).get("DEEPSEEK_OPENCODE_GO_ALLOWLIST")
     if raw is None:
-        return set(OPENCODE_GO_DEFAULT_ALLOWLIST)
+        try:
+            import opencode_catalog as _oc_cat
+            return set(_oc_cat.get_go_allowlist())
+        except Exception:
+            return set(OPENCODE_GO_DEFAULT_ALLOWLIST)
     return {m.strip().lower() for m in str(raw).split(",") if m.strip()}
 
 
@@ -261,6 +231,8 @@ def _run_opencode_once(
     if auto_approve:
         cmd.append("--auto")
     try:
+        child_env = os.environ.copy()
+        child_env["OPENCODE_HEADLESS_WORKER"] = "1"
         proc = subprocess.run(
             cmd,
             input=prompt,
@@ -268,6 +240,7 @@ def _run_opencode_once(
             text=True,
             timeout=timeout,
             cwd=cwd,
+            env=child_env,
         )
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError(f"Timeout OpenCode ({timeout}s) sur {model}.") from exc

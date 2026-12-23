@@ -545,4 +545,84 @@ describe("plugin behavior smoke tests", () => {
     )
     dispose2()
   })
+
+  test("subagent-model-guard dynamically accepts newly discovered Go Eco routes from dynamic-routes.json", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-routes-"))
+    try {
+      const dynPath = join(tmpDir, "dynamic-routes.json")
+      writeFileSync(
+        dynPath,
+        JSON.stringify({
+          version: 1,
+          generated_at: Math.floor(Date.now() / 1000),
+          go_off_quota: ["opencode-go/beam-contributor"],
+          go_eco: ["opencode-go/future-eco-v9"],
+          go_pro: [],
+          go_reviewer: ["opencode-go/qwen4-max"],
+          go_heavy: ["opencode-go/gemini-4-argon"],
+          free_routes: ["apinex/free/deepseek-v4.1-flash"],
+          suggestion_pools: { worker: ["opencode-go/future-eco-v9", "apinex/free/deepseek-v4.1-flash"] },
+          builtin_agent_defaults: { worker: "opencode-go/future-eco-v9" },
+        }),
+      )
+      let beforeHook = null
+      const dispose = await subagentModelGuard.setup({
+        options: {
+          enabled: true,
+          configPath: TEMPLATE_PATH,
+          dynamicRoutesPath: dynPath,
+          dynamicQuota: false,
+          useSharedState: false,
+        },
+        session: {
+          get: async () => ({ parentID: null }),
+          hook: async () => ({ dispose() {} }),
+        },
+        tool: {
+          hook: async (name, fn) => {
+            if (name === "execute.before") beforeHook = fn
+            return { dispose() {} }
+          },
+        },
+      })
+      await beforeHook({
+        tool: "subagent",
+        sessionID: "sess_dyn",
+        messageID: "m_dyn",
+        input: { agent: "worker", model: "opencode-go/future-eco-v9" },
+      })
+      dispose()
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("delegation-guard exempts headless free-router workers via OPENCODE_HEADLESS_WORKER=1", async () => {
+    const prev = process.env.OPENCODE_HEADLESS_WORKER
+    process.env.OPENCODE_HEADLESS_WORKER = "1"
+    try {
+      const mod = await import(new URL("../opencode/plugins/delegation-guard/index.ts", import.meta.url).href)
+      let beforeHook = null
+      const dispose = await mod.default.setup({
+        options: { maxStateful: 1, maxRecon: 1, maxTotal: 1 },
+        session: {
+          get: async () => ({ parentID: null }),
+          hook: async () => ({ dispose() {} }),
+        },
+        tool: {
+          hook: async (name, fn) => {
+            if (name === "execute.before") beforeHook = fn
+            return { dispose() {} }
+          },
+        },
+      })
+      for (let i = 0; i < 5; i += 1) {
+        await beforeHook({ tool: "edit", sessionID: "sess_hl", input: {} })
+      }
+      dispose()
+    } finally {
+      if (prev === undefined) delete process.env.OPENCODE_HEADLESS_WORKER
+      else process.env.OPENCODE_HEADLESS_WORKER = prev
+    }
+  })
 })

@@ -109,12 +109,35 @@ def _empty_state() -> dict[str, Any]:
         "provider_rpm": {},
         "provider_daily": {},
         "provider_history": {},
+        "model_history": {},
         "provider_cooldowns": {},
         "model_cooldowns": {},
         "model_failures": {},
         "last_used": {},
         "stats": {},
     }
+
+
+def _bump_model_history(
+    state: dict[str, Any],
+    day: str,
+    label: str,
+    *,
+    ok: int = 0,
+    err: int = 0,
+    latency_s: float = 0.0,
+) -> None:
+    if not day or not label:
+        return
+    mhist = state.setdefault("model_history", {})
+    day_bucket = mhist.setdefault(day, {})
+    row = day_bucket.setdefault(label, {"ok": 0, "err": 0, "sum_s": 0.0})
+    if ok:
+        row["ok"] = int(row.get("ok", 0)) + int(ok)
+    if err:
+        row["err"] = int(row.get("err", 0)) + int(err)
+    if latency_s > 0.0:
+        row["sum_s"] = round(float(row.get("sum_s", 0.0)) + float(latency_s), 2)
 
 
 def _bump_history(
@@ -176,6 +199,12 @@ def _prune_state(state: dict[str, Any], now: float) -> None:
                 )
                 if int(row.get("req", 0)) < cnt:
                     row["req"] = cnt
+
+    cutoff_model_day = _day_offset_str(now, 6)
+    mhist = state.setdefault("model_history", {})
+    for day_key in list(mhist.keys()):
+        if not isinstance(day_key, str) or day_key < cutoff_model_day or not isinstance(mhist[day_key], dict):
+            del mhist[day_key]
 
     for key in ("provider_cooldowns", "model_cooldowns"):
         cd = state.setdefault(key, {})
@@ -569,6 +598,7 @@ def record_success(
         if out_tok:
             stats["out_tok"] = int(stats.get("out_tok", 0)) + out_tok
         _bump_history(state, _today_str(ts), provider_from_label(label), ok=1, in_tok=in_tok, out_tok=out_tok)
+        _bump_model_history(state, _today_str(ts), label, ok=1, latency_s=latency_s)
 
 
 COOLDOWN_DAILY_429_FALLBACK_S = 3600.0
@@ -703,11 +733,12 @@ def record_failure(
         stats["last_err"] = round(ts, 1)
         stats["last_err_reason"] = reason
         _bump_history(state, _today_str(ts), prov, err=1)
+        _bump_model_history(state, _today_str(ts), label, err=1)
 
         should_auto_sync = False
         if (
             (reason == "http_404" or (reason == "http_402" and prov != "openrouter_paid"))
-            and prov in ("infron", "openrouter", "routeway", "apinex", "groq", "tokenlab", "cheapllm", "opencode")
+            and prov in ("infron", "openrouter", "routeway", "apinex", "groq", "tokenlab", "cheapllm", "opencode", "opencode-go")
             and state_path == STATE_PATH
             and AUTO_SYNC_BIN.exists()
         ):
@@ -734,6 +765,87 @@ def reset_cooldowns(*, state_path: Path = STATE_PATH, lock_path: Path = LOCK_PAT
         state["model_cooldowns"] = {}
         state["provider_cooldowns"] = {}
         state["model_failures"] = {}
+
+
+def get_runtime_health(
+    *,
+    window_days: int = 3,
+    state_path: Path = STATE_PATH,
+    now: float | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Return rolling per-model runtime reliability metrics from router-state.json.
+
+    Prefers the rolling `model_history` window (last `window_days` UTC days).
+    Falls back to `stats` ONLY for models without rolling history yet whose
+    latest activity is within `window_days`, so existing deployments gain
+    immediate feedback without being haunted by stale all-time counts once
+    rolling buckets accumulate.
+    """
+    ts = float(now if now is not None else time.time())
+    state = _read_state_unlocked(state_path, ts)
+    days = max(1, int(window_days))
+    cutoff_day = _day_offset_str(ts, days - 1)
+    cutoff_ts = ts - days * 86400.0
+
+    agg: dict[str, dict[str, float]] = {}
+    mhist = state.get("model_history") or {}
+    if isinstance(mhist, dict):
+        for day_key, bucket in mhist.items():
+            if not isinstance(day_key, str) or day_key < cutoff_day or not isinstance(bucket, dict):
+                continue
+            for label, row in bucket.items():
+                if not isinstance(row, dict):
+                    continue
+                cur = agg.setdefault(label, {"ok": 0.0, "err": 0.0, "sum_s": 0.0})
+                cur["ok"] += float(row.get("ok", 0) or 0)
+                cur["err"] += float(row.get("err", 0) or 0)
+                cur["sum_s"] += float(row.get("sum_s", 0.0) or 0.0)
+
+    failures = state.get("model_failures") or {}
+    cooldowns = state.get("model_cooldowns") or {}
+    stats = state.get("stats") or {}
+
+    all_labels = set(agg.keys()) | set(failures.keys()) | set(cooldowns.keys()) | set(stats.keys())
+    out: dict[str, dict[str, Any]] = {}
+    for label in all_labels:
+        source = "rolling"
+        if label in agg:
+            ok = int(agg[label]["ok"])
+            err = int(agg[label]["err"])
+            avg_s = round(agg[label]["sum_s"] / ok, 2) if ok > 0 else 0.0
+        else:
+            st = stats.get(label) if isinstance(stats, dict) else None
+            if isinstance(st, dict):
+                last_act = max(float(st.get("last_ok", 0.0) or 0.0), float(st.get("last_err", 0.0) or 0.0))
+                if last_act >= cutoff_ts:
+                    ok = int(st.get("ok", 0) or 0)
+                    err = int(st.get("err", 0) or 0)
+                    avg_s = float(st.get("avg_s", 0.0) or 0.0)
+                    source = "stats_bootstrap"
+                else:
+                    ok, err, avg_s = 0, 0, 0.0
+            else:
+                ok, err, avg_s = 0, 0, 0.0
+
+        total = ok + err
+        streak = int(failures.get(label, 0) or 0) if isinstance(failures, dict) else 0
+        cd = cooldowns.get(label) if isinstance(cooldowns, dict) else None
+        in_cd = isinstance(cd, dict) and float(cd.get("until", 0.0) or 0.0) > ts
+        if total == 0 and streak == 0 and not in_cd:
+            continue
+        err_rate = round(err / total, 4) if total > 0 else (1.0 if streak > 0 else 0.0)
+        out[label] = {
+            "ok": ok,
+            "err": err,
+            "total": total,
+            "err_rate": err_rate,
+            "avg_s": avg_s,
+            "fail_streak": streak,
+            "in_cooldown": in_cd,
+            "cooldown_reason": str(cd.get("reason", "")) if in_cd and isinstance(cd, dict) else "",
+            "source": source,
+        }
+    return out
 
 
 def get_status_snapshot(

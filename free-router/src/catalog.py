@@ -416,6 +416,45 @@ def _qualify_new_candidates(
             continue
         zen_queue.append(lbl)
 
+    # Also auto-qualify newly discovered OpenCode Go off_quota/eco/pro models
+    # (never reviewer/heavy; skip eco/pro when quota pacing is in conserve mode).
+    try:
+        import opencode_catalog as _oc_cat
+        import quota as _quota_mod
+        import symbiosis as _symbiosis
+
+        oc_cat = _oc_cat.load_opencode_catalog()
+        go_models_map = oc_cat.get("go_models") if isinstance(oc_cat, dict) else {}
+        if isinstance(go_models_map, dict) and go_models_map:
+            q_snap = _quota_mod.get_quota_snapshot()
+            go_mode = str((q_snap.get("opencode_go") or {}).get("mode", "normal"))
+            demoted_set = _symbiosis.parse_demoted_models()
+            configured_go: set[str] = set()
+            for items in env_models.values():
+                for lbl in items:
+                    if lbl.startswith("opencode-go/"):
+                        configured_go.add(lbl)
+            if str(opencode_data.get("model") or "").startswith("opencode-go/"):
+                configured_go.add(str(opencode_data["model"]))
+            for acfg in (opencode_data.get("agents") or {}).values():
+                if isinstance(acfg, dict) and str(acfg.get("model") or "").startswith("opencode-go/"):
+                    configured_go.add(str(acfg["model"]))
+
+            for mid, gm in sorted(go_models_map.items()):
+                tier = str(gm.get("tier") or "")
+                if tier not in ("off_quota", "eco", "pro"):
+                    continue
+                if tier != "off_quota" and go_mode == "conserve":
+                    continue
+                lbl = f"opencode-go/{mid}"
+                if lbl in configured_go or lbl in demoted_set:
+                    continue
+                if not recheck_rejected and ds_qualify.is_cache_fresh(cache.get(lbl), now):
+                    continue
+                zen_queue.append(lbl)
+    except Exception:
+        pass
+
     total_due = len(http_queue) + len(zen_queue)
     if total_due == 0:
         return [], [], []

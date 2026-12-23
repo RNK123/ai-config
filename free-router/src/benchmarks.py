@@ -316,9 +316,30 @@ def refresh_public_benchmarks(*, force: bool = False, path: Path = CACHE_PATH) -
     return merged
 
 
-def _candidate_slugs_for_label(label: str) -> list[str]:
+def _candidate_slugs_for_label(
+    label: str,
+    canonical_map: dict[str, str] | None = None,
+) -> list[str]:
+    cands: list[str] = []
+    if canonical_map:
+        canon = canonical_map.get(label)
+        if canon:
+            c_base = canonicalize_slug(canon)
+            if c_base:
+                cands.append(c_base)
+                c_no_date = re.sub(r"-\d{4}$", "", c_base)
+                if c_no_date and c_no_date not in cands:
+                    cands.append(c_no_date)
+                c_stripped = re.sub(
+                    r"-(?:it|instruct|reasoning|uncensored|abliterated|preview|chat)$",
+                    "",
+                    c_no_date,
+                )
+                if c_stripped and c_stripped not in cands:
+                    cands.append(c_stripped)
     base = canonicalize_slug(label)
-    cands: list[str] = [base]
+    if base not in cands:
+        cands.append(base)
     for alias in CANONICAL_ALIASES.get(base, []):
         if alias not in cands:
             cands.append(alias)
@@ -370,12 +391,18 @@ def lookup_public_scores(
     aider_map: dict[str, float] = data.get("aider") or {}
     max_aider = max([75.0, *[float(v) for v in aider_map.values()]]) if aider_map else 85.0
 
+    try:
+        import opencode_catalog as _oc_cat
+        canonical_map = _oc_cat.get_canonical_id_map()
+    except Exception:
+        canonical_map = {}
+
     raw_matched: dict[str, dict[str, Any]] = {}
     matched_gen_vals: list[float] = []
     matched_code_vals: list[float] = []
 
     for lbl in labels:
-        cands = _candidate_slugs_for_label(lbl)
+        cands = _candidate_slugs_for_label(lbl, canonical_map=canonical_map)
         aa_slug, aa_row = _lookup_dict(cands, aa_models)
         swe_slug, swe_val = _lookup_dict(cands, swe_map)
         aid_slug, aid_val = _lookup_dict(cands, aider_map)

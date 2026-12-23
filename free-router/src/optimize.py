@@ -348,16 +348,25 @@ def _build_model_metadata(
                 }
 
     # Add only configured or qualified OpenCode Zen free models (never untested/rejected ones)
+    try:
+        import opencode_catalog as _oc_cat
+        live_zen_meta = _oc_cat.get_zen_free_metadata()
+    except Exception:
+        live_zen_meta = {}
+
     for lbl in zen_models:
         if allowed_zen is not None and lbl not in allowed_zen:
             continue
+        live_m = live_zen_meta.get(lbl) or {}
         hint = ZEN_META_HINTS.get(lbl, {})
         low = lbl.lower()
         meta[lbl] = {
             "provider": "opencode",
             "id": lbl.split("/", 1)[1],
-            "ctx": int(hint.get("ctx", 262144)),
-            "vision": bool(hint.get("vision", any(t in low for t in ("-vl", "vision", "omni")))),
+            "ctx": int(live_m.get("ctx") or hint.get("ctx", 262144)),
+            "vision": bool(
+                live_m["vision"] if "vision" in live_m else hint.get("vision", any(t in low for t in ("-vl", "vision", "omni")))
+            ),
             "uncensored": _is_uncensored_label(lbl),
             "paid": False,
         }
@@ -495,6 +504,8 @@ def _heal_opencode_agents(
             return False, "unbenchmarked_keep"
         if p["consecutive_failures"] >= 2 or p["status"] in ("unhealthy", "hard_dead"):
             return True, f"unhealthy(fail_streak={p['consecutive_failures']})"
+        if p.get("runtime_degraded"):
+            return True, f"runtime_degraded(err={p.get('runtime_err_rate', 0.0)*100:.0f}%,streak={p.get('runtime_fail_streak', 0)})"
         if p["overall"] < 0.65 and not p["latest_ok"]:
             return True, f"degraded({p['overall']*100:.0f}%)"
         return False, "healthy"
@@ -613,10 +624,28 @@ def optimize_configs(
             allowed_zen.add(lbl)
     meta = _build_model_metadata(opencode_data, cordis_docs or [], live_zen, allowed_zen=allowed_zen)
 
-    # Enrich rolling live profiles with normalized public benchmarks (Artificial Analysis + SWE-bench + Aider)
+    # Enrich rolling live profiles with live OpenCode catalog + runtime reliability + public benchmarks
+    oc_cat: dict[str, Any] = {}
+    try:
+        import opencode_catalog as ds_oc_cat
+        oc_cat = ds_oc_cat.refresh_opencode_catalog(force=refresh_public)
+    except Exception:
+        oc_cat = {}
+
+    try:
+        import router as ds_router
+        import symbiosis as ds_symbiosis
+        runtime_health = ds_router.get_runtime_health(window_days=3)
+        ds_symbiosis.apply_runtime_reliability(profiles, runtime_health)
+    except Exception:
+        ds_symbiosis = None  # type: ignore[assignment]
+
     try:
         pub_cache = ds_benchmarks.refresh_public_benchmarks(force=refresh_public)
-        pub_scores = ds_benchmarks.lookup_public_scores(list(meta.keys()), cache=pub_cache)
+        all_score_labels = list(meta.keys()) + [
+            f"opencode-go/{mid}" for mid in ((oc_cat.get("go_models") or {}).keys() if isinstance(oc_cat, dict) else [])
+        ]
+        pub_scores = ds_benchmarks.lookup_public_scores(all_score_labels, cache=pub_cache)
     except Exception:
         pub_scores = {}
 
@@ -678,12 +707,31 @@ def optimize_configs(
 
     live_go = ds_qualify.list_opencode_go_models()
     live_go_set = set(live_go)
+    if isinstance(oc_cat, dict) and oc_cat.get("go_models"):
+        live_go_set |= {f"opencode-go/{mid}" for mid in oc_cat["go_models"].keys()}
+
+    env_raw_lines = ENV_FILE.read_text(encoding="utf-8").splitlines()
+    env_cfg: dict[str, str] = {}
+    for raw_line in env_raw_lines:
+        s = raw_line.strip()
+        if s and not s.startswith("#") and "=" in s:
+            ek, ev = s.split("=", 1)
+            env_cfg[ek.strip()] = ev.strip()
+    demoted_models = ds_symbiosis.parse_demoted_models(env_cfg) if ds_symbiosis is not None else set()
 
     changes: list[str] = []
     new_env_lines: list[str] = []
     env_changed = False
 
-    for raw_line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+    _role_for_key = {
+        "DEEPSEEK_ASK_PRIMARY": ("ask", True),
+        "DEEPSEEK_DRAFT_PRIMARY": ("draft", True),
+        "DEEPSEEK_ANALYZE_PRIMARY": ("analyze", True),
+        "DEEPSEEK_ANALYZE_MEGA_PRIMARY": ("mega", True),
+        "OPENCODE_PRIMARY_MODELS": ("agent", False),
+    }
+
+    for raw_line in env_raw_lines:
         stripped = raw_line.strip()
         if not stripped or stripped.startswith("#") or "=" not in stripped:
             new_env_lines.append(raw_line)
@@ -697,7 +745,7 @@ def optimize_configs(
         orig_items = [x.strip() for x in v.strip().split(",") if x.strip()]
         _, paid_tail = _split_paid_tail(orig_items)
         # Preserve paid tails verbatim on fallback/models lists; on *_PRIMARY and
-        # OPENCODE_PRIMARY_MODELS preserve live opencode-go/* primaries (never paid OpenRouter).
+        # OPENCODE_PRIMARY_MODELS dynamically integrate live opencode-go/* primaries (never paid OpenRouter).
         keep_paid = key.endswith("_MODELS") and not key.endswith("_PRIMARY_MODELS")
         if key in ("DEEPSEEK_FALLBACKS", "OPENCODE_FALLBACK_MODELS"):
             keep_paid = True
@@ -708,7 +756,19 @@ def optimize_configs(
                 lbl for lbl in orig_items
                 if lbl.startswith("opencode-go/") and (len(live_go_set) < 3 or lbl in live_go_set)
             ]
-            for go_lbl in orig_go:
+            if ds_symbiosis is not None and isinstance(oc_cat, dict) and oc_cat.get("go_models"):
+                role_name, http_only = _role_for_key.get(key, ("ask", True))
+                selected_go = ds_symbiosis.select_dynamic_go_primaries(
+                    oc_cat,
+                    profiles,
+                    orig_go,
+                    role=role_name,
+                    demoted=demoted_models,
+                    http_only=http_only,
+                )
+            else:
+                selected_go = [g for g in orig_go if g not in demoted_models]
+            for go_lbl in selected_go:
                 if go_lbl not in new_items:
                     new_items.append(go_lbl)
         if keep_paid:
@@ -725,10 +785,20 @@ def optimize_configs(
         else:
             new_env_lines.append(raw_line)
 
-    oc_changes = _heal_opencode_agents(opencode_data, meta, profiles, live_zen, dry_run=dry_run, go_models=live_go)
+    oc_changes = _heal_opencode_agents(opencode_data, meta, profiles, live_zen, dry_run=dry_run, go_models=sorted(live_go_set))
+    if ds_symbiosis is not None:
+        refusal_changes = ds_symbiosis.heal_refusal_fallback(opencode_data, meta, profiles, dry_run=dry_run)
+        oc_changes.extend(refusal_changes)
     changes.extend(oc_changes)
 
-    if not changes or dry_run:
+    side_changes: list[str] = []
+    if ds_symbiosis is not None:
+        side_changes.extend(ds_symbiosis.heal_cordis_defaults(CORDIS_YML, meta, profiles, dry_run=dry_run))
+        side_changes.extend(ds_symbiosis.generate_dynamic_routes(opencode_data, meta, profiles, oc_cat, dry_run=dry_run))
+        side_changes.extend(ds_symbiosis.regenerate_budget_models_skill(oc_cat, env_cfg, dry_run=dry_run))
+    changes.extend(side_changes)
+
+    if (not env_changed and not oc_changes) or dry_run:
         return changes
 
     # Persist atomically with backup + live validation + automatic rollback
@@ -830,6 +900,21 @@ def run_maintain(
             + (" [refreshed]" if pub_refreshed else " [cached]")
         )
 
+        # 0b. Refresh live OpenCode Go & Zen catalog metadata (6h TTL on sync, forced on full)
+        oc_cat_refreshed = False
+        try:
+            import opencode_catalog as ds_oc_cat
+            prev_oc_ts = float((ds_oc_cat.load_opencode_catalog().get("fetched_at") or 0.0))
+            oc_cat_now = ds_oc_cat.refresh_opencode_catalog(force=(mode == "full"))
+            oc_cat_refreshed = float(oc_cat_now.get("fetched_at") or 0.0) != prev_oc_ts
+            print(
+                f"OpenCode live catalog: Go ({len(oc_cat_now.get('go_models') or {})} chat), "
+                f"Zen free ({len(oc_cat_now.get('zen_free_models') or {})})"
+                + (" [refreshed]" if oc_cat_refreshed else " [cached]")
+            )
+        except Exception as exc:
+            print(f"OpenCode live catalog refresh skipped: {exc}")
+
         # 1. Live catalog discovery, retirement cleanup, hard-dead pruning & new-model qualification
         sync_changes = ds_catalog.run_check(
             sync_free=True,
@@ -855,8 +940,20 @@ def run_maintain(
                 ds_router.reset_cooldowns()
                 _save_maint_state({"last_full_bench": now_iso})
 
-        # 3. Dynamic hybrid optimization (on full bench, public-benchmark refresh, OR whenever sync changed models)
-        if mode == "full" or pub_refreshed or all_changes:
+        # 3. Dynamic hybrid optimization (on full bench, public/OpenCode refresh, runtime degradation, missing dynamic routes, OR sync changes)
+        has_runtime_degraded = False
+        missing_dynamic_routes = False
+        try:
+            import symbiosis as ds_symbiosis
+            missing_dynamic_routes = not ds_symbiosis.DYNAMIC_ROUTES_PATH.exists()
+            rh_check = ds_router.get_runtime_health(window_days=3)
+            has_runtime_degraded = any(
+                (r.get("total", 0) >= 6 and r.get("err_rate", 0.0) >= 0.70) or r.get("fail_streak", 0) >= 4
+                for r in rh_check.values()
+            )
+        except Exception:
+            pass
+        if mode == "full" or pub_refreshed or oc_cat_refreshed or has_runtime_degraded or missing_dynamic_routes or all_changes:
             opt_changes = optimize_configs(dry_run=dry_run, zen_models=zen_live)
             print(f"\nDynamic hybrid optimizer ({'DRY-RUN' if dry_run else 'APPLIED'}):")
             if opt_changes:

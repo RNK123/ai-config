@@ -76,43 +76,21 @@ _CODING_RE = re.compile(
     re.IGNORECASE,
 )
 
-_OPENROUTER_PAID_ALLOWLIST_DEFAULT = frozenset({
+_OPENROUTER_PAID_ALLOWLIST_DEFAULT = common.OPENROUTER_DEFAULT_PAID_ALLOWLIST | frozenset({
     "reflection/beam-1.0-501b-a23b",
-    "mistralai/mistral-5-flash",
     "mistralai/mistral-5-nano",
-    "deepseek/deepseek-v4.1-flash-1214",
-    "anthropic/claude-haiku-5.5",
-    "openai/gpt-6-luna",
     "meta/muse-ember-1.1",
 })
 
-_OPENCODE_GO_ALLOWLIST_DEFAULT = frozenset({
-    "subq-savant-1.4-free",
-    "beam-contributor",
-    "iceman-contributor-free",
-    "hy4-flash",
-    "muse-ember-1.1",
-    "deepseek-v4.1-flash",
-    "mimo-v2.6-flash",
-    "glm-5.3-flash",
-    "longcat-2.5",
-    "qwen3.8-flash",
-    "minimax-m3",
-    "qwen3.7-plus",
-    "claude-haiku-5-5",
-    "gpt-6-luna",
-    "minimax-m3.1-flash",
-    "glm-5.3",
-    "hy4",
-    "deepseek-v4.1-flash-fast",
-    "mimo-v2.6-pro",
-    "kimi-k3.2-flash",
-    "gpt-5.6-luna",
-    "deepseek-v4-pro",
-    "kimi-k3.1-pro",
-    "minimax-m4",
-    "step-5",
-})
+_OPENCODE_GO_ALLOWLIST_DEFAULT = common.OPENCODE_GO_DEFAULT_ALLOWLIST
+
+
+def _live_go_allowlist() -> frozenset[str]:
+    try:
+        import opencode_catalog as _oc_cat
+        return _oc_cat.get_go_allowlist()
+    except Exception:
+        return _OPENCODE_GO_ALLOWLIST_DEFAULT
 
 
 @dataclass(frozen=True)
@@ -1078,7 +1056,7 @@ def _is_chat_model(provider_id: str, model_id: str, raw: dict[str, Any]) -> bool
             return pin == 0.0 and pout == 0.0
         return low in _OPENROUTER_PAID_ALLOWLIST_DEFAULT
     if provider_id == "opencode-go":
-        return low in _OPENCODE_GO_ALLOWLIST_DEFAULT
+        return low in _live_go_allowlist()
     if provider_id == "gemini":
         return ("gemini" in low or "gemma" in low) and "embedding" not in low and "aqa" not in low
     if provider_id == "openai":

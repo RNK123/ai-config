@@ -819,5 +819,95 @@ class AgentAndCliAskTests(unittest.TestCase):
             self.assertEqual(run_mock.call_args[0][0], ["git", "-C", "/tmp", "diff", "main..HEAD"])
 
 
+class SymbiosisTests(unittest.TestCase):
+    def test_opencode_catalog_classification_and_allowlist(self) -> None:
+        import opencode_catalog as oc
+
+        raw_off = {
+            "id": "beam-contributor",
+            "type": "chat",
+            "limit": {"context": 1048576, "output": 32000},
+            "cost": {"text": {"input": {"price": 0, "cache": {"read": 0}}, "output": {"price": 0}}},
+            "api": {"chat-completions": {}},
+        }
+        raw_eco = {
+            "id": "glm-5.3",
+            "type": "chat",
+            "limit": {"context": 1000000, "output": 64000},
+            "cost": {"text": {"input": {"price": 1.4, "cache": {"read": 0.26}}, "output": {"price": 4.4}}},
+            "go": {"monthly_usage": {"go": 200}, "zdr": True, "featured": True},
+            "api": {"chat-completions": {}},
+        }
+        raw_heavy = {
+            "id": "gemini-4-argon",
+            "type": "chat",
+            "limit": {"context": 1048576, "output": 64000},
+            "cost": {"text": {"input": {"price": 4.0, "cache": {"read": 0.2}}, "output": {"price": 20.0}}},
+            "go": {"monthly_usage": {"go": 15}},
+            "api": {"generate-content": {}},
+        }
+        raw_embed = {"id": "text-embedding-3-small", "type": "chat", "api": {"embeddings": {}}}
+
+        self.assertEqual(oc.classify_go_model(raw_off)["tier"], "off_quota")
+        self.assertEqual(oc.classify_go_model(raw_eco)["tier"], "eco")
+        self.assertEqual(oc.classify_go_model(raw_heavy)["tier"], "heavy")
+        self.assertIsNone(oc.classify_go_model(raw_embed))
+
+        with tempfile.TemporaryDirectory() as td:
+            cp = Path(td) / "oc.json"
+            oc.refresh_opencode_catalog(
+                force=True,
+                cache_path=cp,
+                fetcher=lambda url, _t: {"data": [raw_off, raw_eco, raw_heavy, raw_embed]} if "go" in url else {"data": []},
+            )
+            allow = oc.get_go_allowlist(cache_path=cp)
+            self.assertIn("beam-contributor", allow)
+            self.assertIn("glm-5.3", allow)
+            self.assertNotIn("gemini-4-argon", allow)
+            self.assertEqual(oc.get_go_off_quota_ids(cache_path=cp), frozenset({"beam-contributor"}))
+
+    def test_runtime_health_penalizes_degraded_model_and_go_transport_filter(self) -> None:
+        import symbiosis
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "router-state.json"
+            lp = Path(td) / ".router.lock"
+            now = 1_800_000_000.0
+            for _ in range(8):
+                router.record_failure("tokenlab/BadModel", "timeout", kind="timeout", state_path=sp, lock_path=lp, now=now)
+            router.record_success("tokenlab/BadModel", 2.0, state_path=sp, lock_path=lp, now=now + 1)
+            rh = router.get_runtime_health(window_days=3, state_path=sp, now=now + 2)
+            self.assertEqual(rh["tokenlab/BadModel"]["total"], 9)
+            self.assertGreater(rh["tokenlab/BadModel"]["err_rate"], 0.8)
+
+            profiles = {
+                "tokenlab/BadModel": {
+                    "overall": 0.95, "coding": 0.95, "reasoning": 0.95, "analyze": 0.95, "agent": 0.95,
+                    "clean_rate": 1.0, "consecutive_failures": 0, "status": "healthy", "latest_ok": True, "samples": 3,
+                }
+            }
+            degraded = symbiosis.apply_runtime_reliability(profiles, rh)
+            self.assertIn("tokenlab/BadModel", degraded)
+            self.assertTrue(profiles["tokenlab/BadModel"]["runtime_degraded"])
+            self.assertLess(profiles["tokenlab/BadModel"]["overall"], 0.5)
+
+        cat = {
+            "go_models": {
+                "beam-contributor": {"tier": "off_quota", "ctx": 1000000, "apis": ["chat-completions"], "featured": False},
+                "hy4-flash": {"tier": "eco", "ctx": 1000000, "apis": ["chat-completions"], "featured": True},
+                "claude-haiku-5-5": {"tier": "eco", "ctx": 1000000, "apis": ["messages"], "featured": True},
+                "glm-5.3": {"tier": "eco", "ctx": 1000000, "apis": ["chat-completions"], "featured": True},
+            }
+        }
+        http_go = symbiosis.select_dynamic_go_primaries(cat, {}, ["opencode-go/hy4-flash"], role="analyze", http_only=True)
+        self.assertIn("opencode-go/beam-contributor", http_go)
+        self.assertIn("opencode-go/glm-5.3", http_go)
+        self.assertNotIn("opencode-go/hy4-flash", http_go)
+        self.assertNotIn("opencode-go/claude-haiku-5-5", http_go)
+
+        cli_go = symbiosis.select_dynamic_go_primaries(cat, {}, [], role="agent", http_only=False)
+        self.assertIn("opencode-go/claude-haiku-5-5", cli_go)
+
+
 if __name__ == "__main__":
     unittest.main()

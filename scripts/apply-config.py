@@ -898,7 +898,23 @@ def apply_antigravity(tr: Tracker) -> None:
 # ---------------------------------------------------------------------------
 
 
-def apply_free_router(tr: Tracker) -> None:
+_DYNAMIC_ENV_CHAIN_KEYS: frozenset[str] = frozenset({
+    "DEEPSEEK_ASK_PRIMARY",
+    "DEEPSEEK_ASK_MODELS",
+    "DEEPSEEK_DRAFT_PRIMARY",
+    "DEEPSEEK_DRAFT_MODELS",
+    "DEEPSEEK_ANALYZE_PRIMARY",
+    "DEEPSEEK_ANALYZE_MODELS",
+    "DEEPSEEK_ANALYZE_MEGA_PRIMARY",
+    "DEEPSEEK_ANALYZE_MEGA_MODELS",
+    "DEEPSEEK_FALLBACKS",
+    "OPENCODE_MODEL",
+    "OPENCODE_PRIMARY_MODELS",
+    "OPENCODE_FALLBACK_MODELS",
+})
+
+
+def apply_free_router(tr: Tracker, *, force_templates: bool = False) -> None:
     src_dir = REPO_DIR / "free-router"
     dst_dir = HOME / ".gemini/config/free-router"
 
@@ -975,6 +991,14 @@ def apply_free_router(tr: Tracker) -> None:
                     and local_ds_key
                     and not is_placeholder(local_ds_key)
                     and local_values.get(key)
+                ):
+                    out_lines.append(f"{key}={local_values[key]}")
+                elif (
+                    not force_templates
+                    and key in _DYNAMIC_ENV_CHAIN_KEYS
+                    and local_values.get(key)
+                    and env_dst.is_file()
+                    and env_dst.stat().st_mtime > template_path.stat().st_mtime
                 ):
                     out_lines.append(f"{key}={local_values[key]}")
                 else:
@@ -1065,7 +1089,7 @@ def _merge_dict(
     return result
 
 
-def apply_opencode(tr: Tracker) -> None:
+def apply_opencode(tr: Tracker, *, force_templates: bool = False) -> None:
     src_dir = REPO_DIR / "opencode"
     dst_dir = HOME / ".config/opencode"
 
@@ -1128,6 +1152,41 @@ def apply_opencode(tr: Tracker) -> None:
 
             if local is not None:
                 merged = _merge_dict(template, local, tr, discovered_keys=discover_local_api_keys())
+                # Protect live dynamically-healed model/agents/refusal-fallback chain from
+                # being rolled back by an older template snapshot (override with --force-templates).
+                if (
+                    not force_templates
+                    and dst_json.is_file()
+                    and dst_json.stat().st_mtime > template_path.stat().st_mtime
+                ):
+                    if isinstance(local.get("model"), str) and local["model"]:
+                        merged["model"] = local["model"]
+                    if isinstance(local.get("agents"), dict) and isinstance(merged.get("agents"), dict):
+                        for role, lacfg in local["agents"].items():
+                            if isinstance(lacfg, dict) and isinstance(lacfg.get("model"), str) and lacfg["model"]:
+                                if isinstance(merged["agents"].get(role), dict):
+                                    merged["agents"][role]["model"] = lacfg["model"]
+                    if isinstance(local.get("plugins"), list) and isinstance(merged.get("plugins"), list):
+                        local_rf = next(
+                            (
+                                p.get("options", {}).get("chain")
+                                for p in local["plugins"]
+                                if isinstance(p, dict)
+                                and "refusal-fallback" in str(p.get("package") or "")
+                                and isinstance(p.get("options"), dict)
+                                and isinstance(p["options"].get("chain"), list)
+                                and p["options"]["chain"]
+                            ),
+                            None,
+                        )
+                        if local_rf:
+                            for mp in merged["plugins"]:
+                                if (
+                                    isinstance(mp, dict)
+                                    and "refusal-fallback" in str(mp.get("package") or "")
+                                    and isinstance(mp.get("options"), dict)
+                                ):
+                                    mp["options"]["chain"] = local_rf
                 content = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
                 tr.write(dst_json, content, mode=0o600)
 
@@ -1322,6 +1381,11 @@ def main() -> int:
         action="store_true",
         help="Append discovered paid providers (OpenAI/Anthropic/xAI) to free-router fallback tail during autoconfig.",
     )
+    parser.add_argument(
+        "--force-templates",
+        action="store_true",
+        help="Overwrite locally-optimized dynamic chains/models in free-router.env and opencode.json with repo templates.",
+    )
     args = parser.parse_args()
 
     components = parse_components(args.only)
@@ -1344,9 +1408,9 @@ def main() -> int:
         elif comp == "antigravity":
             apply_antigravity(tr)
         elif comp == "free-router":
-            apply_free_router(tr)
+            apply_free_router(tr, force_templates=args.force_templates)
         elif comp == "opencode":
-            apply_opencode(tr)
+            apply_opencode(tr, force_templates=args.force_templates)
         elif comp == "dsh":
             apply_dsh(tr)
         elif comp == "bin":

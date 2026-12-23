@@ -53,6 +53,55 @@ DEFAULT_PROVIDER_HARD_RPD_CAPS: dict[str, int] = {
     "openrouter_paid": 25,
 }
 
+# Single source of truth for zero-cost guards and default allowlists
+# (live OpenCode Go catalog in opencode_catalog.py extends/overrides Go sets at runtime).
+ZERO_COST_FREE_ONLY_PROVIDERS: frozenset[str] = frozenset({"infron"})
+ZERO_COST_FREE_ONLY_HOSTS: tuple[str, ...] = ("infron.ai",)
+
+OPENROUTER_DEFAULT_PAID_ALLOWLIST: frozenset[str] = frozenset({
+    "deepseek/deepseek-v4.1-flash-1214",
+    "anthropic/claude-haiku-5.5",
+    "openai/gpt-6-luna",
+    "mistralai/mistral-5-flash",
+})
+
+OPENCODE_GO_OFF_QUOTA_DEFAULT: frozenset[str] = frozenset({
+    "subq-savant-1.4-free",
+    "beam-contributor",
+    "iceman-contributor-free",
+})
+
+OPENCODE_GO_DEFAULT_ALLOWLIST: frozenset[str] = frozenset({
+    # Off-quota free-on-Go
+    "subq-savant-1.4-free",
+    "beam-contributor",
+    "iceman-contributor-free",
+    # Go Eco (>= 1,000 turns / 5h)
+    "hy4-flash",
+    "muse-ember-1.1",
+    "deepseek-v4.1-flash",
+    "mimo-v2.6-flash",
+    "glm-5.3-flash",
+    "longcat-2.5",
+    "qwen3.8-flash",
+    "minimax-m3",
+    "qwen3.7-plus",
+    "claude-haiku-5-5",
+    "gpt-6-luna",
+    "minimax-m3.1-flash",
+    "glm-5.3",
+    "hy4",
+    # Go Pro (~180-999 turns / 5h)
+    "deepseek-v4.1-flash-fast",
+    "mimo-v2.6-pro",
+    "kimi-k3.2-flash",
+    "gpt-5.6-luna",
+    "deepseek-v4-pro",
+    "kimi-k3.1-pro",
+    "minimax-m4",
+    "step-5",
+})
+
 UPSTREAM_BANNER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "subscription_expired",

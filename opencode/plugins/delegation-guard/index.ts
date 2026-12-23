@@ -135,6 +135,10 @@ export default {
     }
 
     async function beforeTool(event: any) {
+      // Headless bounded worker invocations (e.g. free-router agent) must edit directly
+      // without being forced into nested subagent delegation.
+      if (process.env.OPENCODE_HEADLESS_WORKER === "1") return
+
       const name = toolName(event)
       const sessionID = sessionIDOf(event)
 

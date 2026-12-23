@@ -43,6 +43,38 @@ function errorMessage(error) {
   return error instanceof Error ? error.message : String(error)
 }
 
+import { readFileSync, statSync } from "node:fs"
+
+const DEFAULT_ROUTER_STATE_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/router-state.json`
+let routerStateCache = { path: "", mtimeMs: -1, data: null }
+
+function readRouterCooldowns(routerStatePath) {
+  const target = routerStatePath || DEFAULT_ROUTER_STATE_PATH
+  try {
+    const st = statSync(target)
+    if (target !== routerStateCache.path || st.mtimeMs !== routerStateCache.mtimeMs) {
+      routerStateCache = { path: target, mtimeMs: st.mtimeMs, data: JSON.parse(readFileSync(target, "utf8")) }
+    }
+    const raw = routerStateCache.data
+    if (!raw || typeof raw !== "object") return { models: {}, providers: {} }
+    return {
+      models: raw.model_cooldowns && typeof raw.model_cooldowns === "object" ? raw.model_cooldowns : {},
+      providers: raw.provider_cooldowns && typeof raw.provider_cooldowns === "object" ? raw.provider_cooldowns : {},
+    }
+  } catch {
+    return { models: {}, providers: {} }
+  }
+}
+
+function isCandidateInCooldown(candidate, cooldowns, nowSec) {
+  const label = `${candidate.providerID}/${candidate.id}`
+  const mc = cooldowns.models[label]
+  if (mc && Number(mc.until || 0) > nowSec) return true
+  const pc = cooldowns.providers[candidate.providerID]
+  if (pc && Number(pc.until || 0) > nowSec) return true
+  return false
+}
+
 function envDisabled() {
   const raw = String(process.env.REFUSAL_FALLBACK_DISABLED || "").toLowerCase()
   return raw === "1" || raw === "true"
@@ -65,6 +97,7 @@ export default {
     }
 
     const chain = options.chain
+    const routerStatePath = typeof ctx.options?.routerStatePath === "string" && ctx.options.routerStatePath ? ctx.options.routerStatePath : DEFAULT_ROUTER_STATE_PATH
     logInfo("loaded", `chain=[${chain.map(formatModel).join(", ")}]`)
     if (chain.length === 0) {
       logInfo("empty chain; plugin will not reroute")
@@ -128,30 +161,37 @@ export default {
       }
     }
 
-    // Try chain candidates from `startIndex`, handling compaction-portability
-    // checks, model switches and the synthetic retry message.
+    // Try chain candidates from `startIndex`, preferring models NOT currently in
+    // free-router cooldown (still falling back to cooled-down candidates if all
+    // healthy candidates fail), handling compaction-portability checks, model
+    // switches and the synthetic retry message.
     async function tryFallback({ sessionID, messages, pending, originalModel, startIndex, detection, messageID, attemptedOut }) {
       const bindings = collectCompactionBindings(messages)
-      let index = startIndex
+      const cooldowns = readRouterCooldowns(routerStatePath)
+      const nowSec = Date.now() / 1000
+      const orderedIndices = []
+      const cooledIndices = []
+      for (let i = startIndex; i < chain.length; i += 1) {
+        if (isCandidateInCooldown(chain[i], cooldowns, nowSec)) cooledIndices.push(i)
+        else orderedIndices.push(i)
+      }
+      const tryOrder = orderedIndices.concat(cooledIndices)
 
-      while (index < chain.length) {
+      for (const index of tryOrder) {
         const candidate = chain[index]
         const candidateKey = modelKey(candidate)
 
         if (pending) {
           if (candidateKey === modelKey(pending.originalModel) || pending.attempted?.has(candidateKey)) {
-            index += 1
             continue
           }
         } else if (sameModel(candidate, originalModel)) {
-          index += 1
           continue
         }
 
         const compatible = candidateCompactionCompatible(bindings, candidate)
         if (!compatible.ok) {
           logWarn("skip fallback candidate", sessionID, formatModel(candidate), `reason=${compatible.reason}`)
-          index += 1
           continue
         }
 
@@ -211,7 +251,6 @@ export default {
               pending.attempted.add(candidateKey)
             }
           }
-          index += 1
         }
       }
       return false

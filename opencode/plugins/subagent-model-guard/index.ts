@@ -68,20 +68,8 @@
 // allowUnknownRoutes.
 
 import { readFileSync, statSync } from "node:fs"
-import {
-  AGENT_FREE_KEYS,
-  BUILTIN_AGENT_DEFAULTS,
-  CAPPED_PROVIDERS,
-  FREE_KEYS,
-  FREE_UNION_ROUTES,
-  GO_OFF_QUOTA_KEYS,
-  GO_PRO_KEYS,
-  PAID_P1_KEYS,
-  PAID_P1_ROUTES,
-  PAID_P2_KEYS,
-  PROVIDER_CAPS_DEFAULT,
-  SUGGESTION_POOLS,
-} from "./routes.ts"
+import { CAPPED_PROVIDERS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
+import { readDynamicRoutes, STATIC_ROUTE_OVERLAY, type DynamicRouteOverlay } from "./dynamic-routes.ts"
 import { NORMAL_PACING, readQuotaPacing } from "./quota.ts"
 
 const LOG_PREFIX = "[subagent-model-guard]"
@@ -267,7 +255,7 @@ type RouteClass =
   | { kind: "free-known" }
   | { kind: "unknown" }
 
-function classifyRoute(route: ParsedRoute): RouteClass {
+function classifyRoute(route: ParsedRoute, overlay: DynamicRouteOverlay = STATIC_ROUTE_OVERLAY): RouteClass {
   const key = route.key
   const provider = route.provider
   if (provider === "groq") {
@@ -276,9 +264,9 @@ function classifyRoute(route: ParsedRoute): RouteClass {
   if (provider === "infron" && !key.endsWith(":free")) {
     return { kind: "forbidden", reason: "budget Infron strictement $0 : seuls les modèles `infron/...:free` sont autorisés (jamais de modèle Infron payant)." }
   }
-  if (PAID_P2_KEYS.has(key)) return { kind: "paid-p2" }
-  if (PAID_P1_KEYS.has(key)) return { kind: "paid-p1" }
-  if (FREE_KEYS.has(key)) return { kind: "free-known" }
+  if (overlay.paidP2Keys.has(key)) return { kind: "paid-p2" }
+  if (overlay.paidP1Keys.has(key)) return { kind: "paid-p1" }
+  if (overlay.freeKeys.has(key)) return { kind: "free-known" }
   return { kind: "unknown" }
 }
 
@@ -300,10 +288,16 @@ export default {
     const allowUnknownRoutes = options.allowUnknownRoutes === true
     const dynamicQuota = options.dynamicQuota !== false
     const quotaStatePath = typeof options.quotaStatePath === "string" && options.quotaStatePath ? options.quotaStatePath : undefined
+    const dynamicRoutes = options.dynamicRoutes !== false
+    const dynamicRoutesPath = typeof options.dynamicRoutesPath === "string" && options.dynamicRoutesPath ? options.dynamicRoutesPath : undefined
     const configPath = typeof options.configPath === "string" && options.configPath ? options.configPath : DEFAULT_CONFIG_PATH
 
     function currentPacing() {
       return dynamicQuota ? readQuotaPacing(quotaStatePath) : NORMAL_PACING
+    }
+
+    function currentOverlay(): DynamicRouteOverlay {
+      return dynamicRoutes ? readDynamicRoutes(dynamicRoutesPath) : STATIC_ROUTE_OVERLAY
     }
 
     const providerCaps: Record<string, number> = { ...PROVIDER_CAPS_DEFAULT }
@@ -418,7 +412,8 @@ export default {
       if (fromConfig) return { route: fromConfig, source: `agents[${agent}].model (opencode.json)` }
       const fromCtx = await agentDefaultFromCtx(agent)
       if (fromCtx) return { route: fromCtx, source: `agent default (${agent})` }
-      const builtin = BUILTIN_AGENT_DEFAULTS[agent] ? parseRoute(BUILTIN_AGENT_DEFAULTS[agent]) : undefined
+      const overlay = currentOverlay()
+      const builtin = overlay.builtinAgentDefaults[agent] ? parseRoute(overlay.builtinAgentDefaults[agent]) : undefined
       if (builtin) return { route: builtin, source: `built-in default (${agent})` }
       const fromSession = await sessionModelRoute(sessionID)
       if (fromSession) return { route: fromSession, source: "session model" }
@@ -632,23 +627,24 @@ export default {
     ): string[] {
       const excludeKeys = opts.excludeKeys ?? new Set<string>()
       const excludeProviders = opts.excludeProviders ?? new Set<string>()
-      const rawPool = SUGGESTION_POOLS[agent] ?? FREE_UNION_ROUTES
+      const overlay = currentOverlay()
+      const rawPool = overlay.suggestionPools[agent] ?? overlay.freeUnionRoutes
       const pacing = currentPacing()
       const pool =
         pacing.mode === "burn" || pacing.mode === "burn_heavy"
           ? [...rawPool].sort((a, b) => {
               const pa = parseRoute(a)
               const pb = parseRoute(b)
-              const ra = pa && pa.provider === "opencode-go" && !GO_OFF_QUOTA_KEYS.has(pa.key) ? 0 : 1
-              const rb = pb && pb.provider === "opencode-go" && !GO_OFF_QUOTA_KEYS.has(pb.key) ? 0 : 1
+              const ra = pa && pa.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pa.key) ? 0 : 1
+              const rb = pb && pb.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pb.key) ? 0 : 1
               return ra - rb
             })
           : pacing.mode === "conserve"
             ? [...rawPool].sort((a, b) => {
                 const pa = parseRoute(a)
                 const pb = parseRoute(b)
-                const ra = pa && pa.provider === "opencode-go" && !GO_OFF_QUOTA_KEYS.has(pa.key) ? 1 : 0
-                const rb = pb && pb.provider === "opencode-go" && !GO_OFF_QUOTA_KEYS.has(pb.key) ? 1 : 0
+                const ra = pa && pa.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pa.key) ? 1 : 0
+                const rb = pb && pb.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pb.key) ? 1 : 0
                 return ra - rb
               })
             : rawPool
@@ -659,14 +655,14 @@ export default {
         if (!parsed) continue
         if (excludeKeys.has(parsed.key)) continue
         if (excludeProviders.has(parsed.provider)) continue
-        const isGoQuota = parsed.provider === "opencode-go" && !GO_OFF_QUOTA_KEYS.has(parsed.key)
+        const isGoQuota = parsed.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(parsed.key)
         if (opts.skipGoQuota && isGoQuota) continue
-        if (pacing.mode === "conserve" && isGoQuota && (pacing.rateLimited || GO_PRO_KEYS.has(parsed.key))) continue
-        const dedupKey = parsed.provider === "opencode-go" && GO_OFF_QUOTA_KEYS.has(parsed.key) ? "opencode-go-free" : parsed.provider
+        if (pacing.mode === "conserve" && isGoQuota && (pacing.rateLimited || overlay.goProKeys.has(parsed.key))) continue
+        const dedupKey = parsed.provider === "opencode-go" && overlay.goOffQuotaKeys.has(parsed.key) ? "opencode-go-free" : parsed.provider
         if (seen.has(dedupKey)) continue
-        const allowedKeys = AGENT_FREE_KEYS[agent]
+        const allowedKeys = overlay.agentFreeKeys[agent]
         if (allowedKeys && !allowedKeys.has(parsed.key)) continue
-        if (!opts.fresh && classifyRoute(parsed).kind !== "free-known") continue
+        if (!opts.fresh && classifyRoute(parsed, overlay).kind !== "free-known") continue
         seen.add(dedupKey)
         out.push(parsed.display)
         if (out.length >= (opts.limit ?? 4)) break
@@ -681,7 +677,8 @@ export default {
     // --- route policy check --------------------------------------------------
     // Throws on violation, returns a short classification string otherwise.
     function enforceRoutePolicy(agent: string, route: ParsedRoute): string {
-      const cls = classifyRoute(route)
+      const overlay = currentOverlay()
+      const cls = classifyRoute(route, overlay)
       const pacing = currentPacing()
       if (cls.kind === "forbidden") {
         logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "forbidden-provider-or-paid-infron")
@@ -739,12 +736,12 @@ export default {
           )
         }
         if (agent === "reviewer") {
-          const allowed = AGENT_FREE_KEYS.reviewer
+          const allowed = overlay.agentFreeKeys.reviewer
           if (allowed && !allowed.has(route.key)) {
             logInfo("blocked", `agent=reviewer`, `route=${route.display}`, "paid-p1-off-line")
             throw new Error(
               `[subagent-model-guard] Route Tier P1 "${route.display}" hors ligne reviewer : utilise une des routes P1 de la ligne reviewer ` +
-                `(${PAID_P1_ROUTES.join(", ")}).`,
+                `(${overlay.paidP1Routes.join(", ")}).`,
             )
           }
           return "paid-p1-reviewer"
@@ -762,12 +759,12 @@ export default {
         return "unknown-allowed"
       }
       // free-known: specialists must stay on their own row (and unknown/empty agents cannot bypass row limits)
-      const allowed = AGENT_FREE_KEYS[agent]
+      const allowed = overlay.agentFreeKeys[agent]
       if (!allowed && !allowUnknownRoutes) {
         logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "unknown-agent")
         throw new Error(
           `[subagent-model-guard] Agent "${agent}" inconnu de la matrice AGENTS.md §2 : ` +
-            `spécifie un spécialiste autorisé (${Object.keys(AGENT_FREE_KEYS).join(", ")}).`,
+            `spécifie un spécialiste autorisé (${Object.keys(overlay.agentFreeKeys).join(", ")}).`,
         )
       }
       if (allowed && !allowed.has(route.key)) {
@@ -778,8 +775,8 @@ export default {
             `${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,
         )
       }
-      if (route.provider === "opencode-go" && pacing.mode === "conserve" && !GO_OFF_QUOTA_KEYS.has(route.key)) {
-        if (pacing.rateLimited || GO_PRO_KEYS.has(route.key)) {
+      if (route.provider === "opencode-go" && pacing.mode === "conserve" && !overlay.goOffQuotaKeys.has(route.key)) {
+        if (pacing.rateLimited || overlay.goProKeys.has(route.key)) {
           const alts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), skipGoQuota: true })
           if (alts.length > 0) {
             logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `go-conserve (${pacing.reason})`)
