@@ -235,10 +235,18 @@ def _yaml_value_paths(text: str) -> tuple[dict[str, str], list[str]]:
 
 
 class Tracker:
-    def __init__(self, dry_run: bool, no_backup: bool, *, codegraph_planned: bool = False) -> None:
+    def __init__(
+        self,
+        dry_run: bool,
+        no_backup: bool,
+        *,
+        codegraph_planned: bool = False,
+        allow_unverified: bool = False,
+    ) -> None:
         self.dry_run = dry_run
         self.no_backup = no_backup
         self.codegraph_planned = codegraph_planned
+        self.allow_unverified = allow_unverified
         self.created = 0
         self.updated = 0
         self.unchanged = 0
@@ -390,13 +398,28 @@ def apply_codegraph(tr: Tracker) -> None:
         tr.created += 1
         return
 
-    print(f"[INSTALL] Installing CodeGraph CLI from {CODEGRAPH_INSTALL_URL} ...")
-    try:
-        res = subprocess.run(
-            ["sh", "-c", f"curl -fsSL {CODEGRAPH_INSTALL_URL} | sh"],
-            check=False,
-            timeout=120,
+    if not tr.allow_unverified:
+        tr.record_error(
+            "Refusing unverified remote CodeGraph installer script (no pinned SHA-256). "
+            "Re-run with --allow-unverified to download and run it, or install manually from "
+            f"{CODEGRAPH_INSTALL_URL} and run `codegraph telemetry off`."
         )
+        return
+
+    import tempfile
+    import urllib.request
+
+    print(f"[INSTALL] Installing CodeGraph CLI from {CODEGRAPH_INSTALL_URL} (--allow-unverified) ...")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            installer = Path(tmp) / "install.sh"
+            with urllib.request.urlopen(CODEGRAPH_INSTALL_URL, timeout=60) as resp, installer.open("wb") as out:
+                shutil.copyfileobj(resp, out)
+            res = subprocess.run(
+                ["sh", str(installer)],
+                check=False,
+                timeout=120,
+            )
     except Exception as exc:
         tr.record_error(f"CodeGraph install failed ({exc}); skipping MCP wiring.")
         return
@@ -405,7 +428,7 @@ def apply_codegraph(tr: Tracker) -> None:
     if res.returncode != 0 or not cg_bin:
         tr.record_error(
             "CodeGraph install did not complete; skipping MCP wiring. "
-            f"Retry manually: curl -fsSL {CODEGRAPH_INSTALL_URL} | sh && codegraph telemetry off"
+            f"Retry manually by downloading {CODEGRAPH_INSTALL_URL} and running `sh install.sh && codegraph telemetry off`."
         )
         return
 
@@ -648,12 +671,18 @@ def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
             if expected_sha:
                 actual = _verify_sha256(archive, expected_sha)
                 print(f"[VERIFY] {name} SHA-256 verified ({actual[:12]}...)")
-            else:
+            elif tr.allow_unverified:
                 print(
                     f"[WARN] No published SHA-256 checksum available for {name}; "
-                    "proceeding without digest verification.",
+                    "proceeding without digest verification (--allow-unverified).",
                     file=sys.stderr,
                 )
+            else:
+                tr.record_error(
+                    f"Refusing to extract {name}: no published SHA-256 checksum available. "
+                    "Re-run with --allow-unverified to override."
+                )
+                return
             extract_dir = tmp_path / "ext"
             extract_dir.mkdir()
             if kind == "zip":
@@ -1402,6 +1431,11 @@ def main() -> int:
         action="store_true",
         help="Overwrite locally-optimized dynamic chains/models in free-router.env and opencode.json with repo templates.",
     )
+    parser.add_argument(
+        "--allow-unverified",
+        action="store_true",
+        help="Allow unverified remote installers (CodeGraph install.sh) and release archives lacking a published SHA-256.",
+    )
     args = parser.parse_args()
 
     components = parse_components(args.only)
@@ -1409,6 +1443,7 @@ def main() -> int:
         dry_run=args.dry_run,
         no_backup=args.no_backup,
         codegraph_planned=("codegraph" in components),
+        allow_unverified=args.allow_unverified,
     )
 
     rtk_already = "rtk" in components

@@ -28,6 +28,7 @@ import {
   splitShellChains,
   splitShellPipes,
   extractVerifiedCliToolUsage,
+  inspectShellReadBypass,
 } from '../antigravity/hooks/rule-guard-shell.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rule-guard-test-'));
@@ -659,4 +660,63 @@ test('Step 4 regressions: Neon xHigh coordinator-only, subagent msg, COMPACT no 
   assert.ok(customRe.test('cat ~/.config/custom/token.secret.bak'));
   assert.ok(customRe.test('cat ~/.gemini/config/free-router.env.bak'));
   assert.ok(customRe.test('cat ~/.gemini/config/free-router.e*'));
+});
+
+test('inline env access allows safe single-key reads and blocks dumps/secrets/dynamic keys', () => {
+  // Safe single-key reads allowed
+  assert.equal(checkSecretCommand(`python3 -c 'import os; print(os.environ["HOME"])'`), null);
+  assert.equal(checkSecretCommand(`python3 -c 'import os; print(os.environ.get("XDG_CONFIG_HOME", ""))'`), null);
+  assert.equal(checkSecretCommand(`python3 -c 'import os; print(os.getenv("LANG", "C"))'`), null);
+  assert.equal(checkSecretCommand(`node -e 'console.log(process.env.HOME)'`), null);
+  assert.equal(checkSecretCommand(`node -e 'console.log(process.env["PATH"])'`), null);
+  assert.equal(checkSecretCommand(`python3 -c 'import os; print(os.environ.get("LC_ALL"))'`), null);
+  assert.equal(checkSecretCommand(`python3 -c 'import os; print(os.environ.get("AGY_ACCOUNT"))'`), null);
+
+  // Bare dumps, dynamic keys, unknown vars, secret vars, and mixed safe+dump all blocked
+  assert.ok(checkSecretCommand(`python3 -c 'import os; print(dict(os.environ))'`));
+  assert.ok(checkSecretCommand(`python3 -c 'import os; print(os.environ)'`));
+  assert.ok(checkSecretCommand(`node -e 'console.log(JSON.stringify(process.env))'`));
+  assert.ok(checkSecretCommand(`node -e 'console.log(Object.keys(process.env))'`));
+  assert.ok(checkSecretCommand(`python3 -c 'import os; k="HOME"; print(os.environ[k])'`));
+  assert.ok(checkSecretCommand(`python3 -c 'import os; print(os.environ["OPENAI_API_KEY"])'`));
+  assert.ok(checkSecretCommand(`python3 -c 'import os; print(os.environ["UNKNOWN_VAR"])'`));
+  assert.ok(checkSecretCommand(`node -e 'console.log(process.env.AGY_API_KEY)'`));
+  assert.ok(checkSecretCommand(`python3 -c 'import os; print(os.environ["HOME"], os.environ)'`));
+  assert.ok(checkSecretCommand(`python3 -c 'import os; print(os.environ.get("HOME", os.environ))'`));
+  assert.ok(checkSecretCommand(`node -e 'console.log(process.env.HOME_SECRET)'`));
+});
+
+test('inline read path extraction ignores non-path literals and PostToolUse unlocks free-router analyze', () => {
+  const bigFile = path.join(tmpDir, 'big_inline.txt');
+  const noiseFile = path.join(tmpDir, 'noise_literal.txt');
+  writeFile(bigFile, 220);
+  writeFile(noiseFile, 220);
+  const cmd = `python3 -c 'from pathlib import Path; s = Path("${bigFile}").read_text(); print("${noiseFile}")'`;
+  const reads = inspectShellReadBypass(cmd, tmpDir);
+  assert.equal(reads.length, 1);
+  assert.equal(reads[0].resolved, bigFile);
+
+  // Successful PostToolUse on run_command `free-router analyze` refreshes analyzedFiles credit
+  const cid = convId();
+  const analyzedTarget = path.join(tmpDir, 'async_analyzed.txt');
+  writeFile(analyzedTarget, 220);
+  handlePostToolUse({
+    conversationId: cid,
+    toolCall: {
+      name: 'run_command',
+      arguments: {
+        CommandLine: `~/.local/bin/free-router analyze -i "summarize structure and key lines" "${analyzedTarget}"`,
+        cwd: tmpDir,
+      },
+    },
+    result: { exitCode: 0 },
+  });
+  const readRes = handleReadGuard({
+    conversationId: cid,
+    toolCall: {
+      name: 'read_file',
+      arguments: { Path: analyzedTarget, StartLine: 1, EndLine: 150 },
+    },
+  });
+  assert.equal(readRes.decision, 'allow', 'analyzed file slice <= 160L should be allowed after PostToolUse');
 });

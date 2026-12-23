@@ -693,22 +693,46 @@ export function handlePostToolUse(payload, nowMs = Date.now()) {
     return {};
   }
 
-  if (toolName === 'run_command' && errorText) {
+  if (toolName === 'run_command') {
     const cmdVal = args.CommandLine ?? args.command ?? '';
-    const targets = extractStandaloneFreeRouterTargets(cmdVal, cwd);
-    if (targets.length === 0) return {};
-    withSessionLock(
-      convId,
-      () => {
-        const state = loadState(convId);
-        state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
-        for (const res of targets) {
-          if (res) state.freeRouterFailed[res] = nowMs;
-        }
-        saveState(convId, state);
-      },
-      () => ({})
-    );
+    if (errorText) {
+      const targets = extractStandaloneFreeRouterTargets(cmdVal, cwd);
+      if (targets.length === 0) return {};
+      withSessionLock(
+        convId,
+        () => {
+          const state = loadState(convId);
+          state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
+          for (const res of targets) {
+            if (res) state.freeRouterFailed[res] = nowMs;
+          }
+          saveState(convId, state);
+        },
+        () => ({})
+      );
+    } else {
+      const cli = extractVerifiedCliToolUsage(cmdVal, cwd);
+      if (cli.analyzePaths.length > 0) {
+        withSessionLock(
+          convId,
+          () => {
+            const state = loadState(convId);
+            state.lastFreeAnalyzeAt = nowMs;
+            state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+            state.fileReadRanges =
+              state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
+            state.recentLargeReads = pruneTimestampMap(state.recentLargeReads, nowMs, MULTI_FILE_WINDOW_MS);
+            for (const res of cli.analyzePaths) {
+              state.analyzedFiles[res] = nowMs;
+              delete state.fileReadRanges[res];
+              delete state.recentLargeReads[res];
+            }
+            saveState(convId, state);
+          },
+          () => ({})
+        );
+      }
+    }
   }
 
   return {};

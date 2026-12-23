@@ -1050,6 +1050,9 @@ def main() -> None:
         except BrokenPipeError:
             break
         except Exception as exc:
+            import traceback
+
+            traceback.print_exc(file=sys.stderr)
             _send(
                 {
                     "jsonrpc": "2.0",

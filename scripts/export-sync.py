@@ -783,6 +783,10 @@ def main() -> int:
                         print(f"  {line}")
                 return 0
             apply_export_plan(plan)
+            post_findings = scan_repo_for_leaks(live_secrets)
+            if post_findings:
+                _print_leak_abort(post_findings, stage="post-write repository scan; nothing staged or committed")
+                return 2
 
         if args.scan_only:
             findings = scan_repo_for_leaks(live_secrets)
@@ -828,10 +832,11 @@ def main() -> int:
                 )
                 return push_res.returncode
 
+            was_rebasing = _rebase_in_progress()
             pull_res = git("pull", "--rebase", "origin", branch, check=False)
             if pull_res.returncode != 0:
                 aborted_note = ""
-                if _rebase_in_progress():
+                if not was_rebasing and _rebase_in_progress():
                     git("rebase", "--abort", check=False)
                     aborted_note = " (aborted rebase)"
                 print(

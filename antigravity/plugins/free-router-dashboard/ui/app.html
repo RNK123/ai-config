@@ -995,7 +995,8 @@ function renderQuotaChips(providers) {
     const lq = p.live_quota;
     if (!lq) continue;
     if (lq.kind === "opencode_go" && lq.rolling) {
-      const pct = Number(lq.rolling.percent || 0);
+      const rawPct = Number(lq.rolling.percent || 0);
+      const pct = Number.isFinite(rawPct) ? rawPct : 0;
       chips.push(
         `<button type="button" class="q-chip num" data-jump-prov="${esc(p.id)}" title="Voir les modèles OpenCode Go">
           <span class="dot" style="background:${esc(p.accent)}"></span>
@@ -1016,12 +1017,14 @@ function renderQuotaChips(providers) {
         `<button type="button" class="q-chip num" data-jump-prov="${esc(p.id)}" title="Voir les modèles OpenRouter Payant">
           <span class="dot" style="background:${esc(p.accent)}"></span>
           <span class="q-lbl">Budget OpenRouter</span>
-          <span>$${Number(lq.limit_remaining || 0).toFixed(2)}</span>
+          <span>$${(Number.isFinite(Number(lq.limit_remaining)) ? Number(lq.limit_remaining) : 0).toFixed(2)}</span>
         </button>`
       );
     } else if (lq.kind === "token_window" && lq.five_hour) {
-      const pct5 = Number(lq.five_hour.percent || 0);
-      const pctD = Number(lq.daily?.percent || 0);
+      const rawPct5 = Number(lq.five_hour.percent || 0);
+      const pct5 = Number.isFinite(rawPct5) ? rawPct5 : 0;
+      const rawPctD = Number(lq.daily?.percent || 0);
+      const pctD = Number.isFinite(rawPctD) ? rawPctD : 0;
       const maxPct = Math.max(pct5, pctD);
       chips.push(
         `<button type="button" class="q-chip num" data-jump-prov="${esc(p.id)}" title="Quota tokens ${esc(p.name)} (5h / 24h UTC)">
@@ -1146,9 +1149,12 @@ function renderProviderMeter(p, maxToday) {
   }
 
   if (lq && lq.kind === "openrouter_paid") {
-    const lim = Number(lq.limit || 0);
-    const rem = Number(lq.limit_remaining ?? 0);
-    const used = Number(lq.usage ?? Math.max(0, lim - rem));
+    const rawLim = Number(lq.limit || 0);
+    const lim = Number.isFinite(rawLim) ? rawLim : 0;
+    const rawRem = Number(lq.limit_remaining ?? 0);
+    const rem = Number.isFinite(rawRem) ? rawRem : 0;
+    const rawUsed = Number(lq.usage ?? Math.max(0, lim - rem));
+    const used = Number.isFinite(rawUsed) ? rawUsed : 0;
     const pct = lim > 0 ? Math.min(100, (used / lim) * 100) : 0;
     const capNote = p.hard_rpd_cap ? ` · cap ${p.hard_rpd_cap}/j` : "";
     return `

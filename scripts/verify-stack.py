@@ -623,7 +623,7 @@ def check_parity() -> CheckResult:
             problems.append(f"drift: {src_rel} -> {dst}")
         if exec_bit is True and not os.access(dst, os.X_OK):
             problems.append(f"non-executable live: {dst} (from {src_rel})")
-        if exec_bit is not None and exec_bit == os.access(src, os.X_OK) and os.access(dst, os.X_OK) != os.access(src, os.X_OK):
+        if exec_bit is not None and os.access(dst, os.X_OK) != os.access(src, os.X_OK):
             problems.append(f"exec-bit drift: {src_rel} -> {dst}")
 
     def compare_verbatim(src: Path, dst: Path, *, exec_bit: bool = False) -> None:

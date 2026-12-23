@@ -17,7 +17,8 @@ else
     exit 0
 fi
 
-lock_file="$repo_root/.codegraph/.auto-sync.lock"
+git_dir="$(git rev-parse --git-dir 2>/dev/null || true)"
+lock_file="${git_dir:-$repo_root/.git}/.codegraph-auto-sync.lock"
 if command -v flock >/dev/null 2>&1; then
     (
         flock -n 9 || exit 0

@@ -347,6 +347,62 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertTrue((repo_root / "bin/ai-config-verify").is_file())
         self.assertTrue((repo_root / "scripts/verify-stack.py").is_file())
 
+    def test_verify_stack_compare_text_exec_bit_parity(self):
+        vs_src = (SCRIPTS_DIR / "verify-stack.py").read_text(encoding="utf-8")
+        self.assertIn("if exec_bit is not None and os.access(dst, os.X_OK) != os.access(src, os.X_OK):", vs_src)
+        self.assertNotIn("exec_bit == os.access(src, os.X_OK)", vs_src)
+
+    def test_apply_config_refuses_unverified_codegraph_and_archive(self):
+        tr = apply_config.Tracker(dry_run=False, no_backup=True, allow_unverified=False)
+        with mock.patch.object(apply_config, "find_codegraph_bin", return_value=None):
+            apply_config.apply_codegraph(tr)
+        self.assertTrue(any("Refusing unverified remote CodeGraph installer" in e for e in tr.errors))
+
+        # Archive without published SHA-256 must be refused unless allow_unverified=True
+        tr2 = apply_config.Tracker(dry_run=False, no_backup=True, allow_unverified=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            class _FakeResp:
+                def __init__(self, data: bytes):
+                    self._buf = data
+                def read(self, n=-1):
+                    out, self._buf = self._buf, b""
+                    return out
+                def __enter__(self):
+                    return self
+                def __exit__(self, *a):
+                    return False
+
+            with mock.patch.object(apply_config, "HOME", fake_home), \
+                 mock.patch.object(apply_config, "_find_tool", return_value=None), \
+                 mock.patch.object(apply_config, "_fetch_release_sha256", return_value=None), \
+                 mock.patch("urllib.request.urlopen", return_value=_FakeResp(b"fake-archive")):
+                apply_config._install_release_tool("fake-tool", "https://example.invalid/a.tar.gz", "tar.gz", tr2)
+        self.assertTrue(any("no published SHA-256 checksum" in e for e in tr2.errors))
+
+    def test_export_sync_post_write_scan_and_preexisting_rebase_guard(self):
+        es_src = (SCRIPTS_DIR / "export-sync.py").read_text(encoding="utf-8")
+        # Post-write leak scan runs between apply_export_plan and git add -A
+        apply_idx = es_src.index("apply_export_plan(plan)")
+        post_idx = es_src.index("post_findings = scan_repo_for_leaks(live_secrets)")
+        add_idx = es_src.index('git("add", "-A")')
+        self.assertLess(apply_idx, post_idx)
+        self.assertLess(post_idx, add_idx)
+        # Pre-existing rebase is preserved (never blindly aborted)
+        self.assertIn("was_rebasing = _rebase_in_progress()", es_src)
+        self.assertIn("if not was_rebasing and _rebase_in_progress():", es_src)
+
+    def test_dashboard_app_html_nan_guards_and_server_traceback(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        srv_src = (repo_root / "antigravity/plugins/free-router-dashboard/bin/dashboard-server").read_text(encoding="utf-8")
+        self.assertIn("traceback.print_exc(file=sys.stderr)", srv_src)
+        app_src = (repo_root / "antigravity/plugins/free-router-dashboard/ui/app.html").read_text(encoding="utf-8")
+        self.assertIn("Number.isFinite(rawPct) ? rawPct : 0", app_src)
+        self.assertIn("Number.isFinite(Number(lq.limit_remaining)) ? Number(lq.limit_remaining) : 0", app_src)
+        self.assertIn("Number.isFinite(rawLim) ? rawLim : 0", app_src)
+        self.assertIn("Number.isFinite(rawRem) ? rawRem : 0", app_src)
+        self.assertIn("Number.isFinite(rawUsed) ? rawUsed : 0", app_src)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -184,6 +184,33 @@ const SECRET_ENV_NAME_RE =
   /(?:API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY|GH_TOKEN|GITHUB_TOKEN|PASSWORD|PASSWD|CREDENTIAL)/i;
 const ENV_PRINT_CMD_RE = /\b(?:echo|printf|printenv|env|export\s+-p|declare\s+-[a-zA-Z]*x[a-zA-Z]*)\b/;
 const INLINE_ENV_DUMP_RE = /\b(?:os\.environ|process\.env|ENV\b|%ENV\b|\/proc\/(?:self|\d+)\/environ)/;
+const SAFE_ENV_NAME_SRC =
+  '(?:HOME|PATH|TMPDIR|USER|PWD|SHELL|TERM|LANG|CI|NODE_ENV|RTK_DISABLED|XDG_[A-Z0-9_]+|LC_[A-Z0-9_]+|AGY_[A-Z0-9_]+)';
+const SAFE_SINGLE_ENV_READ_RE = new RegExp(
+  `\\b(?:os\\.environ\\s*\\[\\s*(['"])${SAFE_ENV_NAME_SRC}\\1\\s*\\]|os\\.environ\\.get\\s*\\(\\s*(['"])${SAFE_ENV_NAME_SRC}\\2\\s*(?=[,)])|os\\.getenv\\s*\\(\\s*(['"])${SAFE_ENV_NAME_SRC}\\3\\s*(?=[,)])|process\\.env\\s*\\[\\s*(['"])${SAFE_ENV_NAME_SRC}\\4\\s*\\]|process\\.env\\.${SAFE_ENV_NAME_SRC}(?![A-Za-z0-9_]))`,
+  'g'
+);
+const INLINE_READ_PATH_ARG_RE =
+  /\b(?:open|Path|readFileSync|readFile|File\.read|IO\.read)\s*\(\s*[rRuUbBfF]?(['"])([^'"\n]+)\1/g;
+
+function hasUnsafeInlineEnvAccess(code) {
+  if (!code) return false;
+  const scrubbed = code.replace(SAFE_SINGLE_ENV_READ_RE, (match) =>
+    SECRET_ENV_NAME_RE.test(match) ? match : '__SAFE_ENV__'
+  );
+  return INLINE_ENV_DUMP_RE.test(scrubbed);
+}
+
+function extractInlineReadPaths(code) {
+  const out = [];
+  if (!code) return out;
+  INLINE_READ_PATH_ARG_RE.lastIndex = 0;
+  let m;
+  while ((m = INLINE_READ_PATH_ARG_RE.exec(code)) !== null) {
+    if (m[2]) out.push(m[2]);
+  }
+  return out;
+}
 
 const BENCH_SEGMENT_RE =
   /^(?:(?:[\w./-]*\/)?vitest\b[^\n]*\bbench\b|cargo\s+bench\b|pytest\b[^\n]*--benchmark|go\s+test\b[^\n]*-bench\b|hyperfine\b)/i;
@@ -644,7 +671,7 @@ export function checkSecretCommand(cmdLine, cwd = process.cwd()) {
       } else if (SCRIPT_BINS.has(bin)) {
         const codeIdx = rest.findIndex((t) => t === '-c' || t === '-e');
         const code = codeIdx >= 0 ? rest[codeIdx + 1] || '' : '';
-        if (code && INLINE_ENV_DUMP_RE.test(code)) {
+        if (code && hasUnsafeInlineEnvAccess(code)) {
           return '[rule-guard] Blocked inline script dumping environment variables or /proc/*/environ.';
         }
         if (code) {
@@ -890,7 +917,7 @@ export function inspectShellReadBypass(cmdLine, cwd = process.cwd()) {
           /\bopen\s*\([^)]*,\s*['"][wax]/.test(code) &&
           !/\b(?:read\s*\(|readlines\s*\(|readFileSync|read_text)/.test(code);
         if (readsFile && !writesOnly) {
-          for (const lit of extractQuotedLiterals(code)) {
+          for (const lit of extractInlineReadPaths(code)) {
             if (lit.includes('\n') || lit.startsWith('-')) continue;
             pushFile(lit, effectiveCwd, null);
           }
