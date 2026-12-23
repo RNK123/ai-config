@@ -53,4 +53,4 @@ Applies globally to **every primary agent** (`build`, `plan`, etc.) and every mo
 ## 4. OpenCode Mapping
 
 - Agents & permissions live in `~/.config/opencode/opencode.json` (`agents.*`; all subagents + `general`/`explore` deny `subagent`).
-- Technical enforcement via plugins in `~/.config/opencode/plugins/`: `delegation-guard`, `subagent-model-guard` (matrix, duplicate/provider spread, active TTL 600s, follow-up cap, anti-nested-spawn), `refusal-fallback`, `desktop-notify`.
+- Technical enforcement via plugins in `~/.config/opencode/plugins/`: `delegation-guard`, `subagent-model-guard` (matrix, duplicate/provider spread, active TTL 600s, follow-up cap, anti-nested-spawn), `refusal-fallback`, `desktop-notify`, `rtk`.

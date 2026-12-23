@@ -875,4 +875,215 @@ describe("plugin behavior smoke tests", () => {
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  test("fresh dynamic-routes allows reviewer paid-p1 without leaking to non-reviewers", async () => {
+    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-reviewer-"))
+    try {
+      const nowSec = Math.floor(Date.now() / 1000)
+      const dynPath = join(tmpDir, "dynamic-routes.json")
+      writeFileSync(
+        dynPath,
+        JSON.stringify({
+          version: 1,
+          generated_at: nowSec,
+          go_off_quota: ["opencode-go/beam-contributor"],
+          go_eco: [],
+          go_pro: [],
+          go_reviewer: ["opencode-go/qwen4-max"],
+          go_heavy: [],
+          free_routes: ["inferaft/deepseek-v4.1-flash"],
+          suggestion_pools: {
+            worker: ["opencode-go/beam-contributor"],
+            reviewer: ["inferaft/deepseek-v4.1-flash"],
+          },
+        }),
+      )
+      const overlay = dynMod.readDynamicRoutes(dynPath, nowSec * 1000)
+      assert.equal(overlay.stale, false)
+      assert.equal(overlay.paidP1Keys.has("opencode-go/qwen4-max"), true)
+      assert.equal(overlay.freeKeys.has("opencode-go/qwen4-max"), false)
+      assert.equal(overlay.agentFreeKeys.reviewer.has("opencode-go/qwen4-max"), false)
+      assert.equal(overlay.agentFreeKeys.worker.has("opencode-go/qwen4-max"), false)
+
+      let beforeHook = null
+      const dispose = await subagentModelGuard.setup({
+        options: {
+          enabled: true,
+          configPath: TEMPLATE_PATH,
+          dynamicRoutesPath: dynPath,
+          dynamicQuota: false,
+          useSharedState: false,
+        },
+        session: {
+          get: async () => ({ parentID: null }),
+          hook: async () => ({ dispose() {} }),
+        },
+        tool: {
+          hook: async (name, fn) => {
+            if (name === "execute.before") beforeHook = fn
+            return { dispose() {} }
+          },
+        },
+      })
+      try {
+        await beforeHook({
+          tool: "subagent",
+          sessionID: "sess_rev_ok",
+          messageID: "m_rev_ok",
+          input: { agent: "reviewer", model: "opencode-go/qwen4-max" },
+        })
+        await assert.rejects(
+          () =>
+            beforeHook({
+              tool: "subagent",
+              sessionID: "sess_worker_block",
+              messageID: "m_worker_block",
+              input: { agent: "worker", model: "opencode-go/qwen4-max" },
+            }),
+          /paid-p1|réservée à l'agent `reviewer`/,
+        )
+      } finally {
+        dispose()
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("dynamic-routes does not leak static Go sets when live arrays are missing or malformed", async () => {
+    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-noleak-"))
+    try {
+      const nowSec = Math.floor(Date.now() / 1000)
+
+      const allMalformed = join(tmpDir, "all-malformed.json")
+      writeFileSync(
+        allMalformed,
+        JSON.stringify({
+          version: 1,
+          generated_at: nowSec,
+          go_off_quota: "bad",
+          go_pro: null,
+          go_eco: 42,
+        }),
+      )
+      assert.equal(dynMod.readDynamicRoutes(allMalformed, nowSec * 1000).stale, true)
+
+      const partialLive = join(tmpDir, "partial-live.json")
+      writeFileSync(
+        partialLive,
+        JSON.stringify({
+          version: 1,
+          generated_at: nowSec,
+          free_routes: ["inferaft/deepseek-v4.1-flash"],
+          go_off_quota: "bad",
+          go_pro: null,
+          go_eco: [],
+        }),
+      )
+      const overlay = dynMod.readDynamicRoutes(partialLive, nowSec * 1000)
+      assert.equal(overlay.stale, false)
+      assert.deepEqual([...overlay.freeUnionRoutes], ["inferaft/deepseek-v4.1-flash"])
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("dynamic-routes does not widen empty vision or uncensored suggestion pools to all routes", async () => {
+    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-pools-"))
+    try {
+      const nowSec = Math.floor(Date.now() / 1000)
+      const dynPath = join(tmpDir, "dynamic-routes.json")
+      writeFileSync(
+        dynPath,
+        JSON.stringify({
+          version: 1,
+          generated_at: nowSec,
+          free_routes: ["inferaft/deepseek-v4.1-flash", "example/plain-free"],
+          go_off_quota: [],
+          go_eco: [],
+          go_pro: [],
+          suggestion_pools: {
+            vision: ["retired/vision-model"],
+            uncensored: ["retired/uncensored-model"],
+          },
+        }),
+      )
+      const overlay = dynMod.readDynamicRoutes(dynPath, nowSec * 1000)
+      assert.equal(overlay.stale, false)
+      assert.deepEqual(overlay.suggestionPools.vision, [])
+      assert.deepEqual(overlay.suggestionPools.uncensored, [])
+      assert.equal(overlay.agentFreeKeys.vision.has("example/plain-free"), false)
+      assert.equal(overlay.agentFreeKeys.uncensored.has("example/plain-free"), false)
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("subagent-model-guard disposes already-registered hooks when registration rejects", async () => {
+    let disposed = 0
+    await assert.rejects(
+      () =>
+        subagentModelGuard.setup({
+          options: { enabled: true, configPath: TEMPLATE_PATH, dynamicQuota: false, useSharedState: false },
+          session: {
+            get: async () => ({ parentID: null }),
+            hook: async (name) => {
+              if (name === "experimental.idle") throw new Error("boom idle hook")
+              return { dispose: () => { disposed++ } }
+            },
+          },
+          tool: {
+            hook: async () => ({ dispose: () => { disposed++ } }),
+          },
+        }),
+      /boom idle hook/,
+    )
+    assert.equal(disposed, 3)
+  })
+
+  test("desktop-notify includes -- separator before title and body", async () => {
+    const src = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "../opencode/plugins/desktop-notify/index.ts"),
+      "utf8",
+    )
+    assert.match(src, /"--",\s*\n\s*title,\s*\n\s*body/)
+  })
+
+  test("rtk V2 plugin returns dispose handle and rolls back partial hook failure", async () => {
+    const rtkPlugin = rtk.default
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-rtk-dispose-"))
+    const origPath = process.env.PATH
+    try {
+      const fakeRtk = join(tmpDir, "rtk")
+      writeFileSync(fakeRtk, "#!/bin/sh\necho 'rtk 1.4.0'\n")
+      chmodSync(fakeRtk, 0o755)
+      process.env.PATH = `${tmpDir}:${origPath ?? ""}`
+
+      let disposed = 0
+      const dispose = await rtkPlugin.setup({
+        shell: { hook: async () => ({ dispose: () => { disposed++ } }) },
+        tool: { hook: async () => ({ dispose: () => { disposed++ } }) },
+      })
+      assert.equal(typeof dispose, "function")
+      dispose()
+      assert.equal(disposed, 2)
+
+      let rollbackDisposed = 0
+      await assert.rejects(
+        () =>
+          rtkPlugin.setup({
+            shell: { hook: async () => ({ dispose: () => { rollbackDisposed++ } }) },
+            tool: { hook: async () => { throw new Error("rtk tool hook failed") } },
+          }),
+        /rtk tool hook failed/,
+      )
+      assert.equal(rollbackDisposed, 1)
+    } finally {
+      process.env.PATH = origPath
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

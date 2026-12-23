@@ -41,6 +41,7 @@ export default {
           String(expire),
           "-i",
           "utilities-terminal",
+          "--",
           title,
           body,
         ])

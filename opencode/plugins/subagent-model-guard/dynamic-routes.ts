@@ -162,8 +162,8 @@ export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now())
   const liveFreeRoutes = optArr(raw.free_routes)
   const liveGoEco = optArr(raw.go_eco)
 
-  const goOff = liveGoOff !== null ? new Set(liveGoOff) : new Set(GO_OFF_QUOTA_KEYS)
-  const goPro = liveGoPro !== null ? new Set(liveGoPro) : new Set(GO_PRO_KEYS)
+  const goOff = new Set(liveGoOff ?? [])
+  const goPro = new Set(liveGoPro ?? [])
 
   const goReviewer = optArr(raw.go_reviewer)
   const paidP1Routes = goReviewer !== null
@@ -179,9 +179,9 @@ export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now())
 
   const hasLivePool =
     (liveFreeRoutes !== null && liveFreeRoutes.length > 0) ||
-    goOff.size > 0 ||
+    (liveGoOff !== null && liveGoOff.length > 0) ||
     (liveGoEco !== null && liveGoEco.length > 0) ||
-    goPro.size > 0
+    (liveGoPro !== null && liveGoPro.length > 0)
   if (!hasLivePool) return STATIC_ROUTE_OVERLAY
 
   // Fresh dynamic-routes.json is authoritative: do not union static FREE_UNION_ROUTES
@@ -210,12 +210,13 @@ export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now())
   for (const agent of poolAgents) {
     const staticPool = SUGGESTION_POOLS[agent] ?? []
     const live = optArr(rawPools?.[agent])
+    const fallbackPool = agent === "vision" || agent === "uncensored" ? [] : [...freeUnionRoutes]
     if (live !== null && live.length > 0) {
       const filteredLive = [...new Set(live.filter((r) => union.has(r) || (agent === "reviewer" && paidP1Keys.has(r))))]
-      suggestionPools[agent] = filteredLive.length > 0 ? filteredLive : [...freeUnionRoutes]
+      suggestionPools[agent] = filteredLive.length > 0 ? filteredLive : fallbackPool
     } else {
       const liveStatic = [...new Set(staticPool.map((r) => r.trim().toLowerCase()).filter((r) => union.has(r)))]
-      suggestionPools[agent] = liveStatic.length > 0 ? liveStatic : [...freeUnionRoutes]
+      suggestionPools[agent] = liveStatic.length > 0 ? liveStatic : fallbackPool
     }
   }
 

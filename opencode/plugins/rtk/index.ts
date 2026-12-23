@@ -306,15 +306,52 @@ const RtkOpenCodePlugin = {
     if (!rtkBin) return
     const rtkDir = dirname(rtkBin)
 
-    await ctx?.shell?.hook?.("create.before", (e: any) => {
-      if (!e) return
-      if (!e.env) e.env = {}
-      appendRtkDirToPath(e.env, rtkDir)
-    })
+    const hookCalls: Promise<any>[] = []
+    if (typeof ctx?.shell?.hook === "function") {
+      hookCalls.push(
+        Promise.resolve(
+          ctx.shell.hook("create.before", (e: any) => {
+            if (!e) return
+            if (!e.env) e.env = {}
+            appendRtkDirToPath(e.env, rtkDir)
+          }),
+        ),
+      )
+    }
+    if (typeof ctx?.tool?.hook === "function") {
+      hookCalls.push(
+        Promise.resolve(
+          ctx.tool.hook("execute.before", (e: any) =>
+            handleToolHook(e?.tool, e?.input, typeof e?.agent === "string" ? e.agent : undefined),
+          ),
+        ),
+      )
+    }
 
-    await ctx?.tool?.hook?.("execute.before", (e: any) =>
-      handleToolHook(e?.tool, e?.input, typeof e?.agent === "string" ? e.agent : undefined)
-    )
+    const results = await Promise.allSettled(hookCalls)
+    const registrations: any[] = []
+    const errors: unknown[] = []
+    for (const r of results) {
+      if (r.status === "fulfilled") {
+        if (r.value) registrations.push(r.value)
+      } else {
+        errors.push(r.reason)
+      }
+    }
+    const dispose = () => {
+      for (const r of registrations) {
+        try {
+          if (typeof r?.dispose === "function") void r.dispose()
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+    if (errors.length > 0) {
+      dispose()
+      throw errors[0]
+    }
+    return dispose
   },
 
   // OpenCode 1.x entrypoint: `{tool, sessionID, callID}` — no agent field, so

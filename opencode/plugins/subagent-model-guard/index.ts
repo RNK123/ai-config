@@ -757,7 +757,7 @@ export default {
         }
         if (agent === "reviewer") {
           const allowed = overlay.agentFreeKeys.reviewer
-          if (allowed && !allowed.has(route.key)) {
+          if (allowed && !allowed.has(route.key) && !overlay.paidP1Keys.has(route.key)) {
             logInfo("blocked", `agent=reviewer`, `route=${route.display}`, "paid-p1-off-line")
             throw new Error(
               `[subagent-model-guard] Route Tier P1 "${route.display}" hors ligne reviewer : utilise une des routes P1 de la ligne reviewer ` +
@@ -1189,13 +1189,31 @@ export default {
     ;(timer as any)?.unref?.()
 
     const registrations: any[] = []
-    return Promise.all([
+    return Promise.allSettled([
       ctx.tool.hook("execute.before", beforeTool),
       ctx.tool.hook("execute.after", afterTool),
       ctx.session.hook("prompt", onPrompt),
       ctx.session.hook("experimental.idle", onIdle),
-    ]).then(async (res) => {
-      for (const r of res) if (r) registrations.push(r)
+    ]).then(async (results) => {
+      const errors: unknown[] = []
+      for (const r of results) {
+        if (r.status === "fulfilled") {
+          if (r.value) registrations.push(r.value)
+        } else {
+          errors.push(r.reason)
+        }
+      }
+      if (errors.length > 0) {
+        clearInterval(timer)
+        for (const r of registrations) {
+          try {
+            if (typeof r?.dispose === "function") void r.dispose()
+          } catch {
+            /* ignore */
+          }
+        }
+        throw errors[0]
+      }
       // Best-effort event subscription for worker session lifecycle.
       if (typeof ctx?.event?.subscribe === "function") {
         try {
