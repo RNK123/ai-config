@@ -720,3 +720,80 @@ test('inline read path extraction ignores non-path literals and PostToolUse unlo
   });
   assert.equal(readRes.decision, 'allow', 'analyzed file slice <= 160L should be allowed after PostToolUse');
 });
+
+test('analyzed file shell read gives accurate message and allows 1-repeat override; unanalyzed shell and secrets stay blocked', () => {
+  const f = path.join(tmpDir, 'big350_shell_analyzed.txt');
+  writeFile(f, 350);
+
+  // 1. Unanalyzed shell read stays 100% blocked even on repeat, with the unanalyzed message
+  const cidUnanalyzed = convId();
+  const u1 = handleRunCommandGuard({
+    conversationId: cidUnanalyzed,
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
+  });
+  const u2 = handleRunCommandGuard({
+    conversationId: cidUnanalyzed,
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
+  });
+  assert.equal(u1.decision, 'deny');
+  assert.equal(u2.decision, 'deny');
+  assert.match(u1.reason, /stay BLOCKED until free_analyze_files runs/);
+
+  // 2. Protected secrets via shell stay 100% blocked even on repeat
+  const secretEnv = path.join(home, '.gemini/config/free-router.env');
+  const s1 = handleRunCommandGuard({
+    conversationId: cidUnanalyzed,
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `cat ${secretEnv}` } },
+  });
+  const s2 = handleRunCommandGuard({
+    conversationId: cidUnanalyzed,
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `cat ${secretEnv}` } },
+  });
+  assert.equal(s1.decision, 'deny');
+  assert.equal(s2.decision, 'deny');
+
+  // 3. After free_analyze_files, shell read > cap emits accurate message (NOT false 'stay BLOCKED')
+  //    and allows a 1-repeat override, then re-arms on a 3rd attempt
+  const cid = convId();
+  const analyzed = handleMcpToolTracker({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: {
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'free-router',
+        ToolName: 'free_analyze_files',
+        Arguments: JSON.stringify({ paths: [f], instruction: 'map sections with exact line numbers' }),
+      },
+    },
+  });
+  assert.equal(analyzed.decision, 'allow');
+
+  const a1 = handleRunCommandGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
+  });
+  assert.equal(a1.decision, 'deny');
+  assert.doesNotMatch(a1.reason, /stay BLOCKED until free_analyze_files runs/);
+  assert.match(a1.reason, /already analyzed via free_analyze_files/);
+  assert.match(a1.reason, /repeat this exact command once to override/);
+
+  const a2 = handleRunCommandGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
+  });
+  assert.equal(a2.decision, 'allow', '1-repeat override should allow shell read of already-analyzed file');
+
+  const a3 = handleRunCommandGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
+  });
+  assert.equal(a3.decision, 'deny', '1-repeat override must be consumed after one use');
+});

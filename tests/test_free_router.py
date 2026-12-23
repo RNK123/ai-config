@@ -581,6 +581,134 @@ class ServerStreamingTests(unittest.TestCase):
         self.assertEqual(ctx.exception.kind, "empty")
         self.assertEqual([p.get("reasoning_effort") for p in seen_payloads], ["low", "none"])
 
+    def test_is_degenerate_repetition_catches_multiline_and_counter_loops_without_false_positives(self) -> None:
+        # 1. Single-line exact loop (including blank-line separated)
+        single_line = "Let me double-check the exact routing order in optimize.py."
+        self.assertTrue(server._is_degenerate_repetition("\n\n".join([single_line] * 12)))
+        self.assertFalse(server._is_degenerate_repetition("\n".join([single_line] * 11)))
+
+        # 2. Multi-line exact block loops (>= 6 consecutive repeats)
+        block2 = "Checking optimize.py primary routing bucket ordering.\nReviewing fallback chain priority."
+        self.assertTrue(server._is_degenerate_repetition("\n\n".join([block2] * 6)))
+        self.assertFalse(server._is_degenerate_repetition("\n\n".join([block2] * 5)))
+
+        block3 = (
+            "Step A: Inspect free-router/src/server.py line 573\n"
+            "Step B: Verify repetition detector threshold\n"
+            "Step C: Confirm fallback model retry"
+        )
+        self.assertTrue(server._is_degenerate_repetition("\n".join([block3] * 6)))
+
+        # 3. Incrementing-counter periodic multi-line block loop (>= 10 repeats,
+        #    verbatim substantive line >= 24 chars, >= 45% coverage, with intro & truncated tail)
+        counter_blocks = ["Brief analysis intro line one.", "Brief analysis intro line two."]
+        for idx in range(1, 12):
+            counter_blocks.append(f"### Iteration {idx}")
+            counter_blocks.append("Wait, let me verify the exact line numbers in free-router/src/optimize.py.")
+        counter_blocks.append("### Iteration 12")
+        counter_blocks.append("Wait, let me verif")  # truncated mid-line at max_tokens
+        self.assertTrue(server._is_degenerate_repetition("\n".join(counter_blocks)))
+
+        # 4. Single-line numbered prose loop (>= 10 repeats, verbatim body >= 24 chars, >= 45% coverage)
+        numbered_loop = "\n".join(
+            f"{i}. Wait, let me double check optimize.py before making any edit."
+            for i in range(1, 12)
+        )
+        self.assertTrue(server._is_degenerate_repetition(numbered_loop))
+
+        # 5. Zero false positives on normal Markdown tables (distinct rows & numeric rows)
+        md_table = "\n".join(
+            ["| # | File | Lines | Status |", "| --- | --- | --- | --- |"]
+            + [f"| {i} | module_{i}.py | {100 + i * 7} | PASS |" for i in range(1, 18)]
+        )
+        self.assertFalse(server._is_degenerate_repetition(md_table))
+
+        numeric_table = "\n".join(
+            ["| Run | Score | Latency | HTTP |", "| --- | --- | --- | --- |"]
+            + [f"| {i} | 0.{80 + (i % 19)} | {110 + i * 3}ms | 200 |" for i in range(1, 22)]
+        )
+        self.assertFalse(server._is_degenerate_repetition(numeric_table))
+
+        # 6. Zero false positives on normal repetitive code
+        py_code = "\n".join(
+            [f"assert computed_results[{i}] == expected_outputs[{i}]" for i in range(15)]
+        )
+        self.assertFalse(server._is_degenerate_repetition(py_code))
+
+        py_funcs = "\n".join(
+            f"def test_case_{i}(self):\n    self.assertEqual(transform({i}), {i * 2})"
+            for i in range(1, 14)
+        )
+        self.assertFalse(server._is_degenerate_repetition(py_funcs))
+
+        # 7. Zero false positives on low coverage (< 45%) or short verbatim lines (< 24 chars)
+        long_prose = [f"Unique substantive analysis finding number {i} covering file_{i}.py." for i in range(45)]
+        small_counter = []
+        for i in range(1, 11):
+            small_counter.append(f"Check {i}:")
+            small_counter.append("Repeated substantive verification note inside long report.")
+        # 20 loop lines out of 65 total = 30.8% < 45%
+        self.assertFalse(server._is_degenerate_repetition("\n".join(long_prose + small_counter)))
+
+        short_verbatim = "\n".join(
+            f"Case {i}:\nstatus: ok" for i in range(1, 15)
+        )
+        self.assertFalse(server._is_degenerate_repetition(short_verbatim))
+
+        borders = "\n".join(["| --- | --- | --- | --- | --- |"] * 15)
+        self.assertFalse(server._is_degenerate_repetition(borders))
+
+    def test_call_openai_http_retries_next_healthy_model_on_minimax_loop(self) -> None:
+        loop_text = "\n".join(
+            f"Step {i}:\nWait, let me re-check the exact lines in free-router/src/server.py carefully."
+            for i in range(1, 13)
+        )
+        seen_models: list[str] = []
+
+        def fake_urlopen(req, timeout=0):
+            body = json.loads(req.data.decode("utf-8"))
+            model = body.get("model", "")
+            seen_models.append(model)
+            if "minimax" in model:
+                return FakeResp(
+                    [json.dumps({"choices": [{"message": {"content": loop_text}}]}).encode("utf-8")],
+                    content_type="application/json",
+                )
+            return FakeResp(
+                [json.dumps({"choices": [{"message": {"content": "Clean analysis from healthy Go model."}}]}).encode("utf-8")],
+                content_type="application/json",
+            )
+
+        pools = (
+            [
+                ("https://apinex.example/v1", "real-key", "free/minimax-m3.1-flash", "apinex/free/minimax-m3.1-flash"),
+                ("https://opencode.ai/zen/go/v1", "real-key", "beam-contributor", "opencode-go/beam-contributor"),
+            ],
+            [],
+        )
+        cfg = {
+            "DEEPSEEK_SMART_ROUTING": "0",
+            "DEEPSEEK_STREAM": "0",
+            "DEEPSEEK_TIMEOUT": "60",
+            "DEEPSEEK_TOTAL_TIMEOUT": "120",
+            "DEEPSEEK_GROQ_MAX_TPM": "0",
+        }
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), mock.patch.object(
+            server, "_resolve_http_pools", return_value=pools
+        ), mock.patch.object(
+            server, "load_opencode_providers", return_value={}
+        ), mock.patch.object(
+            server.smart_router, "record_failure"
+        ), mock.patch.object(
+            server.smart_router, "record_success"
+        ):
+            reply, label = server.call_openai_http(
+                [{"role": "user", "content": "analyze server.py"}], 1024, cfg, allow_paid=False
+            )
+        self.assertEqual(reply, "Clean analysis from healthy Go model.")
+        self.assertEqual(label, "opencode-go/beam-contributor")
+        self.assertEqual(seen_models, ["free/minimax-m3.1-flash", "beam-contributor"])
+
 
 class UpstreamBannerTests(unittest.TestCase):
     def test_identity_stubs_detected_in_common_server_and_bench(self) -> None:

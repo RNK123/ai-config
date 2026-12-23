@@ -608,6 +608,83 @@ def _heal_opencode_agents(
     return changes
 
 
+_ANALYZE_PRIMARY_KEYS = frozenset({"DEEPSEEK_ANALYZE_PRIMARY", "DEEPSEEK_ANALYZE_MEGA_PRIMARY"})
+_ANALYZE_PRIMARY_EXCLUDED_PROVIDERS = frozenset({"apinex", "tokenlab"})
+
+
+def _cost_bucket_for_label(lbl: str, go_models_meta: dict | None = None) -> int:
+    go_tier = None
+    if go_models_meta and lbl.startswith("opencode-go/"):
+        meta = go_models_meta.get(lbl.split("/", 1)[1])
+        if isinstance(meta, dict):
+            go_tier = meta.get("tier")
+    return common.provider_cost_bucket(lbl, go_tier=go_tier)
+
+
+def _merge_primary_go_models(
+    key: str,
+    base_items: list[str],
+    selected_go: list[str],
+    *,
+    go_models_meta: dict | None = None,
+) -> list[str]:
+    """Integrate 0%-quota Go primaries before secondary-free tiers.
+
+    - BUCKET_RENEWING_FREE Go models are inserted ahead of BUCKET_SECONDARY_FREE
+      (apinex/tokenlab/cheapllm) instead of appended at the end.
+    - For DEEPSEEK_ANALYZE_PRIMARY / DEEPSEEK_ANALYZE_MEGA_PRIMARY, exclude flaky
+      apinex and finite tokenlab when renewing-free models exist (they remain in
+      DEEPSEEK_ANALYZE*_MODELS fallback chains).
+    """
+    items = list(base_items)
+    renewing_go: list[str] = []
+    other_go: list[str] = []
+    seen_go: set[str] = set()
+    for go_lbl in selected_go:
+        if not go_lbl or go_lbl in seen_go:
+            continue
+        seen_go.add(go_lbl)
+        if _cost_bucket_for_label(go_lbl, go_models_meta) == common.BUCKET_RENEWING_FREE:
+            renewing_go.append(go_lbl)
+        else:
+            other_go.append(go_lbl)
+
+    if renewing_go:
+        first_non_renewing = next(
+            (
+                i
+                for i, lbl in enumerate(items)
+                if _cost_bucket_for_label(lbl, go_models_meta) != common.BUCKET_RENEWING_FREE
+            ),
+            len(items),
+        )
+        leading_set = set(items[:first_non_renewing])
+        to_insert = [g for g in renewing_go if g not in leading_set]
+        if to_insert:
+            tail = [lbl for lbl in items[first_non_renewing:] if lbl not in to_insert]
+            items = items[:first_non_renewing] + to_insert + tail
+
+    for go_lbl in other_go:
+        if go_lbl not in items:
+            items.append(go_lbl)
+
+    if key in _ANALYZE_PRIMARY_KEYS:
+        has_renewing_free = any(
+            _cost_bucket_for_label(lbl, go_models_meta) == common.BUCKET_RENEWING_FREE
+            for lbl in items
+        )
+        if has_renewing_free:
+            filtered = [
+                lbl
+                for lbl in items
+                if lbl.split("/", 1)[0] not in _ANALYZE_PRIMARY_EXCLUDED_PROVIDERS
+            ]
+            if filtered:
+                items = filtered
+
+    return items
+
+
 def optimize_configs(
     *,
     dry_run: bool = False,
@@ -770,7 +847,8 @@ def optimize_configs(
                 lbl for lbl in orig_items
                 if lbl.startswith("opencode-go/") and (len(live_go_set) < 3 or lbl in live_go_set)
             ]
-            if ds_symbiosis is not None and isinstance(oc_cat, dict) and oc_cat.get("go_models"):
+            go_models_meta = oc_cat.get("go_models") if isinstance(oc_cat, dict) else None
+            if ds_symbiosis is not None and isinstance(go_models_meta, dict) and go_models_meta:
                 role_name, http_only = _role_for_key.get(key, ("ask", True))
                 # Only 0%-quota Go models enter *_PRIMARY so metered Go quota lasts the full 30-day cycle;
                 # metered Go Eco/Pro remain in fallback chains (keep_paid) as overflow safety net.
@@ -789,9 +867,12 @@ def optimize_configs(
                     g for g in orig_go
                     if g not in demoted_models and common.is_go_off_quota(g)
                 ]
-            for go_lbl in selected_go:
-                if go_lbl not in new_items:
-                    new_items.append(go_lbl)
+            new_items = _merge_primary_go_models(
+                key,
+                new_items,
+                selected_go,
+                go_models_meta=go_models_meta if isinstance(go_models_meta, dict) else None,
+            )
         if keep_paid:
             for p_lbl in paid_tail:
                 if p_lbl not in new_items:

@@ -349,6 +349,234 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             self.assertEqual(len(captured), 1)
             self.assertLessEqual(captured[0][1], 30)
 
+    def test_optimize_inserts_off_quota_go_before_secondary_free_and_excludes_flaky_analyze_primaries(self) -> None:
+        from unittest import mock
+
+        go_meta = {
+            "beam-contributor": {"tier": "off_quota", "ctx": 1_000_000, "apis": ["chat-completions"]},
+            "future-free-go": {"tier": "off_quota", "ctx": 1_000_000, "apis": ["chat-completions"]},
+        }
+
+        # 1. *_PRIMARY & OPENCODE_PRIMARY_MODELS insert 0%-quota Go BEFORE BUCKET_SECONDARY_FREE
+        ask_merged = optimize._merge_primary_go_models(
+            "DEEPSEEK_ASK_PRIMARY",
+            [
+                "inferaft/deepseek-v4.1-flash",
+                "groq/openai/gpt-oss-120b",
+                "apinex/free/deepseek-v4.1-flash",
+                "tokenlab/Gemma-4-31B-IT",
+                "cheapllm/some-free",
+            ],
+            ["opencode-go/beam-contributor", "opencode-go/future-free-go"],
+            go_models_meta=go_meta,
+        )
+        self.assertEqual(
+            ask_merged,
+            [
+                "inferaft/deepseek-v4.1-flash",
+                "groq/openai/gpt-oss-120b",
+                "opencode-go/beam-contributor",
+                "opencode-go/future-free-go",
+                "apinex/free/deepseek-v4.1-flash",
+                "tokenlab/Gemma-4-31B-IT",
+                "cheapllm/some-free",
+            ],
+        )
+
+        oc_merged = optimize._merge_primary_go_models(
+            "OPENCODE_PRIMARY_MODELS",
+            [
+                "opencode/muse-ember-1.1-free",
+                "inferaft/deepseek-v4.1-flash",
+                "tokenlab/Gemma-4-31B-IT",
+                "apinex/free/kimi-k3",
+            ],
+            ["opencode-go/beam-contributor"],
+            go_models_meta=go_meta,
+        )
+        self.assertEqual(
+            oc_merged,
+            [
+                "opencode/muse-ember-1.1-free",
+                "inferaft/deepseek-v4.1-flash",
+                "opencode-go/beam-contributor",
+                "tokenlab/Gemma-4-31B-IT",
+                "apinex/free/kimi-k3",
+            ],
+        )
+
+        # 2. DEEPSEEK_ANALYZE_PRIMARY & DEEPSEEK_ANALYZE_MEGA_PRIMARY exclude flaky apinex & finite tokenlab
+        #    whenever renewing-free models exist (including via 0%-quota Go)
+        analyze_merged = optimize._merge_primary_go_models(
+            "DEEPSEEK_ANALYZE_PRIMARY",
+            [
+                "inferaft/deepseek-v4.1-flash",
+                "groq/openai/gpt-oss-120b",
+                "apinex/free/deepseek-v4.1-flash",
+                "tokenlab/Gemma-4-31B-IT",
+            ],
+            ["opencode-go/beam-contributor"],
+            go_models_meta=go_meta,
+        )
+        self.assertEqual(
+            analyze_merged,
+            [
+                "inferaft/deepseek-v4.1-flash",
+                "groq/openai/gpt-oss-120b",
+                "opencode-go/beam-contributor",
+            ],
+        )
+
+        mega_only_go = optimize._merge_primary_go_models(
+            "DEEPSEEK_ANALYZE_MEGA_PRIMARY",
+            [
+                "apinex/free/minimax-m3.1-flash",
+                "tokenlab/DeepSeek-V4-Flash",
+            ],
+            ["opencode-go/beam-contributor"],
+            go_models_meta=go_meta,
+        )
+        self.assertEqual(mega_only_go, ["opencode-go/beam-contributor"])
+
+        # Fallback safety: if NO renewing-free models exist at all, keep secondary-free so primary isn't emptied
+        mega_no_renewing = optimize._merge_primary_go_models(
+            "DEEPSEEK_ANALYZE_MEGA_PRIMARY",
+            ["apinex/free/deepseek-v4.1-flash", "tokenlab/DeepSeek-V4-Flash"],
+            [],
+            go_models_meta=go_meta,
+        )
+        self.assertEqual(
+            mega_no_renewing,
+            ["apinex/free/deepseek-v4.1-flash", "tokenlab/DeepSeek-V4-Flash"],
+        )
+
+        # 3. End-to-end optimize_configs() verifies env ordering & fallback preservation
+        root = Path(self.tmp.name)
+        oc_json = root / "opencode.json"
+        env_file = root / "free-router.env"
+        cordis_yml = root / "cordis.yml"
+        hist_file = root / "bench-history.jsonl"
+
+        oc_json.write_text(
+            json.dumps(
+                {
+                    "provider": {
+                        "inferaft": {"models": {"deepseek-v4.1-flash": {"limit": {"context": 1_000_000}}}},
+                        "apinex": {"models": {"free/minimax-m3.1-flash": {"limit": {"context": 1_000_000}}}},
+                        "tokenlab": {"models": {"DeepSeek-V4-Flash": {"limit": {"context": 1_000_000}}}},
+                    },
+                    "agent": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        env_file.write_text(
+            "\n".join(
+                [
+                    "DEEPSEEK_ASK_PRIMARY=inferaft/deepseek-v4.1-flash,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
+                    "DEEPSEEK_ANALYZE_PRIMARY=inferaft/deepseek-v4.1-flash,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
+                    "DEEPSEEK_ANALYZE_MODELS=inferaft/deepseek-v4.1-flash,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash",
+                    "DEEPSEEK_ANALYZE_MEGA_PRIMARY=inferaft/deepseek-v4.1-flash,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
+                    "DEEPSEEK_ANALYZE_MEGA_MODELS=inferaft/deepseek-v4.1-flash,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash",
+                    "OPENCODE_PRIMARY_MODELS=inferaft/deepseek-v4.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        hist_file.write_text("", encoding="utf-8")
+
+        fake_profiles = {
+            lbl: {
+                "overall": 0.95,
+                "coding": 0.95,
+                "reasoning": 0.95,
+                "analyze": 0.95,
+                "agent": 0.95,
+                "clean_rate": 1.0,
+                "avg_latency_s": 4.0,
+                "consecutive_failures": 0,
+                "latest_ok": True,
+                "runtime_degraded": False,
+                "samples": 3,
+            }
+            for lbl in (
+                "inferaft/deepseek-v4.1-flash",
+                "apinex/free/minimax-m3.1-flash",
+                "tokenlab/DeepSeek-V4-Flash",
+            )
+        }
+        fake_oc_cat = {"go_models": {"beam-contributor": {"tier": "off_quota", "ctx": 1_000_000, "apis": ["chat-completions"]}}}
+
+        with mock.patch.object(optimize, "OPENCODE_JSON", oc_json), mock.patch.object(
+            optimize, "ENV_FILE", env_file
+        ), mock.patch.object(
+            optimize, "CORDIS_YML", cordis_yml
+        ), mock.patch.object(
+            optimize, "HISTORY_PATH", hist_file
+        ), mock.patch.object(
+            optimize, "load_history", return_value={"runs": []}
+        ), mock.patch.object(
+            optimize, "compute_rolling_profiles", return_value=fake_profiles
+        ), mock.patch.object(
+            optimize, "_heal_opencode_agents", return_value=[]
+        ), mock.patch.object(
+            optimize, "_validate_opencode_cli", return_value=(True, "ok")
+        ), mock.patch(
+            "opencode_catalog.refresh_opencode_catalog", return_value=fake_oc_cat
+        ), mock.patch.object(
+            router, "get_runtime_health", return_value={}
+        ), mock.patch.object(
+            symbiosis, "apply_runtime_reliability"
+        ), mock.patch.object(
+            benchmarks, "refresh_public_benchmarks", return_value={}
+        ), mock.patch.object(
+            benchmarks, "lookup_public_scores", return_value={}
+        ), mock.patch.object(
+            symbiosis, "heal_refusal_fallback", return_value=[]
+        ), mock.patch.object(
+            symbiosis, "heal_cordis_defaults", return_value=[]
+        ), mock.patch.object(
+            symbiosis, "generate_dynamic_routes", return_value=[]
+        ), mock.patch.object(
+            symbiosis, "regenerate_budget_models_skill", return_value=[]
+        ), mock.patch("qualify.list_opencode_go_models", return_value=["opencode-go/beam-contributor"]):
+            optimize.optimize_configs(dry_run=False, zen_models=[], refresh_public=False)
+
+        out_env = {}
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                out_env[k] = [x for x in v.split(",") if x]
+
+        self.assertLess(
+            out_env["DEEPSEEK_ASK_PRIMARY"].index("opencode-go/beam-contributor"),
+            out_env["DEEPSEEK_ASK_PRIMARY"].index("apinex/free/minimax-m3.1-flash"),
+        )
+        self.assertLess(
+            out_env["OPENCODE_PRIMARY_MODELS"].index("opencode-go/beam-contributor"),
+            out_env["OPENCODE_PRIMARY_MODELS"].index("tokenlab/DeepSeek-V4-Flash"),
+        )
+        self.assertEqual(
+            out_env["DEEPSEEK_ANALYZE_PRIMARY"],
+            ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor"],
+        )
+        self.assertEqual(
+            out_env["DEEPSEEK_ANALYZE_MEGA_PRIMARY"],
+            ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor"],
+        )
+        self.assertIn("apinex/free/minimax-m3.1-flash", out_env["DEEPSEEK_ANALYZE_MODELS"])
+        self.assertIn("tokenlab/DeepSeek-V4-Flash", out_env["DEEPSEEK_ANALYZE_MEGA_MODELS"])
+
+    def test_agy_guard_cold_resume_auto_archive(self) -> None:
+        cfg_path = Path(__file__).resolve().parents[1] / "antigravity" / "agy-guard.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertTrue(cfg.get("coldResumeEnabled"))
+        self.assertEqual(cfg.get("coldResumeMode"), "auto")
+        self.assertEqual(cfg.get("coldResumeOldAction"), "archive")
+        self.assertEqual(cfg.get("contextCapMode"), "auto")
+        self.assertEqual(cfg.get("contextCapOldAction"), "archive")
+
 
 if __name__ == "__main__":
     unittest.main()

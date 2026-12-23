@@ -570,13 +570,44 @@ def _resolve_http_pools(
     return primaries, fallbacks
 
 
+_DEGEN_NUM_RE = re.compile(r"\d+")
+_DEGEN_LEADING_COUNTER_RE = re.compile(
+    r"^(?:[-*+]\s+|#{1,6}\s+)?"
+    r"[*`_\[]*"
+    r"(?:(?:step|item|pass|try|attempt|iteration|check|loop|round|turn|line|entry|record|row)\s+)?"
+    r"#?\d+[*`_\]]*\s*[.):\-–—]\s*[*`_]*",
+    re.IGNORECASE,
+)
+
+
+def _is_substantive_line(line: str, *, min_len: int = 20, min_alnum: int = 2) -> bool:
+    return len(line) >= min_len and sum(ch.isalnum() for ch in line) >= min_alnum
+
+
 def _is_degenerate_repetition(text: str) -> bool:
-    """Detect blatant infinite repetition loops from flaky free endpoints."""
+    """Detect blatant infinite repetition loops from flaky free endpoints.
+
+    Catches:
+    1. Single-line exact loops (>= 12 consecutive identical substantive lines).
+    2. Multi-line exact block loops (period 2..20, >= 6 consecutive repeats of a
+       block containing a substantive line).
+    3. Incrementing-counter periodic block loops (period 1..20, >= 10 consecutive
+       repeats covering >= 45% of non-empty lines with a verbatim substantive line
+       >= 24 chars, avoiding false positives on normal tables/code).
+    """
+    if not text:
+        return False
+
+    # 1. Single-line exact repetition (blank lines ignored).
+    lines: list[str] = []
     prev = None
     run = 0
     for raw in text.splitlines():
         line = raw.strip()
-        if len(line) < 20 or sum(ch.isalnum() for ch in line) < 2:
+        if not line:
+            continue
+        lines.append(line)
+        if not _is_substantive_line(line, min_len=20, min_alnum=2):
             prev = None
             run = 0
             continue
@@ -587,6 +618,94 @@ def _is_degenerate_repetition(text: str) -> bool:
         else:
             prev = line
             run = 1
+
+    n = len(lines)
+
+    # 2. Multi-line exact block loops (>= 6 consecutive repeats, period 2..20).
+    if n >= 12:
+        max_exact_p = min(20, n // 6)
+        for p in range(2, max_exact_p + 1):
+            match_run = 0
+            for i in range(p, n):
+                if lines[i] == lines[i - p]:
+                    match_run += 1
+                    if match_run >= 5 * p:
+                        block_start = i - p + 1
+                        block = lines[block_start : block_start + p]
+                        if any(_is_substantive_line(bl, min_len=20, min_alnum=4) for bl in block):
+                            return True
+                else:
+                    match_run = 0
+
+    # 3. Incrementing-counter periodic block loops (>= 10 consecutive repeats,
+    #    verbatim substantive line >= 24 chars, >= 45% non-empty line coverage).
+    if n < 10:
+        return False
+    norm_lines = [_DEGEN_NUM_RE.sub("#", l) for l in lines]
+    max_counter_p = min(20, n // 10)
+
+    def _check_counter_run(p: int, run_start: int, total_matched: int) -> bool:
+        k = total_matched // p
+        if k < 10 or (k * p) / n < 0.45:
+            return False
+        if p == 1:
+            prev_body = None
+            body_run = 0
+            for r in range(k):
+                raw_line = lines[run_start + r]
+                m = _DEGEN_LEADING_COUNTER_RE.match(raw_line)
+                if not m:
+                    prev_body = None
+                    body_run = 0
+                    continue
+                body = raw_line[m.end() :].strip()
+                if not _is_substantive_line(body, min_len=24, min_alnum=6):
+                    prev_body = None
+                    body_run = 0
+                    continue
+                if body == prev_body:
+                    body_run += 1
+                    if body_run >= 10 and body_run / n >= 0.45:
+                        return True
+                else:
+                    prev_body = body
+                    body_run = 1
+            return False
+
+        for t in range(p):
+            prev_slot = None
+            slot_run = 0
+            for r in range(k):
+                cand = lines[run_start + r * p + t]
+                if not _is_substantive_line(cand, min_len=24, min_alnum=6):
+                    prev_slot = None
+                    slot_run = 0
+                    continue
+                if cand == prev_slot:
+                    slot_run += 1
+                    if slot_run >= 10 and (slot_run * p) / n >= 0.45:
+                        return True
+                else:
+                    prev_slot = cand
+                    slot_run = 1
+        return False
+
+    for p in range(1, max_counter_p + 1):
+        match_run = 0
+        for i in range(p, n):
+            if norm_lines[i] == norm_lines[i - p]:
+                match_run += 1
+            else:
+                if match_run >= 9 * p:
+                    run_start = i - match_run - p
+                    if _check_counter_run(p, run_start, match_run + p):
+                        return True
+                match_run = 0
+        if match_run >= 9 * p:
+            run_start = n - match_run - p
+            if _check_counter_run(p, run_start, match_run + p):
+                return True
+
     return False
 
 

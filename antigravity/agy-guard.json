@@ -21,6 +21,6 @@
   "coldResumeEnabled": true,
   "coldResumeIdleMinutes": 45,
   "coldResumeMinTokens": 90000,
-  "coldResumeMode": "warn",
-  "coldResumeOldAction": "delete"
+  "coldResumeMode": "auto",
+  "coldResumeOldAction": "archive"
 }

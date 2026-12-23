@@ -438,9 +438,9 @@ function evaluateReadBudget(state, opts, nowMs) {
   // Allow 1-repeat override ONLY when:
   //   - free-router is NOT installed, OR
   //   - free-router genuinely failed on this file (fallback), OR
-  //   - file was ALREADY analyzed via free_analyze_files AND read via read_file (not shell; for deep audits needing extra slices).
+  //   - file was ALREADY analyzed via free_analyze_files (for deep audits / follow-up slices or shell inspection).
   // NEVER allow blind 2x repeat bypass on unanalyzed files when free-router is installed!
-  const escapePermitted = !frInstalled || hasFailed || (wasAnalyzed && channel === 'read_file');
+  const escapePermitted = !frInstalled || hasFailed || wasAnalyzed;
   if (escapePermitted) {
     if (state.readEscapes[escapeKey]) {
       delete state.readEscapes[escapeKey];
@@ -452,6 +452,22 @@ function evaluateReadBudget(state, opts, nowMs) {
 
   const pathsJson = JSON.stringify(suggestPaths);
   const cliPaths = suggestPaths.map((p) => JSON.stringify(p)).join(' ');
+  const frCallHint =
+    `call_mcp_tool(ServerName="free-router", ToolName="free_analyze_files", Arguments={"paths": ${pathsJson}, "instruction": "<what you need, asking for exact line numbers>"}) ` +
+    `— or in /swarm: \`~/.local/bin/free-router analyze -i "<question>" ${cliPaths}\`.`;
+
+  if (wasAnalyzed && channel === 'shell') {
+    return {
+      allowed: false,
+      dirty: escapePermitted,
+      reason:
+        `[rule-guard] ${targetDesc} ` +
+        `This file was already analyzed via free_analyze_files, but large shell reads remain guarded to protect context. ` +
+        `Prefer a narrow read_file slice (<= ${singleCap}L) or a follow-up Tier 0 ($0 quota) query: ${frCallHint}` +
+        ` Only if this shell read is strictly needed right now, repeat this exact command once to override.`,
+    };
+  }
+
   const tailNote = escapePermitted
     ? ' Only if verbatim lines are strictly needed right now, repeat this exact call once to override.'
     : ' Repeating this read or using shell cat/head/sed will stay BLOCKED until free_analyze_files runs (automatic fallback unlocks if free-router returns an error).';
@@ -462,8 +478,7 @@ function evaluateReadBudget(state, opts, nowMs) {
     reason:
       `[rule-guard] ${targetDesc} ` +
       `Call Tier 0 ($0 quota) FIRST (no schema read needed): ` +
-      `call_mcp_tool(ServerName="free-router", ToolName="free_analyze_files", Arguments={"paths": ${pathsJson}, "instruction": "<what you need, asking for exact line numbers>"}) ` +
-      `— or in /swarm: \`~/.local/bin/free-router analyze -i "<question>" ${cliPaths}\`.` +
+      frCallHint +
       tailNote,
   };
 }
