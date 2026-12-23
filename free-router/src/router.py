@@ -40,7 +40,7 @@ LOCK_PATH = STATE_DIR / ".router-state.lock"
 DEFAULT_PROVIDER_RPM_CAPS = common.DEFAULT_PROVIDER_RPM_CAPS
 DEFAULT_PROVIDER_PRIMARY_RPD_CAPS = common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS
 DEFAULT_PROVIDER_HARD_RPD_CAPS = common.DEFAULT_PROVIDER_HARD_RPD_CAPS
-CAPPED_RPM_PROVIDERS = {"apinex", "routeway"}
+CAPPED_RPM_PROVIDERS = set(common.CAPPED_RPM_PROVIDERS)
 
 COOLDOWN_RATE_LIMIT_S = 65.0
 COOLDOWN_PROVIDER_429_S = 60.0
@@ -103,12 +103,12 @@ def _model_health(state: dict[str, Any], label: str, now: float | None = None) -
         eff_err = err * (0.5 ** (quiet_s / ERROR_RATE_HALF_LIFE_S))
     else:
         eff_err = float(err)
-    err_rate = eff_err / (ok + eff_err + 3.0)
+    err_rate = eff_err / (ok + eff_err + common.RELIABILITY_LAPLACE_PRIOR)
     if streak >= 3 or err_rate >= 0.65:
         tier = 3
-    elif streak >= 2 or err_rate >= 0.40:
+    elif streak >= 2 or err_rate >= common.RELIABILITY_SEVERE_ERR_RATE:
         tier = 2
-    elif streak >= 1 or err_rate >= 0.25:
+    elif streak >= 1 or err_rate >= common.RELIABILITY_DEGRADED_ERR_RATE:
         tier = 1
     else:
         tier = 0
@@ -417,10 +417,12 @@ def _check_eligibility(
 
 def _stamp_claim(state: dict[str, Any], label: str, prov: str, now: float, today: str) -> None:
     state.setdefault("provider_rpm", {}).setdefault(prov, []).append(now)
+    # Off-quota $0 Go models must never consume OpenCode Go's metered daily budget.
+    daily_key = "opencode-go:off_quota" if (prov == "opencode-go" and quota_tracker.is_opencode_go_off_quota(label)) else prov
     daily = state.setdefault("provider_daily", {})
-    entry = daily.get(prov)
+    entry = daily.get(daily_key)
     if not isinstance(entry, dict) or entry.get("day") != today:
-        daily[prov] = {"day": today, "count": 1}
+        daily[daily_key] = {"day": today, "count": 1}
     else:
         entry["count"] = int(entry.get("count", 0)) + 1
     _bump_history(state, today, prov, req=1)
@@ -622,6 +624,7 @@ def record_success(
     out_tok = max(0, int(output_tokens or 0))
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         state.setdefault("model_cooldowns", {}).pop(label, None)
+        state.setdefault("provider_cooldowns", {}).pop(provider_from_label(label), None)
         failures = state.setdefault("model_failures", {})
         prev_streak = max(0, int(failures.get(label, 0)))
         if prev_streak <= 1:

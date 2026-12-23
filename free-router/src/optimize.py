@@ -390,20 +390,30 @@ def _rank_candidates(
     prefer_high_rpm: bool = False,
 ) -> list[str]:
     """Sort candidates by composite quality + latency while spreading 4-RPM providers in top slots."""
-    def _key(lbl: str) -> tuple[int, int, int, float, float]:
+    def _key(lbl: str) -> tuple[int, int, int, int, float, float]:
         p = profiles.get(lbl)
         prov = lbl.split("/", 1)[0]
         clean_tier = 0 if _is_uncensored_label(lbl) else 1
+        # Prefer renewing free + 0%-quota Go over finite-credit / low-RPM flaky free (tokenlab, apinex)
+        renewing_tier = 1 if common.provider_cost_bucket(lbl) == common.BUCKET_RENEWING_FREE else 0
         if not p:
-            return (0, clean_tier, 0, 0.50, -30.0)
-        healthy_tier = 2 if (p["consecutive_failures"] == 0 and p["latest_ok"]) else (1 if p["consecutive_failures"] <= 1 else 0)
+            return (0, clean_tier, renewing_tier, 0, 0.50, -30.0)
+        rt_degraded = bool(p.get("runtime_degraded"))
+        if rt_degraded:
+            healthy_tier = 0
+        elif p["consecutive_failures"] == 0 and p["latest_ok"]:
+            healthy_tier = 2
+        elif p["consecutive_failures"] <= 1:
+            healthy_tier = 1
+        else:
+            healthy_tier = 0
         sc = score_fn(p)
         rpm_tier = 1 if (prefer_high_rpm and prov in HIGH_RPM_PROVIDERS and sc >= 0.90) else 0
         # Slight headroom bonus for >=10 RPM providers vs 4-RPM providers when scores are near-tied (~96-100%)
         rpm_bonus = 0.035 if prov in HIGH_RPM_PROVIDERS else 0.0
         # Mild latency preference without letting fast low-quality models beat high-quality ones
         lat_pen = min(float(p["avg_latency_s"]), 60.0) / 1000.0
-        return (healthy_tier, clean_tier, rpm_tier, round(sc + rpm_bonus - lat_pen, 5), -float(p["avg_latency_s"]))
+        return (healthy_tier, clean_tier, renewing_tier, rpm_tier, round(sc + rpm_bonus - lat_pen, 5), -float(p["avg_latency_s"]))
 
     ordered = sorted(labels, key=_key, reverse=True)
     # Provider diversity pass for top_window: cap 4-RPM providers (apinex, routeway) so bursts fan out
@@ -439,6 +449,8 @@ def _select_primaries(
             return False
         p = profiles.get(lbl)
         if not p:
+            return False
+        if p.get("runtime_degraded"):
             return False
         return p["consecutive_failures"] == 0 and p["latest_ok"] and live_gate_fn(p) >= thresh
 
@@ -760,6 +772,8 @@ def optimize_configs(
             ]
             if ds_symbiosis is not None and isinstance(oc_cat, dict) and oc_cat.get("go_models"):
                 role_name, http_only = _role_for_key.get(key, ("ask", True))
+                # Only 0%-quota Go models enter *_PRIMARY so metered Go quota lasts the full 30-day cycle;
+                # metered Go Eco/Pro remain in fallback chains (keep_paid) as overflow safety net.
                 selected_go = ds_symbiosis.select_dynamic_go_primaries(
                     oc_cat,
                     profiles,
@@ -768,9 +782,13 @@ def optimize_configs(
                     demoted=demoted_models,
                     http_only=http_only,
                     pub_scores=pub_scores,
+                    include_metered=False,
                 )
             else:
-                selected_go = [g for g in orig_go if g not in demoted_models]
+                selected_go = [
+                    g for g in orig_go
+                    if g not in demoted_models and common.is_go_off_quota(g)
+                ]
             for go_lbl in selected_go:
                 if go_lbl not in new_items:
                     new_items.append(go_lbl)

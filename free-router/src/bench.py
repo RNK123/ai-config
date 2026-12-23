@@ -795,7 +795,10 @@ def run_bench(
     def _run_opencode() -> None:
         import qualify as ds_qualify  # lazy import to avoid circularity
 
-        oc_models = ds_qualify.list_opencode_free_models()
+        oc_models = [
+            m for m in ds_qualify.list_opencode_free_models()
+            if not (m.startswith("opencode-go/") and not common.is_go_off_quota(m))
+        ]
         if m_flt:
             oc_models = [m for m in oc_models if m in m_flt or m.split("/", 1)[-1] in m_flt]
         for lbl in oc_models:

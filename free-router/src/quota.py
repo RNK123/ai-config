@@ -487,6 +487,18 @@ def compute_opencode_go_pacing(usage_payload: dict[str, Any], now: float) -> dic
     unlock_reviewer = False
     unlock_heavy = False
     rate_limited = False
+    pace_limited = False
+
+    m_elapsed_pct: float | None = None
+    w_elapsed_pct: float | None = None
+    monthly_pace_cap: float | None = None
+    weekly_pace_cap: float | None = None
+    if m_h is not None:
+        m_elapsed_pct = max(0.0, min(100.0, (1.0 - (m_h / common.GO_MONTHLY_CYCLE_HOURS)) * 100.0))
+        monthly_pace_cap = min(100.0, m_elapsed_pct + common.GO_MONTHLY_PACE_MARGIN_PCT)
+    if w_h is not None:
+        w_elapsed_pct = max(0.0, min(100.0, (1.0 - (w_h / common.GO_WEEKLY_CYCLE_HOURS)) * 100.0))
+        weekly_pace_cap = min(100.0, w_elapsed_pct + common.GO_WEEKLY_PACE_MARGIN_PCT)
 
     # 1. Hard rate-limit / high-pressure CONSERVE checks
     for wname, win in (("rolling", rolling), ("weekly", weekly), ("monthly", monthly)):
@@ -497,18 +509,34 @@ def compute_opencode_go_pacing(usage_payload: dict[str, Any], now: float) -> dic
             break
 
     if mode == "normal":
-        if r_pct >= 80.0 and (r_h is None or r_h > 1.0):
+        if r_pct >= common.GO_ROLLING_CONSERVE_PCT and (r_h is None or r_h > 1.0):
             mode = "conserve"
             reason = f"rolling 5h high ({r_pct:.0f}%, {r_h or '?'}h left)"
-        elif w_pct >= 88.0 and (w_h is None or w_h > 24.0):
+        elif w_pct >= common.GO_WEEKLY_HARD_CONSERVE_PCT and (w_h is None or w_h > 24.0):
             mode = "conserve"
             reason = f"weekly high ({w_pct:.0f}%, {w_h or '?'}h left)"
-        elif m_pct >= 92.0 and (m_h is None or m_h > 48.0):
+        elif m_pct >= common.GO_MONTHLY_HARD_CONSERVE_PCT and (m_h is None or m_h > 48.0):
             mode = "conserve"
             reason = f"monthly high ({m_pct:.0f}%, {m_h or '?'}h left)"
+        elif monthly_pace_cap is not None and m_pct > monthly_pace_cap:
+            mode = "conserve"
+            pace_limited = True
+            reason = (
+                f"monthly pace ahead ({m_pct:.1f}% used vs {m_elapsed_pct:.1f}% elapsed, "
+                f"{(m_h or 0.0) / 24.0:.1f}d left)"
+            )
+        elif weekly_pace_cap is not None and w_pct > weekly_pace_cap:
+            mode = "conserve"
+            pace_limited = True
+            reason = (
+                f"weekly pace ahead ({w_pct:.1f}% used vs {w_elapsed_pct:.1f}% elapsed, "
+                f"{(w_h or 0.0) / 24.0:.1f}d left)"
+            )
 
-    # 2. Deep surplus -> BURN_HEAVY (unlocks Go Reviewer + Go Heavy on architect/reviewer)
-    if mode == "normal" and r_pct < 60.0:
+    on_monthly_budget = m_elapsed_pct is None or m_pct <= m_elapsed_pct
+
+    # 2. Deep surplus -> BURN_HEAVY (only when genuinely behind monthly linear pace)
+    if mode == "normal" and on_monthly_budget and r_pct < 60.0:
         if m_h is not None and m_h <= 36.0 and m_rem >= 12.0:
             mode = "burn_heavy"
             unlock_reviewer = True
@@ -525,8 +553,8 @@ def compute_opencode_go_pacing(usage_payload: dict[str, Any], now: float) -> dic
             unlock_heavy = True
             reason = f"weekly resets in {w_h:.1f}h with {w_rem:.0f}% left"
 
-    # 3. Moderate surplus -> BURN (boosts Go priority + unlocks Go Reviewer)
-    if mode == "normal" and r_pct < 75.0:
+    # 3. Moderate surplus -> BURN (only when genuinely behind monthly linear pace)
+    if mode == "normal" and on_monthly_budget and r_pct < 75.0:
         if m_h is not None and m_h <= 72.0 and m_rem >= 15.0:
             mode = "burn"
             unlock_reviewer = True
@@ -549,6 +577,9 @@ def compute_opencode_go_pacing(usage_payload: dict[str, Any], now: float) -> dic
         "mode": mode,
         "reason": reason,
         "rate_limited": rate_limited,
+        "pace_limited": pace_limited,
+        "monthly_pace_cap": round(monthly_pace_cap, 1) if monthly_pace_cap is not None else None,
+        "weekly_pace_cap": round(weekly_pace_cap, 1) if weekly_pace_cap is not None else None,
         "unlock_reviewer": unlock_reviewer,
         "unlock_heavy": unlock_heavy,
         "rolling": rolling,
@@ -1204,6 +1235,7 @@ def get_provider_pacing(
             mode = str(go.get("mode") or "normal")
             reason = str(go.get("reason") or "")
             rate_limited = bool(go.get("rate_limited"))
+            pace_limited = bool(go.get("pace_limited"))
             if mode == "burn_heavy":
                 return _apply_peak({
                     **default,
@@ -1227,8 +1259,8 @@ def get_provider_pacing(
                 return _apply_peak({
                     **default,
                     "mode": mode,
-                    "rank": 1,
-                    "demote_primary": rate_limited,
+                    "rank": 2 if (rate_limited or pace_limited) else 1,
+                    "demote_primary": rate_limited or pace_limited,
                     "reason": reason,
                 })
             return _apply_peak({**default, "reason": reason})

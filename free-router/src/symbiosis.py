@@ -8,11 +8,14 @@ from pathlib import Path
 from typing import Any
 
 try:
+    import common as common
     from common import atomic_write_json, atomic_write_text
 except Exception:  # pragma: no cover
     try:
+        from . import common as common
         from .common import atomic_write_json, atomic_write_text
     except Exception:  # pragma: no cover
+        common = None  # type: ignore[assignment]
         def atomic_write_json(path, data, *, mode=0o600, sort_keys=False, backup=False):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(json.dumps(data, indent=2) + "\n")
@@ -93,6 +96,7 @@ def select_dynamic_go_primaries(
     max_go=8,
     http_only=True,
     pub_scores=None,
+    include_metered=True,
 ):
     demoted = DEFAULT_DEMOTED_GO_MODELS if demoted is None else set(demoted)
     go_models = (catalog or {}).get("go_models") or {}
@@ -121,7 +125,8 @@ def select_dynamic_go_primaries(
                 eco_pro.append(lbl)
             continue
         tier = gm.get("tier")
-        if tier not in ("off_quota", "eco", "pro"):
+        allowed_tiers = ("off_quota", "eco", "pro") if include_metered else ("off_quota",)
+        if tier not in allowed_tiers:
             continue
         if not _is_transport_ok(gm):
             continue
@@ -138,7 +143,8 @@ def select_dynamic_go_primaries(
         if lbl in demoted or lbl in off_quota or lbl in eco_pro:
             continue
         tier = gm.get("tier")
-        if tier not in ("off_quota", "eco", "pro"):
+        allowed_tiers = ("off_quota", "eco", "pro") if include_metered else ("off_quota",)
+        if tier not in allowed_tiers:
             continue
         if not _is_transport_ok(gm):
             continue
@@ -334,6 +340,8 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
             if m.get("paid"):
                 continue
             prov = m.get("provider") or (lbl.split("/", 1)[0] if "/" in lbl else "")
+            if prov == "opencode-go" and not (common and common.is_go_off_quota(lbl)):
+                continue
             if prov in ("groq", "routeway", "cheapllm"):
                 continue
             if m.get("uncensored"):
@@ -350,9 +358,10 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
             score = prof.get("overall", 0)
             if not isinstance(score, (int, float)):
                 score = 0
-            cands.append((lbl, score))
-        cands.sort(key=lambda x: (-x[1], x[0]))
-        return cands[0][0] if cands else None
+            cost_bucket = common.provider_cost_bucket(lbl) if common is not None else 0
+            cands.append((cost_bucket, -score, lbl))
+        cands.sort()
+        return cands[0][2] if cands else None
 
     targets = []
     allowed_models = []
@@ -560,17 +569,28 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
     all_free_allowed = [lbl for lbl in free_routes if _is_healthy_pool_lbl(lbl)]
     all_candidates = list(dict.fromkeys(all_go_allowed + all_free_allowed))
 
-    # Role-specific suggestion pools with capability filtering and provider diversity
+    def _pool_cost_rank(lbl: str) -> int:
+        if lbl in go_off_quota:
+            return 0
+        if lbl in go_eco:
+            return 2
+        if lbl in go_pro:
+            return 3
+        if common is not None and common.provider_cost_bucket(lbl) == common.BUCKET_RENEWING_FREE:
+            return 0
+        return 1
+
+    # Role-specific suggestion pools with capability filtering and free/off-quota-first priority
     agents = ["boss", "worker", "architect", "vision", "mega", "fast", "uncensored", "summarizer", "reviewer", "compaction", "general", "explore"]
     suggestion_pools = {}
     for ag in agents:
         if ag == "vision":
             filtered = [lbl for lbl in all_candidates if _caps_for(lbl)["vision"] and not _caps_for(lbl)["uncensored"]]
-            filtered.sort(key=lambda lbl: (0 if lbl in go_off_quota else (1 if lbl in go_eco else 2), -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (_pool_cost_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=3)
         elif ag == "mega":
             filtered = [lbl for lbl in all_candidates if _caps_for(lbl)["ctx"] >= 500_000 and not _caps_for(lbl)["uncensored"]]
-            filtered.sort(key=lambda lbl: (0 if _caps_for(lbl)["ctx"] >= 900_000 else 1, 0 if lbl in go_off_quota else (1 if lbl in go_eco else 2), -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (0 if _caps_for(lbl)["ctx"] >= 900_000 else 1, _pool_cost_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=3)
         elif ag == "uncensored":
             unc = [lbl for lbl in all_free_allowed if _caps_for(lbl)["uncensored"]]
@@ -578,15 +598,15 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
             pool = _diversify(unc + [lbl for lbl in all_candidates if lbl not in unc], limit=8, max_per_prov=3)
         elif ag in ("fast", "explore", "summarizer", "compaction"):
             filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"] and _caps_for(lbl)["tier"] != "pro"]
-            filtered.sort(key=lambda lbl: (0 if lbl in go_off_quota else (1 if lbl in go_eco else 2), _quality_score(lbl, ag)[1], -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (_pool_cost_rank(lbl), _quality_score(lbl, ag)[1], -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=2)
         elif ag in ("boss", "architect", "reviewer"):
             filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
-            filtered.sort(key=lambda lbl: (0 if _caps_for(lbl)["tier"] in ("pro", "eco") else (1 if lbl in go_off_quota else 2), -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (_pool_cost_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=3)
         else:
             filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
-            filtered.sort(key=lambda lbl: (0 if lbl in go_off_quota else (1 if lbl in go_eco else (2 if lbl in go_pro else 3)), -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (_pool_cost_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=2)
         if not pool:
             pool = _diversify(all_candidates, limit=8, max_per_prov=3)
@@ -658,7 +678,12 @@ def regenerate_budget_models_skill(catalog, env_cfg=None, *, skill_path=BUDGET_M
         for mid, gm in sorted(tiers[t]):
             label = f"opencode-go/{mid}"
             note = " [demoted in free-router]" if label in demoted else ""
-            lines.append(f"- {mid}: ${gm.get('monthly_go_usd')}/mo, ~{gm.get('turns_5h')} turns/5h, ctx {gm.get('ctx')}, peak *2={gm.get('has_peak_multiplier')}, ZDR={gm.get('zdr')}{note}")
+            usd = gm.get("monthly_go_usd")
+            turns = gm.get("turns_5h")
+            ctx = gm.get("ctx") or "unknown"
+            cost_str = "$0 (off-quota)" if usd is None else f"${usd}/mo"
+            turns_str = "unlimited" if turns is None else f"~{turns} turns/5h"
+            lines.append(f"- {mid}: {cost_str}, {turns_str}, ctx {ctx}, peak *2={bool(gm.get('has_peak_multiplier'))}, ZDR={bool(gm.get('zdr'))}{note}")
     lines.append("")
     lines.append("## Dynamic quota pacing")
     lines.append(f"DEEPSEEK_OPENCODE_GO_RPM={env_cfg.get('DEEPSEEK_OPENCODE_GO_RPM','')}")

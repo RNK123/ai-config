@@ -10,126 +10,45 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-ALL_FREE_PROVIDERS: set[str] = {"apinex", "groq", "tokenlab", "cheapllm"}
-FREE_TAG_PROVIDERS: set[str] = {"infron", "openrouter", "routeway"}
-
-DEFAULT_PROVIDER_RPM_CAPS: dict[str, int] = {
-    "anthropic": 15,
-    "apinex": 4,
-    "cerebras": 15,
-    "cheapllm": 10,
-    "deepseek": 20,
-    "fireworks": 15,
-    "gemini": 10,
-    "github-models": 10,
-    "groq": 12,
-    "huggingface": 10,
-    "inferaft": 15,
-    "infron": 15,
-    "lmstudio": 60,
-    "mistral": 10,
-    "moonshot": 15,
-    "nvidia": 15,
-    "ollama": 60,
-    "openai": 20,
-    "opencode": 15,
-    "opencode-go": 25,
-    "openrouter": 15,
-    "openrouter_paid": 6,
-    "perplexity": 10,
-    "routeway": 4,
-    "sambanova": 10,
-    "together": 15,
-    "tokenlab": 10,
-    "xai": 15,
-    "zai": 15,
-}
-DEFAULT_PROVIDER_PRIMARY_RPD_CAPS: dict[str, int] = {
-    "groq": 180,
-    "infron": 700,
-    "opencode-go": 250,
-    "openrouter": 700,
-    "routeway": 180,
-}
-DEFAULT_PROVIDER_HARD_RPD_CAPS: dict[str, int] = {
-    "openrouter_paid": 25,
-}
-
-# Client-side token-window budgets (providers that enforce rolling / daily token caps
-# without returning x-ratelimit-* headers on HTTP 200).
-DEFAULT_PROVIDER_TOKEN_WINDOWS: dict[str, dict[str, int]] = {
-    "inferaft": {
-        "rolling_5h_tokens": 2_000_000,
-        "daily_tokens": 5_000_000,
-    },
-}
-
-# Single source of truth for zero-cost guards and default allowlists
-# (live OpenCode Go catalog in opencode_catalog.py extends/overrides Go sets at runtime).
-ZERO_COST_FREE_ONLY_PROVIDERS: frozenset[str] = frozenset({"infron"})
-ZERO_COST_FREE_ONLY_HOSTS: tuple[str, ...] = ("infron.ai",)
-INFERAFT_DEFAULT_FREE_MODELS: frozenset[str] = frozenset({"deepseek-v4.1-flash"})
-INFERAFT_HOSTS: tuple[str, ...] = ("inferaft.com", "inferaft.ai")
-FREE_ALLOWLIST_PROVIDERS: dict[str, frozenset[str]] = {
-    "inferaft": INFERAFT_DEFAULT_FREE_MODELS,
-}
-
-
-def is_free_provider_model(provider: str, model_id: str) -> bool:
-    """Return True if (provider, model_id) is a $0 free model under zero-cost policy."""
-    prov = (provider or "").strip().lower()
-    mid = (model_id or "").strip().lower()
-    if prov in FREE_TAG_PROVIDERS:
-        return mid.endswith(":free") and mid != "openrouter/free" and not mid.startswith("~")
-    if prov == "apinex":
-        return mid.startswith("free/")
-    if prov in FREE_ALLOWLIST_PROVIDERS:
-        return mid in FREE_ALLOWLIST_PROVIDERS[prov]
-    return prov in ALL_FREE_PROVIDERS
-
-OPENROUTER_DEFAULT_PAID_ALLOWLIST: frozenset[str] = frozenset({
-    "deepseek/deepseek-v4.1-flash-1214",
-    "anthropic/claude-haiku-5.5",
-    "openai/gpt-6-luna",
-    "mistralai/mistral-5-flash",
-})
-
-OPENCODE_GO_OFF_QUOTA_DEFAULT: frozenset[str] = frozenset({
-    "subq-savant-1.4-free",
-    "beam-contributor",
-    "iceman-contributor-free",
-})
-
-OPENCODE_GO_DEFAULT_ALLOWLIST: frozenset[str] = frozenset({
-    # Off-quota free-on-Go
-    "subq-savant-1.4-free",
-    "beam-contributor",
-    "iceman-contributor-free",
-    # Go Eco (>= 1,000 turns / 5h)
-    "hy4-flash",
-    "muse-ember-1.1",
-    "deepseek-v4.1-flash",
-    "mimo-v2.6-flash",
-    "glm-5.3-flash",
-    "longcat-2.5",
-    "qwen3.8-flash",
-    "minimax-m3",
-    "qwen3.7-plus",
-    "claude-haiku-5-5",
-    "gpt-6-luna",
-    "minimax-m3.1-flash",
-    "glm-5.3",
-    "hy4",
-    # Go Pro (~180-999 turns / 5h)
-    "deepseek-v4.1-flash-fast",
-    "mimo-v2.6-pro",
-    "kimi-k3.2-flash",
-    "gpt-5.6-luna",
-    "deepseek-v4-pro",
-    "kimi-k3.1-pro",
-    "minimax-m4",
-    "step-5",
-})
+from policy import (
+    ALL_FREE_PROVIDERS,
+    BUCKET_GO_ECO,
+    BUCKET_GO_PRO,
+    BUCKET_PAID,
+    BUCKET_RENEWING_FREE,
+    BUCKET_SECONDARY_FREE,
+    CAPPED_RPM_PROVIDERS,
+    DEFAULT_PROVIDER_HARD_RPD_CAPS,
+    DEFAULT_PROVIDER_PRIMARY_RPD_CAPS,
+    DEFAULT_PROVIDER_RPM_CAPS,
+    DEFAULT_PROVIDER_TOKEN_WINDOWS,
+    FINITE_OR_CAPPED_FREE_PROVIDERS,
+    FREE_ALLOWLIST_PROVIDERS,
+    FREE_TAG_PROVIDERS,
+    GO_MONTHLY_CYCLE_HOURS,
+    GO_MONTHLY_HARD_CONSERVE_PCT,
+    GO_MONTHLY_PACE_MARGIN_PCT,
+    GO_ROLLING_CONSERVE_PCT,
+    GO_WEEKLY_CYCLE_HOURS,
+    GO_WEEKLY_HARD_CONSERVE_PCT,
+    GO_WEEKLY_PACE_MARGIN_PCT,
+    INFERAFT_DEFAULT_FREE_MODELS,
+    INFERAFT_HOSTS,
+    OPENCODE_GO_DEFAULT_ALLOWLIST,
+    OPENCODE_GO_OFF_QUOTA_DEFAULT,
+    OPENROUTER_DEFAULT_PAID_ALLOWLIST,
+    RELIABILITY_DEGRADED_ERR_RATE,
+    RELIABILITY_LAPLACE_PRIOR,
+    RELIABILITY_MIN_SAMPLES,
+    RELIABILITY_SEVERE_ERR_RATE,
+    RENEWING_FREE_PROVIDERS,
+    ZERO_COST_FREE_ONLY_HOSTS,
+    ZERO_COST_FREE_ONLY_PROVIDERS,
+    is_free_provider_model,
+    is_go_off_quota,
+    is_runtime_unreliable,
+    provider_cost_bucket,
+)
 
 UPSTREAM_BANNER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (

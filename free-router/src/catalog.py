@@ -474,9 +474,9 @@ def _qualify_new_candidates(
             go_new: list[str] = []
             for mid, gm in sorted(go_models_map.items()):
                 tier = str(gm.get("tier") or "")
-                if tier not in ("off_quota", "eco", "pro"):
-                    continue
-                if tier != "off_quota" and go_mode == "conserve":
+                # Background maintenance MUST NEVER spend metered Go (eco/pro/reviewer/heavy) quota;
+                # only 0%-quota Go models are auto-qualified here.
+                if tier != "off_quota":
                     continue
                 lbl = f"opencode-go/{mid}"
                 if lbl in demoted_set:

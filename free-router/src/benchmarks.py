@@ -339,15 +339,20 @@ def _candidate_slugs_for_label(
             if alias not in cands:
                 cands.append(alias)
         no_date = re.sub(r"-\d{4}$", "", seed)
-        if no_date and no_date != seed and no_date not in cands:
-            cands.append(no_date)
+        if no_date and no_date != seed:
+            if no_date not in cands:
+                cands.append(no_date)
+            for alias in CANONICAL_ALIASES.get(no_date, []):
+                if alias not in cands:
+                    cands.append(alias)
         stripped = re.sub(
             r"-(?:it|instruct|reasoning|uncensored|abliterated|preview|chat|fast)$",
             "",
             no_date,
         )
-        if stripped and stripped not in cands:
-            cands.append(stripped)
+        if stripped:
+            if stripped not in cands:
+                cands.append(stripped)
             for alias in CANONICAL_ALIASES.get(stripped, []):
                 if alias not in cands:
                     cands.append(alias)
@@ -458,8 +463,12 @@ def lookup_public_scores(
             return round(sum(w * v for w, v in parts) / tw, 4)
 
         p_gen = _blend(gen_parts)
-        p_code = _blend(code_parts) or p_gen
-        p_agent = _blend(agent_parts) or p_code
+        p_code = _blend(code_parts)
+        if p_code is None:
+            p_code = p_gen
+        p_agent = _blend(agent_parts)
+        if p_agent is None:
+            p_agent = p_code
 
         if p_gen is not None:
             matched_gen_vals.append(p_gen)
