@@ -20,6 +20,7 @@ const clip = (text: string, max = 160) => {
 export default {
   id: "desktop-notify",
   setup(ctx: any) {
+    if (process.env.OPENCODE_HEADLESS_WORKER === "1") return {}
     const dir: string | undefined = ctx.location?.directory
     const recent = new Map<string, number>()
     let unavailable = false

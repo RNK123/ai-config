@@ -12,8 +12,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -246,6 +248,52 @@ def _is_opencode_model_allowed(model_spec: str, cfg: dict | None = None) -> bool
     return _is_zero_cost_allowed(prov, model_id, cfg=cfg)
 
 
+def _terminate_process_group(proc: subprocess.Popen, grace_s: float = 2.0) -> None:
+    """Terminate an entire child process group (POSIX) so standalone OpenCode never outlives a run."""
+    if proc.poll() is not None:
+        return
+    killpg = getattr(os, "killpg", None)
+    if killpg is not None:
+        try:
+            killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=grace_s)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    if killpg is not None:
+        try:
+            killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_opencode_once(
     opencode_bin: str,
     model: str,
@@ -260,6 +308,7 @@ def _run_opencode_once(
     cmd = [
         opencode_bin,
         "run",
+        "--standalone",
         "--archived",
         "--format",
         "json",
@@ -268,26 +317,57 @@ def _run_opencode_once(
     ]
     if auto_approve:
         cmd.append("--auto")
-    try:
+    with tempfile.TemporaryDirectory(prefix="free-router-opencode-") as iso_root:
+        iso_data = os.path.join(iso_root, "data")
+        iso_state = os.path.join(iso_root, "state")
+        os.makedirs(iso_data, mode=0o700, exist_ok=True)
+        os.makedirs(iso_state, mode=0o700, exist_ok=True)
         child_env = os.environ.copy()
         child_env["OPENCODE_HEADLESS_WORKER"] = "1"
-        proc = subprocess.run(
-            cmd,
-            input=prompt,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=cwd,
-            env=child_env,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise RuntimeError(f"Timeout OpenCode ({timeout}s) sur {model}.") from exc
-    except Exception as exc:
-        raise RuntimeError(f"Erreur lancement opencode: {exc}") from exc
+        child_env["XDG_DATA_HOME"] = iso_data
+        child_env["XDG_STATE_HOME"] = iso_state
+        go_key = str((cfg or {}).get("OPENCODE_GO_API_KEY") or "").strip()
+        if go_key and not _is_placeholder_key(go_key) and not child_env.get("OPENCODE_API_KEY"):
+            child_env["OPENCODE_API_KEY"] = go_key
+        proc: subprocess.Popen | None = None
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                cwd=cwd,
+                env=child_env,
+                start_new_session=True,
+            )
+            stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
+            returncode = proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            if proc is not None:
+                _terminate_process_group(proc)
+                try:
+                    proc.communicate(timeout=1.0)
+                except Exception:
+                    pass
+            raise RuntimeError(f"Timeout OpenCode ({timeout}s) sur {model}.") from exc
+        except BaseException as exc:
+            if proc is not None:
+                _terminate_process_group(proc)
+                try:
+                    proc.communicate(timeout=1.0)
+                except Exception:
+                    pass
+            if isinstance(exc, Exception):
+                raise RuntimeError(f"Erreur lancement opencode: {exc}") from exc
+            raise
+        finally:
+            if proc is not None and proc.poll() is None:
+                _terminate_process_group(proc)
 
     texts = []
     errors = []
-    for line in proc.stdout.splitlines():
+    for line in (stdout or "").splitlines():
         line = line.strip()
         if not line or not line.startswith("{"):
             continue
@@ -314,8 +394,8 @@ def _run_opencode_once(
         return joined
     if errors:
         raise RuntimeError(f"Erreur OpenCode ({model}): {'; '.join(errors)}")
-    detail = (proc.stderr or proc.stdout or "").strip()[:400]
-    raise RuntimeError(f"OpenCode ({model}) a terminé sans réponse (code {proc.returncode}): {detail}")
+    detail = (stderr or stdout or "").strip()[:400]
+    raise RuntimeError(f"OpenCode ({model}) a terminé sans réponse (code {returncode}): {detail}")
 
 
 def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bool = False, timeout_override: int | None = None) -> tuple[str, str]:

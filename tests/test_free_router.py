@@ -1427,5 +1427,110 @@ class TestInferaftTokenWindowAndGuards(unittest.TestCase):
             self.assertTrue(any("inferaft" in ln and "5h=" in ln and "day=" in ln for ln in lines))
 
 
+class OpencodeHeadlessIsolationTests(unittest.TestCase):
+    def test_run_opencode_once_uses_standalone_isolated_xdg_and_forwards_go_key(self) -> None:
+        captured: dict = {}
+
+        class FakeProc:
+            pid = 424242
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+            def communicate(self, input=None, timeout=None):
+                captured["input"] = input
+                captured["timeout"] = timeout
+                return ('{"type":"text","part":{"text":"OK"}}\n', "")
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["kwargs"] = kwargs
+            captured["xdg_data_exists_during_run"] = os.path.isdir(kwargs["env"]["XDG_DATA_HOME"])
+            captured["xdg_state_exists_during_run"] = os.path.isdir(kwargs["env"]["XDG_STATE_HOME"])
+            return FakeProc()
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("OPENCODE_API_KEY", None)
+            with mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen):
+                out = server._run_opencode_once(
+                    "/usr/bin/opencode",
+                    "opencode/deepseek-v4.1-flash-free",
+                    "hello",
+                    "/tmp",
+                    True,
+                    30,
+                    cfg={"OPENCODE_GO_API_KEY": "sk-test-go-key-123456"},
+                )
+
+        self.assertEqual(out, "OK")
+        self.assertIn("--standalone", captured["cmd"])
+        self.assertIn("--archived", captured["cmd"])
+        self.assertIn("--auto", captured["cmd"])
+        self.assertTrue(captured["kwargs"].get("start_new_session"))
+        env = captured["kwargs"]["env"]
+        self.assertEqual(env["OPENCODE_HEADLESS_WORKER"], "1")
+        self.assertEqual(env["OPENCODE_API_KEY"], "sk-test-go-key-123456")
+        self.assertTrue(captured["xdg_data_exists_during_run"])
+        self.assertTrue(captured["xdg_state_exists_during_run"])
+        self.assertNotIn(str(Path.home() / ".local" / "share"), env["XDG_DATA_HOME"])
+        self.assertFalse(os.path.exists(env["XDG_DATA_HOME"]))
+        self.assertFalse(os.path.exists(env["XDG_STATE_HOME"]))
+
+    def test_run_opencode_once_kills_process_group_on_timeout(self) -> None:
+        killed_signals: list[tuple[int, int]] = []
+        created_xdg: list[str] = []
+
+        class SlowProc:
+            pid = 515151
+            returncode = None
+            _alive = True
+
+            def poll(self):
+                return None if self._alive else -9
+
+            def communicate(self, input=None, timeout=None):
+                if self._alive:
+                    raise server.subprocess.TimeoutExpired(cmd=["opencode"], timeout=timeout or 1)
+                return ("", "")
+
+            def wait(self, timeout=None):
+                if self._alive:
+                    raise server.subprocess.TimeoutExpired(cmd=["opencode"], timeout=timeout or 1)
+                return -9
+
+        proc = SlowProc()
+
+        def fake_killpg(pgid, sig):
+            killed_signals.append((pgid, sig))
+            if sig == server.signal.SIGKILL:
+                proc._alive = False
+
+        def fake_popen(cmd, **kwargs):
+            created_xdg.append(kwargs["env"]["XDG_DATA_HOME"])
+            return proc
+
+        with mock.patch.object(server.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(server.os, "killpg", side_effect=fake_killpg):
+            with self.assertRaises(RuntimeError) as ctx:
+                server._run_opencode_once(
+                    "/usr/bin/opencode",
+                    "opencode/deepseek-v4.1-flash-free",
+                    "hello",
+                    "/tmp",
+                    False,
+                    1,
+                    cfg={},
+                )
+
+        self.assertIn("Timeout OpenCode (1s)", str(ctx.exception))
+        self.assertEqual(
+            killed_signals,
+            [(515151, server.signal.SIGTERM), (515151, server.signal.SIGKILL)],
+        )
+        self.assertTrue(created_xdg)
+        self.assertFalse(os.path.exists(created_xdg[0]))
+
+
 if __name__ == "__main__":
     unittest.main()
