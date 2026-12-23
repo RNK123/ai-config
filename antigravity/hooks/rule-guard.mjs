@@ -90,6 +90,8 @@ const HELIUM_LOW_RE = /helium.*low|low.*helium/i;
 const MONITOR_NAME_RE = /^monitor(?:-|$)/;
 const STEP_OUTPUT_PATH_RE = /\/\.system_generated\/steps\/\d+\/output\.txt$/;
 const HOST_GENERATED_PATH_RE = /\/\.system_generated\/(?:steps|swarm)\//;
+const SWARM_WORKER_TRANSCRIPT_RE = /\(recorded on the board as #\d+\s+for\s+@/i;
+const UUID_CONV_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const SWARM_BRIEF_FOOTER =
   '\n\n[Mandatory rules — auto-enforced]\n' +
@@ -270,6 +272,80 @@ function saveState(convId, state) {
   }
 }
 
+function resolveSwarmWorker(state, payload, convId) {
+  if (payload?.isSwarmWorker === true) {
+    const dirty = state.isSwarmWorker !== true;
+    state.isSwarmWorker = true;
+    return { isSwarmWorker: true, dirty };
+  }
+  if (typeof state.isSwarmWorker === 'boolean') {
+    return { isSwarmWorker: state.isSwarmWorker, dirty: false };
+  }
+  let tp = typeof payload?.transcriptPath === 'string' ? payload.transcriptPath.trim() : '';
+  if (!tp && typeof convId === 'string' && UUID_CONV_RE.test(convId)) {
+    tp = path.join(HOME_DIR, '.gemini', 'antigravity', 'brain', convId, '.system_generated', 'logs', 'transcript.jsonl');
+  }
+  if (!tp) return { isSwarmWorker: false, dirty: false };
+  let fd = null;
+  try {
+    const st = fs.statSync(tp);
+    if (!st.isFile() || st.size <= 0) return { isSwarmWorker: false, dirty: false };
+    const len = Math.min(1024, st.size);
+    const buf = Buffer.alloc(len);
+    fd = fs.openSync(tp, 'r');
+    fs.readSync(fd, buf, 0, len, 0);
+    const matched = SWARM_WORKER_TRANSCRIPT_RE.test(buf.toString('utf8'));
+    state.isSwarmWorker = matched;
+    return { isSwarmWorker: matched, dirty: true };
+  } catch {
+    return { isSwarmWorker: false, dirty: false };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function recordCliUsage(state, cliUsage, nowMs) {
+  let dirty = false;
+  if (cliUsage.analyzePaths.length > 0) {
+    state.lastFreeAnalyzeAt = nowMs;
+    state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+    state.fileReadRanges =
+      state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
+    state.recentLargeReads = pruneTimestampMap(state.recentLargeReads, nowMs, MULTI_FILE_WINDOW_MS);
+    for (const res of cliUsage.analyzePaths) {
+      state.analyzedFiles[res] = nowMs;
+      delete state.fileReadRanges[res];
+      delete state.recentLargeReads[res];
+    }
+    dirty = true;
+  }
+  if (cliUsage.draftPaths.length > 0) {
+    state.lastFreeDraftAt = nowMs;
+    state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
+    for (const res of cliUsage.draftPaths) {
+      state.draftedFiles[res] = nowMs;
+    }
+    dirty = true;
+  }
+  if (cliUsage.usedAgent) {
+    state.lastFreeAgentAt = nowMs;
+    state.recentExistingEdits = {};
+    dirty = true;
+  }
+  if (cliUsage.usedCodegraph) {
+    state.lastCodegraphAt = nowMs;
+    state.rgWithoutCodegraph = {};
+    dirty = true;
+  }
+  return dirty;
+}
+
 function hasFreeRouterInstalled() {
   try {
     return fs.existsSync(FREE_ROUTER_BIN);
@@ -399,9 +475,12 @@ function evaluateReadBudget(state, opts, nowMs) {
   let targetDesc = '';
   let suggestPaths = [resolved];
 
+  const isSwarm = Boolean(state.isSwarmWorker);
+  const analyzeToolLabel = isSwarm ? 'free-router analyze' : 'free_analyze_files';
+
   if (hasByteOffset && isLargeFile && !wasAnalyzed && !hasFailed) {
     denyKind = 'byte_offset';
-    targetDesc = `ByteOffset read on unanalyzed large file ${base} (${lineCount}L > ${LARGE_FILE_MIN_LINES}L) is blocked until free_analyze_files runs.`;
+    targetDesc = `ByteOffset read on unanalyzed large file ${base} (${lineCount}L > ${LARGE_FILE_MIN_LINES}L) is blocked until ${analyzeToolLabel} runs.`;
   } else if (isLargeFile && requestedLines > singleCap) {
     denyKind = 'single';
     targetDesc = hasSlice
@@ -416,7 +495,7 @@ function evaluateReadBudget(state, opts, nowMs) {
     denyKind = 'analyzed_cumulative';
     targetDesc =
       `Cumulative reads on analyzed ${base} (${lineCount}L) would reach ${projectedLines} lines ` +
-      `(cap ${analyzedCumCap}L${ctxNote}). Ask free_analyze_files a follow-up question instead of dumping the whole file.`;
+      `(cap ${analyzedCumCap}L${ctxNote}). Ask ${analyzeToolLabel} a follow-up question instead of dumping the whole file.`;
   } else if (
     isMultiEligible &&
     !wasAnalyzed &&
@@ -432,7 +511,7 @@ function evaluateReadBudget(state, opts, nowMs) {
       suggestPaths = [...recentOtherFiles.slice(-3), resolved];
       targetDesc =
         `Reading ${recentOtherFiles.length + 1} distinct unanalyzed files > ${MULTI_FILE_MIN_LINES}L within 10m ` +
-        `without calling free_analyze_files.`;
+        `without calling ${analyzeToolLabel}.`;
     }
   }
 
@@ -468,9 +547,10 @@ function evaluateReadBudget(state, opts, nowMs) {
 
   const pathsJson = JSON.stringify(suggestPaths);
   const cliPaths = suggestPaths.map((p) => JSON.stringify(p)).join(' ');
-  const frCallHint =
-    `call_mcp_tool(ServerName="free-router", ToolName="free_analyze_files", Arguments={"paths": ${pathsJson}, "instruction": "<what you need, asking for exact line numbers>"}) ` +
-    `— or in /swarm: \`~/.local/bin/free-router analyze -i "<question>" ${cliPaths}\`.`;
+  const frCallHint = isSwarm
+    ? `\`~/.local/bin/free-router analyze -i "<what you need, asking for exact line numbers>" ${cliPaths}\`.`
+    : `call_mcp_tool(ServerName="free-router", ToolName="free_analyze_files", Arguments={"paths": ${pathsJson}, "instruction": "<what you need, asking for exact line numbers>"}) ` +
+      `— or in /swarm: \`~/.local/bin/free-router analyze -i "<question>" ${cliPaths}\`.`;
 
   if (wasAnalyzed && channel === 'shell') {
     return {
@@ -478,7 +558,7 @@ function evaluateReadBudget(state, opts, nowMs) {
       dirty: escapePermitted,
       reason:
         `[rule-guard] ${targetDesc} ` +
-        `This file was already analyzed via free_analyze_files, but large shell reads remain guarded to protect context. ` +
+        `This file was already analyzed via ${analyzeToolLabel}, but large shell reads remain guarded to protect context. ` +
         `Prefer a narrow read_file slice (<= ${singleCap}L) or a follow-up Tier 0 ($0 quota) query: ${frCallHint}` +
         ` Only if this shell read is strictly needed right now, repeat this exact command once to override.`,
     };
@@ -486,14 +566,14 @@ function evaluateReadBudget(state, opts, nowMs) {
 
   const tailNote = escapePermitted
     ? ' Only if verbatim lines are strictly needed right now, repeat this exact call once to override.'
-    : ' Repeating this read or using shell cat/head/sed will stay BLOCKED until free_analyze_files runs (automatic fallback unlocks if free-router returns an error).';
+    : ` Repeating this read or using shell cat/head/sed will stay BLOCKED until ${analyzeToolLabel} runs (automatic fallback unlocks if free-router returns an error).`;
 
   return {
     allowed: false,
     dirty: escapePermitted,
     reason:
       `[rule-guard] ${targetDesc} ` +
-      `Call Tier 0 ($0 quota) FIRST (no schema read needed): ` +
+      (isSwarm ? `Run Tier 0 ($0 quota) CLI FIRST: ` : `Call Tier 0 ($0 quota) FIRST (no schema read needed): `) +
       frCallHint +
       tailNote,
   };
@@ -533,10 +613,13 @@ function evaluateWriteBudget(state, opts, nowMs) {
     return { allowed: true, dirty: false };
   }
 
+  const isSwarm = Boolean(state.isSwarmWorker);
   const mcpCall =
     `call_mcp_tool(ServerName="free-router", ToolName="free_write_draft", ` +
     `Arguments={"output_path": ${JSON.stringify(resolved)}, "instruction": "<detailed spec>", "context_paths": []})`;
   const cliCall = `\`~/.local/bin/free-router draft -o ${JSON.stringify(resolved)} -i "<spec>" -c <refs>\``;
+  const draftCallHint = isSwarm ? cliCall : `${mcpCall} — or in /swarm: ${cliCall}`;
+  const draftToolLabel = isSwarm ? 'free-router draft' : 'free_write_draft';
   const verb = existsNow
     ? `growing newly-created stub ${base} to ${effectiveLines} lines`
     : `creating new file ${base} (${effectiveLines} lines)`;
@@ -546,8 +629,8 @@ function evaluateWriteBudget(state, opts, nowMs) {
     dirty: false,
     reason:
       `[rule-guard] Blocked ${verb} (> ${threshold}L threshold) directly via ${channel}. ` +
-      `Call Tier 0 ($0 quota) FIRST: ${mcpCall} — or in /swarm: ${cliCall}. ` +
-      `Direct writes unlock automatically for THIS file once free_write_draft runs (or fails). ` +
+      `${isSwarm ? 'Run Tier 0 ($0 quota) CLI FIRST' : 'Call Tier 0 ($0 quota) FIRST'}: ${draftCallHint}. ` +
+      `Direct writes unlock automatically for THIS file once ${draftToolLabel} runs (or fails). ` +
       `Repeating write_file, using Append=true, creating a stub + edit_file, or shell heredocs will stay BLOCKED.`,
   };
 }
@@ -743,22 +826,14 @@ export function handlePostToolUse(payload, nowMs = Date.now()) {
       );
     } else {
       const cli = extractVerifiedCliToolUsage(cmdVal, cwd);
-      if (cli.analyzePaths.length > 0) {
+      if (cli.analyzePaths.length > 0 || cli.draftPaths.length > 0 || cli.usedAgent || cli.usedCodegraph) {
         withSessionLock(
           convId,
           () => {
             const state = loadState(convId);
-            state.lastFreeAnalyzeAt = nowMs;
-            state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
-            state.fileReadRanges =
-              state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
-            state.recentLargeReads = pruneTimestampMap(state.recentLargeReads, nowMs, MULTI_FILE_WINDOW_MS);
-            for (const res of cli.analyzePaths) {
-              state.analyzedFiles[res] = nowMs;
-              delete state.fileReadRanges[res];
-              delete state.recentLargeReads[res];
+            if (recordCliUsage(state, cli, nowMs)) {
+              saveState(convId, state);
             }
-            saveState(convId, state);
           },
           () => ({})
         );
@@ -847,6 +922,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
   const convId = payload?.conversationId || 'default';
   return withSessionLock(convId, () => {
     const state = loadState(convId);
+    const { dirty: swarmDirty } = resolveSwarmWorker(state, payload, convId);
     const verdict = evaluateReadBudget(
       state,
       {
@@ -865,7 +941,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
       },
       nowMs
     );
-    if (verdict.dirty) saveState(convId, state);
+    if (verdict.dirty || swarmDirty) saveState(convId, state);
     return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
   });
 }
@@ -901,12 +977,13 @@ export function handleWriteGuard(payload, nowMs = Date.now()) {
 
   return withSessionLock(convId, () => {
     const state = loadState(convId);
+    const { dirty: swarmDirty } = resolveSwarmWorker(state, payload, convId);
     const verdict = evaluateWriteBudget(
       state,
       { resolved, base, lineCount, append, existsNow, channel: 'write_file' },
       nowMs
     );
-    if (verdict.dirty) saveState(convId, state);
+    if (verdict.dirty || swarmDirty) saveState(convId, state);
     return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
   });
 }
@@ -958,15 +1035,19 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
 
   return withSessionLock(convId, () => {
     const state = loadState(convId);
+    const { dirty: swarmDirty } = resolveSwarmWorker(state, payload, convId);
     state.createdFiles = pruneTimestampMap(state.createdFiles, nowMs, CREATED_FILE_TTL_MS);
     if (state.createdFiles[resolved]) {
-      if (addedLines <= 0) return { decision: 'allow' };
+      if (addedLines <= 0) {
+        if (swarmDirty) saveState(convId, state);
+        return { decision: 'allow' };
+      }
       const verdict = evaluateWriteBudget(
         state,
         { resolved, base, lineCount: addedLines, append: true, existsNow: true, channel: 'edit_file' },
         nowMs
       );
-      if (verdict.dirty) saveState(convId, state);
+      if (verdict.dirty || swarmDirty) saveState(convId, state);
       return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
     }
 
@@ -1007,13 +1088,18 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
       state.editAgentEscapes[escapeKey] = nowMs;
       saveState(convId, state);
       const wsDir = JSON.stringify(cwd);
+      const isSwarm = Boolean(state.isSwarmWorker);
+      const agentToolLabel = isSwarm ? 'free-router agent' : 'free_agent_task';
+      const agentCallHint = isSwarm
+        ? `\`~/.local/bin/free-router agent -w ${wsDir} -T "<exact spec + files + test command>"\``
+        : `call_mcp_tool(ServerName="free-router", ToolName="free_agent_task", Arguments={"workspace_dir": ${wsDir}, "task": "<exact spec + files + test command>"}) ` +
+          `— or in /swarm: \`~/.local/bin/free-router agent -w ${wsDir} -T "<spec>"\``;
       return {
         decision: 'deny',
         reason:
-          `[rule-guard] Editing ${fileCount} distinct files (~${totalChanged}L touched in 15m) directly via edit_file without calling free_agent_task. ` +
+          `[rule-guard] Editing ${fileCount} distinct files (~${totalChanged}L touched in 15m) directly via edit_file without calling ${agentToolLabel}. ` +
           `For bounded multi-file edits/refactors/tests/boilerplate, delegate to Tier 0 ($0 quota) FIRST: ` +
-          `call_mcp_tool(ServerName="free-router", ToolName="free_agent_task", Arguments={"workspace_dir": ${wsDir}, "task": "<exact spec + files + test command>"}) ` +
-          `— or in /swarm: \`~/.local/bin/free-router agent -w ${wsDir} -T "<spec>"\` (then review \`git diff\` + run tests). ` +
+          `${agentCallHint} (then review \`git diff\` + run tests). ` +
           `If these edits are tightly coupled core logic, subtle concurrency/security fixes, or require exact symbol-level precision, repeat this edit once to continue directly (15m bypass).`,
       };
     }
@@ -1049,6 +1135,33 @@ export function handleSwarmGuard(payload) {
     };
   }
 
+  // Guard unprompted coordinator self-downgrade/swap via swarm(action="model")
+  // (Neon xHigh stays allowed for coordinator; 1-repeat override allows quota exhaustion / explicit user request)
+  if (action === 'model' && model && !targetsWorker && !NEON_XHIGH_RE.test(model)) {
+    const convId = payload?.conversationId || 'default';
+    const nowMs = Date.now();
+    const selfSwapVerdict = withSessionLock(convId, () => {
+      const state = loadState(convId);
+      state.swarmSelfSwapEscapes = pruneTimestampMap(state.swarmSelfSwapEscapes, nowMs, ESCAPE_TTL_MS);
+      const key = model.trim().toLowerCase();
+      if (state.swarmSelfSwapEscapes[key]) {
+        delete state.swarmSelfSwapEscapes[key];
+        saveState(convId, state);
+        return null;
+      }
+      state.swarmSelfSwapEscapes[key] = nowMs;
+      saveState(convId, state);
+      return {
+        decision: 'deny',
+        reason:
+          `[rule-guard] Blocked coordinator self-swap to "${model}": swarm-routing forbids switching your own model or reasoning level ` +
+          `unless the user explicitly asked or your current model hit quota/capacity exhaustion. Keep the user's selected model. ` +
+          `Only if the user explicitly requested this switch or you hit quota exhaustion, repeat this exact call once to override.`,
+      };
+    });
+    if (selfSwapVerdict) return selfSwapVerdict;
+  }
+
   if (action === 'add') {
     const name = targetName;
     if (MONITOR_NAME_RE.test(name) && (!model || !HELIUM_LOW_RE.test(model))) {
@@ -1061,20 +1174,33 @@ export function handleSwarmGuard(payload) {
     }
 
     if (model && NEON_MODEL_RE.test(model) && name && name !== 'coordinator') {
+      const spawnCount =
+        Array.isArray(args.tasks) && args.tasks.length > 0
+          ? args.tasks.length
+          : Number.isInteger(Number(args.n)) && Number(args.n) > 1
+            ? Number(args.n)
+            : 1;
+      const spawnNames =
+        spawnCount > 1 ? Array.from({ length: spawnCount }, (_, idx) => `${name}-${idx + 1}`) : [name];
       const convId = payload?.conversationId || 'default';
       const capVerdict = withSessionLock(convId, () => {
         const state = loadState(convId);
         const existing =
           state.swarmNeonWorkers && typeof state.swarmNeonWorkers === 'object' ? state.swarmNeonWorkers : {};
-        if (!existing[name] && Object.keys(existing).length >= MAX_NEON_WORKERS_PER_SWARM) {
+        const newNames = spawnNames.filter((n) => !existing[n]);
+        if (Object.keys(existing).length + newNames.length > MAX_NEON_WORKERS_PER_SWARM) {
           return {
             decision: 'deny',
             reason:
-              `[rule-guard] Cannot spawn Neon worker "${name}": swarm already has ${Object.keys(existing).length} Neon workers ` +
-              `(${Object.keys(existing).join(', ')}). swarm-routing caps Neon workers at ${MAX_NEON_WORKERS_PER_SWARM}/swarm — use Helium (Low/Medium) instead.`,
+              `[rule-guard] Cannot spawn Neon worker${spawnCount > 1 ? `s (${spawnNames.join(', ')})` : ` "${name}"`}: swarm already has ${Object.keys(existing).length} Neon workers` +
+              `${Object.keys(existing).length > 0 ? ` (${Object.keys(existing).join(', ')})` : ''}. ` +
+              `swarm-routing caps Neon workers at ${MAX_NEON_WORKERS_PER_SWARM}/swarm — use Helium (Low/Medium) instead.`,
           };
         }
-        state.swarmNeonWorkers = { ...existing, [name]: Date.now() };
+        const nowTs = Date.now();
+        const updated = { ...existing };
+        for (const sn of spawnNames) updated[sn] = nowTs;
+        state.swarmNeonWorkers = updated;
         saveState(convId, state);
         return null;
       });
@@ -1204,7 +1330,7 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
   ) {
     const decision = withSessionLock(convId, () => {
       const state = loadState(convId);
-      let dirty = false;
+      let dirty = resolveSwarmWorker(state, payload, convId).dirty;
 
       // Enforce shell read guard (blocks cat/head/tail/sed/awk/rtk read/python bypasses of free_analyze_files)
       for (const rd of shellReads) {
@@ -1259,34 +1385,7 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
       }
 
       // Record verified CLI free-router / codegraph usage
-      if (cliUsage.analyzePaths.length > 0) {
-        state.lastFreeAnalyzeAt = nowMs;
-        state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
-        state.fileReadRanges = state.fileReadRanges && typeof state.fileReadRanges === 'object' ? state.fileReadRanges : {};
-        state.recentLargeReads = pruneTimestampMap(state.recentLargeReads, nowMs, MULTI_FILE_WINDOW_MS);
-        for (const res of cliUsage.analyzePaths) {
-          state.analyzedFiles[res] = nowMs;
-          delete state.fileReadRanges[res];
-          delete state.recentLargeReads[res];
-        }
-        dirty = true;
-      }
-      if (cliUsage.draftPaths.length > 0) {
-        state.lastFreeDraftAt = nowMs;
-        state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
-        for (const res of cliUsage.draftPaths) {
-          state.draftedFiles[res] = nowMs;
-        }
-        dirty = true;
-      }
-      if (cliUsage.usedAgent) {
-        state.lastFreeAgentAt = nowMs;
-        state.recentExistingEdits = {};
-        dirty = true;
-      }
-      if (cliUsage.usedCodegraph) {
-        state.lastCodegraphAt = nowMs;
-        state.rgWithoutCodegraph = {};
+      if (recordCliUsage(state, cliUsage, nowMs)) {
         dirty = true;
       }
 
@@ -1309,13 +1408,18 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
             if (nextCount > CODEGRAPH_RG_MAX_WITHOUT_CALL) {
               state.rgEscapes[escapeKey] = nowMs;
               if (saveState(convId, state)) {
-                return {
-                  decision: 'deny',
-                  reason:
-                    `[rule-guard] Repo ${path.basename(repoRoot)} has .codegraph/codegraph.db, and you ran ${nextCount} repo-wide searches without calling codegraph_explore. ` +
+                const isSwarm = Boolean(state.isSwarmWorker);
+                const cgReason = isSwarm
+                  ? `[rule-guard] Repo ${path.basename(repoRoot)} has .codegraph/codegraph.db, and you ran ${nextCount} repo-wide searches without calling codegraph explore. ` +
+                    `Run CLI first: \`codegraph explore "<symbols or question>"\`. ` +
+                    `Only if you strictly need a literal regex grep, repeat this exact command once to override.`
+                  : `[rule-guard] Repo ${path.basename(repoRoot)} has .codegraph/codegraph.db, and you ran ${nextCount} repo-wide searches without calling codegraph_explore. ` +
                     `Call MCP first (no schema read needed): call_mcp_tool(ServerName="codegraph", ToolName="codegraph_explore", Arguments={"query": "<symbols or question>", "projectPath": ${JSON.stringify(repoRoot)}}) ` +
                     `— or in /swarm: \`codegraph explore "<query>"\`. ` +
-                    `Only if you strictly need a literal regex grep, repeat this exact command once to override.`,
+                    `Only if you strictly need a literal regex grep, repeat this exact command once to override.`;
+                return {
+                  decision: 'deny',
+                  reason: cgReason,
                 };
               }
             }
@@ -1400,9 +1504,10 @@ export function handlePreInvocationGuard(payload) {
 
   return withSessionLock(convId, () => {
     const state = loadState(convId);
+    let stateDirty = resolveSwarmWorker(state, payload, convId).dirty;
 
     if (compacted) {
-      if ((state.lastCtxTokens || 0) !== 0 || (state.lastCtxBucket || 0) !== 0) {
+      if ((state.lastCtxTokens || 0) !== 0 || (state.lastCtxBucket || 0) !== 0 || stateDirty) {
         state.lastCtxTokens = 0;
         state.lastCtxBucket = 0;
         saveState(convId, state);
@@ -1413,10 +1518,10 @@ export function handlePreInvocationGuard(payload) {
     // No token-bearing step found in tail window (e.g. large tool outputs or missing file):
     // preserve last known context state instead of false-resetting warnings/read-caps.
     if (totalCtx === null) {
+      if (stateDirty) saveState(convId, state);
       return {};
     }
 
-    let stateDirty = false;
     if (totalCtx > 0 && state.lastCtxTokens !== totalCtx) {
       state.lastCtxTokens = totalCtx;
       stateDirty = true;

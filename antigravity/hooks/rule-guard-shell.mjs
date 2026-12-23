@@ -1037,7 +1037,10 @@ export function extractVerifiedCliToolUsage(cmdLine, cwd = process.cwd()) {
     const pipes = splitShellPipes(chain);
     for (const seg of pipes) {
       const { tokens } = tokenizeShellSegment(seg);
-      const { bin, rest } = unwrapCommandTokens(tokens);
+      let { bin, rest } = unwrapCommandTokens(tokens);
+      if (bin === 'rtk' && rest.length > 0) {
+        ({ bin, rest } = unwrapCommandTokens(rest));
+      }
 
       if (bin === 'free-router' && rest.length > 0) {
         const sub = rest[0];
@@ -1129,7 +1132,10 @@ export function extractStandaloneFreeRouterTargets(cmdLine, cwd = process.cwd())
   const pipes = splitShellPipes(chains[0]);
   if (pipes.length !== 1) return [];
   const { tokens } = tokenizeShellSegment(pipes[0]);
-  const { bin, rest } = unwrapCommandTokens(tokens);
+  let { bin, rest } = unwrapCommandTokens(tokens);
+  if (bin === 'rtk' && rest.length > 0) {
+    ({ bin, rest } = unwrapCommandTokens(rest));
+  }
   if (bin !== 'free-router' || (rest[0] !== 'analyze' && rest[0] !== 'draft' && rest[0] !== 'agent')) return [];
   if (rest[0] === 'agent') return ['__agent__'];
   const cli = extractVerifiedCliToolUsage(commandWithoutBodies, cwd);

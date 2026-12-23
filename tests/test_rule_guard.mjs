@@ -966,3 +966,214 @@ test('handleSwarmGuard blocks helium-xhigh, enforces <= 2 Neon workers per swarm
     'allow'
   );
 });
+
+test('swarm worker transcript emits CLI-only hints without call_mcp_tool across read/write/edit/codegraph', () => {
+  const swarmTp = path.join(tmpDir, 'swarm-worker-transcript.jsonl');
+  fs.writeFileSync(
+    swarmTp,
+    JSON.stringify({
+      type: 'SYSTEM_MESSAGE',
+      content: 'You have just started. Your assignment (recorded on the board as #9 for @fix-worker):\nDo work',
+    }) + '\n'
+  );
+  const subTp = path.join(tmpDir, 'subagent-transcript.jsonl');
+  fs.writeFileSync(
+    subTp,
+    JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'Open https://example.com in browser' }) + '\n'
+  );
+
+  const cidSwarm = convId();
+  handlePreInvocationGuard({ conversationId: cidSwarm, transcriptPath: swarmTp });
+
+  const bigFile = path.join(tmpDir, 'swarm_big.js');
+  writeFile(bigFile, 250);
+  const rRead = handleReadGuard({
+    conversationId: cidSwarm,
+    cwd: tmpDir,
+    toolCall: { name: 'read_file', args: { Path: bigFile } },
+  });
+  assert.equal(rRead.decision, 'deny');
+  assert.match(rRead.reason || '', /free-router analyze/);
+  assert.doesNotMatch(rRead.reason || '', /call_mcp_tool/);
+
+  const newFile = path.join(tmpDir, 'swarm_new.js');
+  const rWrite = handleWriteGuard({
+    conversationId: cidSwarm,
+    cwd: tmpDir,
+    toolCall: { name: 'write_file', args: { Path: newFile, Content: makeLines(90) } },
+  });
+  assert.equal(rWrite.decision, 'deny');
+  assert.match(rWrite.reason || '', /free-router draft/);
+  assert.doesNotMatch(rWrite.reason || '', /call_mcp_tool/);
+
+  const ef1 = path.join(tmpDir, 'swarm_e1.js');
+  const ef2 = path.join(tmpDir, 'swarm_e2.js');
+  const ef3 = path.join(tmpDir, 'swarm_e3.js');
+  writeFile(ef1, 80);
+  writeFile(ef2, 80);
+  writeFile(ef3, 80);
+  assert.equal(
+    handleEditGuard({ conversationId: cidSwarm, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: ef1, Target: 'a', Replacement: makeLines(60) } } }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleEditGuard({ conversationId: cidSwarm, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: ef2, Target: 'a', Replacement: makeLines(60) } } }).decision,
+    'allow'
+  );
+  const rEdit = handleEditGuard({
+    conversationId: cidSwarm,
+    cwd: tmpDir,
+    toolCall: { name: 'edit_file', args: { Path: ef3, Target: 'a', Replacement: makeLines(60) } },
+  });
+  assert.equal(rEdit.decision, 'deny');
+  assert.match(rEdit.reason || '', /free-router agent/);
+  assert.doesNotMatch(rEdit.reason || '', /call_mcp_tool/);
+
+  const cgRepo = path.join(tmpDir, 'swarm-cg-repo');
+  fs.mkdirSync(path.join(cgRepo, '.codegraph'), { recursive: true });
+  fs.writeFileSync(path.join(cgRepo, '.codegraph', 'codegraph.db'), 'sqlite');
+  assert.equal(
+    handleRunCommandGuard({ conversationId: cidSwarm, cwd: cgRepo, toolCall: { name: 'run_command', args: { CommandLine: 'rg foo .' } } }).decision,
+    'allow'
+  );
+  const rCg = handleRunCommandGuard({
+    conversationId: cidSwarm,
+    cwd: cgRepo,
+    toolCall: { name: 'run_command', args: { CommandLine: 'rg bar .' } },
+  });
+  assert.equal(rCg.decision, 'deny');
+  assert.match(rCg.reason || '', /codegraph explore/);
+  assert.doesNotMatch(rCg.reason || '', /call_mcp_tool/);
+
+  const cidSub = convId();
+  handlePreInvocationGuard({ conversationId: cidSub, transcriptPath: subTp });
+  const rSub = handleReadGuard({
+    conversationId: cidSub,
+    cwd: tmpDir,
+    toolCall: { name: 'read_file', args: { Path: bigFile } },
+  });
+  assert.equal(rSub.decision, 'deny');
+  assert.match(rSub.reason || '', /call_mcp_tool/);
+});
+
+test('PostToolUse credits CLI draft/agent/codegraph and unwraps rtk prefix', () => {
+  const fA = path.join(tmpDir, 'rtk_analyze.js');
+  writeFile(fA, 220);
+  const cliA = extractVerifiedCliToolUsage(`rtk free-router analyze -i "find line numbers for auth" ${fA}`, tmpDir);
+  assert.ok(cliA.analyzePaths.includes(fs.realpathSync(fA)));
+  assert.equal(extractVerifiedCliToolUsage('rtk codegraph explore "handleSwarmGuard"', tmpDir).usedCodegraph, true);
+
+  const cid = convId();
+  const draftOut = path.join(tmpDir, 'rtk_draft_out.js');
+  handlePostToolUse({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `rtk ~/.local/bin/free-router draft -o ${draftOut} -i "generate complete unit tests for auth flow"` } },
+    toolResponse: { exitCode: 0 },
+  });
+  assert.equal(
+    handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: draftOut, Content: makeLines(100) } } }).decision,
+    'allow'
+  );
+
+  handlePostToolUse({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `rtk ~/.local/bin/free-router agent -w ${tmpDir} -T "refactor files"` } },
+    toolResponse: { exitCode: 0 },
+  });
+  for (const name of ['post_e1.js', 'post_e2.js', 'post_e3.js']) {
+    const p = path.join(tmpDir, name);
+    writeFile(p, 80);
+    assert.equal(
+      handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: p, Target: 'a', Replacement: makeLines(60) } } }).decision,
+      'allow'
+    );
+  }
+
+  const cgRepo = path.join(tmpDir, 'post-cg-repo');
+  fs.mkdirSync(path.join(cgRepo, '.codegraph'), { recursive: true });
+  fs.writeFileSync(path.join(cgRepo, '.codegraph', 'codegraph.db'), 'sqlite');
+  handlePostToolUse({
+    conversationId: cid,
+    cwd: cgRepo,
+    toolCall: { name: 'run_command', args: { CommandLine: 'rtk codegraph explore "handleReadGuard"' } },
+    toolResponse: { exitCode: 0 },
+  });
+  assert.equal(
+    handleRunCommandGuard({ conversationId: cid, cwd: cgRepo, toolCall: { name: 'run_command', args: { CommandLine: 'rg one .' } } }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleRunCommandGuard({ conversationId: cid, cwd: cgRepo, toolCall: { name: 'run_command', args: { CommandLine: 'rg two .' } } }).decision,
+    'allow'
+  );
+});
+
+test('handleSwarmGuard enforces n/tasks Neon cap and guards unprompted coordinator self-downgrade', () => {
+  const cid = convId();
+  const rN3 = handleSwarmGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'swarm', args: { action: 'add', name: 'worker', model: 'gemini-4-neon-low', n: 3, brief: 'Work' } },
+  });
+  assert.equal(rN3.decision, 'deny');
+  assert.match(rN3.reason || '', /caps Neon workers at 2/);
+
+  const rT3 = handleSwarmGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'swarm', args: { action: 'add', name: 'shard', model: 'gemini-4-neon-low', tasks: ['a', 'b', 'c'], brief: 'Work' } },
+  });
+  assert.equal(rT3.decision, 'deny');
+  assert.match(rT3.reason || '', /caps Neon workers at 2/);
+
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'pair', model: 'gemini-4-neon-low', n: 2, brief: 'Work' } },
+    }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'extra', model: 'gemini-4-neon-low', brief: 'Work' } },
+    }).decision,
+    'deny'
+  );
+
+  // Unprompted coordinator self-downgrade blocked on 1st call, allowed on explicit repeat
+  const rSelf1 = handleSwarmGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'swarm', args: { action: 'model', model: 'gemini-4-neon-high' } },
+  });
+  assert.equal(rSelf1.decision, 'deny');
+  assert.match(rSelf1.reason || '', /coordinator self-swap/i);
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'model', model: 'gemini-4-neon-high' } },
+    }).decision,
+    'allow'
+  );
+
+  const rCoord1 = handleSwarmGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'swarm', args: { action: 'model', name: 'coordinator', model: 'gemini-helium-medium' } },
+  });
+  assert.equal(rCoord1.decision, 'deny');
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'model', name: 'coordinator', model: 'gemini-helium-medium' } },
+    }).decision,
+    'allow'
+  );
+});
