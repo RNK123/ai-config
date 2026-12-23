@@ -14,6 +14,11 @@ import {
 
 export const DEFAULT_DYNAMIC_ROUTES_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/dynamic-routes.json`
 
+export interface PeakMultiplierRule {
+  when?: Record<string, any>
+  factor?: number
+}
+
 export interface DynamicRouteOverlay {
   paidP2Keys: ReadonlySet<string>
   paidP1Keys: ReadonlySet<string>
@@ -22,10 +27,30 @@ export interface DynamicRouteOverlay {
   freeUnionRoutes: readonly string[]
   goOffQuotaKeys: ReadonlySet<string>
   goProKeys: ReadonlySet<string>
+  goPeakMultipliers: Readonly<Record<string, readonly PeakMultiplierRule[]>>
   agentFreeKeys: Readonly<Record<string, ReadonlySet<string>>>
   suggestionPools: Readonly<Record<string, readonly string[]>>
   builtinAgentDefaults: Readonly<Record<string, string>>
   stale: boolean
+}
+
+const DEFAULT_PEAK_RULES: readonly PeakMultiplierRule[] = [
+  {
+    when: {
+      utc_days: { in: ["mon", "tue", "wed", "thu", "fri"] },
+      any: [
+        { all: [{ utc_hours: { gte: "01:00" } }, { utc_hours: { lt: "04:00" } }] },
+        { all: [{ utc_hours: { gte: "06:00" } }, { utc_hours: { lt: "10:00" } }] },
+      ],
+    },
+    factor: 2,
+  },
+]
+
+const STATIC_GO_PEAK_MULTIPLIERS: Readonly<Record<string, readonly PeakMultiplierRule[]>> = {
+  "opencode-go/deepseek-v4.1-flash": DEFAULT_PEAK_RULES,
+  "opencode-go/deepseek-v4-pro": DEFAULT_PEAK_RULES,
+  "opencode-go/deepseek-v4.1-flash-fast": DEFAULT_PEAK_RULES,
 }
 
 const STATIC_PAID_P2_ROUTES = [...PAID_P2_KEYS].map((k) => k)
@@ -39,10 +64,58 @@ export const STATIC_ROUTE_OVERLAY: DynamicRouteOverlay = {
   freeUnionRoutes: FREE_UNION_ROUTES,
   goOffQuotaKeys: GO_OFF_QUOTA_KEYS,
   goProKeys: GO_PRO_KEYS,
+  goPeakMultipliers: STATIC_GO_PEAK_MULTIPLIERS,
   agentFreeKeys: AGENT_FREE_KEYS,
   suggestionPools: SUGGESTION_POOLS,
   builtinAgentDefaults: BUILTIN_AGENT_DEFAULTS,
   stale: true,
+}
+
+const UTC_WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const
+
+function parseHhmmMin(raw: unknown): number | null {
+  if (typeof raw !== "string" || !raw.includes(":")) return null
+  const [h, m] = raw.split(":", 2).map((s) => Number(s))
+  return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : null
+}
+
+function evalWhenClause(clause: unknown, dayName: string, utcMin: number): boolean {
+  if (!clause || typeof clause !== "object") return false
+  for (const [k, v] of Object.entries(clause as Record<string, any>)) {
+    if (k === "utc_days") {
+      const allowed = Array.isArray(v) ? v : Array.isArray(v?.in) ? v.in : null
+      if (allowed && !allowed.map((d: any) => String(d).toLowerCase()).includes(dayName)) return false
+    } else if (k === "utc_hours" && v && typeof v === "object") {
+      for (const [op, bound] of Object.entries(v)) {
+        const bmin = parseHhmmMin(bound)
+        if (bmin === null) return false
+        if (op === "gte" && !(utcMin >= bmin)) return false
+        if (op === "gt" && !(utcMin > bmin)) return false
+        if (op === "lt" && !(utcMin < bmin)) return false
+        if (op === "lte" && !(utcMin <= bmin)) return false
+      }
+    } else if (k === "any") {
+      if (!Array.isArray(v) || !v.some((sub) => evalWhenClause(sub, dayName, utcMin))) return false
+    } else if (k === "all") {
+      if (!Array.isArray(v) || !v.every((sub) => evalWhenClause(sub, dayName, utcMin))) return false
+    }
+  }
+  return true
+}
+
+export function getGoPeakMultiplier(routeKey: string, overlay: DynamicRouteOverlay, nowMs: number = Date.now()): number {
+  const rules = overlay.goPeakMultipliers?.[routeKey.toLowerCase()]
+  if (!Array.isArray(rules) || rules.length === 0) return 1
+  const dt = new Date(nowMs)
+  const dayName = UTC_WEEKDAYS[dt.getUTCDay()]
+  const utcMin = dt.getUTCHours() * 60 + dt.getUTCMinutes()
+  let best = 1
+  for (const rule of rules) {
+    const factor = Number(rule?.factor ?? 1)
+    if (!(factor > 1) || !rule?.when) continue
+    if (evalWhenClause(rule.when, dayName, utcMin)) best = Math.max(best, factor)
+  }
+  return best
 }
 
 let cachePath = ""
@@ -157,6 +230,13 @@ export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now())
     }
   }
 
+  const goPeakMultipliers: Record<string, readonly PeakMultiplierRule[]> = { ...STATIC_GO_PEAK_MULTIPLIERS }
+  if (raw.go_peak_multipliers && typeof raw.go_peak_multipliers === "object") {
+    for (const [k, v] of Object.entries(raw.go_peak_multipliers)) {
+      if (Array.isArray(v)) goPeakMultipliers[k.trim().toLowerCase()] = v as PeakMultiplierRule[]
+    }
+  }
+
   return {
     paidP2Keys,
     paidP1Keys,
@@ -165,6 +245,7 @@ export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now())
     freeUnionRoutes,
     goOffQuotaKeys: goOff,
     goProKeys: goPro,
+    goPeakMultipliers,
     agentFreeKeys,
     suggestionPools,
     builtinAgentDefaults,

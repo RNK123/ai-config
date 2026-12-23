@@ -69,7 +69,7 @@
 
 import { readFileSync, statSync } from "node:fs"
 import { CAPPED_PROVIDERS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
-import { readDynamicRoutes, STATIC_ROUTE_OVERLAY, type DynamicRouteOverlay } from "./dynamic-routes.ts"
+import { getGoPeakMultiplier, readDynamicRoutes, STATIC_ROUTE_OVERLAY, type DynamicRouteOverlay } from "./dynamic-routes.ts"
 import { NORMAL_PACING, readQuotaPacing } from "./quota.ts"
 
 const LOG_PREFIX = "[subagent-model-guard]"
@@ -630,24 +630,29 @@ export default {
       const overlay = currentOverlay()
       const rawPool = overlay.suggestionPools[agent] ?? overlay.freeUnionRoutes
       const pacing = currentPacing()
+      const peakPenalty = (routeStr: string): number => {
+        const p = parseRoute(routeStr)
+        if (!p || p.provider !== "opencode-go" || overlay.goOffQuotaKeys.has(p.key)) return 0
+        return getGoPeakMultiplier(p.key, overlay) > 1 ? 1 : 0
+      }
       const pool =
         pacing.mode === "burn" || pacing.mode === "burn_heavy"
           ? [...rawPool].sort((a, b) => {
               const pa = parseRoute(a)
               const pb = parseRoute(b)
-              const ra = pa && pa.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pa.key) ? 0 : 1
-              const rb = pb && pb.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pb.key) ? 0 : 1
+              const ra = pa && pa.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pa.key) ? peakPenalty(a) : 2
+              const rb = pb && pb.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pb.key) ? peakPenalty(b) : 2
               return ra - rb
             })
           : pacing.mode === "conserve"
             ? [...rawPool].sort((a, b) => {
                 const pa = parseRoute(a)
                 const pb = parseRoute(b)
-                const ra = pa && pa.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pa.key) ? 1 : 0
-                const rb = pb && pb.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pb.key) ? 1 : 0
+                const ra = pa && pa.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pa.key) ? 1 + peakPenalty(a) : 0
+                const rb = pb && pb.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pb.key) ? 1 + peakPenalty(b) : 0
                 return ra - rb
               })
-            : rawPool
+            : [...rawPool].sort((a, b) => peakPenalty(a) - peakPenalty(b))
       const seen = new Set<string>()
       const out: string[] = []
       for (const candidate of pool) {
@@ -657,7 +662,7 @@ export default {
         if (excludeProviders.has(parsed.provider)) continue
         const isGoQuota = parsed.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(parsed.key)
         if (opts.skipGoQuota && isGoQuota) continue
-        if (pacing.mode === "conserve" && isGoQuota && (pacing.rateLimited || overlay.goProKeys.has(parsed.key))) continue
+        if (pacing.mode === "conserve" && isGoQuota && (pacing.rateLimited || overlay.goProKeys.has(parsed.key) || getGoPeakMultiplier(parsed.key, overlay) > 1)) continue
         const dedupKey = parsed.provider === "opencode-go" && overlay.goOffQuotaKeys.has(parsed.key) ? "opencode-go-free" : parsed.provider
         if (seen.has(dedupKey)) continue
         const allowedKeys = overlay.agentFreeKeys[agent]

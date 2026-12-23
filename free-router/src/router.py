@@ -52,20 +52,58 @@ AUTO_SYNC_BIN = Path.home() / ".local" / "bin" / "free-router"
 COOLDOWN_TRANSIENT_BASE_S = 90.0
 COOLDOWN_TRANSIENT_MAX_S = 1800.0
 COOLDOWN_CHRONIC_MIN_S = 900.0
+FAILURE_STREAK_DECAY_S = 1800.0
+FAILURE_STREAK_PRUNE_S = 3600.0
+ERROR_RATE_HALF_LIFE_S = 7200.0
 HISTORY_DAYS = 14
 
 
-def _model_health(state: dict[str, Any], label: str) -> tuple[int, float, int]:
+def _decayed_streak(
+    state: dict[str, Any],
+    label: str,
+    now: float | None = None,
+    *,
+    decay_step_s: float = FAILURE_STREAK_DECAY_S,
+) -> tuple[int, float]:
+    """Return (effective_streak, quiet_seconds_since_last_err) with time-based decay.
+
+    Once a model's cooldown has expired and at least `decay_step_s` have elapsed since
+    its last error, its consecutive failure streak halves per `decay_step_s` window so
+    a single transient timeout can never permanently starve it.
+    """
+    raw_streak = max(0, int((state.get("model_failures") or {}).get(label, 0)))
+    st = (state.get("stats") or {}).get(label) or {}
+    last_err = float(st.get("last_err", 0.0) or 0.0)
+    if now is None or last_err <= 0.0:
+        return raw_streak, 0.0
+    quiet_s = max(0.0, now - last_err)
+    if quiet_s < decay_step_s:
+        return raw_streak, quiet_s
+    cd_entry = (state.get("model_cooldowns") or {}).get(label)
+    if isinstance(cd_entry, dict) and float(cd_entry.get("until", 0.0) or 0.0) > now:
+        return raw_streak, 0.0
+    steps = int(quiet_s // decay_step_s)
+    eff_streak = (raw_streak >> min(steps, 16)) if raw_streak > 0 else 0
+    return eff_streak, quiet_s
+
+
+def _model_health(state: dict[str, Any], label: str, now: float | None = None) -> tuple[int, float, int]:
     """Return (health_tier, smoothed_err_rate, streak) for reliability-aware routing.
 
     Optimistic Laplace prior (prior_ok=3) keeps brand-new models (0 ok / 0 err) at tier 0,
     while pushing consecutive failures (streak >= 1) and high-error models behind healthy ones.
+    Historical error weight decays with a 2h half-life once the streak has fully decayed and
+    the model is out of cooldown, allowing smooth recovery without starving healthy peers.
     """
-    streak = max(0, int((state.get("model_failures") or {}).get(label, 0)))
+    streak, quiet_s = _decayed_streak(state, label, now=now)
     st = (state.get("stats") or {}).get(label) or {}
     ok = max(0, int(st.get("ok", 0)))
     err = max(0, int(st.get("err", 0)))
-    err_rate = err / (ok + err + 3.0)
+    if now is not None and streak == 0 and err > 0 and quiet_s >= FAILURE_STREAK_DECAY_S:
+        eff_err = err * (0.5 ** (quiet_s / ERROR_RATE_HALF_LIFE_S))
+    else:
+        eff_err = float(err)
+    err_rate = eff_err / (ok + eff_err + 3.0)
     if streak >= 3 or err_rate >= 0.65:
         tier = 3
     elif streak >= 2 or err_rate >= 0.40:
@@ -213,9 +251,13 @@ def _prune_state(state: dict[str, Any], now: float) -> None:
             if not isinstance(entry, dict) or float(entry.get("until", 0.0)) <= now:
                 del cd[name]
 
-    state.setdefault("model_failures", {})
+    failures = state.setdefault("model_failures", {})
     state.setdefault("last_used", {})
     state.setdefault("stats", {})
+    for lbl in list(failures.keys()):
+        eff_streak, _ = _decayed_streak(state, lbl, now=now, decay_step_s=FAILURE_STREAK_PRUNE_S)
+        if eff_streak == 0:
+            failures.pop(lbl, None)
 
 
 def _read_state_unlocked(state_path: Path, now: float) -> dict[str, Any]:
@@ -285,6 +327,7 @@ def _primary_rpd_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
         ("infron", "DEEPSEEK_INFRON_PRIMARY_RPD"),
         ("opencode-go", "DEEPSEEK_OPENCODE_GO_PRIMARY_RPD"),
         ("openrouter", "DEEPSEEK_OPENROUTER_PRIMARY_RPD"),
+        ("routeway", "DEEPSEEK_ROUTEWAY_PRIMARY_RPD"),
     ):
         raw = str(cfg.get(key) or "").strip()
         if raw.isdigit():
@@ -457,7 +500,7 @@ def plan_and_claim_first(
             if status == "hard_rpd_exceeded":
                 continue
             if status == "eligible":
-                health_tier, err_rate, streak = _model_health(state, lbl)
+                health_tier, err_rate, streak = _model_health(state, lbl, now=ts)
                 degraded_key = (0.0, 0) if health_tier == 0 else (err_rate, streak)
                 pacing_rank = int(pacing.get("rank", 0))
                 score = (
@@ -497,7 +540,7 @@ def plan_and_claim_first(
             if status == "hard_rpd_exceeded":
                 continue
             if status == "eligible":
-                health_tier, err_rate, streak = _model_health(state, lbl)
+                health_tier, err_rate, streak = _model_health(state, lbl, now=ts)
                 degraded_key = (0.0, 0) if health_tier == 0 else (err_rate, streak)
                 eligible_fallback_scored.append(((health_tier, degraded_key, idx), lbl))
             else:

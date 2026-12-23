@@ -48,6 +48,7 @@ DEFAULT_PROVIDER_PRIMARY_RPD_CAPS: dict[str, int] = {
     "infron": 700,
     "opencode-go": 250,
     "openrouter": 700,
+    "routeway": 180,
 }
 DEFAULT_PROVIDER_HARD_RPD_CAPS: dict[str, int] = {
     "openrouter_paid": 25,

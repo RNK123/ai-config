@@ -597,6 +597,17 @@ describe("plugin behavior smoke tests", () => {
     }
   })
 
+  test("dynamic-routes getGoPeakMultiplier evaluates UTC peak x2 windows accurately", async () => {
+    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const peakMon = Date.UTC(2026, 11, 21, 8, 30) // Mon 08:30 UTC -> peak x2
+    const offMon = Date.UTC(2026, 11, 21, 12, 0)  // Mon 12:00 UTC -> 1x
+    const sunPeakHr = Date.UTC(2026, 11, 20, 8, 30) // Sun 08:30 UTC -> 1x
+    assert.equal(dynMod.getGoPeakMultiplier("opencode-go/deepseek-v4.1-flash", dynMod.STATIC_ROUTE_OVERLAY, peakMon), 2)
+    assert.equal(dynMod.getGoPeakMultiplier("opencode-go/deepseek-v4.1-flash", dynMod.STATIC_ROUTE_OVERLAY, offMon), 1)
+    assert.equal(dynMod.getGoPeakMultiplier("opencode-go/deepseek-v4.1-flash", dynMod.STATIC_ROUTE_OVERLAY, sunPeakHr), 1)
+    assert.equal(dynMod.getGoPeakMultiplier("opencode-go/glm-5.3", dynMod.STATIC_ROUTE_OVERLAY, peakMon), 1)
+  })
+
   test("delegation-guard exempts headless free-router workers via OPENCODE_HEADLESS_WORKER=1", async () => {
     const prev = process.env.OPENCODE_HEADLESS_WORKER
     process.env.OPENCODE_HEADLESS_WORKER = "1"

@@ -107,7 +107,8 @@ def classify_go_model(raw: dict[str, Any]) -> dict[str, Any] | None:
     monthly_go_usd = (go_meta.get("monthly_usage") or {}).get("go") if isinstance(go_meta.get("monthly_usage"), dict) else None
     if monthly_go_usd is not None:
         monthly_go_usd = float(monthly_go_usd)
-    has_peak_multiplier = bool(cost.get("multipliers")) if isinstance(cost, dict) else False
+    raw_multipliers = cost.get("multipliers") if isinstance(cost, dict) and isinstance(cost.get("multipliers"), list) else []
+    has_peak_multiplier = bool(raw_multipliers)
     ctx, max_out = _extract_limit(raw)
     mod_raw = (raw.get("modalities") or {}).get("input") if isinstance(raw.get("modalities"), dict) else raw.get("modalities")
     mod_tags = set(_norm_modalities(mod_raw))
@@ -158,6 +159,7 @@ def classify_go_model(raw: dict[str, Any]) -> dict[str, Any] | None:
         "cost_cache_read": cost_cache_read,
         "cost_out": cost_out,
         "has_peak_multiplier": has_peak_multiplier,
+        "peak_multipliers": raw_multipliers,
         "ctx": ctx,
         "max_out": max_out,
         "vision": vision,
@@ -362,3 +364,123 @@ def get_go_model_info(label_or_id: str, cache_path: Path = OPENCODE_CATALOG_PATH
         if info.get("label") == label_or_id or info.get("id") == label_or_id:
             return info
     return None
+
+
+DEFAULT_GO_PEAK_MULTIPLIERS: list[dict[str, Any]] = [
+    {
+        "when": {
+            "utc_days": {"in": ["mon", "tue", "wed", "thu", "fri"]},
+            "any": [
+                {"all": [{"utc_hours": {"gte": "01:00"}}, {"utc_hours": {"lt": "04:00"}}]},
+                {"all": [{"utc_hours": {"gte": "06:00"}}, {"utc_hours": {"lt": "10:00"}}]},
+            ],
+        },
+        "factor": 2,
+    }
+]
+
+_WEEKDAY_NAMES = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+
+
+def _parse_hhmm_minutes(raw: Any) -> int | None:
+    if not isinstance(raw, str) or ":" not in raw:
+        return None
+    parts = raw.strip().split(":", 1)
+    try:
+        return int(parts[0]) * 60 + int(parts[1])
+    except (TypeError, ValueError):
+        return None
+
+
+def _eval_when_clause(clause: Any, day_name: str, utc_min: int) -> bool:
+    if not isinstance(clause, dict):
+        return False
+    for key, val in clause.items():
+        if key == "utc_days":
+            if isinstance(val, dict):
+                allowed = val.get("in")
+                if isinstance(allowed, list) and day_name not in {str(d).strip().lower() for d in allowed}:
+                    return False
+            elif isinstance(val, list):
+                if day_name not in {str(d).strip().lower() for d in val}:
+                    return False
+        elif key == "utc_hours":
+            if not isinstance(val, dict):
+                return False
+            for op, bound in val.items():
+                bmin = _parse_hhmm_minutes(bound)
+                if bmin is None:
+                    return False
+                if op == "gte" and not (utc_min >= bmin):
+                    return False
+                if op == "gt" and not (utc_min > bmin):
+                    return False
+                if op == "lt" and not (utc_min < bmin):
+                    return False
+                if op == "lte" and not (utc_min <= bmin):
+                    return False
+        elif key == "any":
+            if not isinstance(val, list) or not any(_eval_when_clause(sub, day_name, utc_min) for sub in val):
+                return False
+        elif key == "all":
+            if not isinstance(val, list) or not all(_eval_when_clause(sub, day_name, utc_min) for sub in val):
+                return False
+    return True
+
+
+def eval_peak_multiplier(multipliers: Any, now: float | None = None) -> float:
+    """Evaluate OpenCode Go `cost.multipliers` schedule rules at UTC `now`."""
+    if not isinstance(multipliers, list) or not multipliers:
+        return 1.0
+    import datetime as _dt
+
+    ts = time.time() if now is None else float(now)
+    dt = _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc)
+    day_name = _WEEKDAY_NAMES[dt.weekday()]
+    utc_min = dt.hour * 60 + dt.minute
+    best = 1.0
+    for rule in multipliers:
+        if not isinstance(rule, dict):
+            continue
+        when = rule.get("when")
+        try:
+            factor = float(rule.get("factor", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            factor = 1.0
+        if factor <= 1.0 or not isinstance(when, dict):
+            continue
+        if _eval_when_clause(when, day_name, utc_min):
+            best = max(best, factor)
+    return best
+
+
+def get_go_peak_multiplier(
+    label_or_id: str,
+    *,
+    now: float | None = None,
+    cache_path: Path = OPENCODE_CATALOG_PATH,
+) -> float:
+    """Return active cost multiplier (>1.0 during peak hours) for an OpenCode Go model."""
+    info = get_go_model_info(label_or_id, cache_path=cache_path)
+    if not info:
+        return 1.0
+    mults = info.get("peak_multipliers")
+    if isinstance(mults, list) and mults:
+        return eval_peak_multiplier(mults, now=now)
+    if info.get("has_peak_multiplier"):
+        return eval_peak_multiplier(DEFAULT_GO_PEAK_MULTIPLIERS, now=now)
+    return 1.0
+
+
+def get_go_peak_multipliers_map(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str, list[dict[str, Any]]]:
+    """Return {opencode-go/<id>: [multiplier rules]} for models with peak schedules."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for mid, info in get_go_models(cache_path).items():
+        if not isinstance(info, dict):
+            continue
+        mults = info.get("peak_multipliers")
+        if isinstance(mults, list) and mults:
+            out[f"opencode-go/{mid}"] = mults
+        elif info.get("has_peak_multiplier"):
+            out[f"opencode-go/{mid}"] = DEFAULT_GO_PEAK_MULTIPLIERS
+    return out

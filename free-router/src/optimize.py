@@ -374,8 +374,8 @@ def _build_model_metadata(
     return meta
 
 
-HIGH_RPM_PROVIDERS = {"opencode", "infron", "tokenlab", "groq", "openrouter"}
-CAPPED_RPM_PROVIDERS = {"apinex", "routeway"}
+HIGH_RPM_PROVIDERS = {"opencode", "opencode-go", "infron", "tokenlab", "groq", "openrouter"}
+CAPPED_RPM_PROVIDERS = {"apinex", "routeway", "cheapllm"}
 
 
 def _rank_candidates(

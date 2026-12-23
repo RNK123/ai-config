@@ -128,9 +128,17 @@ def load_config() -> dict:
             "deepseek/deepseek-v4.1-flash-1214,anthropic/claude-haiku-5.5,openai/gpt-6-luna,mistralai/mistral-5-flash",
         ),
         "DEEPSEEK_ROUTEWAY_RPM": os.environ.get("DEEPSEEK_ROUTEWAY_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["routeway"])),
+        "DEEPSEEK_ROUTEWAY_PRIMARY_RPD": os.environ.get(
+            "DEEPSEEK_ROUTEWAY_PRIMARY_RPD",
+            str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["routeway"]),
+        ),
         "DEEPSEEK_TOKENLAB_RPM": os.environ.get("DEEPSEEK_TOKENLAB_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["tokenlab"])),
-        "DEEPSEEK_TIMEOUT": os.environ.get("DEEPSEEK_TIMEOUT", "50"),
-        "DEEPSEEK_TOTAL_TIMEOUT": os.environ.get("DEEPSEEK_TOTAL_TIMEOUT", "145"),
+        "DEEPSEEK_TIMEOUT": os.environ.get("DEEPSEEK_TIMEOUT", "75"),
+        "DEEPSEEK_TOTAL_TIMEOUT": os.environ.get("DEEPSEEK_TOTAL_TIMEOUT", "180"),
+        "DEEPSEEK_TTFT_TIMEOUT": os.environ.get("DEEPSEEK_TTFT_TIMEOUT", ""),
+        "DEEPSEEK_CONTENT_TTFT_TIMEOUT": os.environ.get("DEEPSEEK_CONTENT_TTFT_TIMEOUT", ""),
+        "DEEPSEEK_MIN_REMAINING_TIMEOUT": os.environ.get("DEEPSEEK_MIN_REMAINING_TIMEOUT", "18"),
+        "DEEPSEEK_STREAM": os.environ.get("DEEPSEEK_STREAM", "1"),
     }
     if ENV_PATH.is_file():
         for raw_line in ENV_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -939,6 +947,7 @@ def _call_openai_once(
     }
     if use_stream:
         payload["stream"] = True
+        payload["stream_options"] = {"include_usage": True}
     effort = _normalize_reasoning_effort(model, reasoning_effort)
     if effort:
         payload["reasoning_effort"] = effort
@@ -1007,7 +1016,7 @@ def _call_openai_once(
                 else:
                     data = _read_http_json_with_deadline(resp, req_deadline, timeout)
         except urllib.error.HTTPError as exc:
-            if exc.code == 400 and ("reasoning_effort" in payload or payload.get("stream")):
+            if exc.code == 400 and ("reasoning_effort" in payload or payload.get("stream") or "stream_options" in payload):
                 if eff_prov:
                     try:
                         quota_tracker.record_response_headers(eff_prov, exc.headers, status_code=exc.code)
@@ -1015,6 +1024,9 @@ def _call_openai_once(
                         pass
                 body = exc.read().decode("utf-8", errors="replace")[:500]
                 body_l = body.lower()
+                if "stream_options" in payload and ("stream_options" in body_l or "include_usage" in body_l):
+                    payload.pop("stream_options", None)
+                    continue
                 if "reasoning_effort" in payload and any(
                     tok in body_l
                     for tok in (
@@ -1047,8 +1059,15 @@ def _call_openai_once(
                         raise pending_empty_err from exc
                     payload.pop("reasoning_effort", None)
                     continue
-                if payload.get("stream") and "stream" in body_l:
+                if payload.get("stream") and "stream" in body_l and "stream_options" not in body_l and "include_usage" not in body_l:
                     payload.pop("stream", None)
+                    payload.pop("stream_options", None)
+                    continue
+                if "stream_options" in payload and any(
+                    tok in body_l
+                    for tok in ("unknown", "extra", "unrecognized", "unsupported", "not supported")
+                ):
+                    payload.pop("stream_options", None)
                     continue
                 raise LLMCallError(f"HTTP 400 sur {model}: {body}", status_code=400, kind="error") from exc
             _raise_for_http_error(exc, eff_prov, model)
@@ -1095,12 +1114,14 @@ def _call_openai_once(
         if reasoning and not allow_reasoning_fallback and not retried_empty_reasoning:
             cur_effort = str(payload.get("reasoning_effort") or "").lower()
             rem_after = req_deadline - time.monotonic()
-            if cur_effort != "none" and "none" not in tried_efforts and rem_after >= 15.0:
+            if cur_effort != "none" and "none" not in tried_efforts and rem_after >= 12.0:
                 tried_efforts.add(cur_effort)
                 tried_efforts.add("none")
                 retried_empty_reasoning = True
                 pending_empty_err = LLMCallError(f"Réponse texte vide ({model}): {json.dumps(msg)[:300]}", kind="empty")
                 payload["reasoning_effort"] = "none"
+                max_cap = 4096 if "api.groq.com" in base else 16384
+                payload["max_tokens"] = min(max_cap, max(int(payload.get("max_tokens", 4096)), 4096) * 2)
                 continue
         raise LLMCallError(f"Réponse texte vide ({model}): {json.dumps(msg)[:300]}", kind="empty")
 
@@ -1119,9 +1140,9 @@ def call_openai_http(
     per_attempt_timeout_override: int | None = None,
     reasoning_effort: str | None = None,
 ) -> tuple[str, str]:
-    per_attempt_timeout = max(10, int(per_attempt_timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "50") or "50"))
-    total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "145") or "145"))
-    default_ttft = 40 if (per_attempt_timeout_override and per_attempt_timeout_override >= 75) else 25
+    per_attempt_timeout = max(10, int(per_attempt_timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "75") or "75"))
+    total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "180") or "180"))
+    default_ttft = 45 if per_attempt_timeout >= 90 else 35
     ttft_timeout = max(
         8,
         min(
@@ -1131,7 +1152,7 @@ def call_openai_http(
     )
     default_content_ttft = min(
         per_attempt_timeout,
-        70 if (per_attempt_timeout_override and per_attempt_timeout_override >= 75) else 45,
+        75 if per_attempt_timeout >= 90 else 60,
     )
     content_ttft_timeout = max(
         ttft_timeout,

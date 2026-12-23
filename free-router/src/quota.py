@@ -316,10 +316,66 @@ def compute_openrouter_pacing(key_payload: dict[str, Any], now: float) -> dict[s
 
 
 def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
-    """Derive mode & defer_until from captured x-ratelimit-* HTTP headers."""
+    """Derive mode, hard_block, demote_primary & defer_until from x-ratelimit-* HTTP headers."""
+    base: dict[str, Any] = {
+        "mode": "normal",
+        "reason": "ok",
+        "defer_until": 0.0,
+        "hard_block": False,
+        "demote_primary": False,
+    }
     updated = float(entry.get("updated_at") or 0.0)
     if updated <= 0.0 or (now - updated) > HEADER_STALE_S:
-        return {"mode": "normal", "reason": "stale", "defer_until": 0.0}
+        return {**base, "reason": "stale"}
+
+    # 1. Monthly/user USD budget headers (e.g. AMD TokenLab $5/month user cap)
+    budget_lim = entry.get("budget_limit_usd")
+    budget_rem = entry.get("budget_remaining_usd")
+    budget_reset_at = float(entry.get("budget_reset_at") or 0.0)
+    if budget_reset_at > 0.0 and budget_reset_at <= now:
+        budget_rem = None
+    if budget_rem is not None and budget_lim and float(budget_lim) > 0.0:
+        b_rem = float(budget_rem)
+        b_lim = float(budget_lim)
+        if b_rem <= max(0.15, 0.03 * b_lim):
+            return {
+                **base,
+                "mode": "conserve",
+                "hard_block": True,
+                "demote_primary": True,
+                "reason": f"budget USD low (${b_rem:.2f}/${b_lim:.2f})",
+            }
+        if b_rem <= max(0.50, 0.15 * b_lim):
+            return {
+                **base,
+                "mode": "conserve",
+                "demote_primary": True,
+                "reason": f"budget USD low (${b_rem:.2f}/${b_lim:.2f})",
+            }
+
+    # 2. Dedicated daily request headers (e.g. Routeway x-ratelimit-*-day)
+    lim_day = entry.get("limit_day")
+    rem_day = entry.get("remaining_day")
+    reset_day_at = float(entry.get("reset_day_at") or 0.0)
+    if reset_day_at > 0.0 and reset_day_at <= now:
+        rem_day = None
+    if rem_day is not None and lim_day and lim_day > 0:
+        if rem_day <= 0:
+            return {
+                **base,
+                "mode": "conserve",
+                "hard_block": True,
+                "demote_primary": True,
+                "defer_until": reset_day_at if reset_day_at > now else 0.0,
+                "reason": f"0/{lim_day} daily requests remaining",
+            }
+        if rem_day <= max(5, int(0.08 * lim_day)):
+            return {
+                **base,
+                "mode": "conserve",
+                "demote_primary": True,
+                "reason": f"daily requests low ({rem_day}/{lim_day})",
+            }
 
     lim_req = entry.get("limit_requests")
     rem_req = entry.get("remaining_requests")
@@ -336,25 +392,39 @@ def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
 
     defer_until = 0.0
     if rem_req is not None and rem_req <= 0 and reset_req_at > now:
-        return {"mode": "conserve", "reason": "0 requests remaining", "defer_until": reset_req_at}
+        return {**base, "mode": "conserve", "reason": "0 requests remaining", "defer_until": reset_req_at}
     if rem_tok is not None and rem_tok <= 0 and reset_tok_at > now:
-        return {"mode": "conserve", "reason": "0 tokens remaining", "defer_until": reset_tok_at}
+        return {**base, "mode": "conserve", "reason": "0 tokens remaining", "defer_until": reset_tok_at}
 
     if rem_req is not None and lim_req and lim_req > 0:
-        if rem_req <= max(2, int(0.08 * lim_req)):
-            return {"mode": "conserve", "reason": f"requests low ({rem_req}/{lim_req})", "defer_until": defer_until}
+        low_req_thresh = 1 if lim_req <= 10 else max(2, int(0.08 * lim_req))
+        if rem_req <= low_req_thresh:
+            return {**base, "mode": "conserve", "reason": f"requests low ({rem_req}/{lim_req})", "defer_until": defer_until}
         rem_reset_s = (reset_req_at - now) if reset_req_at > now else None
-        if rem_reset_s is not None and 0.0 < rem_reset_s <= 6.0 * 3600.0 and (rem_req / lim_req) >= 0.50:
+        prov = str(entry.get("provider") or "").strip().lower()
+        is_rpm_bucket = bool(entry.get("is_rpm_bucket")) or (rem_reset_s is not None and rem_reset_s <= 300.0)
+        # Never treat short-window RPM headers (e.g. APInex 5 RPM / 60s) or leaky-bucket refill
+        # headers (e.g. Groq x-ratelimit-reset-requests where 2 used -> 28m refill) as expiring daily quota.
+        is_leaky_refill = prov == "groq" or (
+            rem_reset_s is not None and lim_req >= 50 and (rem_req / lim_req) >= 0.85 and rem_reset_s < 4.0 * 3600.0
+        )
+        if (
+            not is_rpm_bucket
+            and not is_leaky_refill
+            and rem_reset_s is not None
+            and 300.0 < rem_reset_s <= 6.0 * 3600.0
+            and (rem_req / lim_req) >= 0.50
+        ):
             return {
+                **base,
                 "mode": "burn",
                 "reason": f"resets in {rem_reset_s / 3600.0:.1f}h with {rem_req}/{lim_req} left",
-                "defer_until": 0.0,
             }
 
     if rem_tok is not None and lim_tok and lim_tok > 0 and (rem_tok / lim_tok) <= 0.15:
-        return {"mode": "conserve", "reason": f"tokens low ({rem_tok}/{lim_tok})", "defer_until": defer_until}
+        return {**base, "mode": "conserve", "reason": f"tokens low ({rem_tok}/{lim_tok})", "defer_until": defer_until}
 
-    return {"mode": "normal", "reason": "ok", "defer_until": 0.0}
+    return base
 
 
 @contextlib.contextmanager
@@ -610,26 +680,93 @@ def record_response_headers(
                     pass
         return None
 
-    lim_req = _int_hdr("x-ratelimit-limit-requests", "x-ratelimit-limit-rpm", "ratelimit-limit")
-    rem_req = _int_hdr("x-ratelimit-remaining-requests", "ratelimit-remaining")
+    def _float_hdr(*names: str) -> float | None:
+        for n in names:
+            raw = low.get(n)
+            if raw is not None:
+                try:
+                    return float(raw)
+                except ValueError:
+                    pass
+        return None
+
+    lim_req = _int_hdr(
+        "x-ratelimit-limit-requests",
+        "x-ratelimit-limit-rpm",
+        "x-ratelimit-limit-user-rpm",
+        "x-ratelimit-limit-minute",
+        "x-ratelimit-limit",
+        "ratelimit-limit",
+    )
+    rem_req = _int_hdr(
+        "x-ratelimit-remaining-requests",
+        "x-ratelimit-remaining-rpm",
+        "x-ratelimit-remaining-user-rpm",
+        "x-ratelimit-remaining-minute",
+        "x-ratelimit-remaining",
+        "ratelimit-remaining",
+    )
+    lim_day = _int_hdr("x-ratelimit-limit-day")
+    rem_day = _int_hdr("x-ratelimit-remaining-day")
+    raw_reset_day = low.get("x-ratelimit-reset-day")
     lim_tok = _int_hdr("x-ratelimit-limit-tokens", "x-ratelimit-limit-tpm")
     rem_tok = _int_hdr("x-ratelimit-remaining-tokens")
-    raw_reset_req = low.get("x-ratelimit-reset-requests") or low.get("ratelimit-reset")
+    raw_reset_req = (
+        low.get("x-ratelimit-reset-requests")
+        or low.get("x-ratelimit-reset-rpm")
+        or low.get("x-ratelimit-reset-user-rpm")
+        or low.get("x-ratelimit-reset-minute")
+        or low.get("x-ratelimit-reset")
+        or low.get("ratelimit-reset")
+    )
     raw_reset_tok = low.get("x-ratelimit-reset-tokens")
     raw_retry_after = low.get("retry-after")
+    budget_lim = _float_hdr("x-ratelimit-limit-user-budget-usd")
+    budget_used = _float_hdr("x-ratelimit-used-user-budget-usd")
+    budget_rem = _float_hdr("x-ratelimit-remaining-user-budget-usd")
+    raw_budget_reset = low.get("x-ratelimit-reset-user-budget-usd")
 
-    if all(x is None for x in (lim_req, rem_req, lim_tok, rem_tok, raw_reset_req, raw_reset_tok, raw_retry_after)):
+    if all(
+        x is None
+        for x in (
+            lim_req,
+            rem_req,
+            lim_day,
+            rem_day,
+            lim_tok,
+            rem_tok,
+            raw_reset_req,
+            raw_reset_tok,
+            raw_retry_after,
+            budget_lim,
+            budget_rem,
+        )
+    ):
         return
 
     ts = time.time() if now is None else now
     reset_req_s = parse_reset_duration_s(raw_reset_req, ts)
+    reset_day_s = parse_reset_duration_s(raw_reset_day, ts)
     reset_tok_s = parse_reset_duration_s(raw_reset_tok, ts)
     retry_after_s = parse_reset_duration_s(raw_retry_after, ts)
+    budget_reset_s = parse_reset_duration_s(raw_budget_reset, ts)
+
+    is_rpm_bucket = any(
+        k in low
+        for k in (
+            "x-ratelimit-limit-rpm",
+            "x-ratelimit-limit-user-rpm",
+            "x-ratelimit-limit-minute",
+        )
+    ) or (reset_req_s is not None and reset_req_s <= 300.0)
 
     entry: dict[str, Any] = {
+        "provider": prov,
         "updated_at": round(ts, 1),
         "status_code": int(status_code),
     }
+    if is_rpm_bucket:
+        entry["is_rpm_bucket"] = True
     if lim_req is not None:
         entry["limit_requests"] = lim_req
     if rem_req is not None:
@@ -637,6 +774,13 @@ def record_response_headers(
     if reset_req_s is not None:
         entry["reset_requests_s"] = round(reset_req_s, 1)
         entry["reset_requests_at"] = round(ts + reset_req_s, 1)
+    if lim_day is not None:
+        entry["limit_day"] = lim_day
+    if rem_day is not None:
+        entry["remaining_day"] = rem_day
+    if reset_day_s is not None:
+        entry["reset_day_s"] = round(reset_day_s, 1)
+        entry["reset_day_at"] = round(ts + reset_day_s, 1)
     if lim_tok is not None:
         entry["limit_tokens"] = lim_tok
     if rem_tok is not None:
@@ -644,6 +788,14 @@ def record_response_headers(
     if reset_tok_s is not None:
         entry["reset_tokens_s"] = round(reset_tok_s, 1)
         entry["reset_tokens_at"] = round(ts + reset_tok_s, 1)
+    if budget_lim is not None:
+        entry["budget_limit_usd"] = round(budget_lim, 4)
+    if budget_used is not None:
+        entry["budget_used_usd"] = round(budget_used, 4)
+    if budget_rem is not None:
+        entry["budget_remaining_usd"] = round(budget_rem, 4)
+    if budget_reset_s is not None:
+        entry["budget_reset_at"] = round(ts + budget_reset_s, 1)
     if retry_after_s is not None:
         entry["retry_after_s"] = round(retry_after_s, 1)
         entry["retry_after_at"] = round(ts + retry_after_s, 1)
@@ -702,6 +854,30 @@ def get_provider_pacing(
         return {**default, "mode": "normal", "rank": 0, "lift_primary_rpd": True, "reason": "off-quota $0"}
 
     if prov == "opencode-go":
+        peak_factor = 1.0
+        if label:
+            try:
+                import opencode_catalog as _oc_cat
+                peak_factor = float(_oc_cat.get_go_peak_multiplier(label, now=ts) or 1.0)
+            except Exception:
+                peak_factor = 1.0
+
+        def _apply_peak(res: dict[str, Any]) -> dict[str, Any]:
+            if peak_factor <= 1.0:
+                return res
+            out = dict(res)
+            out["peak_multiplier"] = peak_factor
+            tag = f"peak x{peak_factor:g}"
+            out["reason"] = f"{out['reason']} ({tag})" if out.get("reason") else tag
+            if out["mode"] in ("burn", "burn_heavy"):
+                out["rank"] = 0
+            elif out["mode"] == "conserve":
+                out["rank"] = 2
+                out["demote_primary"] = True
+            else:
+                out["rank"] = 1
+            return out
+
         go = snapshot.get("opencode_go") or {}
         fetched = float(go.get("fetched_at") or 0.0)
         if fetched > 0.0 and (ts - fetched) <= 7200.0:
@@ -709,7 +885,7 @@ def get_provider_pacing(
             reason = str(go.get("reason") or "")
             rate_limited = bool(go.get("rate_limited"))
             if mode == "burn_heavy":
-                return {
+                return _apply_peak({
                     **default,
                     "mode": mode,
                     "rank": -1,
@@ -717,26 +893,26 @@ def get_provider_pacing(
                     "unlock_reviewer": True,
                     "unlock_heavy": True,
                     "reason": reason,
-                }
+                })
             if mode == "burn":
-                return {
+                return _apply_peak({
                     **default,
                     "mode": mode,
                     "rank": -1,
                     "lift_primary_rpd": True,
                     "unlock_reviewer": True,
                     "reason": reason,
-                }
+                })
             if mode == "conserve":
-                return {
+                return _apply_peak({
                     **default,
                     "mode": mode,
                     "rank": 1,
                     "demote_primary": rate_limited,
                     "reason": reason,
-                }
-            return {**default, "reason": reason}
-        return default
+                })
+            return _apply_peak({**default, "reason": reason})
+        return _apply_peak(default)
 
     if prov == "openrouter_paid":
         orr = snapshot.get("openrouter") or {}
@@ -778,6 +954,8 @@ def get_provider_pacing(
                 **default,
                 "mode": "conserve",
                 "rank": 1,
+                "hard_block": bool(hp.get("hard_block")),
+                "demote_primary": bool(hp.get("demote_primary")),
                 "defer_until": defer_until,
                 "reason": hp["reason"],
             }
@@ -839,9 +1017,15 @@ def format_quota_lines(snapshot: dict[str, Any] | None, *, now: float | None = N
         if entry.get("remaining_requests") is not None:
             lim = entry.get("limit_requests", "?")
             parts.append(f"req={entry['remaining_requests']}/{lim}")
+        if entry.get("remaining_day") is not None:
+            lim = entry.get("limit_day", "?")
+            parts.append(f"day={entry['remaining_day']}/{lim}")
         if entry.get("remaining_tokens") is not None:
             lim = entry.get("limit_tokens", "?")
             parts.append(f"tok={entry['remaining_tokens']}/{lim}")
+        if entry.get("budget_remaining_usd") is not None:
+            lim = float(entry.get("budget_limit_usd") or 0.0)
+            parts.append(f"budget=${float(entry['budget_remaining_usd']):.2f}/${lim:.2f}")
         lines.append(f"  - {prov:<13} {' | '.join(parts)}  [{hp['reason']}]")
 
     if not lines:

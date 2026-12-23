@@ -29,10 +29,13 @@ import bench  # noqa: E402
 import benchmarks  # noqa: E402
 import catalog  # noqa: E402
 import common  # noqa: E402
+import opencode_catalog  # noqa: E402
 import optimize  # noqa: E402
 import qualify  # noqa: E402
+import quota  # noqa: E402
 import router  # noqa: E402
 import server  # noqa: E402
+import symbiosis  # noqa: E402
 
 
 class FakeResp:
@@ -173,6 +176,51 @@ class RouterReliabilityTests(unittest.TestCase):
         cd2 = json.loads(self.st.read_text())["model_cooldowns"]["prov/chronic"]["until"] - (now + 1000)
         self.assertAlmostEqual(cd2, 1800.0, delta=0.2)
 
+    def test_transient_failure_recovers_after_decay_window_without_starvation(self) -> None:
+        now = 1_700_000_000.0
+        router.record_success("opencode-go/beam-contributor", 3.0, state_path=self.st, lock_path=self.lk, now=now)
+        router.record_success("opencode-go/glm-5.3", 4.0, state_path=self.st, lock_path=self.lk, now=now)
+        # Single transient timeout on glm-5.3
+        router.record_failure("opencode-go/glm-5.3", "timeout", kind="timeout", state_path=self.st, lock_path=self.lk, now=now + 10)
+        # Chronic model with 2 ok / 28 err
+        state = json.loads(self.st.read_text())
+        state["stats"]["tokenlab/ChronicBad"] = {"ok": 2, "err": 28, "avg_s": 15.0, "last_ok": now - 1000, "last_err": now + 10}
+        state["model_failures"]["tokenlab/ChronicBad"] = 1
+        self.st.write_text(json.dumps(state))
+
+        # 5 min later (cooldown expired, still inside 30m decay window): beam-contributor leads ahead of glm-5.3
+        plan_early, _ = router.plan_and_claim_first(
+            ["opencode-go/glm-5.3", "opencode-go/beam-contributor", "tokenlab/ChronicBad"],
+            [],
+            state_path=self.st,
+            lock_path=self.lk,
+            now=now + 300,
+        )
+        self.assertEqual(plan_early[0][0], "opencode-go/beam-contributor")
+
+        # 35 min later (past 30m decay window): glm-5.3 recovers to tier 0 and beats recently-used beam-contributor,
+        # while chronically broken 2/30 model remains demoted behind both.
+        plan_recovered, _ = router.plan_and_claim_first(
+            ["opencode-go/glm-5.3", "opencode-go/beam-contributor", "tokenlab/ChronicBad"],
+            [],
+            state_path=self.st,
+            lock_path=self.lk,
+            now=now + 10 + router.FAILURE_STREAK_DECAY_S + 300,
+        )
+        self.assertEqual(plan_recovered[0][0], "opencode-go/glm-5.3")
+        self.assertEqual(plan_recovered[-1][0], "tokenlab/ChronicBad")
+
+        # 65 min later (past 60m prune window): stale streak=1 is pruned from state file automatically
+        router.plan_and_claim_first(
+            ["opencode-go/glm-5.3", "opencode-go/beam-contributor"],
+            [],
+            state_path=self.st,
+            lock_path=self.lk,
+            now=now + 10 + router.FAILURE_STREAK_PRUNE_S + 300,
+        )
+        pruned_state = json.loads(self.st.read_text())
+        self.assertNotIn("opencode-go/glm-5.3", pruned_state["model_failures"])
+
 
 class ServerStreamingTests(unittest.TestCase):
     def test_sse_parsing_with_reasoning_usage_and_keepalive(self) -> None:
@@ -283,8 +331,8 @@ class ServerStreamingTests(unittest.TestCase):
             return "ok"
 
         cfg = {
-            "DEEPSEEK_TIMEOUT": "50",
-            "DEEPSEEK_TOTAL_TIMEOUT": "145",
+            "DEEPSEEK_TIMEOUT": "75",
+            "DEEPSEEK_TOTAL_TIMEOUT": "180",
             "DEEPSEEK_SMART_ROUTING": "0",
         }
         pool = ([("http://127.0.0.1:11434/v1", "local", "m1", "local/m1")], [])
@@ -298,12 +346,54 @@ class ServerStreamingTests(unittest.TestCase):
                 [{"role": "user", "content": "hi"}], 4096, cfg,
                 per_attempt_timeout_override=90, reasoning_effort="low",
             )
-        self.assertEqual(captured[0]["ttft_timeout"], 25)
-        self.assertEqual(captured[0]["content_ttft_timeout"], 45)
+        self.assertEqual(captured[0]["ttft_timeout"], 35)
+        self.assertEqual(captured[0]["content_ttft_timeout"], 60)
         self.assertEqual(captured[0]["reasoning_effort"], "low")
-        self.assertEqual(captured[1]["ttft_timeout"], 40)
-        self.assertEqual(captured[1]["content_ttft_timeout"], 70)
+        self.assertEqual(captured[1]["ttft_timeout"], 45)
+        self.assertEqual(captured[1]["content_ttft_timeout"], 75)
         self.assertEqual(captured[1]["reasoning_effort"], "low")
+
+    def test_stream_options_stripped_on_400_and_timeout_env_loaded(self) -> None:
+        seen_payloads: list[dict] = []
+
+        def fake_urlopen(req, timeout=None):
+            p = json.loads(req.data.decode("utf-8"))
+            seen_payloads.append(p)
+            if "stream_options" in p:
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", {},
+                    io.BytesIO(b'{"error":"Unknown field stream_options"}'),
+                )
+            return FakeResp([
+                b'data: {"choices":[{"delta":{"content":"ok"}}]}\n',
+                b'data: [DONE]\n',
+            ])
+
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            out = server._call_openai_once(
+                "http://127.0.0.1:11434/v1", "local", "test-model",
+                [{"role": "user", "content": "hi"}], 2048, 30,
+                cfg={"DEEPSEEK_STREAM": "1"}, ttft_timeout=15,
+            )
+        self.assertEqual(out, "ok")
+        self.assertEqual(len(seen_payloads), 2)
+        self.assertEqual(seen_payloads[0].get("stream_options"), {"include_usage": True})
+        self.assertTrue(seen_payloads[1].get("stream"))
+        self.assertNotIn("stream_options", seen_payloads[1])
+
+        with tempfile.TemporaryDirectory() as td:
+            env_f = Path(td) / "free-router.env"
+            env_f.write_text(
+                "DEEPSEEK_TTFT_TIMEOUT=42\n"
+                "DEEPSEEK_CONTENT_TTFT_TIMEOUT=68\n"
+                "DEEPSEEK_ROUTEWAY_PRIMARY_RPD=150\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(server, "ENV_PATH", env_f), mock.patch.object(server, "discover_local_provider_keys", return_value={}):
+                loaded = server.load_config()
+        self.assertEqual(loaded["DEEPSEEK_TTFT_TIMEOUT"], "42")
+        self.assertEqual(loaded["DEEPSEEK_CONTENT_TTFT_TIMEOUT"], "68")
+        self.assertEqual(loaded["DEEPSEEK_ROUTEWAY_PRIMARY_RPD"], "150")
 
     def test_call_openai_http_skips_fallback_when_remaining_below_min_budget(self) -> None:
         clock = [1000.0]
@@ -896,17 +986,252 @@ class SymbiosisTests(unittest.TestCase):
                 "beam-contributor": {"tier": "off_quota", "ctx": 1000000, "apis": ["chat-completions"], "featured": False},
                 "hy4-flash": {"tier": "eco", "ctx": 1000000, "apis": ["chat-completions"], "featured": True},
                 "claude-haiku-5-5": {"tier": "eco", "ctx": 1000000, "apis": ["messages"], "featured": True},
+                "gemini-eco": {"tier": "eco", "ctx": 1000000, "apis": ["generate-content"], "featured": True},
                 "glm-5.3": {"tier": "eco", "ctx": 1000000, "apis": ["chat-completions"], "featured": True},
             }
         }
         http_go = symbiosis.select_dynamic_go_primaries(cat, {}, ["opencode-go/hy4-flash"], role="analyze", http_only=True)
         self.assertIn("opencode-go/beam-contributor", http_go)
         self.assertIn("opencode-go/glm-5.3", http_go)
+        self.assertIn("opencode-go/claude-haiku-5-5", http_go)
         self.assertNotIn("opencode-go/hy4-flash", http_go)
-        self.assertNotIn("opencode-go/claude-haiku-5-5", http_go)
+        self.assertNotIn("opencode-go/gemini-eco", http_go)
 
         cli_go = symbiosis.select_dynamic_go_primaries(cat, {}, [], role="agent", http_only=False)
         self.assertIn("opencode-go/claude-haiku-5-5", cli_go)
+        self.assertIn("opencode-go/gemini-eco", cli_go)
+
+    def test_heal_cordis_defaults_real_list_schema_and_role_diverse_dynamic_routes(self) -> None:
+        import symbiosis
+        import yaml
+
+        with tempfile.TemporaryDirectory() as td:
+            cordis_p = Path(td) / "cordis.patch.yml"
+            cordis_doc = [
+                {"id": "agent-default-model", "config": {"provider": "tokenlab", "model": "DeepSeek-V4.1-Flash"}},
+                {
+                    "id": "subagent-model-selection-settings",
+                    "config": {
+                        "enabled": True,
+                        "defaultModel": {"provider": "tokenlab", "model": "DeepSeek-V4.1-Flash"},
+                        "allowedModels": [
+                            {"provider": "tokenlab", "model": "DeepSeek-V4.1-Flash"},
+                            {"provider": "tokenlab", "model": "Qwen4-35B-A3B"},
+                            {"provider": "apinex", "model": "free/deepseek-v4.1-flash"},
+                            {"provider": "cheapllm", "model": "qwen4-35b-a3b"},
+                        ],
+                    },
+                },
+            ]
+            cordis_p.write_text(yaml.safe_dump(cordis_doc, sort_keys=False), encoding="utf-8")
+            meta = {
+                "tokenlab/DeepSeek-V4.1-Flash": {"provider": "tokenlab", "paid": False, "uncensored": False, "ctx": 1000000, "vision": False},
+                "tokenlab/Qwen4-35B-A3B": {"provider": "tokenlab", "paid": False, "uncensored": False, "ctx": 262144, "vision": True},
+                "apinex/free/deepseek-v4.1-flash": {"provider": "apinex", "paid": False, "uncensored": False, "ctx": 1000000, "vision": False},
+                "cheapllm/qwen4-35b-a3b": {"provider": "cheapllm", "paid": False, "uncensored": False, "ctx": 1000000, "vision": False},
+                "infron/z-ai/glm-5.3-flash-abliterated:free": {"provider": "infron", "paid": False, "uncensored": True, "ctx": 200000, "vision": False},
+            }
+            profiles = {
+                "tokenlab/DeepSeek-V4.1-Flash": {"overall": 0.96, "runtime_degraded": True},
+                "tokenlab/Qwen4-35B-A3B": {"overall": 0.99, "runtime_degraded": False},
+                "apinex/free/deepseek-v4.1-flash": {"overall": 0.92, "runtime_degraded": False},
+                "cheapllm/qwen4-35b-a3b": {"overall": 1.0, "runtime_degraded": False},
+            }
+            changes = symbiosis.heal_cordis_defaults(cordis_p, meta, profiles, dry_run=False)
+            self.assertEqual(len(changes), 2)
+            healed = yaml.safe_load(cordis_p.read_text(encoding="utf-8"))
+            self.assertEqual(healed[0]["config"], {"provider": "tokenlab", "model": "Qwen4-35B-A3B"})
+            self.assertEqual(healed[1]["config"]["defaultModel"], {"provider": "tokenlab", "model": "Qwen4-35B-A3B"})
+
+            dyn_p = Path(td) / "dynamic-routes.json"
+            cat = {
+                "go_models": {
+                    "beam-contributor": {"tier": "off_quota", "ctx": 262144, "vision": False, "has_peak_multiplier": False},
+                    "glm-5.3": {"tier": "eco", "ctx": 200000, "vision": False, "has_peak_multiplier": False},
+                    "muse-ember-1.1": {"tier": "eco", "ctx": 1000000, "vision": True, "has_peak_multiplier": False},
+                    "deepseek-v4.1-flash": {"tier": "eco", "ctx": 1000000, "vision": False, "has_peak_multiplier": True},
+                    "deepseek-v4-pro": {"tier": "pro", "ctx": 1000000, "vision": False, "has_peak_multiplier": True},
+                }
+            }
+            symbiosis.generate_dynamic_routes({}, meta, profiles, cat, output_path=dyn_p, dry_run=False)
+            dyn = json.loads(dyn_p.read_text(encoding="utf-8"))
+            self.assertIn("opencode-go/deepseek-v4.1-flash", dyn["go_peak_multipliers"])
+            self.assertIn("opencode-go/muse-ember-1.1", dyn["suggestion_pools"]["vision"])
+            self.assertNotIn("opencode-go/glm-5.3", dyn["suggestion_pools"]["vision"])
+            self.assertNotIn("opencode-go/glm-5.3", dyn["suggestion_pools"]["mega"])
+            self.assertEqual(dyn["suggestion_pools"]["uncensored"][0], "infron/z-ai/glm-5.3-flash-abliterated:free")
+            self.assertNotEqual(dyn["suggestion_pools"]["vision"], dyn["suggestion_pools"]["fast"])
+
+
+class QuotaPacingTests(unittest.TestCase):
+    def test_apinex_rpm_and_groq_leaky_headers_never_trigger_burn(self) -> None:
+        import quota
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "quota-state.json"
+            lp = Path(td) / ".quota.lock"
+            now = 1_800_000_000.0
+            # APInex 5 RPM / 60s window with 3/5 left must stay normal (not burn)
+            quota.record_response_headers(
+                "apinex",
+                {"x-ratelimit-limit": "5", "x-ratelimit-remaining": "3", "x-ratelimit-reset": "56"},
+                state_path=sp, lock_path=lp, now=now,
+            )
+            data = json.loads(sp.read_text())
+            self.assertEqual(data["headers"]["apinex"]["mode"], "normal")
+
+            # APInex 2/5 left (40% of a 5-RPM bucket) must stay normal; 1/5 left triggers conserve
+            quota.record_response_headers(
+                "apinex",
+                {"x-ratelimit-limit": "5", "x-ratelimit-remaining": "2", "x-ratelimit-reset": "40"},
+                state_path=sp, lock_path=lp, now=now + 1,
+            )
+            self.assertEqual(json.loads(sp.read_text())["headers"]["apinex"]["mode"], "normal")
+            quota.record_response_headers(
+                "apinex",
+                {"x-ratelimit-limit": "5", "x-ratelimit-remaining": "1", "x-ratelimit-reset": "30"},
+                state_path=sp, lock_path=lp, now=now + 2,
+            )
+            self.assertEqual(json.loads(sp.read_text())["headers"]["apinex"]["mode"], "conserve")
+
+            # Groq leaky bucket (98/100 left, resets in 28m48s) must stay normal (not burn)
+            quota.record_response_headers(
+                "groq",
+                {
+                    "x-ratelimit-limit-requests": "100",
+                    "x-ratelimit-remaining-requests": "98",
+                    "x-ratelimit-reset-requests": "28m48s",
+                },
+                state_path=sp, lock_path=lp, now=now + 3,
+            )
+            self.assertEqual(json.loads(sp.read_text())["headers"]["groq"]["mode"], "normal")
+
+    def test_tokenlab_usd_budget_and_routeway_daily_headers(self) -> None:
+        import quota
+
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "quota-state.json"
+            lp = Path(td) / ".quota.lock"
+            now = 1_800_000_000.0
+
+            # TokenLab $1.71 / $5.00 remaining -> normal
+            quota.record_response_headers(
+                "tokenlab",
+                {
+                    "x-ratelimit-limit-user-rpm": "30",
+                    "x-ratelimit-remaining-user-rpm": "29",
+                    "x-ratelimit-limit-user-budget-usd": "5.000000",
+                    "x-ratelimit-used-user-budget-usd": "3.293708",
+                    "x-ratelimit-remaining-user-budget-usd": "1.706292",
+                    "x-ratelimit-reset-user-budget-usd": str(int(now + 86400)),
+                },
+                state_path=sp, lock_path=lp, now=now,
+            )
+            snap = json.loads(sp.read_text())
+            p_ok = quota.get_provider_pacing(snap, "tokenlab", now=now + 1)
+            self.assertEqual(p_ok["mode"], "normal")
+            self.assertFalse(p_ok["hard_block"])
+
+            # TokenLab $0.60 / $5.00 -> conserve + demote_primary
+            quota.record_response_headers(
+                "tokenlab",
+                {
+                    "x-ratelimit-limit-user-budget-usd": "5.000000",
+                    "x-ratelimit-remaining-user-budget-usd": "0.600000",
+                    "x-ratelimit-reset-user-budget-usd": str(int(now + 86400)),
+                },
+                state_path=sp, lock_path=lp, now=now + 2,
+            )
+            p_low = quota.get_provider_pacing(json.loads(sp.read_text()), "tokenlab", now=now + 3)
+            self.assertEqual(p_low["mode"], "conserve")
+            self.assertTrue(p_low["demote_primary"])
+            self.assertFalse(p_low["hard_block"])
+
+            # TokenLab $0.10 / $5.00 -> hard_block
+            quota.record_response_headers(
+                "tokenlab",
+                {
+                    "x-ratelimit-limit-user-budget-usd": "5.000000",
+                    "x-ratelimit-remaining-user-budget-usd": "0.100000",
+                    "x-ratelimit-reset-user-budget-usd": str(int(now + 86400)),
+                },
+                state_path=sp, lock_path=lp, now=now + 4,
+            )
+            p_dry = quota.get_provider_pacing(json.loads(sp.read_text()), "tokenlab", now=now + 5)
+            self.assertTrue(p_dry["hard_block"])
+
+            # Routeway 5/min + 200/day -> low daily triggers demote_primary, 0 triggers hard_block
+            quota.record_response_headers(
+                "routeway",
+                {
+                    "x-ratelimit-limit-minute": "5",
+                    "x-ratelimit-remaining-minute": "4",
+                    "x-ratelimit-limit-day": "200",
+                    "x-ratelimit-remaining-day": "10",
+                },
+                state_path=sp, lock_path=lp, now=now + 6,
+            )
+            p_rw = quota.get_provider_pacing(json.loads(sp.read_text()), "routeway", now=now + 7)
+            self.assertEqual(p_rw["mode"], "conserve")
+            self.assertTrue(p_rw["demote_primary"])
+
+    def test_opencode_go_peak_multiplier_evaluation_and_pacing(self) -> None:
+        import datetime as _dt
+        import opencode_catalog as oc
+        import quota
+
+        mon_peak_ts = _dt.datetime(2026, 12, 21, 8, 30, tzinfo=_dt.timezone.utc).timestamp()  # Mon 08:30 UTC (peak x2)
+        mon_off_ts = _dt.datetime(2026, 12, 21, 12, 0, tzinfo=_dt.timezone.utc).timestamp()  # Mon 12:00 UTC (off-peak)
+        sun_ts = _dt.datetime(2026, 12, 20, 8, 30, tzinfo=_dt.timezone.utc).timestamp()  # Sun 08:30 UTC (weekend)
+
+        self.assertEqual(oc.eval_peak_multiplier(oc.DEFAULT_GO_PEAK_MULTIPLIERS, now=mon_peak_ts), 2.0)
+        self.assertEqual(oc.eval_peak_multiplier(oc.DEFAULT_GO_PEAK_MULTIPLIERS, now=mon_off_ts), 1.0)
+        self.assertEqual(oc.eval_peak_multiplier(oc.DEFAULT_GO_PEAK_MULTIPLIERS, now=sun_ts), 1.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            cp = Path(td) / "opencode-catalog.json"
+            cp.write_text(
+                json.dumps({
+                    "version": 1,
+                    "fetched_at": mon_peak_ts,
+                    "go_models": {
+                        "beam-contributor": {"id": "beam-contributor", "tier": "off_quota", "has_peak_multiplier": False, "peak_multipliers": []},
+                        "glm-5.3": {"id": "glm-5.3", "tier": "eco", "has_peak_multiplier": False, "peak_multipliers": []},
+                        "deepseek-v4.1-flash": {
+                            "id": "deepseek-v4.1-flash",
+                            "tier": "eco",
+                            "has_peak_multiplier": True,
+                            "peak_multipliers": oc.DEFAULT_GO_PEAK_MULTIPLIERS,
+                        },
+                    },
+                    "zen_free_models": {},
+                }),
+                encoding="utf-8",
+            )
+            snap_normal = {"opencode_go": {"fetched_at": mon_peak_ts, "mode": "normal", "reason": "ok", "rate_limited": False}}
+            snap_burn = {"opencode_go": {"fetched_at": mon_peak_ts, "mode": "burn", "reason": "rolling low", "rate_limited": False}}
+            snap_conserve = {"opencode_go": {"fetched_at": mon_peak_ts, "mode": "conserve", "reason": "rolling high", "rate_limited": False}}
+            with mock.patch.object(oc, "OPENCODE_CATALOG_PATH", cp):
+                # During peak: deepseek-v4.1-flash gets penalized behind glm-5.3 in normal, burn, and conserve
+                p_peak_norm = quota.get_provider_pacing(snap_normal, "opencode-go", "opencode-go/deepseek-v4.1-flash", now=mon_peak_ts)
+                p_glm_norm = quota.get_provider_pacing(snap_normal, "opencode-go", "opencode-go/glm-5.3", now=mon_peak_ts)
+                self.assertGreater(p_peak_norm["rank"], p_glm_norm["rank"])
+                self.assertEqual(p_peak_norm.get("peak_multiplier"), 2.0)
+
+                p_peak_burn = quota.get_provider_pacing(snap_burn, "opencode-go", "opencode-go/deepseek-v4.1-flash", now=mon_peak_ts)
+                p_glm_burn = quota.get_provider_pacing(snap_burn, "opencode-go", "opencode-go/glm-5.3", now=mon_peak_ts)
+                self.assertEqual(p_glm_burn["rank"], -1)
+                self.assertEqual(p_peak_burn["rank"], 0)
+
+                p_peak_cons = quota.get_provider_pacing(snap_conserve, "opencode-go", "opencode-go/deepseek-v4.1-flash", now=mon_peak_ts)
+                self.assertTrue(p_peak_cons["demote_primary"])
+
+                # Off-peak: deepseek-v4.1-flash has rank == glm-5.3
+                p_off = quota.get_provider_pacing(
+                    {"opencode_go": {"fetched_at": mon_off_ts, "mode": "normal", "reason": "ok", "rate_limited": False}},
+                    "opencode-go", "opencode-go/deepseek-v4.1-flash", now=mon_off_ts,
+                )
+                self.assertEqual(p_off["rank"], 0)
 
 
 if __name__ == "__main__":

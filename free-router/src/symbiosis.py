@@ -102,7 +102,7 @@ def select_dynamic_go_primaries(
         if not http_only:
             return True
         apis = set(gm.get("apis") or [])
-        return not apis or bool(apis & {"chat-completions", "responses"})
+        return not apis or bool(apis & {"chat-completions", "responses", "messages"})
 
     for lbl in orig_go or []:
         if not lbl.startswith("opencode-go/"):
@@ -307,8 +307,21 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
         data = yaml.safe_load(path.read_text())
     except Exception:
         return changes
-    if not isinstance(data, dict):
+    if not isinstance(data, (dict, list)):
         return changes
+
+    def _norm_allowed(raw_allowed):
+        out = []
+        for item in raw_allowed or []:
+            if isinstance(item, str) and "/" in item:
+                out.append(item.strip())
+            elif isinstance(item, dict):
+                p = str(item.get("provider") or "").strip()
+                m_id = str(item.get("model") or "").strip()
+                if p and m_id:
+                    out.append(f"{p}/{m_id}")
+        return out
+
     # candidate healthy model
     def best_candidate(allowed):
         cands = []
@@ -318,13 +331,15 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
                 continue
             if m.get("paid"):
                 continue
-            if m.get("provider") in ("groq", "routeway"):
+            prov = m.get("provider") or (lbl.split("/", 1)[0] if "/" in lbl else "")
+            if prov in ("groq", "routeway", "cheapllm"):
                 continue
-            # non-uncensored? spec says non-groq non-routeway non-uncensored
             if m.get("uncensored"):
                 continue
             prof = profiles.get(lbl) or {}
             if prof.get("hard_dead") or prof.get("unhealthy") or prof.get("runtime_degraded"):
+                continue
+            if prof.get("status") in ("unhealthy", "hard_dead"):
                 continue
             if prof.get("consecutive_failures", 0) >= 2:
                 continue
@@ -338,28 +353,48 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
         return cands[0][0] if cands else None
 
     targets = []
-    # agent-default-model
-    adm = data.get("agent-default-model")
-    if isinstance(adm, dict):
-        prov = adm.get("provider")
-        model = adm.get("model")
-        if prov and model:
-            targets.append(("agent-default-model", adm, f"{prov}/{model}"))
-    # subagent-model-selection-settings.defaultModel
-    sms = data.get("subagent-model-selection-settings")
-    if isinstance(sms, dict):
-        dm = sms.get("defaultModel")
-        if isinstance(dm, dict):
-            prov = dm.get("provider")
-            model = dm.get("model")
+    allowed_models = []
+    if isinstance(data, list):
+        for ext in data:
+            if not isinstance(ext, dict):
+                continue
+            ext_id = ext.get("id")
+            cfg_obj = ext.get("config")
+            if not isinstance(cfg_obj, dict):
+                continue
+            if ext_id == "agent-default-model":
+                prov = cfg_obj.get("provider")
+                model = cfg_obj.get("model")
+                if prov and model:
+                    targets.append(("agent-default-model", cfg_obj, f"{prov}/{model}"))
+            elif ext_id == "subagent-model-selection-settings":
+                dm = cfg_obj.get("defaultModel")
+                if isinstance(dm, dict):
+                    prov = dm.get("provider")
+                    model = dm.get("model")
+                    if prov and model:
+                        targets.append(("subagent-model-selection-settings.defaultModel", dm, f"{prov}/{model}"))
+                allowed_models.extend(_norm_allowed(cfg_obj.get("allowedModels")))
+    else:
+        adm = data.get("agent-default-model")
+        if isinstance(adm, dict):
+            prov = adm.get("provider")
+            model = adm.get("model")
             if prov and model:
-                targets.append(("subagent-model-selection-settings.defaultModel", dm, f"{prov}/{model}"))
-        elif isinstance(dm, str):
-            pass
+                targets.append(("agent-default-model", adm, f"{prov}/{model}"))
+        sms = data.get("subagent-model-selection-settings")
+        if isinstance(sms, dict):
+            dm = sms.get("defaultModel")
+            if isinstance(dm, dict):
+                prov = dm.get("provider")
+                model = dm.get("model")
+                if prov and model:
+                    targets.append(("subagent-model-selection-settings.defaultModel", dm, f"{prov}/{model}"))
+            allowed_models.extend(_norm_allowed(sms.get("allowedModels")))
+        allowed_models.extend(_norm_allowed(data.get("allowedModels")))
 
-    allowed_models = data.get("allowedModels") or []
-    if not isinstance(allowed_models, list):
-        allowed_models = []
+    # Deduplicate allowed models preserving order
+    allowed_models = list(dict.fromkeys(allowed_models))
 
     changed = False
     for name, obj, current in targets:
@@ -434,28 +469,125 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
             continue
         free_routes.append(lbl)
     free_routes = sorted(set(free_routes))
-    # suggestion pools
+    go_peak_multipliers = {}
+    for mid, gm in go_models.items():
+        if not isinstance(gm, dict):
+            continue
+        mults = gm.get("peak_multipliers")
+        if isinstance(mults, list) and mults:
+            go_peak_multipliers[f"opencode-go/{mid}"] = mults
+        elif gm.get("has_peak_multiplier"):
+            try:
+                import opencode_catalog as _oc_cat
+                go_peak_multipliers[f"opencode-go/{mid}"] = _oc_cat.DEFAULT_GO_PEAK_MULTIPLIERS
+            except Exception:
+                pass
+
+    def _caps_for(lbl):
+        if lbl.startswith("opencode-go/"):
+            gm = go_models.get(lbl.split("/", 1)[1]) or {}
+            return {
+                "vision": bool(gm.get("vision")),
+                "ctx": int(gm.get("ctx") or 0),
+                "reasoning": bool(gm.get("reasoning")),
+                "tier": gm.get("tier") or "",
+                "uncensored": False,
+                "turns_5h": gm.get("turns_5h"),
+            }
+        m = (meta or {}).get(lbl) or {}
+        return {
+            "vision": bool(m.get("vision")),
+            "ctx": int(m.get("ctx") or 0),
+            "reasoning": bool(m.get("reasoning")),
+            "tier": "free",
+            "uncensored": bool(m.get("uncensored")),
+            "turns_5h": None,
+        }
+
+    def _quality_score(lbl, role):
+        prof = profiles.get(lbl) or {}
+        if role in ("boss", "architect", "reviewer"):
+            base = float(prof.get("reasoning", prof.get("overall", 0.72)) or 0.72)
+        elif role in ("worker", "general"):
+            base = float(prof.get("coding", prof.get("overall", 0.72)) or 0.72)
+        elif role in ("mega",):
+            base = float(prof.get("analyze", prof.get("overall", 0.72)) or 0.72)
+        else:
+            base = float(prof.get("overall", 0.72) or 0.72)
+        lat = float(prof.get("avg_latency_s", 12.0) or 12.0)
+        return base, lat
+
+    def _is_healthy_pool_lbl(lbl):
+        prof = profiles.get(lbl) or {}
+        if prof.get("hard_dead") or prof.get("runtime_degraded"):
+            return False
+        if prof.get("status") in ("unhealthy", "hard_dead"):
+            return False
+        prov = lbl.split("/", 1)[0] if "/" in lbl else ""
+        if prov in ("groq", "cheapllm"):
+            return False
+        return True
+
+    def _diversify(cands, limit=8, max_per_prov=3):
+        out = []
+        counts = {}
+        overflow = []
+        for lbl in cands:
+            if lbl in out:
+                continue
+            prov = lbl.split("/", 1)[0] if "/" in lbl else lbl
+            if prov == "opencode-go" and lbl in go_off_quota:
+                bucket = "opencode-go-free"
+            else:
+                bucket = prov
+            if counts.get(bucket, 0) < max_per_prov:
+                out.append(lbl)
+                counts[bucket] = counts.get(bucket, 0) + 1
+                if len(out) >= limit:
+                    return out
+            else:
+                overflow.append(lbl)
+        for lbl in overflow:
+            if lbl not in out:
+                out.append(lbl)
+                if len(out) >= limit:
+                    break
+        return out
+
+    all_go_allowed = [lbl for lbl in (go_off_quota + go_eco + go_pro) if _is_healthy_pool_lbl(lbl)]
+    all_free_allowed = [lbl for lbl in free_routes if _is_healthy_pool_lbl(lbl)]
+    all_candidates = list(dict.fromkeys(all_go_allowed + all_free_allowed))
+
+    # Role-specific suggestion pools with capability filtering and provider diversity
     agents = ["boss", "worker", "architect", "vision", "mega", "fast", "uncensored", "summarizer", "reviewer", "compaction", "general", "explore"]
     suggestion_pools = {}
     for ag in agents:
-        pool = []
-        # go off_quota first
-        for lbl in go_off_quota:
-            if len(pool) >= 8:
-                break
-            pool.append(lbl)
-        # eco/pro
-        for lbl in go_eco + go_pro:
-            if len(pool) >= 8:
-                break
-            if lbl not in pool:
-                pool.append(lbl)
-        # free routes
-        for lbl in free_routes:
-            if len(pool) >= 8:
-                break
-            if lbl not in pool:
-                pool.append(lbl)
+        if ag == "vision":
+            filtered = [lbl for lbl in all_candidates if _caps_for(lbl)["vision"] and not _caps_for(lbl)["uncensored"]]
+            filtered.sort(key=lambda lbl: (0 if lbl in go_off_quota else (1 if lbl in go_eco else 2), -_quality_score(lbl, ag)[0], lbl))
+            pool = _diversify(filtered, limit=8, max_per_prov=3)
+        elif ag == "mega":
+            filtered = [lbl for lbl in all_candidates if _caps_for(lbl)["ctx"] >= 500_000 and not _caps_for(lbl)["uncensored"]]
+            filtered.sort(key=lambda lbl: (0 if _caps_for(lbl)["ctx"] >= 900_000 else 1, 0 if lbl in go_off_quota else (1 if lbl in go_eco else 2), -_quality_score(lbl, ag)[0], lbl))
+            pool = _diversify(filtered, limit=8, max_per_prov=3)
+        elif ag == "uncensored":
+            unc = [lbl for lbl in all_free_allowed if _caps_for(lbl)["uncensored"]]
+            unc.sort(key=lambda lbl: (-_quality_score(lbl, ag)[0], lbl))
+            pool = _diversify(unc + [lbl for lbl in all_candidates if lbl not in unc], limit=8, max_per_prov=3)
+        elif ag in ("fast", "explore", "summarizer", "compaction"):
+            filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"] and _caps_for(lbl)["tier"] != "pro"]
+            filtered.sort(key=lambda lbl: (0 if lbl in go_off_quota else (1 if lbl in go_eco else 2), _quality_score(lbl, ag)[1], -_quality_score(lbl, ag)[0], lbl))
+            pool = _diversify(filtered, limit=8, max_per_prov=2)
+        elif ag in ("boss", "architect", "reviewer"):
+            filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
+            filtered.sort(key=lambda lbl: (0 if _caps_for(lbl)["tier"] in ("pro", "eco") else (1 if lbl in go_off_quota else 2), -_quality_score(lbl, ag)[0], lbl))
+            pool = _diversify(filtered, limit=8, max_per_prov=3)
+        else:
+            filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
+            filtered.sort(key=lambda lbl: (0 if lbl in go_off_quota else (1 if lbl in go_eco else (2 if lbl in go_pro else 3)), -_quality_score(lbl, ag)[0], lbl))
+            pool = _diversify(filtered, limit=8, max_per_prov=2)
+        if not pool:
+            pool = _diversify(all_candidates, limit=8, max_per_prov=3)
         suggestion_pools[ag] = pool[:8]
     # builtin agent defaults
     builtin = {}
@@ -473,6 +605,7 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
         "go_pro": go_pro,
         "go_reviewer": go_reviewer,
         "go_heavy": go_heavy,
+        "go_peak_multipliers": go_peak_multipliers,
         "free_routes": free_routes,
         "suggestion_pools": suggestion_pools,
         "builtin_agent_defaults": builtin,
