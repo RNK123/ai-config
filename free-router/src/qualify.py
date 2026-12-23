@@ -172,9 +172,10 @@ def _run_opencode_prompt(model_label: str, prompt: str, timeout: int = 55) -> tu
 
 _CLI_HTTP_CODE_RE = re.compile(
     r"(?:\bhttp(?:/\d(?:\.\d)?)?[ _/:-]+|\bstatus(?:\s+code)?\s*[:=]?\s*|\berror\s*[:=(]?\s*)"
-    r"(400|401|402|404|429|500|502|503)\b"
-    r"|\b(400|401|402|404|429|500|502|503)\s+(?:bad\s+request|unauthorized|payment\s+required|"
-    r"not\s+found|too\s+many\s+requests|internal\s+server\s+error|bad\s+gateway|service\s+unavailable)\b",
+    r"(400|401|402|404|429|500|502|503|504)\b"
+    r"|\b(400|401|402|404|429|500|502|503|504)\s+(?:bad\s+request|unauthorized|payment\s+required|"
+    r"not\s+found|too\s+many\s+requests|internal\s+server\s+error|bad\s+gateway|service\s+unavailable|"
+    r"gateway\s+timeout)\b",
     re.IGNORECASE,
 )
 

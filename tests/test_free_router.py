@@ -20,10 +20,10 @@ _LIVE_SRC = Path.home() / ".gemini" / "config" / "free-router"
 _ENV_SRC = os.environ.get("FREE_ROUTER_SRC")
 if _ENV_SRC:
     sys.path.insert(0, _ENV_SRC)
-elif _LIVE_SRC.exists():
-    sys.path.insert(0, str(_LIVE_SRC))
-else:
+elif _REPO_SRC.exists():
     sys.path.insert(0, str(_REPO_SRC))
+else:
+    sys.path.insert(0, str(_LIVE_SRC))
 
 import bench  # noqa: E402
 import benchmarks  # noqa: E402
@@ -713,6 +713,8 @@ class BenchmarksAndQualifyTests(unittest.TestCase):
         self.assertEqual(qualify._classify_cli_err("status: 500"), "http_500")
         self.assertEqual(qualify._classify_cli_err("API Error (401): invalid key"), "http_401")
         self.assertEqual(qualify._classify_cli_err("503 Service Unavailable"), "http_503")
+        self.assertEqual(qualify._classify_cli_err("HTTP 504 Gateway Timeout"), "http_504")
+        self.assertEqual(qualify._classify_cli_err("504 Gateway Timeout"), "http_504")
 
     def test_list_opencode_models_cache_is_locked_and_fetches_once(self) -> None:
         import concurrent.futures
