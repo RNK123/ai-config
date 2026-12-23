@@ -266,7 +266,7 @@ def _fetch_aider() -> tuple[dict[str, float], str | None]:
             continue
         raw_name = str(row.get("model") or "")
         raw_name = re.sub(r"\(.*?\)", "", raw_name)
-        raw_name = re.sub(r"\b(?:diff|whole|no think|api|alibaba|deepseek|openai)\b", "", raw_name, flags=re.IGNORECASE)
+        raw_name = re.sub(r"\b(?:diff|whole|no think|api)\b", "", raw_name, flags=re.IGNORECASE)
         slug = canonicalize_slug(raw_name)
         if not slug or len(slug) < 3:
             continue
@@ -460,6 +460,26 @@ def lookup_public_scores(
     return raw_matched
 
 
+def _is_active_free_model(pname: str, mid: str) -> bool:
+    if pname in common.FREE_TAG_PROVIDERS:
+        return mid.endswith(":free")
+    if pname == "apinex":
+        return mid.startswith("free/")
+    return pname in common.ALL_FREE_PROVIDERS
+
+
+def _collect_active_free_labels(opencode_data: dict[str, Any]) -> list[str]:
+    labels: list[str] = []
+    for pname, pdata in (opencode_data.get("provider") or {}).items():
+        for mid, mdata in (pdata.get("models") or {}).items():
+            if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
+                continue
+            if not _is_active_free_model(pname, mid):
+                continue
+            labels.append(f"{pname}/{mid}")
+    return labels
+
+
 def run_benchmarks_report(*, force: bool = False) -> int:
     """Refresh/print public benchmark matches for all configured active free models."""
     import optimize as ds_opt
@@ -479,15 +499,7 @@ def run_benchmarks_report(*, force: bool = False) -> int:
         print(f"  Source warnings          : {cache['errors']}")
 
     opencode_data = json.loads(ds_opt.OPENCODE_JSON.read_text(encoding="utf-8")) if ds_opt.OPENCODE_JSON.exists() else {}
-    labels: list[str] = []
-    for pname, pdata in (opencode_data.get("provider") or {}).items():
-        for mid, mdata in (pdata.get("models") or {}).items():
-            if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
-                continue
-            lbl = f"{pname}/{mid}"
-            if pname == "openrouter" and not mid.endswith(":free"):
-                continue
-            labels.append(lbl)
+    labels = _collect_active_free_labels(opencode_data)
     for lbl in ds_qualify.list_opencode_free_models():
         if lbl not in labels:
             labels.append(lbl)

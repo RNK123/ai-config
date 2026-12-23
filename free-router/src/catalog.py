@@ -331,6 +331,17 @@ def _pick_replacement_default(infron_live_free: list[str], zen_live: list[str] |
     return "tokenlab", "DeepSeek-V4.1-Flash"
 
 
+def _is_allowed_subagent_pair(pname: str, mid: str) -> bool:
+    """Return True for models eligible for dsh subagent allowedModels (free, non-Groq)."""
+    if pname == "groq":
+        return False
+    if pname in FREE_TAG_PROVIDERS:
+        return mid.endswith(":free")
+    if pname == "apinex":
+        return mid.startswith("free/")
+    return pname in ALL_FREE_PROVIDERS
+
+
 def _is_free_entry(pname: str, mid: str, raw: dict[str, Any]) -> bool:
     if pname in FREE_TAG_PROVIDERS:
         if not mid.endswith(":free") or mid == "openrouter/free" or mid.startswith("~"):
@@ -583,6 +594,20 @@ def _sync_free_configs(
         if not dry_run and pname in c_providers:
             c_providers[pname]["models"] = kept_cp
 
+        # Also catch retired free models lingering only in free-router.env
+        for items in env_models.values():
+            for lbl in items:
+                if not lbl.startswith(f"{pname}/"):
+                    continue
+                mid = lbl.split("/", 1)[1]
+                is_free_target = (
+                    (pname in FREE_TAG_PROVIDERS and mid.endswith(":free"))
+                    or (pname == "apinex" and mid.startswith("free/"))
+                    or (pname in (ALL_FREE_PROVIDERS - {"apinex"}))
+                )
+                if is_free_target and (mid not in live_pool or lbl in hard_dead_labels):
+                    retired_labels.add(lbl)
+
     # Record newly hard-dead models in candidate-cache with 14d TTL so they auto-recover if provider unlocks them
     if hard_dead_labels and not dry_run:
         cache = ds_qualify.load_candidate_cache()
@@ -673,7 +698,7 @@ def _sync_free_configs(
         existing_pairs = {(row.get("provider"), row.get("model")) for row in new_allowed}
         for lbl in added_http_labels:
             p, m = lbl.split("/", 1)
-            if (p, m) not in existing_pairs:
+            if _is_allowed_subagent_pair(p, m) and (p, m) not in existing_pairs:
                 new_allowed.append({"provider": p, "model": m})
                 existing_pairs.add((p, m))
         if not dry_run:
@@ -879,8 +904,9 @@ def run_check(
             parity_issues.append(f"only in opencode.json: {', '.join(only_oc)}")
         if only_cp:
             parity_issues.append(f"only in cordis.patch.yml: {', '.join(only_cp)}")
-    if cp_pairs != allowed_pairs:
-        diff = sorted(f"{p}/{m}" for p, m in (cp_pairs ^ allowed_pairs))
+    cp_allowed_expected = {(p, m) for p, m in cp_pairs if _is_allowed_subagent_pair(p, m)}
+    if cp_allowed_expected != allowed_pairs:
+        diff = sorted(f"{p}/{m}" for p, m in (cp_allowed_expected ^ allowed_pairs))
         parity_issues.append(f"cordis providers vs allowedModels mismatch: {', '.join(diff)}")
     if parity_issues:
         for issue in parity_issues:

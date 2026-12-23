@@ -91,15 +91,19 @@ def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600, backup: bool
     return common.atomic_write_text(path, text, mode=mode, backup=backup)
 
 
+def _opt_score(val: Any) -> float | None:
+    return round(float(val), 4) if val is not None else None
+
+
 def _compact_entry(res: dict[str, Any]) -> dict[str, Any]:
     tasks = res.get("tasks") or {}
     errs = [str(v.get("err") or "") for v in tasks.values() if v.get("err")]
     return {
-        "overall": round(float(res.get("overall", 0.0)), 4),
-        "coding": round(float(res.get("coding", 0.0)), 4),
-        "reasoning": round(float(res.get("reasoning", 0.0)), 4),
-        "analyze": round(float(res.get("analyze", 0.0)), 4),
-        "agent": round(float(res.get("agent", 0.0)), 4),
+        "overall": round(float(res["overall"]), 4) if res.get("overall") is not None else 0.0,
+        "coding": round(float(res["coding"]), 4) if res.get("coding") is not None else 0.0,
+        "reasoning": _opt_score(res.get("reasoning")),
+        "analyze": _opt_score(res.get("analyze")),
+        "agent": _opt_score(res.get("agent")),
         "avg_latency_s": round(float(res.get("avg_latency_s", 0.0)), 2),
         "ok_tasks": int(res.get("ok_tasks", 0)),
         "total_tasks": int(res.get("total_tasks", 0)),
@@ -220,8 +224,12 @@ def compute_rolling_profiles(history: dict[str, Any]) -> dict[str, dict[str, Any
         w_sum = sum(w_raw)
         ws = [w / w_sum for w in w_raw]
 
-        def _wavg(field: str) -> float:
-            return round(sum(w * float(s.get(field, 0.0)) for w, s in zip(ws, samples)), 4)
+        def _wavg(field: str, fallback: float = 0.0) -> float:
+            pairs = [(w, float(s[field])) for w, s in zip(ws, samples) if s.get(field) is not None]
+            if not pairs:
+                return round(fallback, 4)
+            tw = sum(w for w, _ in pairs)
+            return round(sum(w * v for w, v in pairs) / tw, 4)
 
         consec_fail = 0
         for s in samples:
@@ -240,9 +248,9 @@ def compute_rolling_profiles(history: dict[str, Any]) -> dict[str, dict[str, Any
         latest = samples[0]
         r_overall = _wavg("overall")
         r_coding = _wavg("coding")
-        r_reasoning = _wavg("reasoning")
-        r_analyze = _wavg("analyze")
-        r_agent = _wavg("agent")
+        r_reasoning = _wavg("reasoning", fallback=r_coding)
+        r_analyze = _wavg("analyze", fallback=r_coding)
+        r_agent = _wavg("agent", fallback=r_coding)
         r_lat = round(sum(w * float(s.get("avg_latency_s", 0.0)) for w, s in zip(ws, samples)), 2)
         r_clean = _wavg("clean_rate")
 

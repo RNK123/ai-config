@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -101,31 +102,33 @@ def should_skip_candidate(
 
 
 _OPENCODE_MODELS_CACHE: tuple[list[str], list[str]] | None = None
+_OPENCODE_MODELS_LOCK = threading.Lock()
 
 
 def list_opencode_models(timeout: int = 15, *, force: bool = False) -> tuple[list[str], list[str]]:
     """Discover live `opencode/*-free` and `opencode-go/*` models via a single cached `opencode models` call."""
     global _OPENCODE_MODELS_CACHE
-    if _OPENCODE_MODELS_CACHE is not None and not force:
-        return list(_OPENCODE_MODELS_CACHE[0]), list(_OPENCODE_MODELS_CACHE[1])
-    oc_bin = str(OPENCODE_BIN) if OPENCODE_BIN.exists() else "opencode"
-    try:
-        proc = subprocess.run(
-            [oc_bin, "models"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-        if proc.returncode != 0:
+    with _OPENCODE_MODELS_LOCK:
+        if _OPENCODE_MODELS_CACHE is not None and not force:
+            return list(_OPENCODE_MODELS_CACHE[0]), list(_OPENCODE_MODELS_CACHE[1])
+        oc_bin = str(OPENCODE_BIN) if OPENCODE_BIN.exists() else "opencode"
+        try:
+            proc = subprocess.run(
+                [oc_bin, "models"],
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return [], []
+            lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+            zen_free = sorted({line for line in lines if line.startswith("opencode/") and line.endswith("-free")})
+            go_models = sorted({line for line in lines if line.startswith("opencode-go/")})
+            _OPENCODE_MODELS_CACHE = (zen_free, go_models)
+            return list(zen_free), list(go_models)
+        except Exception:
             return [], []
-        lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-        zen_free = sorted({line for line in lines if line.startswith("opencode/") and line.endswith("-free")})
-        go_models = sorted({line for line in lines if line.startswith("opencode-go/")})
-        _OPENCODE_MODELS_CACHE = (zen_free, go_models)
-        return list(zen_free), list(go_models)
-    except Exception:
-        return [], []
 
 
 def list_opencode_free_models(timeout: int = 15) -> list[str]:
@@ -167,11 +170,21 @@ def _run_opencode_prompt(model_label: str, prompt: str, timeout: int = 55) -> tu
         return False, "", round(time.monotonic() - t0, 2), f"cli_err:{type(exc).__name__}"
 
 
+_CLI_HTTP_CODE_RE = re.compile(
+    r"(?:\bhttp(?:/\d(?:\.\d)?)?[ _/:-]+|\bstatus(?:\s+code)?\s*[:=]?\s*|\berror\s*[:=(]?\s*)"
+    r"(400|401|402|404|429|500|502|503)\b"
+    r"|\b(400|401|402|404|429|500|502|503)\s+(?:bad\s+request|unauthorized|payment\s+required|"
+    r"not\s+found|too\s+many\s+requests|internal\s+server\s+error|bad\s+gateway|service\s+unavailable)\b",
+    re.IGNORECASE,
+)
+
+
 def _classify_cli_err(text: str) -> str:
     low = (text or "").lower()
-    for code in ("400", "401", "402", "404", "429", "500", "502", "503"):
-        if re.search(rf"\b{code}\b", low):
-            return f"http_{code}"
+    m = _CLI_HTTP_CODE_RE.search(low)
+    if m:
+        code = m.group(1) or m.group(2)
+        return f"http_{code}"
     if "not found" in low or "invalid model" in low or "unknown model" in low:
         return "http_404"
     if "rate limit" in low or "quota" in low:

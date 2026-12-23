@@ -533,36 +533,6 @@ def _is_degenerate_repetition(text: str) -> bool:
     return False
 
 
-_UPSTREAM_BANNER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("subscription_expired", re.compile(r"\byour subscription has expired\b", re.I)),
-    ("api_key_expired", re.compile(r"\bapi key status\s*:\s*(?:expired|invalid|revoked|disabled)\b", re.I)),
-    (
-        "upstream_account_error",
-        re.compile(
-            r"^\s*(?:error\s*:\s*)?(?:your\s+)?(?:api\s*key|access\s*token|subscription|account)"
-            r"\s+(?:has\s+)?(?:expired|been\s+suspended|is\s+invalid|is\s+disabled)\b",
-            re.I,
-        ),
-    ),
-    (
-        "upstream_quota_error",
-        re.compile(
-            r"^\s*(?:error\s*:\s*)?(?:insufficient[_ ]quota|insufficient\s+balance|quota\s+exceeded|"
-            r"account\s+suspended|billing\s+hard\s+limit)\b",
-            re.I,
-        ),
-    ),
-    (
-        "upstream_identity_stub",
-        re.compile(
-            r"^\s*(?:you'?re\s+talking\s+to\s+\w+,\s+from\s+\w+|"
-            r"\w+\s+here\.\s+\w+(?:\s+\w+)?\s+built\s+me)\.?\s*$",
-            re.I,
-        ),
-    ),
-)
-
-
 def _is_upstream_error_banner(text: str) -> str | None:
     """Detect upstream billing/key error banners returned inside HTTP 200 content.
 
@@ -572,7 +542,7 @@ def _is_upstream_error_banner(text: str) -> str | None:
     stripped = (text or "").strip()
     if not stripped or len(stripped) > 800 or "```" in stripped:
         return None
-    for tag, pat in _UPSTREAM_BANNER_PATTERNS:
+    for tag, pat in common.UPSTREAM_BANNER_PATTERNS:
         if pat.search(stripped):
             return tag
     return None

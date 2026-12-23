@@ -25,6 +25,12 @@ elif _LIVE_SRC.exists():
 else:
     sys.path.insert(0, str(_REPO_SRC))
 
+import bench  # noqa: E402
+import benchmarks  # noqa: E402
+import catalog  # noqa: E402
+import common  # noqa: E402
+import optimize  # noqa: E402
+import qualify  # noqa: E402
 import router  # noqa: E402
 import server  # noqa: E402
 
@@ -484,6 +490,296 @@ class ServerStreamingTests(unittest.TestCase):
                 )
         self.assertEqual(ctx.exception.kind, "empty")
         self.assertEqual([p.get("reasoning_effort") for p in seen_payloads], ["low", "none"])
+
+
+class UpstreamBannerTests(unittest.TestCase):
+    def test_identity_stubs_detected_in_common_server_and_bench(self) -> None:
+        self.assertFalse(hasattr(server, "_UPSTREAM_BANNER_PATTERNS"))
+        stubs = [
+            "Name's DeepSeek. I come from DeepSeek.",
+            "Name’s DeepSeek. I come from DeepSeek.",
+            "I'm DeepSeek, made by DeepSeek.",
+            "I am Qwen, an AI created by Alibaba.",
+            "You're talking to GLM, from Zhipu AI.",
+            "DeepSeek here. DeepSeek AI built me.",
+        ]
+        for s in stubs:
+            self.assertEqual(server._is_upstream_error_banner(s), "upstream_identity_stub", msg=s)
+            self.assertTrue(bench.is_upstream_banner(s), msg=s)
+            self.assertIsNotNone(common.UPSTREAM_BANNER_RE.search(s), msg=s)
+
+    def test_real_responses_not_false_positive(self) -> None:
+        real_texts = [
+            "Name's DeepSeek. I come from DeepSeek.\n\nHere is the analysis of your file:\n" + ("Line detail. " * 20),
+            "I'm DeepSeek, made by DeepSeek. Below are the 3 bugs I found in `router.py`.",
+            "```python\nprint(\"Name's DeepSeek. I come from DeepSeek.\")\n```",
+            "x" * 900,
+            "The API returned a summary of 42 functions with no syntax issues.",
+        ]
+        for s in real_texts:
+            self.assertIsNone(server._is_upstream_error_banner(s), msg=s[:80])
+            self.assertFalse(bench.is_upstream_banner(s), msg=s[:80])
+
+    def test_call_openai_http_falls_back_on_identity_stub_without_record_success(self) -> None:
+        stub_resp = FakeResp(
+            [json.dumps({"choices": [{"message": {"content": "Name's DeepSeek. I come from DeepSeek."}}]}).encode("utf-8")],
+            content_type="application/json",
+        )
+        ok_resp = FakeResp(
+            [json.dumps({"choices": [{"message": {"content": "Real analysis result."}}]}).encode("utf-8")],
+            content_type="application/json",
+        )
+        pool = (
+            [("https://apinex.example/v1", "real-apinex-key", "free/deepseek-v4.1-flash-1214", "apinex/free/deepseek-v4.1-flash-1214")],
+            [("https://tokenlab.example/v1", "real-tokenlab-key", "DeepSeek-V4.1-Flash", "tokenlab/DeepSeek-V4.1-Flash")],
+        )
+        cfg = {
+            "DEEPSEEK_SMART_ROUTING": "1",
+            "DEEPSEEK_STREAM": "0",
+            "DEEPSEEK_TIMEOUT": "30",
+            "DEEPSEEK_TOTAL_TIMEOUT": "60",
+            "DEEPSEEK_ASK_PRIMARY": "apinex/free/deepseek-v4.1-flash-1214",
+        }
+        with (
+            mock.patch.object(server, "_resolve_http_pools", return_value=pool),
+            mock.patch.object(server, "load_opencode_providers", return_value={}),
+            mock.patch("urllib.request.urlopen", side_effect=[stub_resp, ok_resp]),
+            mock.patch.object(router, "try_claim_candidate", return_value=True),
+            mock.patch.object(router, "plan_and_claim_first", return_value=(
+                [
+                    ("apinex/free/deepseek-v4.1-flash-1214", True, False),
+                    ("tokenlab/DeepSeek-V4.1-Flash", False, False),
+                ],
+                "apinex/free/deepseek-v4.1-flash-1214",
+            )),
+            mock.patch.object(router, "record_success") as m_ok,
+            mock.patch.object(router, "record_failure") as m_fail,
+        ):
+            text, used = server.call_openai_http(
+                [{"role": "user", "content": "Analyze"}],
+                1024,
+                cfg,
+                chain_key="DEEPSEEK_ASK_MODELS",
+                primary_key="DEEPSEEK_ASK_PRIMARY",
+            )
+        self.assertEqual(text, "Real analysis result.")
+        self.assertEqual(used, "tokenlab/DeepSeek-V4.1-Flash")
+        m_fail.assert_called_once()
+        self.assertEqual(m_fail.call_args.args[0], "apinex/free/deepseek-v4.1-flash-1214")
+        self.assertEqual(m_fail.call_args.kwargs.get("kind"), "upstream_error")
+        m_ok.assert_called_once()
+        self.assertEqual(m_ok.call_args.args[0], "tokenlab/DeepSeek-V4.1-Flash")
+
+
+class BenchAndOptimizeTests(unittest.TestCase):
+    def test_ok_tasks_uses_explicit_http_ok_for_non_prefixed_errors(self) -> None:
+        errs = [
+            "SSLError:certificate verify failed",
+            "ConnectionResetError:reset by peer",
+            "JSONDecodeError:Expecting value",
+            "retry_exhausted",
+        ]
+        for err in errs:
+            fake_client = mock.Mock()
+            fake_client.name = "tokenlab"
+            fake_client.call.return_value = {"ok": False, "latency_s": 0.5, "err": err, "msg": {}, "usage": None}
+            res = bench.bench_model(fake_client, "DeepSeek-V4.1-Flash", quick=False)
+            self.assertEqual(res["ok_tasks"], 0, msg=err)
+            for t in res["tasks"].values():
+                self.assertFalse(t["http_ok"], msg=err)
+
+    def test_quick_mode_leaves_unrun_scores_none_and_safe_in_optimize(self) -> None:
+        fake_client = mock.Mock()
+        fake_client.name = "tokenlab"
+        fake_client.call.return_value = {
+            "ok": True,
+            "latency_s": 1.2,
+            "err": "",
+            "msg": {"content": "def select_top_k(records, k, seen=None, weights=None, now=0.0): return []"},
+            "usage": {},
+        }
+        with mock.patch.object(bench, "run_python_harness", return_value=(6, 6, "")):
+            quick_res = bench.bench_model(fake_client, "DeepSeek-V4.1-Flash", quick=True)
+        self.assertEqual(quick_res["ok_tasks"], 2)
+        self.assertEqual(quick_res["total_tasks"], 2)
+        self.assertIsNone(quick_res["reasoning"])
+        self.assertIsNone(quick_res["analyze"])
+        self.assertIsNone(quick_res["agent"])
+        self.assertEqual(quick_res["overall"], quick_res["coding"])
+
+        # print_leaderboard handles None scores cleanly
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            bench.print_leaderboard([quick_res])
+        self.assertIn("TOP CODING / DRAFT", buf.getvalue())
+
+        # optimize compacts None safely and skips None in rolling weighted average
+        compact_quick = optimize._compact_entry(quick_res)
+        self.assertIsNone(compact_quick["reasoning"])
+        self.assertIsNone(compact_quick["analyze"])
+        self.assertIsNone(compact_quick["agent"])
+
+        compact_full = {
+            "overall": 0.8,
+            "coding": 0.9,
+            "reasoning": 0.7,
+            "analyze": 0.6,
+            "agent": 0.5,
+            "avg_latency_s": 2.0,
+            "ok_tasks": 4,
+            "total_tasks": 4,
+            "clean_rate": 1.0,
+            "errors": [],
+        }
+        history = {
+            "runs": [
+                {"timestamp": "2026-12-22T00:00:00Z", "models": {"m/a": compact_full}},
+                {"timestamp": "2026-12-23T00:00:00Z", "models": {"m/a": compact_quick}},
+            ]
+        }
+        prof = optimize.compute_rolling_profiles(history)["m/a"]
+        self.assertEqual(prof["reasoning"], 0.7)
+        self.assertEqual(prof["analyze"], 0.6)
+        self.assertEqual(prof["agent"], 0.5)
+
+
+class BenchmarksAndQualifyTests(unittest.TestCase):
+    def test_aider_slug_normalization_preserves_vendor_names(self) -> None:
+        fake_yml = """
+- model: deepseek-r1 (diff)
+  pass_rate_2: 71.5
+- model: openai o3 api
+  pass_rate_2: 65.0
+- model: alibaba qwen3-coder whole no think
+  pass_rate_2: 60.0
+"""
+        with mock.patch.object(benchmarks, "_http_get", return_value=fake_yml):
+            scores, err = benchmarks._fetch_aider()
+        self.assertIsNone(err)
+        self.assertIn("deepseek-r1", scores)
+        self.assertIn("openai-o3", scores)
+        self.assertIn("alibaba-qwen3-coder", scores)
+        self.assertFalse(any("diff" in k or "whole" in k for k in scores), msg=scores)
+
+    def test_collect_active_free_labels_matches_free_provider_rules(self) -> None:
+        oc_data = {
+            "provider": {
+                "openrouter": {
+                    "models": {
+                        "meta/a:free": {},
+                        "anthropic/claude-haiku-5.5": {},
+                    }
+                },
+                "infron": {
+                    "models": {
+                        "z-ai/glm:free": {},
+                        "paid/model": {},
+                    }
+                },
+                "apinex": {
+                    "models": {
+                        "free/deepseek-v4.1-flash": {},
+                        "paid/gpt-6": {},
+                    }
+                },
+                "groq": {
+                    "models": {
+                        "openai/gpt-oss-120b": {},
+                        "old-model": {"status": "deprecated"},
+                    }
+                },
+                "unknown_paid": {
+                    "models": {"foo": {}},
+                },
+            }
+        }
+        labels = benchmarks._collect_active_free_labels(oc_data)
+        self.assertEqual(
+            sorted(labels),
+            [
+                "apinex/free/deepseek-v4.1-flash",
+                "groq/openai/gpt-oss-120b",
+                "infron/z-ai/glm:free",
+                "openrouter/meta/a:free",
+            ],
+        )
+
+    def test_classify_cli_err_anchors_http_codes(self) -> None:
+        self.assertEqual(qualify._classify_cli_err("line 500: syntax error"), "cli_error")
+        self.assertEqual(qualify._classify_cli_err("processed 500 items successfully"), "cli_error")
+        self.assertEqual(qualify._classify_cli_err("model has 404 parameters"), "cli_error")
+        self.assertEqual(qualify._classify_cli_err("HTTP 502 Bad Gateway"), "http_502")
+        self.assertEqual(qualify._classify_cli_err("HTTP/1.1 429 Too Many Requests"), "http_429")
+        self.assertEqual(qualify._classify_cli_err("status: 500"), "http_500")
+        self.assertEqual(qualify._classify_cli_err("API Error (401): invalid key"), "http_401")
+        self.assertEqual(qualify._classify_cli_err("503 Service Unavailable"), "http_503")
+
+    def test_list_opencode_models_cache_is_locked_and_fetches_once(self) -> None:
+        import concurrent.futures
+
+        self.assertIsNotNone(getattr(qualify, "_OPENCODE_MODELS_LOCK", None))
+        calls = 0
+
+        def fake_run(*_args, **_kwargs):
+            nonlocal calls
+            calls += 1
+            time.sleep(0.05)
+            return mock.Mock(returncode=0, stdout="opencode/alpha-free\nopencode-go/beta\n")
+
+        old_cache = qualify._OPENCODE_MODELS_CACHE
+        qualify._OPENCODE_MODELS_CACHE = None
+        try:
+            with mock.patch("subprocess.run", side_effect=fake_run):
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+                    res = list(ex.map(lambda _: qualify.list_opencode_models(), range(4)))
+        finally:
+            qualify._OPENCODE_MODELS_CACHE = old_cache
+        self.assertEqual(calls, 1)
+        for zen, go in res:
+            self.assertEqual(zen, ["opencode/alpha-free"])
+            self.assertEqual(go, ["opencode-go/beta"])
+
+
+class CatalogParityTests(unittest.TestCase):
+    def test_is_allowed_subagent_pair_excludes_groq_and_paid(self) -> None:
+        self.assertTrue(catalog._is_allowed_subagent_pair("tokenlab", "DeepSeek-V4.1-Flash"))
+        self.assertTrue(catalog._is_allowed_subagent_pair("apinex", "free/deepseek-v4.1-flash"))
+        self.assertTrue(catalog._is_allowed_subagent_pair("openrouter", "google/gemma-4-31b-it:free"))
+        self.assertTrue(catalog._is_allowed_subagent_pair("infron", "z-ai/glm-5.3-flash-abliterated:free"))
+        self.assertFalse(catalog._is_allowed_subagent_pair("apinex", "paid/model"))
+        self.assertFalse(catalog._is_allowed_subagent_pair("openrouter", "anthropic/claude-haiku-5.5"))
+        self.assertFalse(catalog._is_allowed_subagent_pair("groq", "openai/gpt-oss-120b"))
+
+    def test_sync_free_configs_prunes_retired_models_lingering_only_in_env(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_path = tmp_path / "free-router.env"
+            oc_path = tmp_path / "opencode.json"
+            cp_path = tmp_path / "cordis.patch.yml"
+            env_path.write_text(
+                "DEEPSEEK_ASK_MODELS=infron/old:free,infron/live:free\n",
+                encoding="utf-8",
+            )
+            oc_path.write_text(json.dumps({"provider": {"infron": {"models": {"live:free": {}}}}}), encoding="utf-8")
+            cp_path.write_text("- id: a\n  name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'\n  config:\n    allowedModels: []\n", encoding="utf-8")
+            with (
+                mock.patch.object(catalog, "ENV_FILE", env_path),
+                mock.patch.object(catalog, "OPENCODE_JSON", oc_path),
+                mock.patch.object(catalog, "CORDIS_YML", cp_path),
+                mock.patch.object(optimize, "load_history", return_value={"runs": []}),
+            ):
+                changes = catalog._sync_free_configs(
+                    opencode_data={"provider": {"infron": {"models": {"live:free": {}}}}},
+                    cordis_docs=[],
+                    cordis_header="",
+                    catalogs={"infron": {"live:free": {}}},
+                    errors={},
+                    zen_live=[],
+                    env_models={"DEEPSEEK_ASK_MODELS": ["infron/old:free", "infron/live:free"]},
+                    dry_run=False,
+                )
+            self.assertIn("UPDATE free-router.env DEEPSEEK_ASK_MODELS", changes)
+            self.assertEqual(env_path.read_text(encoding="utf-8").strip(), "DEEPSEEK_ASK_MODELS=infron/live:free")
 
 
 if __name__ == "__main__":

@@ -53,12 +53,52 @@ DEFAULT_PROVIDER_HARD_RPD_CAPS: dict[str, int] = {
     "openrouter_paid": 25,
 }
 
+UPSTREAM_BANNER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "subscription_expired",
+        re.compile(
+            r"subscription\s+has\s+expired|available\s+only\s+with\s+a\s+subscription",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "api_key_expired",
+        re.compile(
+            r"\bapi\s*key\s*status\s*:\s*(?:expired|invalid|revoked|disabled)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "upstream_account_error",
+        re.compile(
+            r"^\s*(?:error\s*:\s*)?(?:your\s+)?(?:api\s*key|access\s*token|subscription|account)"
+            r"\s+(?:has\s+)?(?:expired|been\s+suspended|is\s+invalid|is\s+disabled)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "upstream_quota_error",
+        re.compile(
+            r"insufficient[_\s]+quota|rate\s+limit\s+exceeded|"
+            r"^\s*(?:error\s*:\s*)?(?:insufficient\s+balance|quota\s+exceeded|"
+            r"account\s+suspended|billing\s+hard\s+limit)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "upstream_identity_stub",
+        re.compile(
+            r"^\s*(?:you(?:['’]re|\s+are)\s+talking\s+to\s+[\w .+-]{2,40},\s+from\s+[\w .+-]{2,40}\.?|"
+            r"[\w .+-]{2,30}\s+here\.\s+[\w .+-]{2,40}\s+built\s+me\.?|"
+            r"name['’]s\s+[\w .+-]{2,40}\.\s+i\s+come\s+from\s+[\w .+-]{2,40}\.?|"
+            r"i(?:['’]m|\s+am)\s+[\w .+-]{2,40},\s+(?:an?\s+ai\s+)?(?:created|built|made|developed)\s+by\s+[\w .+-]{2,40}\.?)\s*$",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
 UPSTREAM_BANNER_RE = re.compile(
-    r"subscription\s+has\s+expired|api\s*key\s*status\s*:\s*expired|"
-    r"insufficient[_\s]+quota|rate\s+limit\s+exceeded|available\s+only\s+with\s+a\s+subscription|"
-    r"^\s*(?:you(?:'re|\s+are)\s+talking\s+to\s+[\w .+-]{2,40},\s+from\s+[\w .+-]{2,40}\.?|"
-    r"[\w .+-]{2,30}\s+here\.\s+[\w .+-]{2,40}\s+built\s+me\.?|"
-    r"i(?:'m|\s+am)\s+[\w .+-]{2,40},\s+(?:an?\s+ai\s+)?(?:created|built|made|developed)\s+by\s+[\w .+-]{2,40}\.?)\s*$",
+    "|".join(f"(?:{pat.pattern})" for _, pat in UPSTREAM_BANNER_PATTERNS),
     re.IGNORECASE,
 )
 

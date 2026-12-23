@@ -595,26 +595,26 @@ def bench_model(client: ProviderClient, model_id: str, quick: bool = False) -> d
     if r["ok"]:
         content = r["msg"].get("content") or ""
         if not content.strip() and r["msg"].get("reasoning_content"):
-            tasks["bugfix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "rtok": _reasoning_tokens(r["usage"])}
+            tasks["bugfix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
         else:
             code, clean = strip_fences(content)
             p, t, err = run_python_harness(code, BUGFIX_HARNESS, 6)
-            tasks["bugfix"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "rtok": _reasoning_tokens(r["usage"])}
+            tasks["bugfix"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
     else:
-        tasks["bugfix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "rtok": 0}
+        tasks["bugfix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
     # 2. codegen
     r = client.call(model_id, CODEGEN_PROMPT, max_tokens=3072)
     if r["ok"]:
         content = r["msg"].get("content") or ""
         if not content.strip() and r["msg"].get("reasoning_content"):
-            tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "rtok": _reasoning_tokens(r["usage"])}
+            tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
         else:
             code, clean = strip_fences(content)
             p, t, err = run_python_harness(code, CODEGEN_HARNESS, 8)
-            tasks["codegen"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "rtok": _reasoning_tokens(r["usage"])}
+            tasks["codegen"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
     else:
-        tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "rtok": 0}
+        tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
     if not quick:
         # 3. json_analyze
@@ -622,36 +622,40 @@ def bench_model(client: ProviderClient, model_id: str, quick: bool = False) -> d
         if r["ok"]:
             content = r["msg"].get("content") or ""
             if not content.strip() and r["msg"].get("reasoning_content"):
-                tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "rtok": _reasoning_tokens(r["usage"])}
+                tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
             else:
                 p, t, clean, err = eval_json_analyze(content)
-                tasks["json_analyze"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "rtok": _reasoning_tokens(r["usage"])}
+                tasks["json_analyze"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
         else:
-            tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "rtok": 0}
+            tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
         # 4. tools
         r = client.call(model_id, TOOLS_PROMPT, max_tokens=1024, tools=TOOLS_DEF)
         if r["ok"]:
             p, t, err = eval_tools(r["msg"])
-            tasks["tools"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": True, "err": err, "rtok": _reasoning_tokens(r["usage"])}
+            tasks["tools"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": True, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
         else:
-            tasks["tools"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "rtok": 0}
+            tasks["tools"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
     bg = tasks["bugfix"]["score"]
     cg = tasks["codegen"]["score"]
-    ja = tasks.get("json_analyze", {}).get("score", bg)
-    tl = tasks.get("tools", {}).get("score", 0.0)
+    ja = tasks["json_analyze"]["score"] if "json_analyze" in tasks else None
+    tl = tasks["tools"]["score"] if "tools" in tasks else None
 
     lats = [v["latency_s"] for v in tasks.values() if v["latency_s"] > 0]
-    ok_tasks = sum(1 for v in tasks.values() if not str(v["err"]).startswith(("http_", "timeout", "upstream_", "URLError")))
+    ok_tasks = sum(1 for v in tasks.values() if bool(v.get("http_ok")))
     clean_cnt = sum(1 for k in ("bugfix", "codegen", "json_analyze") if k in tasks and tasks[k]["clean"])
     clean_den = sum(1 for k in ("bugfix", "codegen", "json_analyze") if k in tasks)
 
     coding_score = round(0.55 * cg + 0.45 * bg, 4)
-    reasoning_score = round(0.60 * bg + 0.40 * ja, 4)
-    analyze_score = round(0.65 * ja + 0.35 * bg, 4)
-    agent_score = round(0.35 * tl + 0.35 * bg + 0.30 * cg, 4)
-    overall = round(0.30 * cg + 0.30 * bg + 0.20 * ja + 0.20 * tl, 4) if not quick else coding_score
+    reasoning_score = round(0.60 * bg + 0.40 * ja, 4) if ja is not None else None
+    analyze_score = round(0.65 * ja + 0.35 * bg, 4) if ja is not None else None
+    agent_score = round(0.35 * tl + 0.35 * bg + 0.30 * cg, 4) if tl is not None else None
+    overall = (
+        round(0.30 * cg + 0.30 * bg + 0.20 * ja + 0.20 * tl, 4)
+        if (not quick and ja is not None and tl is not None)
+        else coding_score
+    )
 
     return {
         "label": label,
@@ -729,7 +733,11 @@ def print_leaderboard(results: list[dict[str, Any]]) -> None:
         ("TOP ANALYZE / JSON", "analyze"),
         ("TOP AGENT / TOOLS", "agent"),
     ]:
-        top = sorted(results, key=lambda r: (r[key], -r["avg_latency_s"]), reverse=True)[:10]
+        top = sorted(
+            (r for r in results if r.get(key) is not None),
+            key=lambda r: (r[key], -r["avg_latency_s"]),
+            reverse=True,
+        )[:10]
         print(f"\n--- {cat} ---")
         for i, r in enumerate(top, 1):
             print(f"  {i:2d}. {r['label']:<52} {r[key]*100:5.1f}%  ({r['avg_latency_s']:.1f}s)")
