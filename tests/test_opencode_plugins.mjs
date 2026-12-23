@@ -664,6 +664,7 @@ describe("plugin behavior smoke tests", () => {
         dynamicRoutes: false,
         dynamicQuota: true,
         quotaStatePath: quotaPath,
+        routerStatePath: "",
         useSharedState: false,
       },
       session: {
@@ -728,6 +729,7 @@ describe("plugin behavior smoke tests", () => {
         dynamicRoutes: false,
         dynamicQuota: true,
         quotaStatePath: quotaFile,
+        routerStatePath: "",
         useSharedState: false,
         allowPaidP2: false,
       },

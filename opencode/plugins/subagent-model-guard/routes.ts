@@ -355,6 +355,6 @@ export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   fast: "opencode-go/iceman-contributor-free",
   summarizer: "opencode-go/beam-contributor",
   reviewer: "opencode-go/mimo-v2.6-pro",
-  uncensored: "infron/z-ai/glm-5.3-flash-abliterated:free",
+  uncensored: "routeway/gemma-4-26b-a4b-it-chimerax:free",
   compaction: "opencode-go/beam-contributor",
 }
