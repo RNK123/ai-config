@@ -494,7 +494,7 @@ describe("plugin behavior smoke tests", () => {
       throw new Error("rpc timeout")
     }
     dispose = await subagentModelGuard.setup({
-      options: { enabled: true, configPath: TEMPLATE_PATH, useSharedState: false },
+      options: { enabled: true, configPath: TEMPLATE_PATH, dynamicRoutes: false, dynamicQuota: false, useSharedState: false },
       session: {
         get: origGet,
         hook: async () => ({ dispose() {} }),
@@ -515,7 +515,7 @@ describe("plugin behavior smoke tests", () => {
     // CAPPED_PROVIDERS message accuracy check: apinex max 1 worker concurrent.
     let beforeHook2
     const dispose2 = await subagentModelGuard.setup({
-      options: { enabled: true, configPath: TEMPLATE_PATH, useSharedState: false },
+      options: { enabled: true, configPath: TEMPLATE_PATH, dynamicRoutes: false, dynamicQuota: false, useSharedState: false },
       session: {
         get: async () => ({ parentID: null }),
         hook: async () => ({ dispose() {} }),
@@ -1027,7 +1027,7 @@ describe("plugin behavior smoke tests", () => {
     await assert.rejects(
       () =>
         subagentModelGuard.setup({
-          options: { enabled: true, configPath: TEMPLATE_PATH, dynamicQuota: false, useSharedState: false },
+          options: { enabled: true, configPath: TEMPLATE_PATH, dynamicRoutes: false, dynamicQuota: false, useSharedState: false },
           session: {
             get: async () => ({ parentID: null }),
             hook: async (name) => {
