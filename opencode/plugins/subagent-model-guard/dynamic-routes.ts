@@ -136,13 +136,10 @@ function loadJson(filePath: string): any {
   }
 }
 
-function arr(v: any): string[] | null {
-  return Array.isArray(v) && v.every((x) => typeof x === "string") && v.length > 0 ? v.map((x) => String(x).trim().toLowerCase()) : null
-}
-
-function normSet(v: any): Set<string> | null {
-  const a = arr(v)
-  return a ? new Set(a) : null
+function optArr(v: any): string[] | null {
+  return Array.isArray(v) && v.every((x) => typeof x === "string")
+    ? v.map((x) => String(x).trim().toLowerCase()).filter(Boolean)
+    : null
 }
 
 function nonGo(routes: readonly string[], prefix: string): string[] {
@@ -160,78 +157,111 @@ export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now())
   const staticPaidP1Routes = [...PAID_P1_ROUTES]
   const staticPaidP2RouteStrings = STATIC_PAID_P2_ROUTES
 
-  const goOff = normSet(raw.go_off_quota) ?? new Set(GO_OFF_QUOTA_KEYS)
-  const goPro = normSet(raw.go_pro) ?? new Set(GO_PRO_KEYS)
+  const liveGoOff = optArr(raw.go_off_quota)
+  const liveGoPro = optArr(raw.go_pro)
+  const liveFreeRoutes = optArr(raw.free_routes)
+  const liveGoEco = optArr(raw.go_eco)
 
-  const goReviewer = arr(raw.go_reviewer)
-  const paidP1Routes = goReviewer
+  const goOff = liveGoOff !== null ? new Set(liveGoOff) : new Set(GO_OFF_QUOTA_KEYS)
+  const goPro = liveGoPro !== null ? new Set(liveGoPro) : new Set(GO_PRO_KEYS)
+
+  const goReviewer = optArr(raw.go_reviewer)
+  const paidP1Routes = goReviewer !== null
     ? [...new Set([...goReviewer, ...nonGo(staticPaidP1Routes, "opencode-go/")])]
     : [...staticPaidP1Routes]
   const paidP1Keys = new Set(paidP1Routes.map((r) => r.toLowerCase()))
 
-  const goHeavy = arr(raw.go_heavy)
-  const paidP2Routes = goHeavy
+  const goHeavy = optArr(raw.go_heavy)
+  const paidP2Routes = goHeavy !== null
     ? [...new Set([...goHeavy, ...nonGo(staticPaidP2RouteStrings, "opencode-go/")])]
     : [...staticPaidP2RouteStrings]
   const paidP2Keys = new Set(paidP2Routes.map((r) => r.toLowerCase()))
 
-  const freeRoutes = arr(raw.free_routes) ?? []
-  const goEco = arr(raw.go_eco) ?? []
+  const hasLivePool =
+    (liveFreeRoutes !== null && liveFreeRoutes.length > 0) ||
+    goOff.size > 0 ||
+    (liveGoEco !== null && liveGoEco.length > 0) ||
+    goPro.size > 0
+  if (!hasLivePool) return STATIC_ROUTE_OVERLAY
+
+  // Fresh dynamic-routes.json is authoritative: do not union static FREE_UNION_ROUTES
+  // so retired/removed models disappear automatically without editing routes.ts.
+  const freeRoutes = liveFreeRoutes ?? []
+  const goEco = liveGoEco ?? []
   const union = new Set<string>([
     ...freeRoutes,
     ...goOff,
     ...goEco,
     ...goPro,
-    ...FREE_UNION_ROUTES.map((r) => r.trim().toLowerCase()),
   ])
   for (const k of [...union]) {
     if (paidP1Keys.has(k) || paidP2Keys.has(k) || k.startsWith("groq/")) union.delete(k)
   }
+  if (union.size === 0) return STATIC_ROUTE_OVERLAY
   const freeUnionRoutes = [...union]
   const freeKeys = new Set(freeUnionRoutes)
 
+  const rawPools =
+    raw.suggestion_pools && typeof raw.suggestion_pools === "object" && !Array.isArray(raw.suggestion_pools)
+      ? raw.suggestion_pools
+      : null
+  const poolAgents = new Set<string>([...Object.keys(SUGGESTION_POOLS), ...Object.keys(rawPools ?? {})])
   const suggestionPools: Record<string, string[]> = {}
-  for (const [agent, staticPool] of Object.entries(SUGGESTION_POOLS)) {
-    const live = arr(raw?.suggestion_pools?.[agent])
-    if (live) {
-      const out = [...live]
-      for (const r of staticPool) {
-        const n = r.trim().toLowerCase()
-        if (!out.includes(n) && union.has(n)) out.push(n)
-      }
-      suggestionPools[agent] = out
+  for (const agent of poolAgents) {
+    const staticPool = SUGGESTION_POOLS[agent] ?? []
+    const live = optArr(rawPools?.[agent])
+    if (live !== null && live.length > 0) {
+      const filteredLive = [...new Set(live.filter((r) => union.has(r) || (agent === "reviewer" && paidP1Keys.has(r))))]
+      suggestionPools[agent] = filteredLive.length > 0 ? filteredLive : [...freeUnionRoutes]
     } else {
-      suggestionPools[agent] = [...staticPool]
+      const liveStatic = [...new Set(staticPool.map((r) => r.trim().toLowerCase()).filter((r) => union.has(r)))]
+      suggestionPools[agent] = liveStatic.length > 0 ? liveStatic : [...freeUnionRoutes]
     }
   }
 
+  const allAgents = new Set<string>([...Object.keys(AGENT_FREE_KEYS), ...Object.keys(suggestionPools)])
   const agentFreeKeys: Record<string, Set<string>> = {}
-  for (const [agent, base] of Object.entries(AGENT_FREE_KEYS)) {
-    const set = new Set([...base].map((r) => r.toLowerCase()))
-    const liveFree = [...union]
-    const offQuota = [...goOff]
-    const eco = [...goEco]
-    const pro = [...goPro]
-    if (agent === "uncensored") {
-      for (const r of [...liveFree, ...offQuota, ...eco, ...pro]) if (r.includes("uncensored") || r.includes("abliterated") || r.includes("darksoul") || r.includes("chimerax")) set.add(r)
-    } else if (agent === "vision") {
-      for (const r of suggestionPools[agent] ?? []) set.add(r.toLowerCase())
-    } else if (["general", "worker", "boss", "architect", "mega", "fast", "summarizer", "compaction", "explore", "reviewer"].includes(agent)) {
-      for (const r of [...liveFree, ...offQuota, ...eco, ...pro]) set.add(r)
+  for (const agent of allAgents) {
+    const base = AGENT_FREE_KEYS[agent] ?? []
+    const set = new Set<string>()
+    // Keep specialized static capability hints (e.g. vision) only for routes still alive in union
+    for (const r of base) {
+      const norm = r.trim().toLowerCase()
+      if (union.has(norm)) set.add(norm)
     }
-    for (const r of suggestionPools[agent] ?? []) set.add(r.toLowerCase())
+    if (agent === "uncensored") {
+      for (const r of union) if (r.includes("uncensored") || r.includes("abliterated") || r.includes("darksoul") || r.includes("chimerax")) set.add(r)
+    } else if (agent === "vision") {
+      for (const r of suggestionPools[agent] ?? []) if (union.has(r)) set.add(r)
+    } else if (["general", "worker", "boss", "architect", "mega", "fast", "summarizer", "compaction", "explore", "reviewer"].includes(agent)) {
+      for (const r of union) set.add(r)
+    }
+    for (const r of suggestionPools[agent] ?? []) if (union.has(r)) set.add(r)
     agentFreeKeys[agent] = set
   }
 
-  const builtinAgentDefaults = { ...BUILTIN_AGENT_DEFAULTS }
-  if (raw.builtin_agent_defaults && typeof raw.builtin_agent_defaults === "object") {
+  const hasLiveDefaults =
+    raw.builtin_agent_defaults && typeof raw.builtin_agent_defaults === "object" && !Array.isArray(raw.builtin_agent_defaults)
+  const builtinAgentDefaults: Record<string, string> = {}
+  if (hasLiveDefaults) {
     for (const [k, v] of Object.entries(raw.builtin_agent_defaults)) {
-      if (typeof v === "string") builtinAgentDefaults[k] = v
+      if (typeof v === "string" && v.trim()) builtinAgentDefaults[k] = v.trim()
+    }
+  }
+  for (const [k, v] of Object.entries(BUILTIN_AGENT_DEFAULTS)) {
+    if (k in builtinAgentDefaults) continue
+    const norm = v.trim().toLowerCase()
+    if (!hasLiveDefaults || union.has(norm) || paidP1Keys.has(norm) || paidP2Keys.has(norm)) {
+      builtinAgentDefaults[k] = v
     }
   }
 
-  const goPeakMultipliers: Record<string, readonly PeakMultiplierRule[]> = { ...STATIC_GO_PEAK_MULTIPLIERS }
-  if (raw.go_peak_multipliers && typeof raw.go_peak_multipliers === "object") {
+  const hasLivePeakRules =
+    raw.go_peak_multipliers && typeof raw.go_peak_multipliers === "object" && !Array.isArray(raw.go_peak_multipliers)
+  const goPeakMultipliers: Record<string, readonly PeakMultiplierRule[]> = hasLivePeakRules
+    ? {}
+    : { ...STATIC_GO_PEAK_MULTIPLIERS }
+  if (hasLivePeakRules) {
     for (const [k, v] of Object.entries(raw.go_peak_multipliers)) {
       if (Array.isArray(v)) goPeakMultipliers[k.trim().toLowerCase()] = v as PeakMultiplierRule[]
     }

@@ -759,4 +759,120 @@ describe("plugin behavior smoke tests", () => {
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  test("readDynamicRoutes treats fresh dynamic-routes.json as authoritative without leaking retired static routes", async () => {
+    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-auth-"))
+    try {
+      const nowSec = Math.floor(Date.now() / 1000)
+      const dynPath = join(tmpDir, "dynamic-routes.json")
+      writeFileSync(
+        dynPath,
+        JSON.stringify({
+          version: 1,
+          generated_at: nowSec,
+          go_off_quota: ["opencode-go/beam-contributor"],
+          go_eco: ["opencode-go/future-eco-v9"],
+          go_pro: [],
+          go_reviewer: ["opencode-go/qwen4-max"],
+          go_heavy: ["opencode-go/gemini-4-argon"],
+          go_peak_multipliers: {},
+          free_routes: ["inferaft/deepseek-v4.1-flash", "groq/openai/gpt-oss-120b"],
+          suggestion_pools: {
+            worker: ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor"],
+            vision: ["opencode-go/beam-contributor"],
+          },
+          builtin_agent_defaults: {
+            default: "inferaft/deepseek-v4.1-flash",
+            worker: "inferaft/deepseek-v4.1-flash",
+          },
+        }),
+      )
+
+      const overlay = dynMod.readDynamicRoutes(dynPath, nowSec * 1000)
+      assert.equal(overlay.stale, false)
+      assert.deepEqual(
+        [...overlay.freeUnionRoutes].sort(),
+        ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor", "opencode-go/future-eco-v9"],
+      )
+      assert.equal(overlay.goProKeys.size, 0, "explicit empty go_pro must not leak static GO_PRO_KEYS")
+      assert.deepEqual(overlay.suggestionPools.worker, ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor"])
+      for (const r of overlay.suggestionPools.architect ?? []) {
+        assert.ok(overlay.freeKeys.has(r), `omitted agent pool must not leak retired route ${r}`)
+      }
+      for (const [agent, keys] of Object.entries(overlay.agentFreeKeys)) {
+        for (const k of keys) {
+          assert.ok(overlay.freeKeys.has(k), `agentFreeKeys.${agent} must not leak retired route ${k}`)
+        }
+      }
+      assert.equal(Object.keys(overlay.goPeakMultipliers).length, 0, "explicit empty go_peak_multipliers must not leak static rules")
+
+      // Retired route from static routes.ts (not in dynamic-routes.json) must be rejected by subagent-model-guard
+      const retiredStatic = dynMod.STATIC_ROUTE_OVERLAY.freeUnionRoutes.find((r) => !overlay.freeKeys.has(r))
+      assert.ok(retiredStatic, "expected at least one static route absent from minimal live fixture")
+      let beforeHook = null
+      const dispose = await subagentModelGuard.setup({
+        options: {
+          enabled: true,
+          configPath: TEMPLATE_PATH,
+          dynamicRoutes: true,
+          dynamicRoutesPath: dynPath,
+          dynamicQuota: false,
+          useSharedState: false,
+          allowUnknownRoutes: false,
+        },
+        session: {
+          get: async () => ({ parentID: null }),
+          hook: async () => ({ dispose() {} }),
+        },
+        tool: {
+          hook: async (name, fn) => {
+            if (name === "execute.before") beforeHook = fn
+            return { dispose() {} }
+          },
+        },
+        event: { subscribe: async () => ({ dispose() {} }) },
+      })
+      try {
+        await assert.rejects(
+          () => beforeHook({ tool: "task", sessionID: "s_ret", messageID: "m_ret", input: { agent: "worker", model: retiredStatic } }),
+          (err) => {
+            const msg = String(err?.message || err)
+            assert.match(msg, /hors matrice/i)
+            assert.match(msg, /inferaft\/deepseek-v4\.1-flash/)
+            assert.doesNotMatch(msg, /apinex\/free\/qwen-3\.8-max/)
+            return true
+          },
+        )
+      } finally {
+        dispose()
+      }
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  test("readDynamicRoutes falls back safely to STATIC_ROUTE_OVERLAY when missing, stale, or empty", async () => {
+    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-fallback-"))
+    try {
+      const nowSec = Math.floor(Date.now() / 1000)
+      assert.equal(dynMod.readDynamicRoutes(join(tmpDir, "missing.json"), nowSec * 1000).stale, true)
+
+      const stalePath = join(tmpDir, "stale.json")
+      writeFileSync(stalePath, JSON.stringify({ version: 1, generated_at: nowSec - 8 * 86400, free_routes: ["inferaft/deepseek-v4.1-flash"] }))
+      assert.equal(dynMod.readDynamicRoutes(stalePath, nowSec * 1000).stale, true)
+
+      const emptyPath = join(tmpDir, "empty.json")
+      writeFileSync(
+        emptyPath,
+        JSON.stringify({ version: 1, generated_at: nowSec, free_routes: [], go_off_quota: [], go_eco: [], go_pro: [] }),
+      )
+      const emptyOverlay = dynMod.readDynamicRoutes(emptyPath, nowSec * 1000)
+      assert.equal(emptyOverlay.stale, true)
+      assert.ok(emptyOverlay.freeUnionRoutes.length > 0)
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })
