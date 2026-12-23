@@ -24,10 +24,6 @@ from typing import Any
 HOME = Path.home()
 HOME_STR = str(HOME)
 REPO_DIR = Path(__file__).resolve().parent.parent
-_FR_SRC = str(REPO_DIR / "free-router" / "src")
-if _FR_SRC not in sys.path:
-    sys.path.insert(0, _FR_SRC)
-import autoconfig as ds_autoconfig  # noqa: E402
 
 PLACEHOLDER_RE = re.compile(r"^__YOUR_")
 DSH_ACCOUNT_RE = re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")
@@ -36,6 +32,7 @@ YAML_KV_RE = re.compile(r'^(\s*)(?:-\s*)?(["\']?)([A-Za-z0-9_.-]+)\2(\s*:\s*)(.*
 
 ALL_COMPONENTS = (
     "codegraph",
+    "rtk",
     "devtools",
     "git-hooks",
     "antigravity",
@@ -94,8 +91,18 @@ _ENV_KEY_TO_PROVIDER: dict[str, str] = {
 }
 
 
+def _load_autoconfig() -> Any:
+    """Lazy-import free-router/src/autoconfig.py so --help and --only bin work without it."""
+    fr_src = str(REPO_DIR / "free-router" / "src")
+    if fr_src not in sys.path:
+        sys.path.insert(0, fr_src)
+    import autoconfig as ds_autoconfig  # noqa: E402
+
+    return ds_autoconfig
+
+
 def _match_provider_hint(hint: str) -> str | None:
-    return ds_autoconfig.match_provider_alias(hint)
+    return _load_autoconfig().match_provider_alias(hint)
 
 
 def discover_local_api_keys() -> dict[str, str]:
@@ -104,7 +111,7 @@ def discover_local_api_keys() -> dict[str, str]:
     Delegates to free-router/src/autoconfig.py so provider aliases and DEEPSEEK_API_KEY
     vs tokenlab disambiguation share one source of truth.
     """
-    return ds_autoconfig.discover_local_api_keys(home=HOME, include_meta=True, probe_local=False)
+    return _load_autoconfig().discover_local_api_keys(home=HOME, include_meta=True, probe_local=False)
 
 
 def read_text_safe(path: Path) -> str | None:
@@ -235,6 +242,7 @@ class Tracker:
         self.updated = 0
         self.unchanged = 0
         self.missing_placeholders: list[str] = []
+        self.errors: list[str] = []
 
     @property
     def prefix(self) -> str:
@@ -250,24 +258,27 @@ class Tracker:
         else:
             self.unchanged += 1
 
+    def record_error(self, msg: str) -> None:
+        print(f"{self.prefix}[ERROR] {msg}", file=sys.stderr)
+        self.errors.append(msg)
+
     def write(self, path: Path, content: str, *, executable: bool = False, mode: int | None = None) -> None:
         """Write a text file atomically with backup + dry-run + mode-drift reporting."""
         exists = path.is_file()
-        target_mode = mode if mode is not None else (0o755 if executable else None)
+        target_mode = mode if mode is not None else (0o755 if executable else 0o644)
         if exists:
             current = read_text_safe(path)
             if current is not None and current == content:
-                if target_mode is not None:
-                    try:
-                        actual_mode = stat.S_IMODE(path.stat().st_mode)
-                    except OSError:
-                        actual_mode = target_mode
-                    if actual_mode != target_mode:
-                        print(f"{self.prefix}[CHMOD] {path} ({oct(actual_mode)} -> {oct(target_mode)})")
-                        self.updated += 1
-                        if not self.dry_run:
-                            path.chmod(target_mode)
-                        return
+                try:
+                    actual_mode = stat.S_IMODE(path.stat().st_mode)
+                except OSError:
+                    actual_mode = target_mode
+                if actual_mode != target_mode:
+                    print(f"{self.prefix}[CHMOD] {path} ({oct(actual_mode)} -> {oct(target_mode)})")
+                    self.updated += 1
+                    if not self.dry_run:
+                        path.chmod(target_mode)
+                    return
                 self._record("unchanged", path)
                 return
             self._record("update", path)
@@ -280,11 +291,22 @@ class Tracker:
         write_file(path, content, executable=executable, mode=mode)
 
     def copy(self, src: Path, dst: Path, *, executable: bool = False) -> None:
-        """Copy a binary/text file with backup + dry-run support."""
+        """Copy a binary/text file with backup + dry-run + mode-drift support."""
         if not src.is_file():
             print(f"{self.prefix}[WARN] source not found: {src}", file=sys.stderr)
             return
         if dst.is_file() and files_identical(src, dst):
+            try:
+                expected_mode = 0o755 if executable else stat.S_IMODE(src.stat().st_mode)
+                actual_mode = stat.S_IMODE(dst.stat().st_mode)
+            except OSError:
+                expected_mode = actual_mode = 0
+            if actual_mode != expected_mode:
+                print(f"{self.prefix}[CHMOD] {dst} ({oct(actual_mode)} -> {oct(expected_mode)})")
+                self.updated += 1
+                if not self.dry_run:
+                    dst.chmod(expected_mode)
+                return
             self._record("unchanged", dst)
             return
         action = "update" if dst.is_file() else "create"
@@ -307,6 +329,11 @@ class Tracker:
             print("The following placeholders still need your own values:")
             for key in self.missing_placeholders:
                 print(f"  - {key}")
+        if self.errors:
+            print()
+            print(f"Errors ({len(self.errors)}):", file=sys.stderr)
+            for err in self.errors:
+                print(f"  - {err}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -370,23 +397,28 @@ def apply_codegraph(tr: Tracker) -> None:
             timeout=120,
         )
     except Exception as exc:
-        print(f"[WARN] CodeGraph install failed ({exc}); skipping MCP wiring.", file=sys.stderr)
+        tr.record_error(f"CodeGraph install failed ({exc}); skipping MCP wiring.")
         return
 
     cg_bin = find_codegraph_bin()
     if res.returncode != 0 or not cg_bin:
-        print(
-            "[WARN] CodeGraph install did not complete; skipping MCP wiring. "
-            f"Retry manually: curl -fsSL {CODEGRAPH_INSTALL_URL} | sh && codegraph telemetry off",
-            file=sys.stderr,
+        tr.record_error(
+            "CodeGraph install did not complete; skipping MCP wiring. "
+            f"Retry manually: curl -fsSL {CODEGRAPH_INSTALL_URL} | sh && codegraph telemetry off"
         )
         return
 
     tr.created += 1
     try:
-        subprocess.run([cg_bin, "telemetry", "off"], check=False, timeout=15)
-    except Exception:
-        pass
+        tel_res = subprocess.run([cg_bin, "telemetry", "off"], check=False, timeout=15)
+        if tel_res.returncode != 0:
+            print(
+                f"[WARN] 'codegraph telemetry off' exited with code {tel_res.returncode}; "
+                "run it manually to disable telemetry.",
+                file=sys.stderr,
+            )
+    except Exception as exc:
+        print(f"[WARN] 'codegraph telemetry off' failed ({exc}); run it manually.", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +431,188 @@ def _find_tool(name: str) -> str | None:
     if local_bin.is_file() and os.access(local_bin, os.X_OK):
         return str(local_bin)
     return shutil.which(name)
+
+
+DEVTOOL_SHA256: dict[str, str] = {}
+_GH_RELEASE_RE = re.compile(
+    r"^https://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)$"
+)
+_CHECKSUM_ASSET_NAMES = ("SHA256SUMS", "SHA256SUMS.txt", "checksums.txt", "CHECKSUMS.txt")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _safe_extract_zip(zf: Any, dest: Path) -> None:
+    """Safely extract a ZipFile, rejecting absolute paths, traversal, and symlinks."""
+    dest_resolved = dest.resolve()
+    for info in zf.infolist():
+        name = info.filename
+        if not name or name.startswith(("/", "\\")) or ".." in Path(name).parts:
+            raise ValueError(f"unsafe zip member path: {name!r}")
+        if ":" in Path(name).parts[0]:
+            raise ValueError(f"unsafe zip member drive path: {name!r}")
+        file_type = stat.S_IFMT(info.external_attr >> 16)
+        if file_type == stat.S_IFLNK:
+            raise ValueError(f"unsafe symlink entry in zip archive: {name!r}")
+        target = (dest_resolved / name).resolve()
+        if target != dest_resolved and dest_resolved not in target.parents:
+            raise ValueError(f"zip member escapes destination: {name!r}")
+    zf.extractall(dest_resolved)
+
+
+def _safe_extract_tar(tf: Any, dest: Path) -> None:
+    """Safely extract a TarFile, rejecting traversal, special files, and escaping links."""
+    dest_resolved = dest.resolve()
+    members = tf.getmembers()
+    for member in members:
+        name = member.name
+        if not name or name.startswith(("/", "\\")) or ".." in Path(name).parts:
+            raise ValueError(f"unsafe tar member path: {name!r}")
+        if member.isdev() or member.isfifo():
+            raise ValueError(f"unsafe special file in tar archive: {name!r}")
+        target = (dest_resolved / name).resolve()
+        if target != dest_resolved and dest_resolved not in target.parents:
+            raise ValueError(f"tar member escapes destination: {name!r}")
+        if member.issym():
+            link_raw = member.linkname
+            if link_raw.startswith(("/", "\\")):
+                raise ValueError(f"unsafe absolute symlink in tar archive: {name!r} -> {link_raw!r}")
+            link_target = (target.parent / link_raw).resolve()
+            if link_target != dest_resolved and dest_resolved not in link_target.parents:
+                raise ValueError(f"tar symlink escapes destination: {name!r} -> {link_raw!r}")
+        elif member.islnk():
+            link_raw = member.linkname
+            if link_raw.startswith(("/", "\\")) or ".." in Path(link_raw).parts:
+                raise ValueError(f"unsafe hardlink in tar archive: {name!r} -> {link_raw!r}")
+            link_target = (dest_resolved / link_raw).resolve()
+            if link_target != dest_resolved and dest_resolved not in link_target.parents:
+                raise ValueError(f"tar hardlink escapes destination: {name!r} -> {link_raw!r}")
+    if sys.version_info >= (3, 12):
+        tf.extractall(dest_resolved, members=members, filter="data")
+    else:
+        tf.extractall(dest_resolved, members=members)
+
+
+def _parse_checksum_text(text: str, asset_name: str) -> str | None:
+    """Extract a SHA-256 hex digest for asset_name from a checksum file."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    if len(lines) == 1:
+        tok = lines[0].split()[0]
+        if _SHA256_HEX_RE.match(tok):
+            return tok.lower()
+    for line in lines:
+        parts = line.split(None, 1)
+        if len(parts) == 2 and _SHA256_HEX_RE.match(parts[0]):
+            fname = parts[1].lstrip("*").strip()
+            if Path(fname).name == asset_name:
+                return parts[0].lower()
+    return None
+
+
+def _fetch_release_sha256(name: str, url: str) -> str | None:
+    """Return pinned SHA-256 digest or fetch one from GitHub release asset metadata/checksums."""
+    pinned = DEVTOOL_SHA256.get(name)
+    if pinned:
+        return pinned.lower()
+    match = _GH_RELEASE_RE.match(url)
+    if not match:
+        return None
+    owner, repo, tag, asset_name = match.groups()
+    import urllib.request
+
+    api_url = f"https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}"
+    req = urllib.request.Request(
+        api_url,
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "ai-config-apply"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            meta = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+    assets = meta.get("assets") or []
+    for asset in assets:
+        if asset.get("name") == asset_name:
+            digest = str(asset.get("digest") or "")
+            if digest.startswith("sha256:") and _SHA256_HEX_RE.match(digest[7:]):
+                return digest[7:].lower()
+    checksum_candidates = {
+        f"{asset_name}.sha256",
+        f"{asset_name}.sha256sum",
+        *_CHECKSUM_ASSET_NAMES,
+    }
+    for asset in assets:
+        aname = str(asset.get("name") or "")
+        dl_url = str(asset.get("browser_download_url") or "")
+        if aname in checksum_candidates and dl_url:
+            try:
+                with urllib.request.urlopen(dl_url, timeout=20) as resp:
+                    text = resp.read().decode("utf-8", errors="replace")
+                parsed = _parse_checksum_text(text, asset_name)
+                if parsed:
+                    return parsed
+            except Exception:
+                continue
+    return None
+
+
+def _verify_sha256(archive: Path, expected: str) -> str:
+    """Compute SHA-256 of archive and raise RuntimeError if it does not match expected."""
+    import hashlib
+
+    h = hashlib.sha256()
+    with archive.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    actual = h.hexdigest().lower()
+    if actual != expected.lower():
+        raise RuntimeError(f"SHA-256 mismatch: expected {expected.lower()}, got {actual}")
+    return actual
+
+
+def _atomic_replace_dir(src_dir: Path, dst_dir: Path) -> None:
+    """Atomically install src_dir at dst_dir via sibling staging + os.replace with rollback."""
+    import uuid
+
+    dst_dir.parent.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex[:8]
+    staging = dst_dir.parent / f".{dst_dir.name}.staging.{os.getpid()}.{token}"
+    backup = dst_dir.parent / f".{dst_dir.name}.old.{os.getpid()}.{token}"
+    try:
+        shutil.copytree(src_dir, staging, symlinks=True)
+        moved_old = False
+        if dst_dir.exists() or dst_dir.is_symlink():
+            os.replace(dst_dir, backup)
+            moved_old = True
+        try:
+            os.replace(staging, dst_dir)
+        except Exception:
+            if moved_old and backup.exists():
+                os.replace(backup, dst_dir)
+            raise
+        if moved_old:
+            if backup.is_dir() and not backup.is_symlink():
+                shutil.rmtree(backup, ignore_errors=True)
+            else:
+                backup.unlink(missing_ok=True)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+
+def _atomic_symlink(target: Path, link: Path) -> None:
+    """Atomically create or replace a symlink via temp sibling + os.replace."""
+    import uuid
+
+    tmp_link = link.parent / f".{link.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    try:
+        tmp_link.symlink_to(target)
+        os.replace(tmp_link, link)
+    finally:
+        if tmp_link.is_symlink() or tmp_link.exists():
+            try:
+                tmp_link.unlink()
+            except OSError:
+                pass
 
 
 def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
@@ -424,37 +638,38 @@ def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
     bin_dir.mkdir(parents=True, exist_ok=True)
     print(f"[INSTALL] Downloading {name} from {url} ...")
     try:
+        expected_sha = _fetch_release_sha256(name, url)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             archive = tmp_path / "pkg"
             with urllib.request.urlopen(url, timeout=90) as resp, archive.open("wb") as out:
                 shutil.copyfileobj(resp, out)
+            if expected_sha:
+                actual = _verify_sha256(archive, expected_sha)
+                print(f"[VERIFY] {name} SHA-256 verified ({actual[:12]}...)")
+            else:
+                print(
+                    f"[WARN] No published SHA-256 checksum available for {name}; "
+                    "proceeding without digest verification.",
+                    file=sys.stderr,
+                )
             extract_dir = tmp_path / "ext"
             extract_dir.mkdir()
             if kind == "zip":
                 with zipfile.ZipFile(archive) as zf:
-                    zf.extractall(extract_dir)
+                    _safe_extract_zip(zf, extract_dir)
             else:
                 with tarfile.open(archive, "r:gz") as tf:
-                    if sys.version_info >= (3, 12):
-                        tf.extractall(extract_dir, filter="tar")
-                    else:
-                        tf.extractall(extract_dir)
+                    _safe_extract_tar(tf, extract_dir)
 
             if kind == "mold":
                 roots = [p for p in extract_dir.iterdir() if p.is_dir()]
                 if not roots:
                     raise RuntimeError("unexpected mold archive layout")
                 opt_mold = HOME / ".local/opt/mold"
-                opt_mold.parent.mkdir(parents=True, exist_ok=True)
-                if opt_mold.exists():
-                    shutil.rmtree(opt_mold)
-                shutil.move(str(roots[0]), str(opt_mold))
+                _atomic_replace_dir(roots[0], opt_mold)
                 for link_name in ("mold", "ld.mold"):
-                    link = bin_dir / link_name
-                    if link.is_symlink() or link.exists():
-                        link.unlink()
-                    link.symlink_to(opt_mold / "bin" / link_name)
+                    _atomic_symlink(opt_mold / "bin" / link_name, bin_dir / link_name)
             else:
                 matches = [p for p in extract_dir.rglob(name) if p.is_file()]
                 if not matches:
@@ -462,17 +677,29 @@ def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
                 copy_file_preserve(matches[0], bin_dir / name, executable=True)
         tr.created += 1
     except Exception as exc:
-        print(f"[WARN] {name} install failed ({exc}); skipping.", file=sys.stderr)
+        tr.record_error(f"{name} install failed: {exc}")
 
 
-def apply_devtools(tr: Tracker) -> None:
-    """Install lean RTK config and user-space CLI optimizers (rtk, ast-grep, sccache, mold)."""
+def apply_rtk(tr: Tracker) -> None:
+    """Install lean RTK config and rtk binary."""
     rtk_cfg_src = REPO_DIR / "rtk" / "config.toml"
     if rtk_cfg_src.is_file():
         content = expand_home(read_text_safe(rtk_cfg_src) or "")
         tr.write(HOME / ".config/rtk/config.toml", content)
 
+    rtk_entry = DEVTOOL_RELEASES.get("rtk")
+    if rtk_entry:
+        _install_release_tool("rtk", rtk_entry[0], rtk_entry[1], tr)
+
+
+def apply_devtools(tr: Tracker, *, include_rtk: bool = True) -> None:
+    """Install lean RTK config and user-space CLI optimizers (rtk, ast-grep, sccache, mold)."""
+    if include_rtk:
+        apply_rtk(tr)
+
     for name, (url, kind) in DEVTOOL_RELEASES.items():
+        if name == "rtk":
+            continue
         _install_release_tool(name, url, kind, tr)
 
 
@@ -495,19 +722,46 @@ def apply_git_hooks(tr: Tracker) -> None:
             tr.write(dst_dir / name, content, executable=True)
 
     # Set core.hooksPath only if currently unset (never clobber a custom path).
-    try:
-        current = subprocess.check_output(
-            ["git", "config", "--global", "core.hooksPath"],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-    except Exception:
-        current = ""
-    if not current:
+    cfg_res = subprocess.run(
+        ["git", "config", "--global", "core.hooksPath"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if cfg_res.returncode == 0:
+        current = cfg_res.stdout.strip()
+        if current:
+            try:
+                cur_resolved = Path(current).expanduser().resolve()
+                dst_resolved = dst_dir.resolve()
+            except OSError:
+                cur_resolved = Path(current)
+                dst_resolved = dst_dir
+            if cur_resolved != dst_resolved:
+                print(
+                    f"{tr.prefix}[WARN] global core.hooksPath is set to '{current}', "
+                    f"which overrides installed hooks in '{dst_dir}'.",
+                    file=sys.stderr,
+                )
+    elif cfg_res.returncode == 1:
+        # Key is unset (normal git exit code 1)
         if tr.dry_run:
             print(f"{tr.prefix}[GIT] would set global core.hooksPath = {dst_dir}")
         else:
-            subprocess.run(["git", "config", "--global", "core.hooksPath", str(dst_dir)], check=False)
+            set_res = subprocess.run(
+                ["git", "config", "--global", "core.hooksPath", str(dst_dir)],
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if set_res.returncode != 0:
+                tr.record_error(
+                    f"failed to set global core.hooksPath ({set_res.stderr.strip() or set_res.returncode})"
+                )
+    else:
+        tr.record_error(
+            f"failed to read global core.hooksPath ({cfg_res.stderr.strip() or cfg_res.returncode})"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1077,11 +1331,14 @@ def main() -> int:
         codegraph_planned=("codegraph" in components),
     )
 
+    rtk_already = "rtk" in components
     for comp in components:
         if comp == "codegraph":
             apply_codegraph(tr)
+        elif comp == "rtk":
+            apply_rtk(tr)
         elif comp == "devtools":
-            apply_devtools(tr)
+            apply_devtools(tr, include_rtk=not rtk_already)
         elif comp == "git-hooks":
             apply_git_hooks(tr)
         elif comp == "antigravity":
@@ -1098,24 +1355,29 @@ def main() -> int:
             apply_systemd(tr, enable=args.enable_systemd)
 
     if "free-router" in components or "opencode" in components:
-        ac = ds_autoconfig.run_autoconfig(
-            home=HOME,
-            dry_run=tr.dry_run,
-            probe_live=not args.no_probe,
-            probe_local=not args.no_probe,
-            include_paid_fallback=args.include_paid_fallback,
-        )
-        provs = ac.get("discovered_providers") or {}
-        changes = ac.get("changes") or []
-        print(
-            f"{tr.prefix}autoconfig: {len(provs)} provider(s), "
-            f"{ac.get('models_count', 0)} model(s), {len(changes)} change(s)"
-        )
-        for ch in changes:
-            print(f"{tr.prefix}  * {ch}")
+        try:
+            ds_autoconfig = _load_autoconfig()
+        except Exception as exc:
+            tr.record_error(f"failed to import free-router/src/autoconfig.py: {exc}")
+        else:
+            ac = ds_autoconfig.run_autoconfig(
+                home=HOME,
+                dry_run=tr.dry_run,
+                probe_live=not args.no_probe,
+                probe_local=not args.no_probe,
+                include_paid_fallback=args.include_paid_fallback,
+            )
+            provs = ac.get("discovered_providers") or {}
+            changes = ac.get("changes") or []
+            print(
+                f"{tr.prefix}autoconfig: {len(provs)} provider(s), "
+                f"{ac.get('models_count', 0)} model(s), {len(changes)} change(s)"
+            )
+            for ch in changes:
+                print(f"{tr.prefix}  * {ch}")
 
     tr.summary()
-    return 0
+    return 1 if tr.errors else 0
 
 
 if __name__ == "__main__":

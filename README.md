@@ -55,11 +55,11 @@ systemd/
 
 - Every API key, token, password, account ID, and personal `$HOME` path is stripped or templated (`__YOUR_*__`, `$HOME`, `<YOUR_ACCOUNT_ID>`) before anything is written into the repo.
 - `export-sync.py` harvests live local secrets **in memory only** from `~/.gemini/config/free-router.env`, `~/.config/opencode/opencode.json`, `~/.config/opencode/service.json`, `~/.gemini/config/mcp_config.json`, and `~/.dsh/profiles/desktop/cordis.patch.yml` (including `DSH_OPENCODE_GO_ACCOUNT_*` IDs and any literal YAML secrets).
-- Every exported payload is sanitized and scanned **in memory before writing a single byte** into the repo, then written atomically via sibling temp files + `os.replace()`.
-- Before staging, committing, or pushing, it also scans the full repo tree against **both**:
+- Every exported payload **and** the existing repository tree are sanitized and scanned **before writing a single byte** into the repo, then written atomically via sibling temp files + `os.replace()`.
+- Before staging, committing, or pushing (and again after any `git pull --rebase` before retrying a push), it scans the full repo tree against **both**:
   - the exact-match blocklist of every harvested live secret, and
-  - high-confidence secret regexes (OpenRouter, Anthropic, OpenAI, Groq, xAI, Perplexity, GitHub, Google API & OAuth `ya29.`, AWS, Slack, NVIDIA NIM, HuggingFace, Cerebras, 3-part JWT, private key blocks, `Bearer` literals, unredacted DSH account IDs).
-- Any hit prints `ABORT: Potential secret/PII leak detected` and exits with **code 2** — nothing is written (on pre-write hit), committed, or pushed.
+  - high-confidence secret regexes (OpenRouter, Anthropic, OpenAI, Groq, xAI, Perplexity, GitHub, GitLab `glpat-`, npm `npm_`, PyPI `pypi-`, Google API & OAuth `ya29.`, AWS, Slack incl. `xoxe-`, NVIDIA NIM, HuggingFace, Cerebras, 3-part JWT, private key blocks, `Bearer` literals, basic-auth URLs, unredacted DSH account IDs).
+- Any hit (including unexpected unignored symlinks or non-UTF-8/binary files) prints `ABORT: Potential secret/PII leak detected` and exits with **code 2** — nothing is written, committed, or pushed.
 - `.gitignore` excludes `*.env`, `service.json`, logs, locks, runtime caches, and benchmark/router state files.
 - Export/sync runs are serialized through `${XDG_RUNTIME_DIR}/ai-config-sync.lock` (fallback `/tmp/ai-config-sync-<uid>.lock`), opened with `O_CREAT | O_RDWR | O_NOFOLLOW` mode `0600`.
 
@@ -75,12 +75,15 @@ python3 scripts/apply-config.py --dry-run
 # 2) Apply without overwriting local secrets
 python3 scripts/apply-config.py
 
-# 3) Or limit scope / install timers
+# 3) Or limit scope / install timers (`rtk` is also selectable standalone)
 python3 scripts/apply-config.py --only free-router,opencode
+python3 scripts/apply-config.py --only rtk
 python3 scripts/apply-config.py --enable-systemd
 ```
 
-`apply-config.py` merges template values into your existing configs using atomic writes (`0600` from creation on secret files) and refuses to overwrite malformed local JSON. It installs `bin/{bg-build,bench-run,ai-config-sync}` and `systemd/` units (`free-router-*` and `ai-config-sync.{service,timer}`); `--enable-systemd` reloads `systemd --user` and enables/starts all installed timers. It also automatically installs [CodeGraph](https://github.com/colbymchenry/codegraph) (100% local SQLite code graph, telemetry disabled, `.codegraph/` added to global Git ignore) and wires it into Antigravity & OpenCode; agents then auto-index any medium/large Git repo (50–5,000 tracked files) on first use without touching `git status`.
+`apply-config.py` merges template values into your existing configs using atomic writes (`0600` from creation on secret files) and refuses to overwrite malformed local JSON. It installs `bin/{bg-build,bench-run,ai-config-sync}`, `rtk` config (`--only rtk` or via `devtools`), and `systemd/` units (`free-router-*` and `ai-config-sync.{service,timer}`); `--enable-systemd` reloads `systemd --user` and enables/starts all installed timers. Downloaded devtool release archives are extracted with strict path/symlink validation, verified against published SHA-256 digests when available (failing on mismatch), and `mold` is swapped atomically with rollback. It also automatically installs [CodeGraph](https://github.com/colbymchenry/codegraph) (100% local SQLite code graph, telemetry disabled, `.codegraph/` added to global Git ignore) and wires it into Antigravity & OpenCode; agents then auto-index any medium/large Git repo (50–5,000 tracked files) on first use without touching `git status`.
+
+Note: the local Antigravity MCP UI plugin `free-router-dashboard` (`~/.gemini/config/plugins/free-router-dashboard/`) is currently **not mirrored** in this repository (`antigravity/plugins.json` tracks external public plugin remotes such as `antigravity-quota-guard` only). Mirroring it is a separate follow-up decision.
 
 After applying, the summary lists every unresolved placeholder. Fill those in on the target machine:
 

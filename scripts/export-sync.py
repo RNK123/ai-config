@@ -59,10 +59,14 @@ HARD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("xAI key", re.compile(r"xai-[A-Za-z0-9_-]{20,}")),
     ("Perplexity key", re.compile(r"pplx-[A-Za-z0-9_-]{20,}")),
     ("GitHub token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
+    ("GitLab token", re.compile(r"glpat-[A-Za-z0-9_-]{20,}")),
+    ("npm token", re.compile(r"npm_[A-Za-z0-9]{20,}")),
+    ("PyPI token", re.compile(r"pypi-[A-Za-z0-9_-]{20,}")),
     ("Google API key", re.compile(r"AIza[0-9A-Za-z_-]{30,}")),
     ("Google OAuth token", re.compile(r"ya29\.[0-9A-Za-z._-]{20,}")),
     ("AWS access key", re.compile(r"AKIA[0-9A-Z]{16}")),
     ("Slack token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{16,}")),
+    ("Slack xoxe token", re.compile(r"xoxe-[0-9A-Za-z-]{16,}")),
     ("NVIDIA NIM key", re.compile(r"nvapi-[A-Za-z0-9_-]{20,}")),
     ("HuggingFace token", re.compile(r"hf_[A-Za-z0-9]{20,}")),
     ("Cerebras key", re.compile(r"csk-[A-Za-z0-9]{20,}")),
@@ -70,6 +74,7 @@ HARD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("Unredacted DSH Go account ID", re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")),
     ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |)?PRIVATE KEY-----")),
     ("Bearer literal", re.compile(r"Bearer\s+[A-Za-z0-9._-]{24,}")),
+    ("Basic-auth URL", re.compile(r"https?://[^/\s:@]+:[^/\s@]+@")),
 ]
 
 DSH_ACCOUNT_RE = re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")
@@ -77,8 +82,11 @@ YAML_KV_RE = re.compile(r'^(\s*(?:-\s*)?)(["\']?)([A-Za-z0-9_.-]+)\2(\s*:\s*)(.+
 
 # Files/dirs inside repo to skip when scanning
 SCAN_SKIP_DIRS = {".git", "__pycache__", "node_modules"}
-# Scripts that intentionally mention regex patterns or paths
+# Files whose HARD_SECRET_REGEXES definition block lines are exempt from regex self-matching.
+# HOME_STR and live-secret checks are NEVER exempted anywhere.
 SCAN_SELF_ALLOW_FILES = {"scripts/export-sync.py"}
+_REGEX_DEF_LINE_RE = re.compile(r'^\s*\("[^"]+",\s*re\.compile\(r".*"\)\),?\s*$')
+_REGEX_BLOCK_START_RE = re.compile(r"^HARD_SECRET_REGEXES\b.*=\s*\[")
 # Mirrored directory trees where stale files are pruned during export
 MIRRORED_DIRS = (
     ("free-router/src", ".gemini/config/free-router", {".py"}),
@@ -410,7 +418,7 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
             add_file(
                 f"antigravity/hooks/{hook_src.name}",
                 sanitize_text_file(hook_src, special_ts=(hook_src.suffix in (".mjs", ".js"))),
-                executable=True,
+                executable=os.access(hook_src, os.X_OK),
             )
 
     agy_skills_dst, agy_skills_home, agy_skills_exts = MIRRORED_DIRS[2]
@@ -513,6 +521,12 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
     return plan
 
 
+def _is_skipped_mirror_path(path: Path, base_dir: Path) -> bool:
+    """Return True if a path inside a mirrored dir is a skipped cache dir or *.pyc file."""
+    rel_parts = path.relative_to(base_dir).parts
+    return any(part in SCAN_SKIP_DIRS for part in rel_parts) or path.name.endswith(".pyc")
+
+
 def apply_export_plan(plan: dict[str, tuple[str, bool]]) -> None:
     """Atomically write all planned files and prune stale files in mirrored directories."""
     for rel, (content, is_exec) in sorted(plan.items()):
@@ -525,10 +539,14 @@ def apply_export_plan(plan: dict[str, tuple[str, bool]]) -> None:
         for existing in sorted(dst_dir.rglob("*")):
             if existing.is_symlink() or not existing.is_file():
                 continue
+            if _is_skipped_mirror_path(existing, REPO_DIR):
+                continue
             rel = existing.relative_to(REPO_DIR).as_posix()
             if rel not in plan:
                 existing.unlink()
         for existing_dir in sorted(dst_dir.rglob("*"), reverse=True):
+            if _is_skipped_mirror_path(existing_dir, REPO_DIR):
+                continue
             if existing_dir.is_dir() and not existing_dir.is_symlink() and not any(existing_dir.iterdir()):
                 existing_dir.rmdir()
 
@@ -556,11 +574,36 @@ def compute_dry_run_changes(plan: dict[str, tuple[str, bool]]) -> list[str]:
         for existing in sorted(dst_dir.rglob("*")):
             if existing.is_symlink() or not existing.is_file():
                 continue
+            if _is_skipped_mirror_path(existing, REPO_DIR):
+                continue
             rel = existing.relative_to(REPO_DIR).as_posix()
             if rel not in plan:
                 changes.append(f"D  {rel}")
 
     return changes
+
+
+def _mask_self_regex_defs(rel: str, text: str) -> str:
+    """For SCAN_SELF_ALLOW_FILES, blank only regex literal definition lines in HARD_SECRET_REGEXES."""
+    if rel not in SCAN_SELF_ALLOW_FILES:
+        return text
+    in_block = False
+    out_lines: list[str] = []
+    for line in text.splitlines():
+        if not in_block and _REGEX_BLOCK_START_RE.match(line):
+            in_block = True
+            out_lines.append(line)
+            continue
+        if in_block:
+            if line.strip() == "]":
+                in_block = False
+                out_lines.append(line)
+                continue
+            if _REGEX_DEF_LINE_RE.match(line):
+                out_lines.append("")
+                continue
+        out_lines.append(line)
+    return "\n".join(out_lines)
 
 
 def scan_text(rel: str, text: str, live_secrets: set[str]) -> list[str]:
@@ -572,17 +615,30 @@ def scan_text(rel: str, text: str, live_secrets: set[str]) -> list[str]:
         if secret in text:
             findings.append(f"{rel}: LIVE LOCAL SECRET MATCHED (len={len(secret)})")
 
-    # 2) Personal home path check
-    if HOME_STR in text and rel not in SCAN_SELF_ALLOW_FILES:
+    # 2) Personal home path check (NEVER exempted, including export-sync.py)
+    if HOME_STR in text:
         findings.append(f"{rel}: contains hardcoded personal path '{HOME_STR}'")
 
-    # 3) High-confidence secret regexes
-    if rel not in SCAN_SELF_ALLOW_FILES:
-        for label, regex in HARD_SECRET_REGEXES:
-            if regex.search(text):
-                findings.append(f"{rel}: matched {label} regex")
+    # 3) High-confidence secret regexes (only regex-pattern literal lines in allowlisted file skipped)
+    regex_text = _mask_self_regex_defs(rel, text)
+    for label, regex in HARD_SECRET_REGEXES:
+        if regex.search(regex_text):
+            findings.append(f"{rel}: matched {label} regex")
 
     return findings
+
+
+def _is_git_ignored(rel: str) -> bool:
+    """Return True if git explicitly ignores rel; fail closed (False) outside git repos or on error."""
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(REPO_DIR), "check-ignore", "-q", "--", rel],
+            capture_output=True,
+            check=False,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
 
 
 def scan_plan_for_leaks(plan: dict[str, tuple[str, bool]], live_secrets: set[str]) -> list[str]:
@@ -597,15 +653,21 @@ def scan_repo_for_leaks(live_secrets: set[str]) -> list[str]:
     """Scan every file in REPO_DIR for leaked secrets or personal home paths."""
     findings: list[str] = []
     for path in sorted(REPO_DIR.rglob("*")):
-        if path.is_symlink() or not path.is_file():
+        rel_path = path.relative_to(REPO_DIR)
+        if any(part in SCAN_SKIP_DIRS for part in rel_path.parts):
             continue
-        if any(part in SCAN_SKIP_DIRS for part in path.parts):
+        rel = rel_path.as_posix()
+        if path.is_symlink():
+            if not _is_git_ignored(rel):
+                findings.append(f"{rel}: unexpected symlink in repository (cannot leak-scan target)")
             continue
-        rel = path.relative_to(REPO_DIR).as_posix()
+        if not path.is_file():
+            continue
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
-            print(f"[WARN] scan skipped unreadable/non-UTF-8 file {rel}: {exc}", file=sys.stderr)
+            if not _is_git_ignored(rel):
+                findings.append(f"{rel}: unreadable/non-UTF-8/binary file ({exc})")
             continue
         findings.extend(scan_text(rel, text, live_secrets))
     return findings
@@ -658,6 +720,21 @@ def _print_leak_abort(findings: list[str], *, stage: str) -> None:
         print(f"  - {item}", file=sys.stderr)
 
 
+def _rebase_in_progress() -> bool:
+    """Return True if a git rebase is currently in progress (works in worktrees too)."""
+    for name in ("rebase-merge", "rebase-apply"):
+        res = git("rev-parse", "--git-path", name, check=False)
+        if res.returncode == 0:
+            raw = res.stdout.strip()
+            if raw:
+                p = Path(raw)
+                if not p.is_absolute():
+                    p = REPO_DIR / p
+                if p.exists():
+                    return True
+    return False
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sanitize & sync local AI config to GitHub")
     parser.add_argument("--dry-run", action="store_true", help="Plan and scan in memory only; do not write, commit, or push")
@@ -680,11 +757,11 @@ def main() -> int:
             if pre_findings:
                 _print_leak_abort(pre_findings, stage="pre-write in-memory scan; repo untouched")
                 return 2
+            repo_findings = scan_repo_for_leaks(live_secrets)
+            if repo_findings:
+                _print_leak_abort(repo_findings, stage="pre-write repository scan; repo untouched")
+                return 2
             if args.dry_run:
-                repo_findings = scan_repo_for_leaks(live_secrets)
-                if repo_findings:
-                    _print_leak_abort(repo_findings, stage="full repository scan")
-                    return 2
                 changes = compute_dry_run_changes(plan)
                 print(f"[DRY-RUN] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
                 if not changes:
@@ -696,24 +773,23 @@ def main() -> int:
                 return 0
             apply_export_plan(plan)
 
-        findings = scan_repo_for_leaks(live_secrets)
-        if findings:
-            _print_leak_abort(findings, stage="full repository scan")
-            return 2
-
         if args.scan_only:
+            findings = scan_repo_for_leaks(live_secrets)
+            if findings:
+                _print_leak_abort(findings, stage="full repository scan")
+                return 2
             if not args.quiet:
                 print(f"[OK] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
             return 0
 
-        status = git("status", "--porcelain").stdout.splitlines()
-        if not status:
+        git("add", "-A")
+        staged = git("diff", "--cached", "--name-only").stdout.splitlines()
+        if not staged:
             if not args.quiet:
                 print("[OK] ai-config already up to date (0 changes).")
             return 0
 
-        git("add", "-A")
-        msg = args.message or summarize_changes(status)
+        msg = args.message or summarize_changes([f"M  {p}" for p in staged])
         commit_res = git("commit", "-m", msg, check=False)
         if commit_res.returncode != 0:
             print(commit_res.stderr or commit_res.stdout, file=sys.stderr)
@@ -743,13 +819,21 @@ def main() -> int:
 
             pull_res = git("pull", "--rebase", "origin", branch, check=False)
             if pull_res.returncode != 0:
-                git("rebase", "--abort", check=False)
+                aborted_note = ""
+                if _rebase_in_progress():
+                    git("rebase", "--abort", check=False)
+                    aborted_note = " (aborted rebase)"
                 print(
-                    f"[ERROR] git pull --rebase origin {branch} failed (aborted rebase):\n"
+                    f"[ERROR] git pull --rebase origin {branch} failed{aborted_note}:\n"
                     f"{pull_res.stderr or pull_res.stdout}",
                     file=sys.stderr,
                 )
                 return pull_res.returncode
+
+            rebase_findings = scan_repo_for_leaks(live_secrets)
+            if rebase_findings:
+                _print_leak_abort(rebase_findings, stage="post-rebase repository scan; push aborted")
+                return 2
 
             push_res = git("push", "origin", "HEAD", check=False)
             if push_res.returncode != 0:
@@ -760,7 +844,7 @@ def main() -> int:
                 return push_res.returncode
 
         if not args.quiet:
-            print(f"[OK] Synced & pushed to origin: {msg} ({len(status)} file(s))")
+            print(f"[OK] Synced & pushed to origin: {msg} ({len(staged)} file(s))")
         return 0
 
 

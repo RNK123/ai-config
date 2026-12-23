@@ -1,0 +1,336 @@
+import importlib.util
+import io
+import os
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
+
+
+def _load_module(name):
+    path = SCRIPTS_DIR / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+export_sync = _load_module("export-sync")
+apply_config = _load_module("apply-config")
+
+
+def _fake_git_result(returncode=0, stdout=""):
+    obj = mock.Mock()
+    obj.returncode = returncode
+    obj.stdout = stdout
+    obj.stderr = ""
+    return obj
+
+
+class ExportSyncTests(unittest.TestCase):
+    def test_pycache_and_pyc_ignored_in_dry_run_and_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            pycache = repo / "free-router/src/__pycache__"
+            pycache.mkdir(parents=True)
+            (pycache / "mod.cpython-314.pyc").write_bytes(b"\x00pyc\x00")
+            (repo / "free-router/src").mkdir(parents=True, exist_ok=True)
+            (repo / "free-router/src/old.py").write_text("stale\n")
+            plan = {}
+            with mock.patch.object(export_sync, "REPO_DIR", repo):
+                changes = export_sync.compute_dry_run_changes(plan)
+                self.assertIn("D  free-router/src/old.py", changes)
+                self.assertNotIn("D  free-router/src/__pycache__/mod.cpython-314.pyc", changes)
+                export_sync.apply_export_plan(plan)
+            self.assertFalse((repo / "free-router/src/old.py").exists())
+            self.assertTrue((pycache / "mod.cpython-314.pyc").exists())
+
+    def test_pre_write_leak_blocks_disk_writes(self):
+        token = "glpat" + "-" + "A" * 24
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            existing = repo / "x.txt"
+            existing.write_text("original\n")
+            lock = repo / "sync.lock"
+
+            # (a) planned content contains a fake secret -> no disk write
+            plan = {"x.txt": (f"value = {token}\n", False)}
+            with mock.patch.object(sys, "argv", ["export-sync.py"]), \
+                    mock.patch.object(export_sync, "REPO_DIR", repo), \
+                    mock.patch.object(export_sync, "lock_file_path", return_value=lock), \
+                    mock.patch.object(export_sync, "collect_live_secrets", return_value=set()), \
+                    mock.patch.object(
+                        export_sync, "build_export_plan", return_value=plan
+                    ):
+                rc = export_sync.main()
+            self.assertEqual(rc, 2)
+            self.assertEqual(existing.read_text(), "original\n")
+
+            # (b) existing repo file contains a fake secret -> planned update not written
+            existing.write_text(f"LEAK = {token}\n")
+            safe_plan = {"x.txt": ("safe updated content\n", False)}
+            with mock.patch.object(sys, "argv", ["export-sync.py"]), \
+                    mock.patch.object(export_sync, "REPO_DIR", repo), \
+                    mock.patch.object(export_sync, "lock_file_path", return_value=lock), \
+                    mock.patch.object(export_sync, "collect_live_secrets", return_value=set()), \
+                    mock.patch.object(
+                        export_sync, "build_export_plan", return_value=safe_plan
+                    ):
+                rc = export_sync.main()
+            self.assertEqual(rc, 2)
+            self.assertEqual(existing.read_text(), f"LEAK = {token}\n")
+
+    def test_export_sync_self_allowlist_narrowed(self):
+        # (a) HOME_STR is never exempted
+        findings = export_sync.scan_text(
+            "scripts/export-sync.py", f"x = {export_sync.HOME_STR!r}", set()
+        )
+        self.assertTrue(any("personal path" in f for f in findings))
+
+        # (b) a real GitLab token outside the HARD_SECRET_REGEXES block is flagged
+        token = "glpat" + "-" + "A" * 24
+        findings = export_sync.scan_text(
+            "scripts/export-sync.py", f'LEAK = "{token}"', set()
+        )
+        self.assertTrue(any("GitLab token" in f for f in findings))
+
+        # (c) the actual script text produces no findings
+        real_text = (SCRIPTS_DIR / "export-sync.py").read_text(encoding="utf-8")
+        self.assertEqual(export_sync.scan_text("scripts/export-sync.py", real_text, set()), [])
+
+    def test_new_secret_regexes(self):
+        cases = {
+            "GitLab token": "glpat" + "-" + "A" * 24,
+            "npm token": "npm" + "_" + "B" * 24,
+            "PyPI token": "pypi" + "-" + "C" * 24,
+            "Slack xoxe token": "xoxe" + "-" + "D" * 20,
+            "Basic-auth URL": "https://" + "alice" + ":" + "secretpass" + "@example.com/repo",
+        }
+        for label, value in cases.items():
+            findings = export_sync.scan_text("payload.txt", f"v = {value}", set())
+            self.assertTrue(
+                any(label in f for f in findings),
+                msg=f"{label} was not flagged for {value[:12]}...",
+            )
+
+    def test_scan_skip_dirs_uses_relative_path(self):
+        token = "glpat" + "-" + "A" * 24
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "node_modules" / "repo"
+            (repo / "node_modules").mkdir(parents=True)
+            leak = repo / "leak.txt"
+            leak.write_text(f"k = {token}\n")
+            inner = repo / "node_modules" / "x.txt"
+            inner.write_text(f"k = {token}\n")
+            with mock.patch.object(export_sync, "REPO_DIR", repo):
+                findings = export_sync.scan_repo_for_leaks(set())
+            joined = "\n".join(findings)
+            self.assertIn("leak.txt", joined)
+            self.assertIn("GitLab token", joined)
+            self.assertNotIn("node_modules", joined)
+
+    def test_scan_flags_unignored_symlink_and_binary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            target = repo / "real.txt"
+            target.write_text("ok\n")
+            (repo / "link.txt").symlink_to(target)
+            (repo / "blob.bin").write_bytes(b"\xff\xfe\x00\x01")
+            with mock.patch.object(export_sync, "REPO_DIR", repo):
+                findings = export_sync.scan_repo_for_leaks(set())
+            joined = "\n".join(findings)
+            self.assertIn("link.txt: unexpected symlink", joined)
+            self.assertIn("blob.bin: unreadable/non-UTF-8/binary file", joined)
+
+    def test_rebase_in_progress_helper(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            git_dir = Path(tmp) / ".git"
+            git_dir.mkdir()
+            with mock.patch.object(export_sync, "REPO_DIR", Path(tmp)), mock.patch.object(
+                export_sync,
+                "git",
+                side_effect=lambda *args, **kw: _fake_git_result(0, str(git_dir / args[-1])),
+            ):
+                self.assertFalse(export_sync._rebase_in_progress())
+                (git_dir / "rebase-merge").mkdir()
+                self.assertTrue(export_sync._rebase_in_progress())
+
+    def test_post_rebase_leak_aborts_push(self):
+        token = "glpat" + "-" + "A" * 24
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            f = repo / "a.txt"
+            f.write_text("clean\n")
+            lock = repo / "sync.lock"
+            calls = []
+
+            def fake_git(*args, check=True):
+                calls.append(args)
+                if args == ("add", "-A"):
+                    return _fake_git_result(0, "")
+                if args == ("diff", "--cached", "--name-only"):
+                    return _fake_git_result(0, "a.txt\n")
+                if args[:2] == ("commit", "-m"):
+                    return _fake_git_result(0, "")
+                if args == ("remote",):
+                    return _fake_git_result(0, "origin\n")
+                if args == ("push", "origin", "HEAD"):
+                    return _fake_git_result(1, "rejected")
+                if args == ("rev-parse", "--abbrev-ref", "HEAD"):
+                    return _fake_git_result(0, "main\n")
+                if args[:3] == ("pull", "--rebase", "origin"):
+                    f.write_text(f"leaked = {token}\n")
+                    return _fake_git_result(0, "")
+                return _fake_git_result(0, "")
+
+            with mock.patch.object(sys, "argv", ["export-sync.py"]), \
+                    mock.patch.object(export_sync, "REPO_DIR", repo), \
+                    mock.patch.object(export_sync, "lock_file_path", return_value=lock), \
+                    mock.patch.object(export_sync, "collect_live_secrets", return_value=set()), \
+                    mock.patch.object(export_sync, "build_export_plan", return_value={}), \
+                    mock.patch.object(export_sync, "git", side_effect=fake_git):
+                rc = export_sync.main()
+            self.assertEqual(rc, 2)
+            self.assertEqual(sum(1 for c in calls if c == ("push", "origin", "HEAD")), 1)
+
+
+class ApplyConfigTests(unittest.TestCase):
+    def test_apply_config_help_without_autoconfig(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dst = Path(tmp) / "scripts" / "apply-config.py"
+            dst.parent.mkdir(parents=True)
+            dst.write_text((SCRIPTS_DIR / "apply-config.py").read_text(encoding="utf-8"), encoding="utf-8")
+            res = subprocess.run([sys.executable, str(dst), "--help"], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, msg=res.stderr)
+            self.assertIn("--only", res.stdout)
+
+    def test_safe_extract_zip_rejects_traversal_and_symlink(self):
+        def make_zip(entries):
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                for name, data, is_sym in entries:
+                    zi = zipfile.ZipInfo(name)
+                    if is_sym:
+                        zi.external_attr = (stat.S_IFLNK | 0o777) << 16
+                    zf.writestr(zi, data)
+            buf.seek(0)
+            return buf
+
+        for bad in (
+            [("../evil.txt", b"x", False)],
+            [("/etc/evil.txt", b"x", False)],
+            [("link", b"/etc/passwd", True)],
+        ):
+            with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(make_zip(bad)) as zf:
+                with self.assertRaises(ValueError):
+                    apply_config._safe_extract_zip(zf, Path(tmp))
+
+        with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(make_zip([("sub/ok.txt", b"hello", False)])) as zf:
+            apply_config._safe_extract_zip(zf, Path(tmp))
+            self.assertEqual((Path(tmp) / "sub/ok.txt").read_bytes(), b"hello")
+
+    def test_safe_extract_tar_rejects_traversal_and_links(self):
+        def make_tar(kind):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+                if kind == "rel":
+                    info = tarfile.TarInfo("../evil.txt")
+                    info.size = 1
+                    tf.addfile(info, io.BytesIO(b"x"))
+                elif kind == "abs":
+                    info = tarfile.TarInfo("/tmp/evil.txt")
+                    info.size = 1
+                    tf.addfile(info, io.BytesIO(b"x"))
+                elif kind == "sym":
+                    info = tarfile.TarInfo("sub/s")
+                    info.type = tarfile.SYMTYPE
+                    info.linkname = "../../etc/passwd"
+                    tf.addfile(info)
+                elif kind == "hard":
+                    info = tarfile.TarInfo("h")
+                    info.type = tarfile.LNKTYPE
+                    info.linkname = "../x"
+                    tf.addfile(info)
+                else:
+                    info = tarfile.TarInfo("ok/bin")
+                    info.size = 2
+                    tf.addfile(info, io.BytesIO(b"ok"))
+            buf.seek(0)
+            return buf
+
+        for kind in ("rel", "abs", "sym", "hard"):
+            with tempfile.TemporaryDirectory() as tmp, tarfile.open(fileobj=make_tar(kind), mode="r:gz") as tf:
+                with self.assertRaises(ValueError):
+                    apply_config._safe_extract_tar(tf, Path(tmp))
+
+        with tempfile.TemporaryDirectory() as tmp, tarfile.open(fileobj=make_tar("ok"), mode="r:gz") as tf:
+            apply_config._safe_extract_tar(tf, Path(tmp))
+            self.assertEqual((Path(tmp) / "ok/bin").read_bytes(), b"ok")
+
+    def test_verify_sha256(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "pkg.tar.gz"
+            p.write_bytes(b"payload")
+            digest = hashlib.sha256(b"payload").hexdigest()
+            self.assertEqual(apply_config._verify_sha256(p, digest), digest)
+            with self.assertRaises(RuntimeError):
+                apply_config._verify_sha256(p, "0" * 64)
+
+    def test_atomic_replace_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            old_dir = base / "mold"
+            (old_dir / "bin").mkdir(parents=True)
+            (old_dir / "bin/mold").write_text("v1")
+            new_dir = base / "mold-new"
+            (new_dir / "bin").mkdir(parents=True)
+            (new_dir / "bin/mold").write_text("v2")
+            apply_config._atomic_replace_dir(new_dir, old_dir)
+            self.assertEqual((old_dir / "bin/mold").read_text(), "v2")
+            leftovers = [p.name for p in base.iterdir() if p.name.startswith(".mold.")]
+            self.assertEqual(leftovers, [])
+
+    def test_tracker_mode_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            f = base / "cfg.txt"
+            f.write_text("abc\n")
+            os.chmod(f, 0o600)
+
+            dry = apply_config.Tracker(dry_run=True, no_backup=True)
+            dry.write(f, "abc\n")
+            self.assertEqual(dry.updated, 1)
+            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600)
+
+            real = apply_config.Tracker(dry_run=False, no_backup=True)
+            real.write(f, "abc\n")
+            self.assertEqual(real.updated, 1)
+            self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o644)
+
+            src = base / "src.py"
+            dst = base / "dst.py"
+            src.write_text("print(1)\n")
+            dst.write_text("print(1)\n")
+            os.chmod(src, 0o644)
+            os.chmod(dst, 0o600)
+            cp = apply_config.Tracker(dry_run=False, no_backup=True)
+            cp.copy(src, dst)
+            self.assertEqual(cp.updated, 1)
+            self.assertEqual(stat.S_IMODE(dst.stat().st_mode), 0o644)
+
+    def test_rtk_component_registered(self):
+        self.assertIn("rtk", apply_config.ALL_COMPONENTS)
+        self.assertEqual(apply_config.parse_components("rtk"), ["rtk"])
+
+
+if __name__ == "__main__":
+    unittest.main()
