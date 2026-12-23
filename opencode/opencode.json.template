@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "inferaft/deepseek-v4.1-flash",
+  "model": "opencode-go/beam-contributor",
   "default_agent": "build",
   "plugins": [
     "$HOME/.config/opencode/plugins/desktop-notify",
@@ -50,7 +50,7 @@
     "boss": {
       "description": "Orchestrator: plans, decomposes, delegates to specialist subagents in parallel, then verifies results. Free 1M context + vision.",
       "mode": "primary",
-      "model": "opencode/muse-ember-1.1-free",
+      "model": "opencode-go/beam-contributor",
       "color": "#4f9dff",
       "hidden": true,
       "steps": 25
@@ -58,7 +58,7 @@
     "worker": {
       "description": "Default coding worker for refactors, tests, bug fixes and recon. Free 1M context + vision.",
       "mode": "subagent",
-      "model": "opencode/muse-ember-1.1-free",
+      "model": "opencode-go/beam-contributor",
       "steps": 25,
       "permissions": [
         {
@@ -97,7 +97,7 @@
     "mega": {
       "description": "Mega-context worker for inputs from 250 KB up to 1M: logs, dumps, monorepos. Free 1M context.",
       "mode": "subagent",
-      "model": "opencode/muse-ember-1.1-free",
+      "model": "opencode-go/beam-contributor",
       "steps": 20,
       "permissions": [
         {
@@ -108,9 +108,9 @@
       ]
     },
     "fast": {
-      "description": "Ultra-fast micro-tasks only: under 15 KB, 1-2 turns, no tool loops. Renewing $0 Zen free 1M vision.",
+      "description": "Ultra-fast micro-tasks only: under 15 KB, 1-2 turns, no tool loops. 0%-quota Go 1M (off-quota).",
       "mode": "subagent",
-      "model": "opencode/hy4-flash-free",
+      "model": "opencode-go/iceman-contributor-free",
       "steps": 2,
       "permissions": [
         {
@@ -134,9 +134,9 @@
       ]
     },
     "summarizer": {
-      "description": "Long document/log summarization backup. Renewing free 1M context (5M/day); never complex multi-file coding.",
+      "description": "Long document/log summarization backup. 0%-quota Go 1M context; never complex multi-file coding.",
       "mode": "subagent",
-      "model": "inferaft/deepseek-v4.1-flash",
+      "model": "opencode-go/beam-contributor",
       "steps": 3,
       "permissions": [
         {
@@ -160,7 +160,7 @@
       ]
     },
     "compaction": {
-      "model": "opencode/muse-ember-1.1-free"
+      "model": "opencode-go/beam-contributor"
     },
     "general": {
       "model": "opencode-go/beam-contributor",
@@ -175,7 +175,7 @@
       "mode": "subagent"
     },
     "explore": {
-      "model": "opencode/deepseek-v4.1-flash-free",
+      "model": "opencode-go/iceman-contributor-free",
       "steps": 15,
       "permissions": [
         {

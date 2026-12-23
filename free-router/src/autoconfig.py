@@ -1390,6 +1390,8 @@ def _rank_for_task(
         # Group all zero-cost options (free, local, free_tier) together so best quality wins across them
         if c.cost_tier <= TIER_FREE_TIER:
             return 0
+        if c.provider == "opencode-go" and common.is_go_off_quota(c.label):
+            return 0
         if c.cost_tier == TIER_SUBSCRIPTION:
             return 1
         if c.cost_tier == TIER_BUDGET:

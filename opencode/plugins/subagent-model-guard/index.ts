@@ -74,13 +74,18 @@ import { NORMAL_PACING, readQuotaPacing } from "./quota.ts"
 
 const LOG_PREFIX = "[subagent-model-guard]"
 const DEFAULT_CONFIG_PATH = `${process.env.HOME ?? ""}/.config/opencode/opencode.json`
+const DEFAULT_ROUTER_STATE_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/router-state.json`
 const DEFAULT_WINDOW_MS = 180_000
 const DEFAULT_ACTIVE_TTL_MS = 600_000
 const DEFAULT_MAX_PER_PROVIDER = 2
 const DEFAULT_OPENROUTER_PER_MINUTE = 20
 const DEFAULT_OPENROUTER_WINDOW_MS = 60_000
 const DEFAULT_MAX_FOLLOW_UPS_PER_CHILD = 1
-const FALLBACK_ROUTE = "opencode/muse-ember-1.1-free"
+const DEFAULT_ZEN_COOLDOWN_MS = 3_600_000
+const MIN_ZEN_COOLDOWN_MS = 300_000
+const MAX_ZEN_COOLDOWN_MS = 14_400_000
+const ROUTER_STATE_CACHE_TTL_MS = 10_000
+const FALLBACK_ROUTE = "opencode-go/beam-contributor"
 const MAX_TRACKED_SESSIONS = 500
 const MAX_ACTIVE_ENTRIES = 500
 const RECENT_ENDED_TTL_MS = 30_000
@@ -96,6 +101,8 @@ type SharedRegistryState = {
   recentlyEndedChildren: Map<string, number>
   followUpCounts: Map<string, number>
   callToFollowUp: Map<string, string>
+  zenCooldownUntil: number
+  zenCooldownReason: string
 }
 
 function createRegistryState(): SharedRegistryState {
@@ -109,6 +116,8 @@ function createRegistryState(): SharedRegistryState {
     recentlyEndedChildren: new Map(),
     followUpCounts: new Map(),
     callToFollowUp: new Map(),
+    zenCooldownUntil: 0,
+    zenCooldownReason: "",
   }
 }
 
@@ -127,7 +136,60 @@ function getRegistryState(shared: boolean): SharedRegistryState {
   if (!(state.followUpCounts instanceof Map)) state.followUpCounts = new Map()
   if (!(state.callToFollowUp instanceof Map)) state.callToFollowUp = new Map()
   if (!state.spawnHistory || typeof state.spawnHistory !== "object") state.spawnHistory = {}
+  if (typeof state.zenCooldownUntil !== "number" || !Number.isFinite(state.zenCooldownUntil)) state.zenCooldownUntil = 0
+  if (typeof state.zenCooldownReason !== "string") state.zenCooldownReason = ""
   return state
+}
+
+function detectZenFreeLimitError(err: any, childProvider?: string): { retryAfterMs: number; reason: string } | null {
+  if (!err) return null
+  const chunks: string[] = []
+  let status: number | undefined
+  let retryAfterMs: number | undefined
+  let cur: any = err
+  for (let depth = 0; depth < 4 && cur; depth++) {
+    if (typeof cur === "string") {
+      chunks.push(cur)
+      break
+    }
+    if (typeof cur !== "object") break
+    for (const k of ["type", "name", "code", "reason", "message"]) {
+      if (typeof cur[k] === "string" && cur[k]) chunks.push(cur[k])
+    }
+    if (typeof cur.status === "number") status = status ?? cur.status
+    if (typeof cur.statusCode === "number") status = status ?? cur.statusCode
+    if (typeof cur.retryAfterMs === "number" && Number.isFinite(cur.retryAfterMs) && cur.retryAfterMs > 0) {
+      retryAfterMs = retryAfterMs ?? cur.retryAfterMs
+    }
+    if (cur.response && typeof cur.response === "object") {
+      if (typeof cur.response.body === "string" && cur.response.body) chunks.push(cur.response.body)
+      if (typeof cur.response.status === "number") status = status ?? cur.response.status
+    }
+    cur = cur.cause ?? cur.error
+  }
+  const combined = chunks.join(" | ").toLowerCase()
+  const isGoActiveZenLimit =
+    combined.includes("provider.go-active") ||
+    combined.includes("freelimitgoactiveerror") ||
+    combined.includes("free usage limit reached")
+  const isZenProviderLimit =
+    childProvider === "opencode" &&
+    (status === 429 ||
+      combined.includes("daily token limit reached") ||
+      combined.includes("quotaexceeded") ||
+      combined.includes("rate limit") ||
+      combined.includes("too many requests"))
+  if (!isGoActiveZenLimit && !isZenProviderLimit) return null
+  if (retryAfterMs === undefined) {
+    const m = combined.match(/retryafterms["']?\s*[:=]\s*(\d+)/)
+    if (m) retryAfterMs = Number(m[1])
+  }
+  const clampedMs =
+    retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0
+      ? Math.max(MIN_ZEN_COOLDOWN_MS, Math.min(MAX_ZEN_COOLDOWN_MS, Math.round(retryAfterMs)))
+      : DEFAULT_ZEN_COOLDOWN_MS
+  const reason = isGoActiveZenLimit ? "provider.go-active / FreeLimitGoActiveError" : "opencode-zen-429"
+  return { retryAfterMs: clampedMs, reason }
 }
 
 const GUARDED_TOOLS = new Set(["subagent", "task"])
@@ -291,6 +353,12 @@ export default {
     const allowUnknownRoutes = options.allowUnknownRoutes === true
     const dynamicQuota = options.dynamicQuota !== false
     const quotaStatePath = typeof options.quotaStatePath === "string" && options.quotaStatePath ? options.quotaStatePath : undefined
+    const routerStatePath =
+      typeof options.routerStatePath === "string"
+        ? options.routerStatePath || undefined
+        : dynamicQuota
+          ? DEFAULT_ROUTER_STATE_PATH
+          : undefined
     const dynamicRoutes = options.dynamicRoutes !== false
     const dynamicRoutesPath = typeof options.dynamicRoutesPath === "string" && options.dynamicRoutesPath ? options.dynamicRoutesPath : undefined
     const configPath = typeof options.configPath === "string" && options.configPath ? options.configPath : DEFAULT_CONFIG_PATH
@@ -301,6 +369,47 @@ export default {
 
     function currentOverlay(): DynamicRouteOverlay {
       return dynamicRoutes ? readDynamicRoutes(dynamicRoutesPath) : STATIC_ROUTE_OVERLAY
+    }
+
+    let routerStateCache: { checkedAt: number; mtimeMs: number; zenUntil: number; zenReason: string } | undefined
+    function readRouterZenCooldown(now: number): { until: number; reason: string } | null {
+      if (!routerStatePath) return null
+      if (routerStateCache && now - routerStateCache.checkedAt < ROUTER_STATE_CACHE_TTL_MS) {
+        return routerStateCache.zenUntil > now ? { until: routerStateCache.zenUntil, reason: routerStateCache.zenReason } : null
+      }
+      try {
+        const mtimeMs = statSync(routerStatePath).mtimeMs
+        if (routerStateCache && routerStateCache.mtimeMs === mtimeMs) {
+          routerStateCache.checkedAt = now
+          return routerStateCache.zenUntil > now ? { until: routerStateCache.zenUntil, reason: routerStateCache.zenReason } : null
+        }
+        const parsed = JSON.parse(readFileSync(routerStatePath, "utf8"))
+        const pc = parsed?.provider_cooldowns?.opencode
+        const untilSec = typeof pc?.until === "number" && Number.isFinite(pc.until) ? pc.until : 0
+        const untilMs = untilSec > 0 ? Math.round(untilSec * 1000) : 0
+        const reason = typeof pc?.reason === "string" && pc.reason ? pc.reason : "router-state-cooldown"
+        routerStateCache = { checkedAt: now, mtimeMs, zenUntil: untilMs, zenReason: reason }
+        return untilMs > now ? { until: untilMs, reason } : null
+      } catch {
+        routerStateCache = { checkedAt: now, mtimeMs: -1, zenUntil: 0, zenReason: "" }
+        return null
+      }
+    }
+
+    function activeZenCooldown(now: number): { until: number; reason: string } | null {
+      const mem = reg.zenCooldownUntil > now ? { until: reg.zenCooldownUntil, reason: reg.zenCooldownReason || "opencode-zen-429" } : null
+      const disk = readRouterZenCooldown(now)
+      if (mem && disk) return mem.until >= disk.until ? mem : disk
+      return mem ?? disk
+    }
+
+    function recordZenCooldown(retryAfterMs: number, reason: string, now = Date.now()) {
+      const targetUntil = now + retryAfterMs
+      if (targetUntil > reg.zenCooldownUntil) {
+        reg.zenCooldownUntil = targetUntil
+        reg.zenCooldownReason = reason
+      }
+      logWarn("zen-cooldown-activated", `reason=${reason}`, `minutes=${Math.ceil(retryAfterMs / 60_000)}`)
     }
 
     const providerCaps: Record<string, number> = { ...PROVIDER_CAPS_DEFAULT }
@@ -660,9 +769,11 @@ export default {
             : [...rawPool].sort((a, b) => peakPenalty(a) - peakPenalty(b))
       const seen = new Set<string>()
       const out: string[] = []
+      const zenCooled = Boolean(activeZenCooldown(Date.now()))
       for (const candidate of pool) {
         const parsed = parseRoute(candidate)
         if (!parsed) continue
+        if (zenCooled && parsed.provider === "opencode") continue
         if (excludeKeys.has(parsed.key)) continue
         if (excludeProviders.has(parsed.provider)) continue
         if (pacing.tokenWindows?.[parsed.provider]?.hardBlock) continue
@@ -688,6 +799,36 @@ export default {
 
     function altText(alternatives: string[]) {
       return alternatives.length ? alternatives.map((a) => `"${a}"`).join(", ") : "(aucune alternative gratuite autorisée pour cet agent — attends la fin d'un worker ou change d'agent)"
+    }
+
+    function pickZenFallback(agent: string, bucket: any, now: number): ParsedRoute | undefined {
+      const pacing = currentPacing()
+      const skipGoQuota = pacing.mode === "conserve" || pacing.paceLimited
+      const excludeKeys = new Set<string>(bucket.routes.keys())
+      const tryLists = [
+        freeAlternatives(agent, {
+          excludeKeys,
+          excludeProviders: new Set<string>([...bucket.providers, "opencode"]),
+          skipGoQuota,
+          limit: 8,
+        }),
+        freeAlternatives(agent, {
+          excludeKeys,
+          excludeProviders: new Set<string>(["opencode"]),
+          skipGoQuota,
+          limit: 8,
+        }),
+      ]
+      for (const list of tryLists) {
+        for (const cand of list) {
+          const parsed = parseRoute(cand)
+          if (!parsed || parsed.provider === "opencode") continue
+          if (activeForProvider(parsed.provider).length >= capFor(parsed.provider)) continue
+          if (parsed.provider === "openrouter" && pruneHistory(now, "openrouter").length >= maxOpenRouterPerMinute) continue
+          return parsed
+        }
+      }
+      return undefined
     }
 
     // --- route policy check --------------------------------------------------
@@ -967,11 +1108,52 @@ export default {
         return
       }
 
-      const modelProvided = isModelProvided(input.model)
-      const { route, source } = await resolveEffectiveRoute(agent, sessionID, modelProvided ? input.model : undefined)
+      let modelProvided = isModelProvided(input.model)
+      let { route, source } = await resolveEffectiveRoute(agent, sessionID, modelProvided ? input.model : undefined)
       const now = Date.now()
       pruneActive(now)
       const bucket = bucketFor(sessionKey, event, now)
+
+      // (a.5) Zen free (`opencode/*-free`) cooldown auto-reroute: when Zen free
+      // has hit FreeLimitGoActiveError / 429, transparently rewrite allowed Zen
+      // subagent spawns to a healthy non-Zen route (or block clearly if none is free).
+      const zenCd = route.provider === "opencode" ? activeZenCooldown(now) : null
+      if (zenCd) {
+        const overlay = currentOverlay()
+        const allowedKeys = overlay.agentFreeKeys[agent]
+        const isAllowedZen = classifyRoute(route, overlay).kind === "free-known" && (!allowedKeys || allowedKeys.has(route.key))
+        if (isAllowedZen) {
+          const replacement = pickZenFallback(agent, bucket, now)
+          if (replacement) {
+            if (event && typeof event === "object") {
+              if (event.input !== undefined || event.args === undefined) {
+                event.input = { ...input, model: replacement.display }
+              } else {
+                event.args = { ...input, model: replacement.display }
+              }
+            }
+            logInfo(
+              "auto-reroute",
+              `session=${sessionKey}`,
+              `agent=${agent}`,
+              `from=${route.display}`,
+              `to=${replacement.display}`,
+              `reason=zen-cooldown(${zenCd.reason})`,
+            )
+            route = replacement
+            source = "zen-cooldown-reroute"
+            modelProvided = true
+          } else {
+            const minsLeft = Math.max(1, Math.ceil((zenCd.until - now) / 60_000))
+            logInfo("blocked", `session=${sessionKey}`, `agent=${agent}`, `route=${route.display}`, `zen-cooldown(${zenCd.reason})`)
+            throw new Error(
+              `[subagent-model-guard] Zen gratuit ("${route.display}") en cooldown (~${minsLeft} min, ${zenCd.reason}) ` +
+                `et aucune alternative gratuite hors-Zen n'est libre pour ${agent} actuellement. ` +
+                `Attends la fin d'un worker ou choisis explicitement un modèle hors-Zen (ex. "opencode-go/beam-contributor" ou "opencode-go/iceman-contributor-free").`,
+            )
+          }
+        }
+      }
 
       // (b) Route policy (matrix AGENTS.md section 2).
       const routeClass = enforceRoutePolicy(agent, route)
@@ -1172,6 +1354,14 @@ export default {
           const background = Array.isArray(data?.background) ? data.background : []
           if (background.length > 0) return
         }
+        if (type === "session.execution.failed") {
+          const actId = childToActive.get(sessionID)
+          const actEntry = actId ? active.find((e) => e.id === actId) : undefined
+          const zenErr = detectZenFreeLimitError(data?.error ?? event?.error, actEntry?.provider)
+          if (zenErr) {
+            recordZenCooldown(zenErr.retryAfterMs, zenErr.reason)
+          }
+        }
         if (TERMINAL_SESSION_EVENTS.has(type)) {
           releaseByChildSession(sessionID, type)
         }
@@ -1255,6 +1445,8 @@ export default {
           recentlyEndedChildren.clear()
           followUpCounts.clear()
           callToFollowUp.clear()
+          reg.zenCooldownUntil = 0
+          reg.zenCooldownReason = ""
         }
         for (const r of registrations) {
           try {

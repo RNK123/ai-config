@@ -1087,3 +1087,217 @@ describe("plugin behavior smoke tests", () => {
     }
   })
 })
+
+// ---------------------------------------------------------------------------
+// subagent-model-guard Zen free cooldown & auto-reroute
+// ---------------------------------------------------------------------------
+
+describe("subagent-model-guard Zen free cooldown", () => {
+  function makeTempDir(t) {
+    const dir = mkdtempSync(join(tmpdir(), "oc-zen-cooldown-"))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+
+  async function setupGuard(t, options = {}, events = []) {
+    let beforeHook = null
+    const queue = [...events]
+    const dispose = await subagentModelGuard.setup({
+      options: {
+        enabled: true,
+        configPath: TEMPLATE_PATH,
+        dynamicRoutes: false,
+        dynamicQuota: false,
+        useSharedState: false,
+        ...options,
+      },
+      session: {
+        get: async () => ({ parentID: null }),
+        hook: async () => ({ dispose() {} }),
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook = fn
+          return { dispose() {} }
+        },
+      },
+      event: {
+        subscribe: () => ({
+          [Symbol.asyncIterator]() {
+            return {
+              next() {
+                if (queue.length > 0) return Promise.resolve({ value: queue.shift(), done: false })
+                return new Promise(() => {}) // keep the subscription open
+              },
+            }
+          },
+        }),
+      },
+    })
+    t.after(() => dispose())
+    // Let the background event loop consume the queued events (onSessionEvent
+    // runs synchronously in a microtask after each next()).
+    for (let i = 0; i < 20 && queue.length > 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
+    assert.equal(queue.length, 0, "queued session events must be consumed before spawning")
+    return { beforeHook }
+  }
+
+  test("session.execution.failed FreeLimitGoActiveError cools Zen and reroutes the next Zen spawn", async (t) => {
+    const { beforeHook } = await setupGuard(t, {}, [
+      {
+        type: "session.execution.failed",
+        data: {
+          sessionID: "child_zen_1",
+          error: {
+            type: "provider.go-active",
+            status: 429,
+            retryAfterMs: 4111000,
+            message: "OpenCode Go is active...",
+            response: { body: "{\"error\":{\"type\":\"FreeLimitGoActiveError\"}}" },
+          },
+        },
+      },
+    ])
+    const event = {
+      tool: "subagent",
+      sessionID: "sess_zen_reroute",
+      messageID: "m_zen_reroute",
+      input: { agent: "worker", model: "opencode/deepseek-v4.1-flash-free" },
+    }
+    await assert.doesNotReject(() => beforeHook(event))
+    assert.ok(event.input.model, "event.input.model must be rewritten by the auto-reroute")
+    assert.ok(
+      !event.input.model.startsWith("opencode/"),
+      `expected a non-Zen auto-reroute, got "${event.input.model}"`,
+    )
+  })
+
+  test("conserve Go block never suggests Zen free routes while Zen is cooling down", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const quotaPath = join(tmpDir, "quota-state.json")
+    const routerPath = join(tmpDir, "router-state.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    writeFileSync(
+      quotaPath,
+      JSON.stringify({
+        opencode_go: {
+          mode: "conserve",
+          pace_limited: true,
+          rate_limited: false,
+          reason: "monthly pace ahead",
+          fetched_at: nowSec - 10,
+        },
+      }),
+    )
+    writeFileSync(
+      routerPath,
+      JSON.stringify({ provider_cooldowns: { opencode: { until: nowSec + 3600, reason: "http_429_daily" } } }),
+    )
+    const { beforeHook } = await setupGuard(t, {
+      dynamicQuota: true,
+      quotaStatePath: quotaPath,
+      routerStatePath: routerPath,
+    })
+    await assert.rejects(
+      () =>
+        beforeHook({
+          tool: "subagent",
+          sessionID: "s_conserve_zen",
+          messageID: "m_conserve_zen",
+          input: { agent: "worker", model: "opencode-go/hy4-flash" },
+        }),
+      (err) => {
+        const msg = String(err?.message || err)
+        assert.match(msg, /CONSERVE|Budget linéaire OpenCode Go/)
+        const quoted = [...msg.matchAll(/"([^"]+)"/g)].map((m) => m[1])
+        for (const route of quoted) {
+          assert.ok(!route.startsWith("opencode/"), `Zen free route suggested during cooldown: ${route}`)
+        }
+        return true
+      },
+    )
+  })
+
+  test("router-state Zen cooldown auto-reroutes an explicit Zen free model", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const routerPath = join(tmpDir, "router-state.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    writeFileSync(
+      routerPath,
+      JSON.stringify({ provider_cooldowns: { opencode: { until: nowSec + 3600, reason: "http_429_daily" } } }),
+    )
+    const { beforeHook } = await setupGuard(t, { routerStatePath: routerPath })
+    const event = {
+      tool: "subagent",
+      sessionID: "s_router_cd",
+      messageID: "m_router_cd",
+      input: { agent: "worker", model: "opencode/muse-ember-1.1-free" },
+    }
+    await assert.doesNotReject(() => beforeHook(event))
+    assert.ok(
+      !event.input.model.startsWith("opencode/"),
+      `expected a non-Zen auto-reroute, got "${event.input.model}"`,
+    )
+  })
+
+  test("Zen cooldown with only Zen routes in the fast pool throws a clear cooldown error", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const routerPath = join(tmpDir, "router-state.json")
+    const dynPath = join(tmpDir, "dynamic-routes.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    writeFileSync(
+      routerPath,
+      JSON.stringify({ provider_cooldowns: { opencode: { until: nowSec + 3600, reason: "http_429_daily" } } }),
+    )
+    writeFileSync(
+      dynPath,
+      JSON.stringify({
+        version: 1,
+        generated_at: nowSec,
+        go_off_quota: [],
+        go_eco: [],
+        go_pro: [],
+        free_routes: ["opencode/hy4-flash-free"],
+        suggestion_pools: { fast: ["opencode/hy4-flash-free"] },
+      }),
+    )
+    const { beforeHook } = await setupGuard(t, {
+      dynamicRoutes: true,
+      dynamicRoutesPath: dynPath,
+      routerStatePath: routerPath,
+    })
+    await assert.rejects(
+      () =>
+        beforeHook({
+          tool: "subagent",
+          sessionID: "s_only_zen",
+          messageID: "m_only_zen",
+          input: { agent: "fast", model: "opencode/hy4-flash-free" },
+        }),
+      /\[subagent-model-guard\].*cooldown/i,
+    )
+  })
+
+  test("uncensored still rejects Zen free during Zen cooldown (no policy bypass)", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const routerPath = join(tmpDir, "router-state.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    writeFileSync(
+      routerPath,
+      JSON.stringify({ provider_cooldowns: { opencode: { until: nowSec + 3600, reason: "http_429_daily" } } }),
+    )
+    const { beforeHook } = await setupGuard(t, { routerStatePath: routerPath })
+    await assert.rejects(
+      () =>
+        beforeHook({
+          tool: "subagent",
+          sessionID: "s_unc_zen",
+          messageID: "m_unc_zen",
+          input: { agent: "uncensored", model: "opencode/muse-ember-1.1-free" },
+        }),
+      /hors de la ligne de l'agent uncensored/,
+    )
+  })
+})

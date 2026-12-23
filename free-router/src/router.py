@@ -768,7 +768,11 @@ COOLDOWN_DAILY_429_MAX_S = 86400.0
 
 
 def _parse_retry_after_seconds(text: str) -> float | None:
-    """Extract provider-supplied retry delay (e.g. 'Please try again after 16513 seconds')."""
+    """Extract provider-supplied retry delay (e.g. 'Please try again after 16513 seconds' or retryAfterMs)."""
+    m_ms = re.search(r"retryafterms[\"']?\s*[:=]\s*(\d+)\b", text)
+    if m_ms:
+        secs = float(int(m_ms.group(1))) / 1000.0
+        return max(COOLDOWN_RATE_LIMIT_S, min(COOLDOWN_DAILY_429_MAX_S, secs))
     for pat in (
         r"try\s+again\s+(?:after|in)\s+(\d+)\s*(?:s|sec|secs|second|seconds)?\b",
         r"retry[- ]after[:\s=]+(\d+)\b",
@@ -786,9 +790,19 @@ def _classify_failure(error_text: str, status_code: int | None, kind: str | None
     text = (error_text or "").lower()
     if kind == "payload_too_large" or status_code == 413 or re.search(r"http\s+413\b", text):
         return "http_413", COOLDOWN_PAYLOAD_S, False
+    is_zen_free_limit = any(
+        tok in text
+        for tok in (
+            "freelimitgoactiveerror",
+            "provider.go-active",
+            "free usage limit reached",
+            "daily token limit reached",
+        )
+    )
     is_rate_limit = (
         kind == "rate_limit"
         or status_code == 429
+        or is_zen_free_limit
         or (status_code is None and bool(re.search(r"\bhttp\s+429\b|\b429\b", text)))
         or "rate limit" in text
         or "too many requests" in text
@@ -796,7 +810,7 @@ def _classify_failure(error_text: str, status_code: int | None, kind: str | None
     if is_rate_limit:
         if common.is_concurrency_429(text):
             return "http_429_concurrency", COOLDOWN_CONCURRENCY_429_S, False
-        is_daily = any(
+        is_daily = is_zen_free_limit or any(
             tok in text
             for tok in (
                 "daily limit",

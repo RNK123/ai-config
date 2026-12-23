@@ -576,6 +576,8 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
             return 2
         if lbl in go_pro:
             return 3
+        if lbl.startswith("opencode/") and go_off_quota:
+            return 1
         if common is not None and common.provider_cost_bucket(lbl) == common.BUCKET_RENEWING_FREE:
             return 0
         return 1

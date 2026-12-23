@@ -53,10 +53,11 @@ export const GO_HEAVY_ROUTES = [
 export const INFERAFT_FREE_MODELS = new Set(["deepseek-v4.1-flash"])
 
 export const PRIMARY_ROUTES = [
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
   "inferaft/deepseek-v4.1-flash",
   "opencode/muse-ember-1.1-free",
   "opencode/deepseek-v4.1-flash-free",
-  "opencode-go/beam-contributor",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
 ]
@@ -75,10 +76,10 @@ export const ZEN_FREE_ROUTES = [
 ]
 
 export const CODING_WORKER_ROUTES = [
-  "opencode/muse-ember-1.1-free",
-  "inferaft/deepseek-v4.1-flash",
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
+  "inferaft/deepseek-v4.1-flash",
+  "opencode/muse-ember-1.1-free",
   "opencode/deepseek-v4.1-flash-free",
   "opencode/hy4-flash-free",
   "tokenlab/DeepSeek-V4.1-Flash",
@@ -165,15 +166,15 @@ export const VISION_ROUTES = [
 ]
 
 export const MEGA_ROUTES = [
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
+  "opencode-go/subq-savant-1.4-free",
   "opencode/muse-ember-1.1-free",
   "tokenlab/DeepSeek-V4.1-Flash",
   "inferaft/deepseek-v4.1-flash",
-  "opencode-go/beam-contributor",
-  "opencode-go/iceman-contributor-free",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/hy4-flash",
-  "opencode-go/subq-savant-1.4-free",
   "opencode/hy4-flash-free",
   "apinex/free/deepseek-v4-pro-0813",
   "apinex/free/minimax-m3.1-flash",
@@ -181,6 +182,8 @@ export const MEGA_ROUTES = [
 ]
 
 export const FAST_ROUTES = [
+  "opencode-go/iceman-contributor-free",
+  "opencode-go/beam-contributor",
   "opencode/hy4-flash-free",
   "opencode/deepseek-v4.1-flash-free",
   "inferaft/deepseek-v4.1-flash",
@@ -205,6 +208,8 @@ export const UNCENSORED_ROUTES = [
 ]
 
 export const SUMMARIZER_ROUTES = [
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
   "inferaft/deepseek-v4.1-flash",
   "opencode/muse-ember-1.1-free",
   "opencode/hy4-flash-free",
@@ -340,16 +345,16 @@ export const CAPPED_PROVIDERS = new Set(["apinex", "routeway"])
 // Agent default routes, used only when opencode.json / ctx.agent.get cannot
 // resolve the agent (kept in sync with the local opencode.json).
 export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
-  worker: "opencode/muse-ember-1.1-free",
+  worker: "opencode-go/beam-contributor",
   architect: "opencode-go/beam-contributor",
   general: "opencode-go/beam-contributor",
-  explore: "opencode/deepseek-v4.1-flash-free",
+  explore: "opencode-go/iceman-contributor-free",
   vision: "opencode-go/subq-savant-1.4-free",
-  mega: "opencode/muse-ember-1.1-free",
-  boss: "opencode/muse-ember-1.1-free",
-  fast: "opencode/hy4-flash-free",
-  summarizer: "inferaft/deepseek-v4.1-flash",
+  mega: "opencode-go/beam-contributor",
+  boss: "opencode-go/beam-contributor",
+  fast: "opencode-go/iceman-contributor-free",
+  summarizer: "opencode-go/beam-contributor",
   reviewer: "opencode-go/mimo-v2.6-pro",
   uncensored: "infron/z-ai/glm-5.3-flash-abliterated:free",
-  compaction: "opencode/muse-ember-1.1-free",
+  compaction: "opencode-go/beam-contributor",
 }

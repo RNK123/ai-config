@@ -732,6 +732,52 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
                 with router.acquire_provider_slot("tokenlab", wait_s=0.0, lock_dir=slot_dir) as s3:
                     self.assertFalse(s3)
 
+    def test_classify_zen_free_limit_as_daily_provider_429(self) -> None:
+        go_active_msgs = (
+            'HTTP 429 sur deepseek-v4.1-flash-free: provider.go-active '
+            '{"error":{"type":"FreeLimitGoActiveError"}} retryAfterMs: 4111000',
+            'Free usage limit reached for this model retryAfterMs: 4111000',
+        )
+        for msg in go_active_msgs:
+            reason, cooldown, provider_level = router._classify_failure(msg, 429, "rate_limit")
+            self.assertEqual(reason, "http_429_daily", msg)
+            self.assertEqual(cooldown, 4111.0, msg)
+            self.assertTrue(provider_level, msg)
+        # Detection is text-based: works even without a status_code.
+        reason, cooldown, provider_level = router._classify_failure(
+            'provider.go-active {"error":{"type":"FreeLimitGoActiveError"}} retryAfterMs: 4111000',
+            None,
+            None,
+        )
+        self.assertEqual(reason, "http_429_daily")
+        self.assertEqual(cooldown, 4111.0)
+        self.assertTrue(provider_level)
+
+    def test_classify_daily_token_limit_without_status_429(self) -> None:
+        reason, cooldown, provider_level = router._classify_failure(
+            "Daily token limit reached for this free model", None, None
+        )
+        self.assertEqual(reason, "http_429_daily")
+        self.assertEqual(cooldown, router.COOLDOWN_DAILY_429_FALLBACK_S)
+        self.assertTrue(provider_level)
+
+    def test_record_failure_zen_go_active_cools_down_opencode_provider(self) -> None:
+        router.record_failure(
+            "opencode/deepseek-v4.1-flash-free",
+            'HTTP 429: provider.go-active {"error":{"type":"FreeLimitGoActiveError"}} retryAfterMs: 4111000',
+            status_code=429,
+            kind="rate_limit",
+            state_path=self.state_path,
+            lock_path=self.lock_path,
+            now=self.now,
+        )
+        state = json.loads(self.state_path.read_text(encoding="utf-8"))
+        prov_cd = state["provider_cooldowns"]["opencode"]
+        self.assertEqual(prov_cd["reason"], "http_429_daily")
+        self.assertAlmostEqual(prov_cd["until"] - self.now, 4111.0, places=1)
+        model_cd = state["model_cooldowns"]["opencode/deepseek-v4.1-flash-free"]
+        self.assertEqual(model_cd["reason"], "http_429_daily")
+
 
 if __name__ == "__main__":
     unittest.main()
