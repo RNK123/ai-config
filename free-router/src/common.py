@@ -24,6 +24,7 @@ DEFAULT_PROVIDER_RPM_CAPS: dict[str, int] = {
     "github-models": 10,
     "groq": 12,
     "huggingface": 10,
+    "inferaft": 15,
     "infron": 15,
     "lmstudio": 60,
     "mistral": 10,
@@ -54,10 +55,37 @@ DEFAULT_PROVIDER_HARD_RPD_CAPS: dict[str, int] = {
     "openrouter_paid": 25,
 }
 
+# Client-side token-window budgets (providers that enforce rolling / daily token caps
+# without returning x-ratelimit-* headers on HTTP 200).
+DEFAULT_PROVIDER_TOKEN_WINDOWS: dict[str, dict[str, int]] = {
+    "inferaft": {
+        "rolling_5h_tokens": 2_000_000,
+        "daily_tokens": 5_000_000,
+    },
+}
+
 # Single source of truth for zero-cost guards and default allowlists
 # (live OpenCode Go catalog in opencode_catalog.py extends/overrides Go sets at runtime).
 ZERO_COST_FREE_ONLY_PROVIDERS: frozenset[str] = frozenset({"infron"})
 ZERO_COST_FREE_ONLY_HOSTS: tuple[str, ...] = ("infron.ai",)
+INFERAFT_DEFAULT_FREE_MODELS: frozenset[str] = frozenset({"deepseek-v4.1-flash"})
+INFERAFT_HOSTS: tuple[str, ...] = ("inferaft.com", "inferaft.ai")
+FREE_ALLOWLIST_PROVIDERS: dict[str, frozenset[str]] = {
+    "inferaft": INFERAFT_DEFAULT_FREE_MODELS,
+}
+
+
+def is_free_provider_model(provider: str, model_id: str) -> bool:
+    """Return True if (provider, model_id) is a $0 free model under zero-cost policy."""
+    prov = (provider or "").strip().lower()
+    mid = (model_id or "").strip().lower()
+    if prov in FREE_TAG_PROVIDERS:
+        return mid.endswith(":free") and mid != "openrouter/free" and not mid.startswith("~")
+    if prov == "apinex":
+        return mid.startswith("free/")
+    if prov in FREE_ALLOWLIST_PROVIDERS:
+        return mid in FREE_ALLOWLIST_PROVIDERS[prov]
+    return prov in ALL_FREE_PROVIDERS
 
 OPENROUTER_DEFAULT_PAID_ALLOWLIST: frozenset[str] = frozenset({
     "deepseek/deepseek-v4.1-flash-1214",

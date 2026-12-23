@@ -1,6 +1,3 @@
-# Your patch layer for this dsh profile, applied after every bundle layer:
-# a top-level YAML array of loader patch entries (id-targeted config
-# overrides, disables, and insert lists; `!!js` expressions allowed).
 - id: llm-pi-ai
   name: '@deepseek-ai/dsh-llm-pi-ai'
   config:
@@ -49,7 +46,7 @@
           - text
           - image
           reasoningEfforts:
-            off: none
+            false: none
             low: low
             medium: medium
             high: high
@@ -336,18 +333,33 @@
           input:
           - text
           - image
+      inferaft:
+        displayName: Inferaft
+        apiKeyEnv: INFERAFT_API_KEY
+        api: openai-completions
+        baseURL: https://inferaft.com/v1
+        compat:
+          maxTokensField: max_tokens
+        models:
+        - id: deepseek-v4.1-flash
+          name: DeepSeek V4.1 Flash (Inferaft Free)
+          contextWindow: 1048560
+          maxTokens: 65536
+          input:
+          - text
+          - image
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
-    provider: tokenlab
-    model: DeepSeek-V4.1-Flash
+    provider: apinex
+    model: free/deepseek-v4.1-flash-1214
 - id: subagent-model-selection-settings
   name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
   config:
     enabled: true
     defaultModel:
-      provider: tokenlab
-      model: DeepSeek-V4.1-Flash
+      provider: apinex
+      model: free/deepseek-v4.1-flash-1214
     allowedModels:
     - provider: tokenlab
       model: DeepSeek-V4.1-Flash
@@ -407,6 +419,8 @@
       model: qwen/qwen4-35b-a3b-uncensored:free
     - provider: apinex
       model: free/deepseek-v4.1-flash-1214
+    - provider: inferaft
+      model: deepseek-v4.1-flash
 - id: ui-settings-account
   name: '@deepseek-ai/dsh-client-ui-settings-account'
   config:

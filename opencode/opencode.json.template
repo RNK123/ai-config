@@ -58,7 +58,7 @@
     "worker": {
       "description": "Default coding worker for refactors, tests, bug fixes and recon. Free 1M context + vision.",
       "mode": "subagent",
-      "model": "tokenlab/DeepSeek-V4.1-Flash",
+      "model": "opencode/muse-ember-1.1-free",
       "steps": 25,
       "permissions": [
         {
@@ -1362,6 +1362,34 @@
         },
         "qwen/qwen4-35b-a3b-uncensored:free": {
           "name": "Qwen4 35B A3B Uncensored (Free 262K)"
+        }
+      }
+    },
+    "inferaft": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Inferaft",
+      "options": {
+        "baseURL": "https://inferaft.com/v1",
+        "apiKey": "__YOUR_INFERAFT_API_KEY__"
+      },
+      "models": {
+        "deepseek-v4.1-flash": {
+          "name": "DeepSeek V4.1 Flash (Inferaft Free · 5M/j, 2M/5h)",
+          "limit": {
+            "context": 1048560,
+            "output": 393216
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "reasoning": true,
+          "tool_call": true
         }
       }
     }

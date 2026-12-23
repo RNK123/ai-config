@@ -1234,5 +1234,70 @@ class QuotaPacingTests(unittest.TestCase):
                 self.assertEqual(p_off["rank"], 0)
 
 
+class TestInferaftTokenWindowAndGuards(unittest.TestCase):
+    def test_inferaft_free_only_guardrail(self):
+        self.assertTrue(server._is_zero_cost_allowed("inferaft", "deepseek-v4.1-flash"))
+        self.assertTrue(server._is_zero_cost_allowed("https://inferaft.com/v1", "deepseek-v4.1-flash"))
+        self.assertFalse(server._is_zero_cost_allowed("inferaft", "kimi-k3.1-pro"))
+        self.assertFalse(server._is_zero_cost_allowed("inferaft", "qwen4-35b"))
+        self.assertFalse(server._is_zero_cost_allowed("https://inferaft.com/v1", "glm-5.3"))
+        self.assertEqual(qualify.should_skip_candidate("inferaft", "kimi-k3.1-pro"), "non_free_inferaft")
+        self.assertIsNone(qualify.should_skip_candidate("inferaft", "deepseek-v4.1-flash"))
+        self.assertTrue(common.is_free_provider_model("inferaft", "deepseek-v4.1-flash"))
+        self.assertFalse(common.is_free_provider_model("inferaft", "glm-5.3"))
+
+    def test_inferaft_5h_and_daily_token_windows(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "quota-state.json"
+            lp = Path(td) / ".quota-state.lock"
+            # Base timestamp: 2026-12-23 10:00:00 UTC
+            t0 = 1798020000.0
+            quota.record_token_usage("inferaft", 1_000_000, prompt_tokens=800_000, completion_tokens=200_000, state_path=sp, lock_path=lp, now=t0)
+            snap = quota.get_quota_snapshot(refresh_async=False, state_path=sp, lock_path=lp, now=t0)
+            p_norm = quota.get_provider_pacing(snap, "inferaft", "inferaft/deepseek-v4.1-flash", now=t0)
+            self.assertEqual(p_norm["mode"], "normal")
+            self.assertFalse(p_norm["hard_block"])
+
+            # Push to 1.75M / 2.0M in 5h (87.5%) -> conserve + demote_primary
+            quota.record_token_usage("inferaft", 750_000, state_path=sp, lock_path=lp, now=t0 + 600)
+            snap = quota.get_quota_snapshot(refresh_async=False, state_path=sp, lock_path=lp, now=t0 + 600)
+            p_cons = quota.get_provider_pacing(snap, "inferaft", "inferaft/deepseek-v4.1-flash", now=t0 + 600)
+            self.assertEqual(p_cons["mode"], "conserve")
+            self.assertTrue(p_cons["demote_primary"])
+            self.assertFalse(p_cons["hard_block"])
+
+            # Push to 1.97M / 2.0M in 5h (98.5%) -> hard_block
+            quota.record_token_usage("inferaft", 220_000, state_path=sp, lock_path=lp, now=t0 + 1200)
+            snap = quota.get_quota_snapshot(refresh_async=False, state_path=sp, lock_path=lp, now=t0 + 1200)
+            p_blk = quota.get_provider_pacing(snap, "inferaft", "inferaft/deepseek-v4.1-flash", now=t0 + 1200)
+            self.assertTrue(p_blk["hard_block"])
+            fits, _ = quota.can_fit_token_window("inferaft", 50_000, snapshot=snap, now=t0 + 1200)
+            self.assertFalse(fits)
+
+            # 5h + 2m after t0: first 1M rolled off -> 5h drops to 970K (normal), daily stays 1.97M
+            t_roll = t0 + 18120
+            p_roll = quota.get_provider_pacing(snap, "inferaft", "inferaft/deepseek-v4.1-flash", now=t_roll)
+            self.assertEqual(p_roll["mode"], "normal")
+            self.assertFalse(p_roll["hard_block"])
+
+            # Add 2.95M more across a second 5h window (same UTC day -> daily 4.92M / 5M = 98.4% -> hard_block!)
+            quota.record_token_usage("inferaft", 1_500_000, state_path=sp, lock_path=lp, now=t_roll)
+            quota.record_token_usage("inferaft", 1_450_000, state_path=sp, lock_path=lp, now=t_roll + 18120)
+            snap2 = quota.get_quota_snapshot(refresh_async=False, state_path=sp, lock_path=lp, now=t_roll + 18120)
+            p_day_blk = quota.get_provider_pacing(snap2, "inferaft", "inferaft/deepseek-v4.1-flash", now=t_roll + 18120)
+            self.assertTrue(p_day_blk["hard_block"])
+            self.assertIn("daily", p_day_blk["reason"])
+
+            # Next UTC day (> 5h later): both 5h and daily reset to 0 -> normal
+            t_next = t0 + 24 * 3600
+            p_next = quota.get_provider_pacing(snap2, "inferaft", "inferaft/deepseek-v4.1-flash", now=t_next)
+            self.assertEqual(p_next["mode"], "normal")
+            self.assertFalse(p_next["hard_block"])
+
+            # format_quota_lines includes inferaft summary
+            lines = quota.format_quota_lines(snap2, now=t_roll + 18120)
+            self.assertTrue(any("inferaft" in ln and "5h=" in ln and "day=" in ln for ln in lines))
+
+
 if __name__ == "__main__":
     unittest.main()

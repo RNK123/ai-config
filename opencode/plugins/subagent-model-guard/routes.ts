@@ -50,11 +50,14 @@ export const GO_HEAVY_ROUTES = [
   "opencode-go/gemini-4-argon",
 ]
 
+export const INFERAFT_FREE_MODELS = new Set(["deepseek-v4.1-flash"])
+
 export const PRIMARY_ROUTES = [
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
   "opencode/muse-ember-1.1-free",
   "opencode/deepseek-v4.1-flash-free",
+  "inferaft/deepseek-v4.1-flash",
 ]
 
 export const ZEN_FREE_ROUTES = [
@@ -72,6 +75,7 @@ export const ZEN_FREE_ROUTES = [
 
 export const CODING_WORKER_ROUTES = [
   "tokenlab/DeepSeek-V4.1-Flash",
+  "inferaft/deepseek-v4.1-flash",
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
   "opencode-go/deepseek-v4.1-flash",
@@ -109,6 +113,7 @@ export const SECONDARY_FREE_ROUTES = [
 export const ARCHITECT_ROUTES = [
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
+  "inferaft/deepseek-v4.1-flash",
   "opencode-go/glm-5.3",
   "opencode-go/kimi-k3.1-pro",
   "opencode-go/muse-ember-1.1",
@@ -137,6 +142,7 @@ export const VISION_ROUTES = [
   "opencode-go/mimo-v2.6-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/deepseek-v4.1-flash",
+  "inferaft/deepseek-v4.1-flash",
   "opencode-go/kimi-k3.2-flash",
   "opencode-go/mimo-v2.6-pro",
   "opencode-go/kimi-k3.1-pro",
@@ -158,6 +164,7 @@ export const VISION_ROUTES = [
 export const MEGA_ROUTES = [
   "opencode/muse-ember-1.1-free",
   "tokenlab/DeepSeek-V4.1-Flash",
+  "inferaft/deepseek-v4.1-flash",
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
   "opencode-go/deepseek-v4.1-flash",
@@ -172,6 +179,7 @@ export const MEGA_ROUTES = [
 
 export const FAST_ROUTES = [
   "tokenlab/Gemma-4-31B-IT",
+  "inferaft/deepseek-v4.1-flash",
   "opencode-go/hy4-flash",
   "opencode-go/deepseek-v4.1-flash-fast",
   "opencode-go/kimi-k3.2-flash",
@@ -194,6 +202,7 @@ export const UNCENSORED_ROUTES = [
 
 export const SUMMARIZER_ROUTES = [
   "tokenlab/Qwen4-35B-A3B",
+  "inferaft/deepseek-v4.1-flash",
   "opencode-go/hy4-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/deepseek-v4.1-flash",
@@ -260,6 +269,7 @@ export const REVIEWER_FREE_ROUTES = [
   "opencode-go/step-5",
   "opencode/muse-ember-1.1-free",
   "tokenlab/DeepSeek-V4.1-Flash",
+  "inferaft/deepseek-v4.1-flash",
   "apinex/free/qwen-3.8-max",
   "apinex/free/deepseek-v4-pro-0813",
   "opencode/deepseek-v4.1-flash-free",
@@ -326,7 +336,7 @@ export const CAPPED_PROVIDERS = new Set(["apinex", "routeway"])
 // Agent default routes, used only when opencode.json / ctx.agent.get cannot
 // resolve the agent (kept in sync with the local opencode.json).
 export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
-  worker: "tokenlab/DeepSeek-V4.1-Flash",
+  worker: "opencode/muse-ember-1.1-free",
   architect: "opencode-go/glm-5.3",
   general: "opencode-go/muse-ember-1.1",
   explore: "opencode-go/deepseek-v4.1-flash",

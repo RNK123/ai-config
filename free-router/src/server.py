@@ -106,6 +106,20 @@ def load_config() -> dict:
         "DEEPSEEK_GROQ_RPM": os.environ.get("DEEPSEEK_GROQ_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["groq"])),
         "DEEPSEEK_GROQ_PRIMARY_RPD": os.environ.get("DEEPSEEK_GROQ_PRIMARY_RPD", str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["groq"])),
         "DEEPSEEK_GROQ_MAX_TPM": os.environ.get("DEEPSEEK_GROQ_MAX_TPM", "7500"),
+        "INFERAFT_API_KEY": os.environ.get("INFERAFT_API_KEY", ""),
+        "DEEPSEEK_INFERAFT_RPM": os.environ.get("DEEPSEEK_INFERAFT_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["inferaft"])),
+        "DEEPSEEK_INFERAFT_5H_TOKENS": os.environ.get(
+            "DEEPSEEK_INFERAFT_5H_TOKENS",
+            str(common.DEFAULT_PROVIDER_TOKEN_WINDOWS["inferaft"]["rolling_5h_tokens"]),
+        ),
+        "DEEPSEEK_INFERAFT_DAILY_TOKENS": os.environ.get(
+            "DEEPSEEK_INFERAFT_DAILY_TOKENS",
+            str(common.DEFAULT_PROVIDER_TOKEN_WINDOWS["inferaft"]["daily_tokens"]),
+        ),
+        "DEEPSEEK_INFERAFT_FREE_MODELS": os.environ.get(
+            "DEEPSEEK_INFERAFT_FREE_MODELS",
+            ",".join(sorted(common.INFERAFT_DEFAULT_FREE_MODELS)),
+        ),
         "DEEPSEEK_INFRON_RPM": os.environ.get("DEEPSEEK_INFRON_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["infron"])),
         "DEEPSEEK_INFRON_PRIMARY_RPD": os.environ.get("DEEPSEEK_INFRON_PRIMARY_RPD", str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["infron"])),
         "DEEPSEEK_OPENCODE_RPM": os.environ.get("DEEPSEEK_OPENCODE_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["opencode"])),
@@ -167,7 +181,20 @@ def load_config() -> dict:
         cfg["OPENCODE_GO_API_KEY"] = resolve_dsh_credential(go_key[4:].strip())
     elif _is_placeholder_key(go_key):
         cfg["OPENCODE_GO_API_KEY"] = discovered.get("opencode-go", "")
+    inf_key = cfg.get("INFERAFT_API_KEY", "")
+    if inf_key.startswith("dsh:"):
+        cfg["INFERAFT_API_KEY"] = resolve_dsh_credential(inf_key[4:].strip())
+    elif _is_placeholder_key(inf_key):
+        cfg["INFERAFT_API_KEY"] = discovered.get("inferaft", "") or resolve_dsh_credential("INFERAFT_API_KEY")
     return cfg
+
+
+def _inferaft_free_models(cfg: dict | None = None) -> set[str]:
+    raw = (cfg or {}).get("DEEPSEEK_INFERAFT_FREE_MODELS")
+    if raw is None:
+        return set(common.INFERAFT_DEFAULT_FREE_MODELS)
+    parsed = {m.strip().lower() for m in str(raw).split(",") if m.strip()}
+    return parsed or set(common.INFERAFT_DEFAULT_FREE_MODELS)
 
 
 def _openrouter_paid_allowlist(cfg: dict | None = None) -> set[str]:
@@ -200,6 +227,8 @@ def _is_zero_cost_allowed(prov_or_base: str, model_id: str, cfg: dict | None = N
     mid = (model_id or "").strip().lower()
     if target in ZERO_COST_FREE_ONLY_PROVIDERS or any(h in target for h in ZERO_COST_FREE_ONLY_HOSTS):
         return mid.endswith(":free")
+    if target == "inferaft" or any(h in target for h in common.INFERAFT_HOSTS):
+        return mid in _inferaft_free_models(cfg)
     if target == "openrouter" or "openrouter.ai" in target:
         if mid.endswith(":free") or mid == "openrouter/free":
             return True
@@ -357,10 +386,37 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
             text = _run_opencode_once(opencode_bin, model, prompt, cwd, auto_approve, attempt_timeout, cfg=cfg)
             if smart:
                 smart_router.record_success(model, time.monotonic() - t0)
+            oc_prov = smart_router.provider_from_label(model)
+            if oc_prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
+                try:
+                    est_in = (len(prompt) // 3) + 200
+                    est_out = max(1, len(text) // 4)
+                    quota_tracker.record_token_usage(
+                        oc_prov,
+                        est_in + est_out,
+                        prompt_tokens=est_in,
+                        completion_tokens=est_out,
+                        cfg=cfg,
+                    )
+                except Exception:
+                    pass
             return text, model
         except LLMCallError as exc:
             if smart:
                 smart_router.record_failure(model, str(exc), status_code=exc.status_code, kind=exc.kind)
+            oc_prov = smart_router.provider_from_label(model)
+            if oc_prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and (exc.status_code == 429 or exc.kind == "rate_limit"):
+                try:
+                    low_err = str(exc).lower()
+                    quota_tracker.record_token_window_429(
+                        oc_prov,
+                        str(exc)[:120],
+                        is_daily=any(t in low_err for t in ("daily", "per day", "5m tokens", "tokens a day")),
+                        is_rolling_5h=any(t in low_err for t in ("5-hour", "5 hour", "5h", "2m tokens")),
+                        cfg=cfg,
+                    )
+                except Exception:
+                    pass
             errors.append(str(exc))
         except RuntimeError as exc:
             if smart:
@@ -440,6 +496,12 @@ def _resolve_http_pools(
         go_base = (cfg.get("OPENCODE_GO_API_BASE") or "https://opencode.ai/zen/go/v1").strip().rstrip("/")
         if go_base and not _is_placeholder_key(go_key):
             providers["opencode-go"] = {"options": {"baseURL": go_base, "apiKey": go_key}}
+    if "inferaft" not in providers:
+        inf_key = (cfg.get("INFERAFT_API_KEY") or "").strip()
+        if _is_placeholder_key(inf_key):
+            inf_key = discovered.get("inferaft", "")
+        if not _is_placeholder_key(inf_key):
+            providers["inferaft"] = {"options": {"baseURL": "https://inferaft.com/v1", "apiKey": inf_key}}
     primaries: list[tuple[str, str, str, str]] = []
     fallbacks: list[tuple[str, str, str, str]] = []
     seen: set[tuple[str, str]] = set()
@@ -1215,6 +1277,12 @@ def call_openai_http(
             avail = max(groq_min_out, groq_max_tpm - est_input_tokens)
             attempt_max_tokens = min(attempt_max_tokens, avail)
         prov_name = label.split("/", 1)[0] if "/" in label else None
+        eff_prov_name = smart_router.provider_from_label(label)
+        if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
+            fits, tw_reason = quota_tracker.can_fit_token_window(eff_prov_name, est_input_tokens, cfg=cfg)
+            if not fits:
+                errors.append(f"Token-window cap ({label}): {tw_reason}")
+                continue
         caller = _call_anthropic_once if _is_anthropic_target(base, prov_name, oc_providers) else _call_openai_once
         t0 = time.monotonic()
         usage_out: dict[str, int] = {}
@@ -1234,12 +1302,27 @@ def call_openai_http(
                 reasoning_effort=reasoning_effort,
                 content_ttft_timeout=attempt_content_ttft,
             )
+            in_tok = int(usage_out.get("in", 0) or 0)
+            out_tok = int(usage_out.get("out", 0) or 0)
+            if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
+                try:
+                    rec_in = in_tok if (in_tok + out_tok) > 0 else est_input_tokens
+                    rec_out = out_tok if (in_tok + out_tok) > 0 else max(1, len(text) // 4)
+                    quota_tracker.record_token_usage(
+                        eff_prov_name,
+                        rec_in + rec_out,
+                        prompt_tokens=rec_in,
+                        completion_tokens=rec_out,
+                        cfg=cfg,
+                    )
+                except Exception:
+                    pass
             if use_smart:
                 smart_router.record_success(
                     label,
                     time.monotonic() - t0,
-                    input_tokens=usage_out.get("in", 0),
-                    output_tokens=usage_out.get("out", 0),
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
                 )
             return text, label
         except LLMCallError as exc:
@@ -1247,6 +1330,18 @@ def call_openai_http(
                 smart_router.record_failure(
                     label, str(exc), status_code=exc.status_code, kind=exc.kind
                 )
+            if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and (exc.status_code == 429 or exc.kind == "rate_limit"):
+                try:
+                    low_err = str(exc).lower()
+                    quota_tracker.record_token_window_429(
+                        eff_prov_name,
+                        str(exc)[:120],
+                        is_daily=any(t in low_err for t in ("daily", "per day", "5m tokens", "tokens a day")),
+                        is_rolling_5h=any(t in low_err for t in ("5-hour", "5 hour", "5h", "2m tokens")),
+                        cfg=cfg,
+                    )
+                except Exception:
+                    pass
             errors.append(str(exc))
         except RuntimeError as exc:
             if use_smart:

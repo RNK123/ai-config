@@ -636,4 +636,60 @@ describe("plugin behavior smoke tests", () => {
       else process.env.OPENCODE_HEADLESS_WORKER = prev
     }
   })
+
+  test("inferaft free-only guardrail and 5h/daily token-window blocking", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-inferaft-"))
+    const quotaPath = join(tmpDir, "quota-state.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    const minBucket = String(Math.floor(nowSec / 60))
+    writeFileSync(
+      quotaPath,
+      JSON.stringify({
+        version: 1,
+        updated_at: nowSec,
+        token_windows: {
+          inferaft: {
+            rolling_5h_limit: 2000000,
+            daily_limit: 5000000,
+            buckets: { [minBucket]: 1980000 },
+          },
+        },
+      }),
+    )
+    let beforeHook = null
+    const dispose = await subagentModelGuard.setup({
+      options: {
+        enabled: true,
+        configPath: TEMPLATE_PATH,
+        dynamicRoutes: false,
+        dynamicQuota: true,
+        quotaStatePath: quotaPath,
+        useSharedState: false,
+      },
+      session: {
+        get: async () => ({ parentID: null }),
+        hook: async () => ({ dispose() {} }),
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook = fn
+          return { dispose() {} }
+        },
+      },
+      event: { subscribe: async () => ({ dispose() {} }) },
+    })
+    try {
+      await assert.rejects(
+        () => beforeHook({ tool: "task", sessionID: "s_inf1", messageID: "m1", input: { agent: "worker", model: "inferaft/kimi-k3.1-pro" } }),
+        /seul `inferaft\/deepseek-v4\.1-flash` est gratuit/,
+      )
+      await assert.rejects(
+        () => beforeHook({ tool: "task", sessionID: "s_inf2", messageID: "m2", input: { agent: "worker", model: "inferaft/deepseek-v4.1-flash" } }),
+        /Quota tokens inferaft saturé/,
+      )
+    } finally {
+      dispose()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

@@ -331,6 +331,14 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertIn("rtk", apply_config.ALL_COMPONENTS)
         self.assertEqual(apply_config.parse_components("rtk"), ["rtk"])
 
+    def test_inferaft_key_redaction_and_non_secret_token_caps(self):
+        self.assertFalse(export_sync.is_secret_key("DEEPSEEK_INFERAFT_5H_TOKENS"))
+        self.assertFalse(export_sync.is_secret_key("DEEPSEEK_INFERAFT_DAILY_TOKENS"))
+        self.assertTrue(export_sync.is_secret_key("INFERAFT_API_KEY"))
+        fake_rl = "rl_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6"
+        findings = export_sync.scan_text("test.env", f"apiKey={fake_rl}\n", set())
+        self.assertTrue(any("Inferaft" in f for f in findings))
+
 
 if __name__ == "__main__":
     unittest.main()

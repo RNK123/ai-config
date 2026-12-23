@@ -40,6 +40,7 @@ PROVIDER_PACING_S: dict[str, float] = {
     "groq": 6.5,       # 7.5K TPM / 12 RPM
     "openrouter": 4.2, # 15-20 RPM shared
     "infron": 4.2,     # 15 RPM
+    "inferaft": 3.0,   # 5M tok/day, 2M tok/5h
     "tokenlab": 2.5,
     "cheapllm": 3.0,
 }
@@ -684,7 +685,7 @@ def load_free_targets(
     for pname, pdata in (data.get("provider") or {}).items():
         if providers_filter and pname not in providers_filter:
             continue
-        if pname not in ALL_FREE_PROVIDERS and pname not in FREE_TAG_PROVIDERS:
+        if pname not in ALL_FREE_PROVIDERS and pname not in FREE_TAG_PROVIDERS and pname not in common.FREE_ALLOWLIST_PROVIDERS:
             continue
         opts = pdata.get("options") or {}
         base_url = opts.get("baseURL") or ""
@@ -696,6 +697,8 @@ def load_free_targets(
             if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
                 continue
             if pname in FREE_TAG_PROVIDERS and not mid.endswith(":free"):
+                continue
+            if pname in common.FREE_ALLOWLIST_PROVIDERS and mid.lower() not in common.FREE_ALLOWLIST_PROVIDERS[pname]:
                 continue
             lbl = f"{pname}/{mid}"
             if models_filter and lbl not in models_filter and mid not in models_filter:

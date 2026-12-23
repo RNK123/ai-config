@@ -212,6 +212,20 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         managed_template=True,
         max_registered_models=6,
     ),
+    "inferaft": ProviderSpec(
+        id="inferaft",
+        name="Inferaft",
+        base_url="https://inferaft.com/v1",
+        env_vars=("INFERAFT_API_KEY",),
+        aliases=("inferaft", "inferaft.com", "inferaft.ai"),
+        cost_tier=TIER_FREE,
+        default_rpm=15,
+        managed_template=True,
+        max_registered_models=2,
+        fallback_models=(
+            {"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash (Inferaft)", "ctx": 1_048_560, "vision": True},
+        ),
+    ),
     "opencode-go": ProviderSpec(
         id="opencode-go",
         name="OpenCode Go",
@@ -1050,6 +1064,8 @@ def _is_chat_model(provider_id: str, model_id: str, raw: dict[str, Any]) -> bool
         return low.endswith(":free")
     if provider_id == "apinex":
         return low.startswith("free/")
+    if provider_id == "inferaft":
+        return low in common.INFERAFT_DEFAULT_FREE_MODELS
     if provider_id == "openrouter":
         if low.endswith(":free") and low != "openrouter/free" and not low.startswith("~"):
             pin, pout = _parse_price(raw)

@@ -88,6 +88,8 @@ def should_skip_candidate(
         return "non_free_apinex"
     if provider in common.FREE_TAG_PROVIDERS and not model_id.endswith(":free"):
         return "non_free_tag"
+    if provider in common.FREE_ALLOWLIST_PROVIDERS and model_id.lower() not in common.FREE_ALLOWLIST_PROVIDERS[provider]:
+        return f"non_free_{provider}"
     if model_id == "openrouter/free" or model_id.startswith("~"):
         return "meta_router"
     # Routeway hosts many identical 62K uncensored Gemma-4-26B RP clones; avoid clutter once >=2 exist.

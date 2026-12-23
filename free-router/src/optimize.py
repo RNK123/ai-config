@@ -285,6 +285,8 @@ def compute_rolling_profiles(history: dict[str, Any]) -> dict[str, dict[str, Any
 
 
 def _is_paid_label(label: str) -> bool:
+    if label.startswith("inferaft/"):
+        return label.split("/", 1)[1].lower() not in common.INFERAFT_DEFAULT_FREE_MODELS
     return (label.startswith("openrouter/") and not label.endswith(":free")) or label.startswith("opencode-go/")
 
 
@@ -374,7 +376,7 @@ def _build_model_metadata(
     return meta
 
 
-HIGH_RPM_PROVIDERS = {"opencode", "opencode-go", "infron", "tokenlab", "groq", "openrouter"}
+HIGH_RPM_PROVIDERS = {"opencode", "opencode-go", "infron", "inferaft", "tokenlab", "groq", "openrouter"}
 CAPPED_RPM_PROVIDERS = {"apinex", "routeway", "cheapllm"}
 
 

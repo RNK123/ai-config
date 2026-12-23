@@ -304,6 +304,7 @@ def _rpm_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
     for prov, key in (
         ("apinex", "DEEPSEEK_APINEX_RPM"),
         ("groq", "DEEPSEEK_GROQ_RPM"),
+        ("inferaft", "DEEPSEEK_INFERAFT_RPM"),
         ("infron", "DEEPSEEK_INFRON_RPM"),
         ("opencode", "DEEPSEEK_OPENCODE_RPM"),
         ("opencode-go", "DEEPSEEK_OPENCODE_GO_RPM"),
@@ -484,7 +485,7 @@ def plan_and_claim_first(
         deferred_primary: list[tuple[tuple[float, int], str]] = []
         for idx, lbl in enumerate(primaries):
             prov = provider_from_label(lbl)
-            pacing = quota_tracker.get_provider_pacing(q_snap, prov, lbl, now=ts)
+            pacing = quota_tracker.get_provider_pacing(q_snap, prov, lbl, now=ts, cfg=cfg)
             status, retry_at = _check_eligibility(
                 state,
                 lbl,
@@ -524,7 +525,7 @@ def plan_and_claim_first(
         deferred_fallback: list[tuple[tuple[float, int], str]] = []
         for idx, lbl in enumerate(fallbacks):
             prov = provider_from_label(lbl)
-            pacing = quota_tracker.get_provider_pacing(q_snap, prov, lbl, now=ts)
+            pacing = quota_tracker.get_provider_pacing(q_snap, prov, lbl, now=ts, cfg=cfg)
             status, retry_at = _check_eligibility(
                 state,
                 lbl,
@@ -586,7 +587,7 @@ def try_claim_candidate(
         q_snap = quota_snapshot
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         today = _today_str(ts)
-        pacing = quota_tracker.get_provider_pacing(q_snap, prov, label, now=ts)
+        pacing = quota_tracker.get_provider_pacing(q_snap, prov, label, now=ts, cfg=cfg)
         status, _ = _check_eligibility(
             state,
             label,
@@ -677,11 +678,28 @@ def _classify_failure(error_text: str, status_code: int | None, kind: str | None
     if is_rate_limit:
         is_daily = any(
             tok in text
-            for tok in ("daily limit", "requests per day", "per day", "free-models-per-day", "daily quota")
+            for tok in (
+                "daily limit",
+                "requests per day",
+                "per day",
+                "free-models-per-day",
+                "daily quota",
+                "tokens a day",
+                "tokens per day",
+                "daily token",
+                "5m tokens",
+            )
         )
         if is_daily:
             daily_cd = _parse_retry_after_seconds(text) or COOLDOWN_DAILY_429_FALLBACK_S
             return "http_429_daily", daily_cd, True
+        is_5h = any(
+            tok in text
+            for tok in ("5-hour", "5 hour", "5h window", "per 5 hours", "2m tokens")
+        )
+        if is_5h:
+            cd_5h = _parse_retry_after_seconds(text) or 900.0
+            return "http_429_5h", cd_5h, True
         return "http_429", COOLDOWN_RATE_LIMIT_S, True
     if kind == "payment_required" or status_code == 402 or re.search(r"http\s+402\b", text):
         return "http_402", COOLDOWN_FORBIDDEN_S, True
@@ -726,7 +744,7 @@ def record_failure(
         total_err = int(stats.get("err", 0)) + 1
         total_ok = int(stats.get("ok", 0))
 
-        if reason == "http_429_daily":
+        if reason in ("http_429_daily", "http_429_5h"):
             cd_s = base_cd
         elif reason == "http_429":
             cd_s = COOLDOWN_RATE_LIMIT_S
@@ -749,7 +767,7 @@ def record_failure(
         }
         if provider_level and (
             (reason == "http_429" and prov in CAPPED_RPM_PROVIDERS)
-            or reason in ("http_401", "http_429_daily")
+            or reason in ("http_401", "http_429_daily", "http_429_5h")
             or (
                 reason == "http_402"
                 and (
@@ -761,7 +779,7 @@ def record_failure(
                 )
             )
         ):
-            if reason == "http_429_daily":
+            if reason in ("http_429_daily", "http_429_5h"):
                 prov_cd = cd_s
             elif reason in ("http_401", "http_402"):
                 prov_cd = COOLDOWN_FORBIDDEN_S
@@ -781,7 +799,7 @@ def record_failure(
         should_auto_sync = False
         if (
             (reason == "http_404" or (reason == "http_402" and prov != "openrouter_paid"))
-            and prov in ("infron", "openrouter", "routeway", "apinex", "groq", "tokenlab", "cheapllm", "opencode", "opencode-go")
+            and prov in ("infron", "inferaft", "openrouter", "routeway", "apinex", "groq", "tokenlab", "cheapllm", "opencode", "opencode-go")
             and state_path == STATE_PATH
             and AUTO_SYNC_BIN.exists()
         ):

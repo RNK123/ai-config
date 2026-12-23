@@ -51,6 +51,12 @@ FAILURE_BACKOFF_S = 120.0
 HEADER_STALE_S = 3600.0
 OPENROUTER_PAID_MIN_REMAINING_USD = 0.25
 
+TOKEN_WINDOW_ROLLING_S = 5 * 3600
+TOKEN_WINDOW_RETENTION_S = 26 * 3600
+TOKEN_WINDOW_CONSERVE_PCT = 85.0
+TOKEN_WINDOW_HARD_BLOCK_PCT = 97.0
+TOKEN_WINDOW_MIN_REMAINING = 32_000
+
 _REFRESH_LOCK = threading.Lock()
 _REFRESH_IN_FLIGHT = False
 
@@ -74,7 +80,310 @@ def _empty_quota_state() -> dict[str, Any]:
         "opencode_go": {},
         "openrouter": {},
         "headers": {},
+        "token_windows": {},
     }
+
+
+def _utc_day_str(ts: float) -> str:
+    return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _next_utc_midnight_ts(ts: float) -> float:
+    dt = _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc)
+    nxt = _dt.datetime(dt.year, dt.month, dt.day, tzinfo=_dt.timezone.utc) + _dt.timedelta(days=1)
+    return nxt.timestamp()
+
+
+def _format_compact_tokens(n: int) -> str:
+    val = max(0, int(n))
+    if val >= 1_000_000:
+        num = f"{val / 1_000_000:.2f}".rstrip("0").rstrip(".")
+        return f"{num}M"
+    if val >= 1_000:
+        num = f"{val / 1_000:.1f}".rstrip("0").rstrip(".")
+        return f"{num}K"
+    return str(val)
+
+
+def get_token_window_limits(prov: str, cfg: dict[str, Any] | None = None) -> tuple[int, int]:
+    """Return (rolling_5h_tokens_limit, daily_tokens_limit) for a token-window provider."""
+    p = (prov or "").strip().lower()
+    defaults = common.DEFAULT_PROVIDER_TOKEN_WINDOWS.get(p) or {}
+    lim_5h = int(defaults.get("rolling_5h_tokens") or 0)
+    lim_day = int(defaults.get("daily_tokens") or 0)
+    tag = p.upper().replace("-", "_")
+    for key, is_5h in ((f"DEEPSEEK_{tag}_5H_TOKENS", True), (f"DEEPSEEK_{tag}_DAILY_TOKENS", False)):
+        raw = None
+        if isinstance(cfg, dict) and key in cfg and str(cfg.get(key) or "").strip():
+            raw = str(cfg.get(key)).strip()
+        elif os.environ.get(key, "").strip():
+            raw = os.environ.get(key, "").strip()
+        if raw is not None and raw.isdigit():
+            val = max(0, int(raw))
+            if is_5h:
+                lim_5h = val
+            else:
+                lim_day = val
+    return lim_5h, lim_day
+
+
+def compute_token_window_pacing(
+    prov: str,
+    entry: dict[str, Any] | None,
+    now: float,
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute live rolling-5h and UTC-daily token usage + pacing directives."""
+    p = (prov or "").strip().lower()
+    lim_5h, lim_day = get_token_window_limits(p, cfg=cfg)
+    raw_buckets = (entry or {}).get("buckets") if isinstance(entry, dict) else None
+    today_utc = _utc_day_str(now)
+    cutoff_5h = now - TOKEN_WINDOW_ROLLING_S
+
+    used_5h = 0
+    used_day = 0
+    earliest_5h_min: int | None = None
+    if isinstance(raw_buckets, dict):
+        for k, v in raw_buckets.items():
+            try:
+                m = int(k)
+                tok = max(0, int(v or 0))
+            except (TypeError, ValueError):
+                continue
+            if tok <= 0:
+                continue
+            b_ts = m * 60.0
+            if b_ts > cutoff_5h and b_ts <= now + 120.0:
+                used_5h += tok
+                if earliest_5h_min is None or m < earliest_5h_min:
+                    earliest_5h_min = m
+            if _utc_day_str(b_ts) == today_utc:
+                used_day += tok
+
+    rem_5h = max(0, lim_5h - used_5h) if lim_5h > 0 else 0
+    rem_day = max(0, lim_day - used_day) if lim_day > 0 else 0
+    pct_5h = round((used_5h * 100.0 / lim_5h), 2) if lim_5h > 0 else 0.0
+    pct_day = round((used_day * 100.0 / lim_day), 2) if lim_day > 0 else 0.0
+    reset_5h = float((earliest_5h_min * 60) + TOKEN_WINDOW_ROLLING_S) if earliest_5h_min is not None else 0.0
+    reset_day = _next_utc_midnight_ts(now)
+
+    blocked_until = float((entry or {}).get("blocked_until") or 0.0) if isinstance(entry, dict) else 0.0
+    blocked_reason = str((entry or {}).get("blocked_reason") or "") if isinstance(entry, dict) else ""
+
+    mode = "normal"
+    hard_block = False
+    demote_primary = False
+    defer_until = 0.0
+    reason = "ok"
+
+    if blocked_until > now:
+        mode = "conserve"
+        hard_block = True
+        demote_primary = True
+        defer_until = blocked_until
+        reason = blocked_reason or "upstream 429 cooldown"
+    elif lim_5h > 0 and (pct_5h >= TOKEN_WINDOW_HARD_BLOCK_PCT or rem_5h < TOKEN_WINDOW_MIN_REMAINING):
+        mode = "conserve"
+        hard_block = True
+        demote_primary = True
+        defer_until = reset_5h if reset_5h > now else now + 300.0
+        reason = f"5h token cap ({_format_compact_tokens(used_5h)}/{_format_compact_tokens(lim_5h)})"
+    elif lim_day > 0 and (pct_day >= TOKEN_WINDOW_HARD_BLOCK_PCT or rem_day < TOKEN_WINDOW_MIN_REMAINING):
+        mode = "conserve"
+        hard_block = True
+        demote_primary = True
+        defer_until = reset_day
+        reason = f"daily token cap ({_format_compact_tokens(used_day)}/{_format_compact_tokens(lim_day)})"
+    elif (lim_5h > 0 and pct_5h >= TOKEN_WINDOW_CONSERVE_PCT) or (lim_day > 0 and pct_day >= TOKEN_WINDOW_CONSERVE_PCT):
+        mode = "conserve"
+        demote_primary = True
+        reason = f"token budget high (5h {pct_5h:.0f}%, day {pct_day:.0f}%)"
+
+    return {
+        "provider": p,
+        "mode": mode,
+        "hard_block": hard_block,
+        "demote_primary": demote_primary,
+        "defer_until": round(defer_until, 1),
+        "reason": reason,
+        "utc_day": today_utc,
+        "rolling_5h_used": used_5h,
+        "rolling_5h_limit": lim_5h,
+        "rolling_5h_remaining": rem_5h,
+        "rolling_5h_pct": pct_5h,
+        "rolling_5h_reset_at": round(reset_5h, 1),
+        "daily_used": used_day,
+        "daily_limit": lim_day,
+        "daily_remaining": rem_day,
+        "daily_pct": pct_day,
+        "daily_reset_at": round(reset_day, 1),
+    }
+
+
+def _configured_token_window_providers(cfg: dict[str, Any] | None = None) -> set[str]:
+    found: set[str] = set()
+    for prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
+        env_key = f"{prov.upper().replace('-', '_')}_API_KEY"
+        if isinstance(cfg, dict) and not _is_placeholder_key(str(cfg.get(env_key) or "")):
+            found.add(prov)
+            continue
+        if not _is_placeholder_key(os.environ.get(env_key, "")):
+            found.add(prov)
+            continue
+    try:
+        if OPENCODE_JSON_PATH.is_file():
+            oc = json.loads(OPENCODE_JSON_PATH.read_text(encoding="utf-8", errors="replace"))
+            oc_provs = oc.get("provider") or {}
+            for prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
+                key = str(((oc_provs.get(prov) or {}).get("options") or {}).get("apiKey") or "")
+                if not _is_placeholder_key(key):
+                    found.add(prov)
+    except Exception:
+        pass
+    return found
+
+
+def _sync_token_window_entry(
+    entry: dict[str, Any],
+    prov: str,
+    ts: float,
+    *,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    buckets = entry.get("buckets")
+    if not isinstance(buckets, dict):
+        buckets = {}
+    min_keep = int((ts - TOKEN_WINDOW_RETENTION_S) // 60)
+    pruned: dict[str, int] = {}
+    for k, v in buckets.items():
+        try:
+            m = int(k)
+            tok = max(0, int(v or 0))
+        except (TypeError, ValueError):
+            continue
+        if m >= min_keep and tok > 0:
+            pruned[str(m)] = tok
+    entry["buckets"] = pruned
+    if float(entry.get("blocked_until") or 0.0) <= ts:
+        entry.pop("blocked_until", None)
+        entry.pop("blocked_reason", None)
+    summary = compute_token_window_pacing(prov, entry, ts, cfg=cfg)
+    entry.update(summary)
+    entry["updated_at"] = round(ts, 1)
+    return entry
+
+
+def record_token_usage(
+    provider: str,
+    total_tokens: int = 0,
+    *,
+    prompt_tokens: int = 0,
+    completion_tokens: int = 0,
+    state_path: Path = QUOTA_STATE_PATH,
+    lock_path: Path = QUOTA_LOCK_PATH,
+    now: float | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Persist token usage into rolling 5h + UTC daily buckets for a token-window provider."""
+    prov = (provider or "").strip().lower()
+    in_tok = max(0, int(prompt_tokens or 0))
+    out_tok = max(0, int(completion_tokens or 0))
+    used = max(0, int(total_tokens or 0))
+    if used <= 0:
+        used = in_tok + out_tok
+    if not prov or used <= 0:
+        return None
+    ts = time.time() if now is None else now
+    minute_key = str(int(ts // 60))
+    today_utc = _utc_day_str(ts)
+    with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
+        tw = data.setdefault("token_windows", {})
+        entry = tw.get(prov)
+        if not isinstance(entry, dict):
+            entry = {}
+            tw[prov] = entry
+        buckets = entry.get("buckets")
+        if not isinstance(buckets, dict):
+            buckets = {}
+            entry["buckets"] = buckets
+        buckets[minute_key] = int(buckets.get(minute_key, 0) or 0) + used
+        if entry.get("utc_day") != today_utc:
+            entry["prompt_tokens_day"] = in_tok
+            entry["completion_tokens_day"] = out_tok
+        else:
+            entry["prompt_tokens_day"] = int(entry.get("prompt_tokens_day", 0) or 0) + in_tok
+            entry["completion_tokens_day"] = int(entry.get("completion_tokens_day", 0) or 0) + out_tok
+        _sync_token_window_entry(entry, prov, ts, cfg=cfg)
+        data["updated_at"] = round(ts, 1)
+        return dict(entry)
+
+
+def record_token_window_429(
+    provider: str,
+    reason: str = "",
+    *,
+    retry_after_s: float | None = None,
+    is_daily: bool = False,
+    is_rolling_5h: bool = False,
+    state_path: Path = QUOTA_STATE_PATH,
+    lock_path: Path = QUOTA_LOCK_PATH,
+    now: float | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Record an upstream 429 block into token_windows so router & OpenCode honor it."""
+    prov = (provider or "").strip().lower()
+    if not prov:
+        return None
+    ts = time.time() if now is None else now
+    if retry_after_s is not None and retry_after_s > 0:
+        until = ts + min(24 * 3600.0, max(60.0, float(retry_after_s)))
+    elif is_daily:
+        until = _next_utc_midnight_ts(ts)
+    elif is_rolling_5h:
+        until = ts + 900.0
+    else:
+        until = ts + 180.0
+    with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
+        tw = data.setdefault("token_windows", {})
+        entry = tw.get(prov)
+        if not isinstance(entry, dict):
+            entry = {}
+            tw[prov] = entry
+        prev_until = float(entry.get("blocked_until") or 0.0)
+        entry["blocked_until"] = round(max(prev_until, until), 1)
+        entry["blocked_reason"] = (reason or "upstream 429")[:120]
+        _sync_token_window_entry(entry, prov, ts, cfg=cfg)
+        data["updated_at"] = round(ts, 1)
+        return dict(entry)
+
+
+def can_fit_token_window(
+    provider: str,
+    est_tokens: int,
+    *,
+    snapshot: dict[str, Any] | None = None,
+    state_path: Path = QUOTA_STATE_PATH,
+    now: float | None = None,
+    cfg: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Return (ok, reason) checking if est_tokens fits inside remaining 5h & daily token windows."""
+    prov = (provider or "").strip().lower()
+    lim_5h, lim_day = get_token_window_limits(prov, cfg=cfg)
+    if lim_5h <= 0 and lim_day <= 0:
+        return True, ""
+    ts = time.time() if now is None else now
+    snap = snapshot if isinstance(snapshot, dict) else _read_quota_unlocked(state_path)
+    entry = (snap.get("token_windows") or {}).get(prov)
+    tw = compute_token_window_pacing(prov, entry if isinstance(entry, dict) else None, ts, cfg=cfg)
+    if tw["hard_block"]:
+        return False, tw["reason"]
+    need = max(0, int(est_tokens or 0))
+    if lim_5h > 0 and need > tw["rolling_5h_remaining"]:
+        return False, f"request (~{_format_compact_tokens(need)} tok) exceeds 5h remaining ({_format_compact_tokens(tw['rolling_5h_remaining'])})"
+    if lim_day > 0 and need > tw["daily_remaining"]:
+        return False, f"request (~{_format_compact_tokens(need)} tok) exceeds daily remaining ({_format_compact_tokens(tw['daily_remaining'])})"
+    return True, ""
 
 
 def parse_iso_ts(raw: str | None) -> float | None:
@@ -587,13 +896,23 @@ def refresh_quota_sync(
                 prev["last_error_at"] = round(time.time(), 1)
                 updates_or = prev
 
-    if updates_go is not None or updates_or is not None:
+    tw_provs = _configured_token_window_providers(cfg) | set((snap.get("token_windows") or {}).keys())
+    if updates_go is not None or updates_or is not None or tw_provs:
         with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
+            ts_now = time.time()
             if updates_go is not None:
                 data["opencode_go"] = updates_go
             if updates_or is not None:
                 data["openrouter"] = updates_or
-            data["updated_at"] = round(time.time(), 1)
+            if tw_provs:
+                tw = data.setdefault("token_windows", {})
+                for prov in sorted(tw_provs):
+                    entry = tw.get(prov)
+                    if not isinstance(entry, dict):
+                        entry = {}
+                        tw[prov] = entry
+                    _sync_token_window_entry(entry, prov, ts_now, cfg=cfg)
+            data["updated_at"] = round(ts_now, 1)
             return dict(data)
     return snap
 
@@ -832,6 +1151,7 @@ def get_provider_pacing(
     label: str = "",
     *,
     now: float | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve effective dynamic pacing directives for a provider/model label."""
     default = {
@@ -941,6 +1261,29 @@ def get_provider_pacing(
             return {**default, "reason": reason}
         return default
 
+    # Client-side token-window providers (e.g. Inferaft: 2M tok / 5h, 5M tok / UTC day)
+    tw_entry = (snapshot.get("token_windows") or {}).get(prov)
+    if prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS or isinstance(tw_entry, dict):
+        twp = compute_token_window_pacing(prov, tw_entry if isinstance(tw_entry, dict) else None, ts, cfg=cfg)
+        if twp["hard_block"]:
+            return {
+                **default,
+                "mode": "conserve",
+                "rank": 1,
+                "hard_block": True,
+                "demote_primary": True,
+                "defer_until": float(twp.get("defer_until") or 0.0),
+                "reason": twp["reason"],
+            }
+        if twp["mode"] == "conserve":
+            return {
+                **default,
+                "mode": "conserve",
+                "rank": 1,
+                "demote_primary": bool(twp.get("demote_primary")),
+                "reason": twp["reason"],
+            }
+
     # Header-driven providers (groq, infron, tokenlab, routeway, apinex, ...)
     hdrs = (snapshot.get("headers") or {}).get(prov)
     if isinstance(hdrs, dict):
@@ -1004,6 +1347,25 @@ def format_quota_lines(snapshot: dict[str, Any] | None, *, now: float | None = N
         lines.append(f"  - openrouter    {' | '.join(parts)}  [{age_m}m ago]")
     elif orr.get("last_error"):
         lines.append(f"  - openrouter    fetch_error={orr['last_error']}")
+
+    tw_map = snapshot.get("token_windows") or {}
+    for prov in sorted(tw_map.keys()):
+        entry = tw_map[prov]
+        if not isinstance(entry, dict):
+            continue
+        twp = compute_token_window_pacing(prov, entry, ts)
+        if twp["rolling_5h_limit"] <= 0 and twp["daily_limit"] <= 0:
+            continue
+        parts = [f"mode={'BLOCKED' if twp['hard_block'] else twp['mode'].upper()}"]
+        if twp["rolling_5h_limit"] > 0:
+            parts.append(
+                f"5h={_format_compact_tokens(twp['rolling_5h_used'])}/{_format_compact_tokens(twp['rolling_5h_limit'])} ({twp['rolling_5h_pct']:.1f}%)"
+            )
+        if twp["daily_limit"] > 0:
+            parts.append(
+                f"day={_format_compact_tokens(twp['daily_used'])}/{_format_compact_tokens(twp['daily_limit'])} ({twp['daily_pct']:.1f}%)"
+            )
+        lines.append(f"  - {prov:<13} {' | '.join(parts)}  [{twp['reason']}]")
 
     hdrs = snapshot.get("headers") or {}
     for prov in sorted(hdrs.keys()):

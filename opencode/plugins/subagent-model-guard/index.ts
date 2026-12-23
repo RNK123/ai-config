@@ -68,7 +68,7 @@
 // allowUnknownRoutes.
 
 import { readFileSync, statSync } from "node:fs"
-import { CAPPED_PROVIDERS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
+import { CAPPED_PROVIDERS, INFERAFT_FREE_MODELS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
 import { getGoPeakMultiplier, readDynamicRoutes, STATIC_ROUTE_OVERLAY, type DynamicRouteOverlay } from "./dynamic-routes.ts"
 import { NORMAL_PACING, readQuotaPacing } from "./quota.ts"
 
@@ -263,6 +263,9 @@ function classifyRoute(route: ParsedRoute, overlay: DynamicRouteOverlay = STATIC
   }
   if (provider === "infron" && !key.endsWith(":free")) {
     return { kind: "forbidden", reason: "budget Infron strictement $0 : seuls les modèles `infron/...:free` sont autorisés (jamais de modèle Infron payant)." }
+  }
+  if (provider === "inferaft" && !INFERAFT_FREE_MODELS.has(key.slice("inferaft/".length))) {
+    return { kind: "forbidden", reason: "budget Inferaft strictement $0 : seul `inferaft/deepseek-v4.1-flash` est gratuit (5M tok/j, 2M/5h ; les autres modèles exigent un abonnement)." }
   }
   if (overlay.paidP2Keys.has(key)) return { kind: "paid-p2" }
   if (overlay.paidP1Keys.has(key)) return { kind: "paid-p1" }
@@ -632,7 +635,9 @@ export default {
       const pacing = currentPacing()
       const peakPenalty = (routeStr: string): number => {
         const p = parseRoute(routeStr)
-        if (!p || p.provider !== "opencode-go" || overlay.goOffQuotaKeys.has(p.key)) return 0
+        if (!p) return 0
+        if (pacing.tokenWindows?.[p.provider]?.demotePrimary) return 1
+        if (p.provider !== "opencode-go" || overlay.goOffQuotaKeys.has(p.key)) return 0
         return getGoPeakMultiplier(p.key, overlay) > 1 ? 1 : 0
       }
       const pool =
@@ -660,6 +665,7 @@ export default {
         if (!parsed) continue
         if (excludeKeys.has(parsed.key)) continue
         if (excludeProviders.has(parsed.provider)) continue
+        if (pacing.tokenWindows?.[parsed.provider]?.hardBlock) continue
         const isGoQuota = parsed.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(parsed.key)
         if (opts.skipGoQuota && isGoQuota) continue
         if (pacing.mode === "conserve" && isGoQuota && (pacing.rateLimited || overlay.goProKeys.has(parsed.key) || getGoPeakMultiplier(parsed.key, overlay) > 1)) continue
@@ -778,6 +784,15 @@ export default {
           `[subagent-model-guard] Route gratuite "${route.display}" hors de la ligne de l'agent ${agent} (AGENTS.md §2) : ` +
             `cet agent doit utiliser une route de sa propre ligne. Routes autorisées pour ${agent} : ` +
             `${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,
+        )
+      }
+      const tw = pacing.tokenWindows?.[route.provider]
+      if (tw?.hardBlock) {
+        const alts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), excludeProviders: new Set([route.provider]) })
+        logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `token-window-blocked (${tw.reason})`)
+        throw new Error(
+          `[subagent-model-guard] Quota tokens ${route.provider} saturé (${tw.reason}) : route "${route.display}" bloquée temporairement. ` +
+            `Utilise une autre route gratuite autorisée pour ${agent} : ${altText(alts)}.`,
         )
       }
       if (route.provider === "opencode-go" && pacing.mode === "conserve" && !overlay.goOffQuotaKeys.has(route.key)) {

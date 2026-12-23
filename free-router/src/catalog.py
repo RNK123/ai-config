@@ -40,6 +40,7 @@ ENV_FILE = Path.home() / ".gemini" / "config" / "free-router.env"
 
 FREE_TAG_PROVIDERS = common.FREE_TAG_PROVIDERS
 ALL_FREE_PROVIDERS = common.ALL_FREE_PROVIDERS
+FREE_ALLOWLIST_PROVIDERS = common.FREE_ALLOWLIST_PROVIDERS
 # Paid multimodal escalation intentionally present only in opencode.json (never auto chains)
 INTENTIONAL_OC_ONLY = {("openrouter", "meta/muse-glimmer-1.5")}
 
@@ -335,11 +336,7 @@ def _is_allowed_subagent_pair(pname: str, mid: str) -> bool:
     """Return True for models eligible for dsh subagent allowedModels (free, non-Groq)."""
     if pname == "groq":
         return False
-    if pname in FREE_TAG_PROVIDERS:
-        return mid.endswith(":free")
-    if pname == "apinex":
-        return mid.startswith("free/")
-    return pname in ALL_FREE_PROVIDERS
+    return common.is_free_provider_model(pname, mid)
 
 
 def _is_free_entry(pname: str, mid: str, raw: dict[str, Any]) -> bool:
@@ -350,6 +347,8 @@ def _is_free_entry(pname: str, mid: str, raw: dict[str, Any]) -> bool:
         return meta["pin"] == 0.0 and meta["pout"] == 0.0
     if pname == "apinex":
         return mid.startswith("free/")
+    if pname in FREE_ALLOWLIST_PROVIDERS:
+        return mid.lower() in FREE_ALLOWLIST_PROVIDERS[pname]
     return pname in ALL_FREE_PROVIDERS
 
 
@@ -387,8 +386,8 @@ def _qualify_new_candidates(
     http_queue: list[tuple[str, str, dict[str, Any]]] = []
     zen_queue: list[str] = []
 
-    # Priority order: Infron -> OpenRouter :free -> TokenLab -> APInex free/ -> Groq -> Routeway -> CheapLLM
-    for pname in ("infron", "openrouter", "tokenlab", "apinex", "groq", "routeway", "cheapllm"):
+    # Priority order: Infron -> Inferaft -> OpenRouter :free -> TokenLab -> APInex free/ -> Groq -> Routeway -> CheapLLM
+    for pname in ("infron", "inferaft", "openrouter", "tokenlab", "apinex", "groq", "routeway", "cheapllm"):
         if pname in errors or pname not in catalogs:
             continue
         pdata = oc_providers.get(pname) or {}
@@ -576,8 +575,8 @@ def _sync_free_configs(
         if prof.get("status") == "hard_dead" and not (lbl.startswith("openrouter/") and not lbl.endswith(":free")):
             hard_dead_labels.add(lbl)
 
-    # 1) Detect & remove retired models across ALL 7 HTTP providers (never touches paid models)
-    for pname in sorted(FREE_TAG_PROVIDERS | ALL_FREE_PROVIDERS):
+    # 1) Detect & remove retired models across ALL free HTTP providers (never touches paid models)
+    for pname in sorted(FREE_TAG_PROVIDERS | ALL_FREE_PROVIDERS | set(FREE_ALLOWLIST_PROVIDERS)):
         if pname in errors or pname not in catalogs:
             continue
         live_all = catalogs[pname]
@@ -585,6 +584,8 @@ def _sync_free_configs(
             live_pool = {mid: raw for mid, raw in live_all.items() if mid.endswith(":free") and mid != "openrouter/free"}
         elif pname == "apinex":
             live_pool = {mid: raw for mid, raw in live_all.items() if mid.startswith("free/")}
+        elif pname in FREE_ALLOWLIST_PROVIDERS:
+            live_pool = {mid: raw for mid, raw in live_all.items() if mid.lower() in FREE_ALLOWLIST_PROVIDERS[pname]}
         else:
             live_pool = live_all
 
@@ -596,9 +597,7 @@ def _sync_free_configs(
         for mid, mdata in list(oc_models.items()):
             if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
                 continue
-            if pname in FREE_TAG_PROVIDERS and not mid.endswith(":free"):
-                continue
-            if pname == "apinex" and not mid.startswith("free/"):
+            if not common.is_free_provider_model(pname, mid):
                 continue
             lbl = f"{pname}/{mid}"
             if mid not in live_pool:
@@ -620,11 +619,7 @@ def _sync_free_configs(
         for item in cp_models:
             mid = str(item.get("id") or "")
             lbl = f"{pname}/{mid}"
-            is_free_target = (
-                (pname in FREE_TAG_PROVIDERS and mid.endswith(":free"))
-                or (pname == "apinex" and mid.startswith("free/"))
-                or (pname in (ALL_FREE_PROVIDERS - {"apinex"}))
-            )
+            is_free_target = common.is_free_provider_model(pname, mid)
             if is_free_target and (mid not in live_pool or lbl in hard_dead_labels):
                 retired_labels.add(lbl)
                 changes.append(f"REMOVE {'hard-dead' if lbl in hard_dead_labels else 'retired'} {lbl} from cordis.patch.yml")
@@ -639,11 +634,7 @@ def _sync_free_configs(
                 if not lbl.startswith(f"{pname}/"):
                     continue
                 mid = lbl.split("/", 1)[1]
-                is_free_target = (
-                    (pname in FREE_TAG_PROVIDERS and mid.endswith(":free"))
-                    or (pname == "apinex" and mid.startswith("free/"))
-                    or (pname in (ALL_FREE_PROVIDERS - {"apinex"}))
-                )
+                is_free_target = common.is_free_provider_model(pname, mid)
                 if is_free_target and (mid not in live_pool or lbl in hard_dead_labels):
                     retired_labels.add(lbl)
 
@@ -983,13 +974,15 @@ def run_check(
     else:
         print("\nNew unconfigured :free / Zen models: none")
 
-    # 4. New models on ALL_FREE_PROVIDERS
+    # 4. New models on ALL_FREE_PROVIDERS + FREE_ALLOWLIST_PROVIDERS
     new_other_rows: list[str] = []
-    for pname in ("groq", "tokenlab", "cheapllm", "apinex"):
+    for pname in ("groq", "tokenlab", "cheapllm", "apinex", "inferaft"):
         live = catalogs.get(pname) or {}
         configured = set(((opencode_data.get("provider") or {}).get(pname) or {}).get("models") or {})
         for mid in sorted(live):
             if mid in configured:
+                continue
+            if not common.is_free_provider_model(pname, mid):
                 continue
             low = mid.lower()
             if any(tok in low for tok in NOISE_SUBSTRINGS):

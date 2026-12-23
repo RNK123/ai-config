@@ -120,7 +120,7 @@ def canonicalize_slug(text: str) -> str:
     s = (text or "").strip().lower()
     # Strip known provider/wrapper prefixes if slash-delimited
     parts = [p for p in s.split("/") if p]
-    if parts and parts[0] in ("apinex", "groq", "cheapllm", "tokenlab", "routeway", "openrouter", "infron", "opencode"):
+    if parts and parts[0] in ("apinex", "groq", "cheapllm", "tokenlab", "routeway", "openrouter", "infron", "inferaft", "opencode"):
         parts = parts[1:]
     if parts and parts[0] == "free":
         parts = parts[1:]
@@ -488,11 +488,7 @@ def lookup_public_scores(
 
 
 def _is_active_free_model(pname: str, mid: str) -> bool:
-    if pname in common.FREE_TAG_PROVIDERS:
-        return mid.endswith(":free")
-    if pname == "apinex":
-        return mid.startswith("free/")
-    return pname in common.ALL_FREE_PROVIDERS
+    return common.is_free_provider_model(pname, mid)
 
 
 def _collect_active_free_labels(opencode_data: dict[str, Any]) -> list[str]:
