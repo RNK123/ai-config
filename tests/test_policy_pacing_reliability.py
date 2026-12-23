@@ -183,6 +183,172 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         self.assertIn("$0 (off-quota)", text)
         self.assertIn("unlimited", text)
 
+    def test_inferaft_concurrency_429_not_daily_block(self) -> None:
+        import time as _time
+        import common
+
+        msg = (
+            'Rate limit atteint (HTTP 429) sur deepseek-v4.1-flash: '
+            '{"error":{"message":"Free daily tokens run 2 requests at a time"}}'
+        )
+        self.assertTrue(common.is_concurrency_429(msg))
+        self.assertTrue(common.is_concurrency_429("Too many concurrent requests. code: concurrency_limit"))
+        self.assertFalse(common.is_concurrency_429("Daily token limit of 5M tokens reached"))
+
+        state_path = Path(self.tmp.name) / "quota-state.json"
+        lock_path = Path(self.tmp.name) / ".quota.lock"
+        now_ts = _time.time()
+        entry = quota.record_token_window_429(
+            "inferaft",
+            msg,
+            is_daily=True,
+            state_path=state_path,
+            lock_path=lock_path,
+            now=now_ts,
+        )
+        self.assertIsNotNone(entry)
+        self.assertLessEqual(entry["blocked_until"] - now_ts, 15.1)
+
+        daily_entry = quota.record_token_window_429(
+            "inferaft",
+            "Daily token limit of 5M tokens reached",
+            is_daily=True,
+            state_path=state_path,
+            lock_path=lock_path,
+            now=now_ts,
+        )
+        self.assertGreater(daily_entry["blocked_until"] - now_ts, 60.0)
+
+    def test_poisoned_concurrency_429_self_heals_on_load(self) -> None:
+        import time as _time
+
+        state_path = Path(self.tmp.name) / "quota-state.json"
+        now_ts = _time.time()
+        poisoned = {
+            "version": 1,
+            "opencode_go": {},
+            "openrouter": {},
+            "headers": {},
+            "token_windows": {
+                "inferaft": {
+                    "blocked_until": now_ts + 36000.0,
+                    "blocked_reason": (
+                        'Rate limit atteint (HTTP 429) sur deepseek-v4.1-flash: '
+                        '{"error":{"message":"Free daily tokens run 2 requests at a time'
+                    ),
+                    "buckets": {},
+                }
+            },
+        }
+        state_path.write_text(json.dumps(poisoned), encoding="utf-8")
+        loaded = quota._read_quota_unlocked(state_path)
+        inf_entry = loaded["token_windows"]["inferaft"]
+        self.assertNotIn("blocked_until", inf_entry)
+        self.assertNotIn("blocked_reason", inf_entry)
+        ok, _reason = quota.can_fit_token_window("inferaft", 1000, state_path=state_path, now=now_ts)
+        self.assertTrue(ok)
+
+    def test_provider_concurrency_slot_cap(self) -> None:
+        import common
+
+        self.assertEqual(common.DEFAULT_PROVIDER_CONCURRENCY_CAPS.get("inferaft"), 2)
+        self.assertEqual(common.DEFAULT_PROVIDER_CONCURRENCY_CAPS.get("apinex"), 1)
+        slot_dir = Path(self.tmp.name) / "slots"
+        with router.acquire_provider_slot("inferaft", wait_s=0.0, lock_dir=slot_dir) as s1:
+            self.assertTrue(s1)
+            with router.acquire_provider_slot("inferaft", wait_s=0.0, lock_dir=slot_dir) as s2:
+                self.assertTrue(s2)
+                with router.acquire_provider_slot("inferaft", wait_s=0.0, lock_dir=slot_dir) as s3:
+                    self.assertFalse(s3)
+            with router.acquire_provider_slot("inferaft", wait_s=0.0, lock_dir=slot_dir) as s4:
+                self.assertTrue(s4)
+        with router.acquire_provider_slot("groq", wait_s=0.0, lock_dir=slot_dir) as sg:
+            self.assertTrue(sg)
+
+    def test_format_quota_lines_skips_noisy_missing_req_rows(self) -> None:
+        import time as _time
+
+        state_path = Path(self.tmp.name) / "quota-state.json"
+        lock_path = Path(self.tmp.name) / ".quota.lock"
+        now_ts = _time.time()
+        quota.record_response_headers(
+            "inferaft",
+            {"retry-after": "5"},
+            status_code=429,
+            state_path=state_path,
+            lock_path=lock_path,
+            now=now_ts,
+        )
+        data = quota._read_quota_unlocked(state_path)
+        self.assertNotIn("remaining_requests", data["headers"].get("inferaft", {}))
+
+        snapshot = {
+            "headers": {
+                "inferaft": {
+                    "updated_at": now_ts,
+                    "remaining_requests": 0,
+                    "limit_requests": None,
+                    "mode": "normal",
+                    "reason": "ok",
+                },
+                "tokenlab": {
+                    "updated_at": now_ts,
+                    "remaining_requests": 29,
+                    "limit_requests": 30,
+                    "mode": "normal",
+                    "reason": "ok",
+                },
+            }
+        }
+        lines = quota.format_quota_lines(snapshot, now=now_ts)
+        joined = "\n".join(lines)
+        self.assertNotIn("req=0/?", joined)
+        self.assertIn("req=29/30", joined)
+
+    def test_call_openai_http_gates_paid_and_tightens_content_ttft(self) -> None:
+        from unittest import mock
+        import server
+
+        captured: list[tuple[str, int | None]] = []
+
+        def fake_openai_once(base, api_key, model, messages, max_tokens, timeout, **kwargs):
+            captured.append((model, kwargs.get("content_ttft_timeout")))
+            return "analysis ok"
+
+        pools = (
+            [("https://openrouter.ai/api/v1", "k", "mistralai/mistral-5-flash", "openrouter/mistralai/mistral-5-flash")],
+            [("https://api.groq.com/openai/v1", "k", "openai/gpt-oss-120b", "groq/openai/gpt-oss-120b")],
+        )
+        cfg = {
+            "DEEPSEEK_SMART_ROUTING": "0",
+            "DEEPSEEK_TIMEOUT": "75",
+            "DEEPSEEK_TOTAL_TIMEOUT": "180",
+            "DEEPSEEK_TTFT_TIMEOUT": "",
+            "DEEPSEEK_CONTENT_TTFT_TIMEOUT": "",
+            "DEEPSEEK_GROQ_MAX_TPM": "0",
+        }
+        with mock.patch.object(server, "_resolve_http_pools", return_value=pools), mock.patch.object(
+            server, "_call_openai_once", side_effect=fake_openai_once
+        ), mock.patch.object(server, "load_opencode_providers", return_value={}):
+            reply, label = server.call_openai_http(
+                [{"role": "user", "content": "hi"}], 1024, cfg, allow_paid=False
+            )
+            self.assertEqual(reply, "analysis ok")
+            self.assertEqual(label, "groq/openai/gpt-oss-120b")
+            self.assertEqual(len(captured), 1)
+            self.assertLessEqual(captured[0][1], 25)
+
+            captured.clear()
+            server.call_openai_http(
+                [{"role": "user", "content": "hi"}],
+                1024,
+                cfg,
+                per_attempt_timeout_override=90,
+                allow_paid=False,
+            )
+            self.assertEqual(len(captured), 1)
+            self.assertLessEqual(captured[0][1], 30)
+
 
 if __name__ == "__main__":
     unittest.main()

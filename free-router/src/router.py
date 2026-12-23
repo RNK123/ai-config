@@ -297,6 +297,56 @@ def _locked_state(
             fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
+@contextlib.contextmanager
+def acquire_provider_slot(
+    provider: str,
+    *,
+    max_slots: int | None = None,
+    wait_s: float = 0.25,
+    lock_dir: Path | None = None,
+) -> Iterator[bool]:
+    """Acquire a cross-process advisory flock slot for providers with concurrency caps."""
+    prov = (provider or "").strip().lower()
+    cap = (
+        int(max_slots)
+        if max_slots is not None
+        else int(common.DEFAULT_PROVIDER_CONCURRENCY_CAPS.get(prov, 0))
+    )
+    if not prov or cap <= 0:
+        yield True
+        return
+    slot_dir = lock_dir or (STATE_DIR / "slots")
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(wait_s))
+    acquired_fh = None
+    while True:
+        for idx in range(cap):
+            slot_path = slot_dir / f"{prov}-{idx}.lock"
+            fh = open(slot_path, "a+", encoding="utf-8")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired_fh = fh
+                break
+            except BlockingIOError:
+                fh.close()
+        if acquired_fh is not None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
+    if acquired_fh is None:
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        try:
+            fcntl.flock(acquired_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            acquired_fh.close()
+
+
 def _rpm_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
     caps = dict(DEFAULT_PROVIDER_RPM_CAPS)
     if not cfg:

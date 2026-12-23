@@ -347,10 +347,10 @@ class ServerStreamingTests(unittest.TestCase):
                 per_attempt_timeout_override=90, reasoning_effort="low",
             )
         self.assertEqual(captured[0]["ttft_timeout"], 35)
-        self.assertEqual(captured[0]["content_ttft_timeout"], 60)
+        self.assertEqual(captured[0]["content_ttft_timeout"], 25)
         self.assertEqual(captured[0]["reasoning_effort"], "low")
         self.assertEqual(captured[1]["ttft_timeout"], 45)
-        self.assertEqual(captured[1]["content_ttft_timeout"], 75)
+        self.assertEqual(captured[1]["content_ttft_timeout"], 30)
         self.assertEqual(captured[1]["reasoning_effort"], "low")
 
     def test_stream_options_stripped_on_400_and_timeout_env_loaded(self) -> None:

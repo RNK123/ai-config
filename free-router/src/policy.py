@@ -43,6 +43,23 @@ DEFAULT_PROVIDER_TOKEN_WINDOWS: dict[str, dict[str, int]] = {
         "daily_tokens": 5_000_000,
     },
 }
+DEFAULT_PROVIDER_CONCURRENCY_CAPS: dict[str, int] = {
+    "apinex": 1,
+    "inferaft": 2,
+}
+CONCURRENCY_429_PATTERNS: tuple[str, ...] = (
+    "at a time",
+    "concurrent",
+    "concurrency_limit",
+    "in-flight",
+    "too many concurrent",
+)
+
+
+def is_concurrency_429(err_text: str) -> bool:
+    """Return whether an HTTP 429 error text indicates a transient concurrency cap."""
+    low = (err_text or "").lower()
+    return any(pat in low for pat in CONCURRENCY_429_PATTERNS)
 
 ZERO_COST_FREE_ONLY_PROVIDERS: frozenset[str] = frozenset({"infron"})
 ZERO_COST_FREE_ONLY_HOSTS: tuple[str, ...] = ("infron.ai",)

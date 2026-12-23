@@ -151,6 +151,7 @@ def load_config() -> dict:
         "DEEPSEEK_TOTAL_TIMEOUT": os.environ.get("DEEPSEEK_TOTAL_TIMEOUT", "180"),
         "DEEPSEEK_TTFT_TIMEOUT": os.environ.get("DEEPSEEK_TTFT_TIMEOUT", ""),
         "DEEPSEEK_CONTENT_TTFT_TIMEOUT": os.environ.get("DEEPSEEK_CONTENT_TTFT_TIMEOUT", ""),
+        "DEEPSEEK_ALLOW_PAID_ANALYZE": os.environ.get("DEEPSEEK_ALLOW_PAID_ANALYZE", "0"),
         "DEEPSEEK_MIN_REMAINING_TIMEOUT": os.environ.get("DEEPSEEK_MIN_REMAINING_TIMEOUT", "18"),
         "DEEPSEEK_STREAM": os.environ.get("DEEPSEEK_STREAM", "1"),
     }
@@ -381,9 +382,14 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
             ):
                 continue
         attempt_timeout = min(per_attempt_timeout, max(8, int(remaining)))
+        oc_prov_slot = smart_router.provider_from_label(model)
         t0 = time.monotonic()
         try:
-            text = _run_opencode_once(opencode_bin, model, prompt, cwd, auto_approve, attempt_timeout, cfg=cfg)
+            with smart_router.acquire_provider_slot(oc_prov_slot, wait_s=0.25) as got_slot:
+                if not got_slot:
+                    errors.append(f"Concurrency cap reached ({oc_prov_slot}) for {model}")
+                    continue
+                text = _run_opencode_once(opencode_bin, model, prompt, cwd, auto_approve, attempt_timeout, cfg=cfg)
             if smart:
                 smart_router.record_success(model, time.monotonic() - t0)
             oc_prov = smart_router.provider_from_label(model)
@@ -408,13 +414,21 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
             if oc_prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and (exc.status_code == 429 or exc.kind == "rate_limit"):
                 try:
                     low_err = str(exc).lower()
-                    quota_tracker.record_token_window_429(
-                        oc_prov,
-                        str(exc)[:120],
-                        is_daily=any(t in low_err for t in ("daily", "per day", "5m tokens", "tokens a day")),
-                        is_rolling_5h=any(t in low_err for t in ("5-hour", "5 hour", "5h", "2m tokens")),
-                        cfg=cfg,
-                    )
+                    if common.is_concurrency_429(low_err):
+                        quota_tracker.record_token_window_429(
+                            oc_prov,
+                            str(exc)[:120],
+                            retry_after_s=5.0,
+                            cfg=cfg,
+                        )
+                    else:
+                        quota_tracker.record_token_window_429(
+                            oc_prov,
+                            str(exc)[:120],
+                            is_daily=any(t in low_err for t in ("daily", "per day", "5m tokens", "tokens a day")),
+                            is_rolling_5h=any(t in low_err for t in ("5-hour", "5 hour", "5h", "2m tokens")),
+                            cfg=cfg,
+                        )
                 except Exception:
                     pass
             errors.append(str(exc))
@@ -1201,6 +1215,7 @@ def call_openai_http(
     allow_reasoning_fallback: bool = True,
     per_attempt_timeout_override: int | None = None,
     reasoning_effort: str | None = None,
+    allow_paid: bool = True,
 ) -> tuple[str, str]:
     per_attempt_timeout = max(10, int(per_attempt_timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "75") or "75"))
     total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "180") or "180"))
@@ -1214,13 +1229,14 @@ def call_openai_http(
     )
     default_content_ttft = min(
         per_attempt_timeout,
-        75 if per_attempt_timeout >= 90 else 60,
+        30 if per_attempt_timeout >= 90 else 25,
     )
+    explicit_content_ttft = cfg.get("DEEPSEEK_CONTENT_TTFT_TIMEOUT")
     content_ttft_timeout = max(
-        ttft_timeout,
+        8,
         min(
             per_attempt_timeout,
-            int(cfg.get("DEEPSEEK_CONTENT_TTFT_TIMEOUT", str(default_content_ttft)) or str(default_content_ttft)),
+            int(explicit_content_ttft or str(default_content_ttft)),
         ),
     )
     min_remaining = min(
@@ -1229,6 +1245,9 @@ def call_openai_http(
     )
     deadline = time.monotonic() + total_timeout
     primaries, fallbacks = _resolve_http_pools(cfg, chain_key=chain_key, primary_key=primary_key)
+    if not allow_paid:
+        primaries = [item for item in primaries if smart_router.provider_from_label(item[3]) != "openrouter_paid"]
+        fallbacks = [item for item in fallbacks if smart_router.provider_from_label(item[3]) != "openrouter_paid"]
     est_input_tokens = _estimate_messages_tokens(messages)
     groq_max_tpm = max(0, int(cfg.get("DEEPSEEK_GROQ_MAX_TPM", "7500") or "7500"))
     groq_min_out = 2048 if chain_key == "DEEPSEEK_DRAFT_MODELS" else 1024
@@ -1287,21 +1306,25 @@ def call_openai_http(
         t0 = time.monotonic()
         usage_out: dict[str, int] = {}
         try:
-            text = caller(
-                base,
-                api_key,
-                model,
-                messages,
-                attempt_max_tokens,
-                attempt_timeout,
-                allow_reasoning_fallback=allow_reasoning_fallback,
-                cfg=cfg,
-                provider_name=prov_name,
-                usage_out=usage_out,
-                ttft_timeout=attempt_ttft,
-                reasoning_effort=reasoning_effort,
-                content_ttft_timeout=attempt_content_ttft,
-            )
+            with smart_router.acquire_provider_slot(eff_prov_name, wait_s=0.25) as got_slot:
+                if not got_slot:
+                    errors.append(f"Concurrency cap reached ({eff_prov_name}) for {label}")
+                    continue
+                text = caller(
+                    base,
+                    api_key,
+                    model,
+                    messages,
+                    attempt_max_tokens,
+                    attempt_timeout,
+                    allow_reasoning_fallback=allow_reasoning_fallback,
+                    cfg=cfg,
+                    provider_name=prov_name,
+                    usage_out=usage_out,
+                    ttft_timeout=attempt_ttft,
+                    reasoning_effort=reasoning_effort,
+                    content_ttft_timeout=attempt_content_ttft,
+                )
             in_tok = int(usage_out.get("in", 0) or 0)
             out_tok = int(usage_out.get("out", 0) or 0)
             if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
@@ -1333,13 +1356,21 @@ def call_openai_http(
             if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and (exc.status_code == 429 or exc.kind == "rate_limit"):
                 try:
                     low_err = str(exc).lower()
-                    quota_tracker.record_token_window_429(
-                        eff_prov_name,
-                        str(exc)[:120],
-                        is_daily=any(t in low_err for t in ("daily", "per day", "5m tokens", "tokens a day")),
-                        is_rolling_5h=any(t in low_err for t in ("5-hour", "5 hour", "5h", "2m tokens")),
-                        cfg=cfg,
-                    )
+                    if common.is_concurrency_429(low_err):
+                        quota_tracker.record_token_window_429(
+                            eff_prov_name,
+                            str(exc)[:120],
+                            retry_after_s=5.0,
+                            cfg=cfg,
+                        )
+                    else:
+                        quota_tracker.record_token_window_429(
+                            eff_prov_name,
+                            str(exc)[:120],
+                            is_daily=any(t in low_err for t in ("daily", "per day", "5m tokens", "tokens a day")),
+                            is_rolling_5h=any(t in low_err for t in ("5-hour", "5 hour", "5h", "2m tokens")),
+                            cfg=cfg,
+                        )
                 except Exception:
                     pass
             errors.append(str(exc))
@@ -1358,6 +1389,7 @@ def call_llm(
     allow_reasoning_fallback: bool = True,
     per_attempt_timeout_override: int | None = None,
     reasoning_effort: str | None = None,
+    allow_paid: bool = True,
 ) -> tuple[str, str]:
     cfg = load_config()
     if cfg["DEEPSEEK_BACKEND"].lower() == "opencode":
@@ -1371,6 +1403,7 @@ def call_llm(
         allow_reasoning_fallback=allow_reasoning_fallback,
         per_attempt_timeout_override=per_attempt_timeout_override,
         reasoning_effort=reasoning_effort,
+        allow_paid=allow_paid,
     )
 
 
@@ -1484,6 +1517,7 @@ TOOLS = [
                     "description": "What to analyze, summarize, or extract from the files.",
                 },
                 "max_tokens": {"type": "integer", "description": "Max output tokens (default 6144; min 4096 for reasoning headroom)."},
+                "allow_paid": {"type": "boolean", "description": "Allow fallback to paid OpenRouter models (default false)."},
             },
             "required": ["paths", "instruction"],
         },
@@ -1588,6 +1622,9 @@ def handle_tool_call(name: str, args: dict) -> dict:
             analyze_max_tokens = max(4096, int(args.get("max_tokens") or 6144))
             analyze_effort_raw = (cfg.get("DEEPSEEK_ANALYZE_REASONING_EFFORT", "low") or "low").strip().lower()
             analyze_effort = None if analyze_effort_raw in ("", "off") else analyze_effort_raw
+            allow_paid_analyze = bool(args.get("allow_paid", False)) or (
+                str(cfg.get("DEEPSEEK_ALLOW_PAID_ANALYZE", "0")).strip().lower() in ("1", "true", "yes", "on")
+            )
             reply, model_used = call_llm(
                 messages,
                 max_tokens=analyze_max_tokens,
@@ -1596,6 +1633,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 allow_reasoning_fallback=False,
                 per_attempt_timeout_override=90 if use_mega else None,
                 reasoning_effort=analyze_effort,
+                allow_paid=allow_paid_analyze,
             )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 

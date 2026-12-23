@@ -336,7 +336,10 @@ def record_token_window_429(
     if not prov:
         return None
     ts = time.time() if now is None else now
-    if retry_after_s is not None and retry_after_s > 0:
+    is_concurrency = common.is_concurrency_429(reason)
+    if is_concurrency:
+        until = ts + min(15.0, max(1.0, float(retry_after_s or 5.0)))
+    elif retry_after_s is not None and retry_after_s > 0:
         until = ts + min(24 * 3600.0, max(60.0, float(retry_after_s)))
     elif is_daily:
         until = _next_utc_midnight_ts(ts)
@@ -351,8 +354,9 @@ def record_token_window_429(
             entry = {}
             tw[prov] = entry
         prev_until = float(entry.get("blocked_until") or 0.0)
-        entry["blocked_until"] = round(max(prev_until, until), 1)
-        entry["blocked_reason"] = (reason or "upstream 429")[:120]
+        if not is_concurrency or until > prev_until:
+            entry["blocked_until"] = round(max(prev_until, until), 1)
+            entry["blocked_reason"] = (reason or "upstream 429")[:120]
         _sync_token_window_entry(entry, prov, ts, cfg=cfg)
         data["updated_at"] = round(ts, 1)
         return dict(entry)
@@ -794,6 +798,17 @@ def _read_quota_unlocked(state_path: Path = QUOTA_STATE_PATH) -> dict[str, Any]:
             data.setdefault("opencode_go", {})
             data.setdefault("openrouter", {})
             data.setdefault("headers", {})
+            tw = data.get("token_windows")
+            if isinstance(tw, dict):
+                now_ts = time.time()
+                for _prov, tw_entry in tw.items():
+                    if not isinstance(tw_entry, dict):
+                        continue
+                    b_until = float(tw_entry.get("blocked_until") or 0.0)
+                    b_reason = str(tw_entry.get("blocked_reason") or "")
+                    if b_until > (now_ts + 60.0) and common.is_concurrency_429(b_reason):
+                        tw_entry.pop("blocked_until", None)
+                        tw_entry.pop("blocked_reason", None)
             return data
     except Exception:
         pass
@@ -1149,9 +1164,6 @@ def record_response_headers(
     if retry_after_s is not None:
         entry["retry_after_s"] = round(retry_after_s, 1)
         entry["retry_after_at"] = round(ts + retry_after_s, 1)
-        if status_code == 429 and rem_req is None:
-            entry["remaining_requests"] = 0
-            entry["reset_requests_at"] = round(ts + retry_after_s, 1)
 
     pacing = compute_header_pacing(entry, ts)
     entry["mode"] = pacing["mode"]
@@ -1407,19 +1419,23 @@ def format_quota_lines(snapshot: dict[str, Any] | None, *, now: float | None = N
         hp = compute_header_pacing(entry, ts)
         if hp["reason"] == "stale":
             continue
-        parts = [f"mode={hp['mode'].upper()}"]
-        if entry.get("remaining_requests") is not None:
+        metric_parts: list[str] = []
+        rem_req = entry.get("remaining_requests")
+        if rem_req is not None and (entry.get("limit_requests") is not None or int(rem_req or 0) != 0):
             lim = entry.get("limit_requests", "?")
-            parts.append(f"req={entry['remaining_requests']}/{lim}")
+            metric_parts.append(f"req={rem_req}/{lim}")
         if entry.get("remaining_day") is not None:
             lim = entry.get("limit_day", "?")
-            parts.append(f"day={entry['remaining_day']}/{lim}")
+            metric_parts.append(f"day={entry['remaining_day']}/{lim}")
         if entry.get("remaining_tokens") is not None:
             lim = entry.get("limit_tokens", "?")
-            parts.append(f"tok={entry['remaining_tokens']}/{lim}")
+            metric_parts.append(f"tok={entry['remaining_tokens']}/{lim}")
         if entry.get("budget_remaining_usd") is not None:
             lim = float(entry.get("budget_limit_usd") or 0.0)
-            parts.append(f"budget=${float(entry['budget_remaining_usd']):.2f}/${lim:.2f}")
+            metric_parts.append(f"budget=${float(entry['budget_remaining_usd']):.2f}/${lim:.2f}")
+        if not metric_parts and hp["mode"] not in ("cooldown", "blocked"):
+            continue
+        parts = [f"mode={hp['mode'].upper()}"] + metric_parts
         lines.append(f"  - {prov:<13} {' | '.join(parts)}  [{hp['reason']}]")
 
     if not lines:
