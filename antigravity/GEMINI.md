@@ -19,7 +19,7 @@
      - **Quality invariant**: Keep architecture, subtle debugging, security/perf root-cause, exact surgical edits (< ~45L), and final `git diff` + test verification on AGY; verify all Tier 0 output and fall back to Tier 1/2 on error/rate-limit/degraded output.
    - **Tier 1 (`Helium`)**: `Helium (Low)` default `/swarm` worker & Tier 0 fallback; `Helium (Medium)` (or `High` for bounded multi-file work) for standard coding/audits/integration. Avoid `Helium (xHigh)` — escalate to `Neon`.
    - **Tier 2 (`Neon`)**: Escalate `Neon (Low)` → `Medium` → `High` (`xHigh` only for hard root-cause/arch). Keep complex logic, hard debugging, security/perf reviews, and final verification (`git diff` + tests + commits) on `Neon`.
-   - **Tier 2.5 (1M multimodal / unblock)**: `opencode-go/*` Eco/Pro models (flat \$10/mo, generous per-model allowances) may be used freely via `free-router` or `opencode run`; load the `budget-models` skill before invoking **Go Heavy** (< 90 turns/5h — `never` auto-spawn) or last-resort paid OpenRouter (\$5 cap).
+   - **Tier 2.5 (1M multimodal / unblock)**: `opencode-go/*` Eco/Pro models (flat \$10/mo, generous per-model allowances) are used when within the 30-day Go linear pace budget via `free-router` or `opencode run` (otherwise prefer renewing `$0` / 0%-quota Go; `free-router` auto-throttles to `conserve` when ahead); load the `budget-models` skill before invoking **Go Heavy** (< 90 turns/5h — `never` auto-spawn) or last-resort paid OpenRouter (\$5 cap).
 3. **`/swarm` & `invoke_subagent`**:
    - **Active `/swarm`**: Load the `swarm-routing` skill before briefing/spawning workers (`Helium (Low)` default workers, no cross-phase `fork`, kill idle `Neon` > 3 min).
    - **`invoke_subagent`**: 1–3 lookups directly; `"flash_lite"` trivial recon only; `"flash"` for `browser` and bounded mid-scope (never deep bug/perf/code audits); never parallel `inherit`.
@@ -35,3 +35,4 @@
 
 1. **Bugfixes**: Deterministic failing test → fix root cause → audit sibling bugs → verify with linters/ASan/UBSan + full test suite.
 2. **Performance**: `bench-run` cold & warm before/after on realistic inputs → cut real work (complexity, allocs, locks, I/O, re-renders) before caching/concurrency → no latency-hiding hacks or silent quality/safety trade-offs (propose trade-offs with cost) → verify correctness + RAM/startup/bandwidth/CPU.
+3. **AI-config verification**: Before committing/pushing Antigravity, `free-router`, OpenCode, or `ai-config` changes, run `ai-config-verify` (exit 0).

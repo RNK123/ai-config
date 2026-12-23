@@ -339,6 +339,14 @@ class ApplyConfigTests(unittest.TestCase):
         findings = export_sync.scan_text("test.env", f"apiKey={fake_rl}\n", set())
         self.assertTrue(any("Inferaft" in f for f in findings))
 
+    def test_dashboard_mirrored_and_verify_bin_wired(self):
+        mirrored_dsts = [entry[0] for entry in export_sync.MIRRORED_DIRS]
+        self.assertIn("antigravity/plugins/free-router-dashboard", mirrored_dsts)
+        repo_root = Path(__file__).resolve().parent.parent
+        self.assertTrue((repo_root / "antigravity/plugins/free-router-dashboard/bin/dashboard-server").is_file())
+        self.assertTrue((repo_root / "bin/ai-config-verify").is_file())
+        self.assertTrue((repo_root / "scripts/verify-stack.py").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -813,6 +813,21 @@ def apply_antigravity(tr: Tracker) -> None:
             content = expand_home(read_text_safe(skill_file) or "")
             tr.write(skills_dst / rel, content, executable=os.access(skill_file, os.X_OK))
 
+    # Managed Antigravity plugins (e.g., free-router-dashboard)
+    plugins_src = src_dir / "plugins"
+    plugins_dst = dst_dir / "plugins"
+    if plugins_src.is_dir():
+        for plugin_file in sorted(plugins_src.rglob("*")):
+            if plugin_file.is_symlink() or not plugin_file.is_file():
+                continue
+            if any(part in ("__pycache__", "node_modules", ".git") for part in plugin_file.parts):
+                continue
+            if plugin_file.suffix == ".pyc":
+                continue
+            rel = plugin_file.relative_to(plugins_src)
+            content = expand_home(read_text_safe(plugin_file) or "")
+            tr.write(plugins_dst / rel, content, executable=os.access(plugin_file, os.X_OK))
+
     # mcp_config.free-router.json -> merge into mcp_config.json
     src = src_dir / "mcp_config.free-router.json"
     dst = dst_dir / "mcp_config.json"
@@ -1293,7 +1308,7 @@ def apply_dsh(tr: Tracker) -> None:
 def apply_bin(tr: Tracker) -> None:
     src_dir = REPO_DIR / "bin"
     dst_dir = HOME / ".local/bin"
-    for name in ("bg-build", "bench-run", "ai-config-sync"):
+    for name in ("bg-build", "bench-run", "ai-config-sync", "ai-config-verify"):
         src = src_dir / name
         if src.is_file():
             tr.copy(src, dst_dir / name, executable=True)

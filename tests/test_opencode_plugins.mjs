@@ -692,4 +692,71 @@ describe("plugin behavior smoke tests", () => {
       rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  test("Go pace_limited blocks metered Go routes while allowing 0%-quota Go and renewing free", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "opencode-pace-test-"))
+    const nowSec = Math.floor(Date.now() / 1000)
+    const quotaFile = join(tmpDir, "quota-state.json")
+    writeFileSync(
+      quotaFile,
+      JSON.stringify({
+        opencode_go: {
+          mode: "conserve",
+          pace_limited: true,
+          rate_limited: false,
+          monthly_pace_cap: 2.9,
+          weekly_pace_cap: 12.0,
+          unlock_reviewer: true,
+          unlock_heavy: true,
+          reason: "monthly pace 5.0% > 2.9% cap",
+          fetched_at: nowSec - 15,
+        },
+      }),
+    )
+    const pacing = readQuotaPacing(quotaFile, nowSec * 1000)
+    assert.equal(pacing.mode, "conserve")
+    assert.equal(pacing.paceLimited, true)
+    assert.equal(pacing.monthlyPaceCap, 2.9)
+    assert.equal(pacing.unlockReviewer, false)
+    assert.equal(pacing.unlockHeavy, false)
+
+    let beforeHook = null
+    const dispose = await subagentModelGuard.setup({
+      options: {
+        enabled: true,
+        configPath: TEMPLATE_PATH,
+        dynamicRoutes: false,
+        dynamicQuota: true,
+        quotaStatePath: quotaFile,
+        useSharedState: false,
+        allowPaidP2: false,
+      },
+      session: {
+        get: async () => ({ parentID: null }),
+        hook: async () => ({ dispose() {} }),
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook = fn
+          return { dispose() {} }
+        },
+      },
+      event: { subscribe: async () => ({ dispose() {} }) },
+    })
+    try {
+      await assert.rejects(
+        () => beforeHook({ tool: "task", sessionID: "s_pace1", messageID: "m1", input: { agent: "worker", model: "opencode-go/deepseek-v4.1-flash" } }),
+        /Budget linéaire OpenCode Go/,
+      )
+      await assert.doesNotReject(
+        () => beforeHook({ tool: "task", sessionID: "s_pace2", messageID: "m2", input: { agent: "architect", model: "opencode-go/beam-contributor" } }),
+      )
+      await assert.doesNotReject(
+        () => beforeHook({ tool: "task", sessionID: "s_pace3", messageID: "m3", input: { agent: "vision", model: "opencode/muse-ember-1.1-free" } }),
+      )
+    } finally {
+      dispose()
+      rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
 })

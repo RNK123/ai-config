@@ -72,6 +72,7 @@ export const PROTECTED_SECRET_ABS_SET = new Set(
   })
 );
 export const SSH_DIR_ABS = realpathSafe(path.join(HOME_DIR, '.ssh'));
+const SECRET_BACKUP_SUFFIX_PATTERN = '(?:\\.(?:bak|old|tmp|orig)|~)*';
 const SECRET_BACKUP_SUFFIX_RE = /(?:\.(?:bak|old|tmp|orig)|~)+$/i;
 
 export function isProtectedSecretPath(rawPath, cwd) {
@@ -139,28 +140,42 @@ function escapeRegExp(s) {
 }
 
 const HOME_PREFIX_PATTERN = `(?:~|\\x24HOME|\\x24\\{HOME\\}|${escapeRegExp(HOME_DIR)})`;
-const PROTECTED_SECRET_CMD_RE = new RegExp(
-  `(?:^|[\\s"'=:(<])(?:` +
-    `${HOME_PREFIX_PATTERN}\\/(?:` +
-    `\\.gemini\\/config\\/free-router\\.env|` +
-    `\\.gemini\\/config\\/free-router\\.e[*?\\[]|` +
-    `\\.gemini\\/\\.env|` +
-    `\\.config\\/opencode\\/service\\.json|` +
-    `\\.config\\/opencode\\/service\\.js[*?\\[]|` +
-    `\\.dsh\\/\\.credentials\\.yaml|` +
-    `\\.dsh\\/\\.credentials\\.[*?\\[]|` +
-    `\\.config\\/antigravity\\/byok-secrets\\.json|` +
-    `\\.config\\/antigravity\\/byok-secrets[*?\\[]|` +
-    `\\.netrc|` +
-    `\\.ssh\\/id_[A-Za-z0-9._*?\\[\\]-]+(?<!\\.pub)` +
-    `)|` +
-    `(?:\\/|^)\\.gemini\\/(?:config\\/free-router\\.env|\\.env)|` +
-    `(?:\\/|^)\\.config\\/opencode\\/service\\.json|` +
-    `(?:\\/|^)\\.dsh\\/\\.credentials\\.yaml|` +
-    `(?:\\/|^)\\.config\\/antigravity\\/byok-secrets\\.json|` +
-    `\\/proc\\/(?:self|\\d+|\\*)\\/environ` +
-    `)(?=$|[\\s"'\\);|&>])`
-);
+
+export function buildProtectedSecretCmdRe(relPaths = PROTECTED_SECRET_REL_PATHS, homePrefix = HOME_PREFIX_PATTERN) {
+  const homeBranches = [];
+  const relativeBranches = [];
+  for (const rel of relPaths) {
+    const exact = `${escapeRegExp(rel)}${SECRET_BACKUP_SUFFIX_PATTERN}`;
+    homeBranches.push(exact);
+    if (rel.includes('/')) {
+      relativeBranches.push(`(?:\\/|^)${exact}`);
+    }
+    const slash = rel.lastIndexOf('/');
+    const dir = slash >= 0 ? rel.slice(0, slash + 1) : '';
+    const base = slash >= 0 ? rel.slice(slash + 1) : rel;
+    const dotIdx = base.lastIndexOf('.');
+    if (dotIdx > 0) {
+      // Catch extension/stem globs such as free-router.e*, service.js*, .credentials.*, byok-secrets*
+      const stem = base.slice(0, dotIdx);
+      homeBranches.push(`${escapeRegExp(dir + stem)}(?:\\.[A-Za-z0-9_-]*)?[*?\\[][^\\s"'\\);|&>]*`);
+    } else if (base.length > 2) {
+      // Dotfiles without second extension (e.g. .gemini/.env, .netrc)
+      const prefix = dir ? base.slice(0, 2) : base.slice(0, -1);
+      homeBranches.push(`${escapeRegExp(dir + prefix)}[A-Za-z0-9._-]*[*?\\[][^\\s"'\\);|&>]*`);
+    }
+  }
+  homeBranches.push(`\\.ssh\\/id_[A-Za-z0-9._*?\\[\\]-]+(?<!\\.pub)${SECRET_BACKUP_SUFFIX_PATTERN}`);
+
+  return new RegExp(
+    `(?:^|[\\s"'=:(<])(?:` +
+      `${homePrefix}\\/(?:${homeBranches.join('|')})|` +
+      `${relativeBranches.join('|')}|` +
+      `\\/proc\\/(?:self|\\d+|\\*)\\/environ` +
+      `)(?=$|[\\s"'\\);|&>])`
+  );
+}
+
+export const PROTECTED_SECRET_CMD_RE = buildProtectedSecretCmdRe();
 
 const SAFE_SECRET_FILE_VERB_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:ls|stat|chmod|chown|test|\[|\[\[)(?:\s|$)/;
 const SECRET_ENV_VAR_EXPANSION_RE =

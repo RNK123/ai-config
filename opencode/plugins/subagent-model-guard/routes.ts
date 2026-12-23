@@ -53,11 +53,12 @@ export const GO_HEAVY_ROUTES = [
 export const INFERAFT_FREE_MODELS = new Set(["deepseek-v4.1-flash"])
 
 export const PRIMARY_ROUTES = [
-  "opencode-go/deepseek-v4.1-flash",
-  "opencode-go/muse-ember-1.1",
+  "inferaft/deepseek-v4.1-flash",
   "opencode/muse-ember-1.1-free",
   "opencode/deepseek-v4.1-flash-free",
-  "inferaft/deepseek-v4.1-flash",
+  "opencode-go/beam-contributor",
+  "opencode-go/deepseek-v4.1-flash",
+  "opencode-go/muse-ember-1.1",
 ]
 
 export const ZEN_FREE_ROUTES = [
@@ -74,14 +75,16 @@ export const ZEN_FREE_ROUTES = [
 ]
 
 export const CODING_WORKER_ROUTES = [
-  "tokenlab/DeepSeek-V4.1-Flash",
+  "opencode/muse-ember-1.1-free",
   "inferaft/deepseek-v4.1-flash",
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
+  "opencode/deepseek-v4.1-flash-free",
+  "opencode/hy4-flash-free",
+  "tokenlab/DeepSeek-V4.1-Flash",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/glm-5.3",
-  "opencode/muse-ember-1.1-free",
   "opencode-go/hy4-flash",
   "opencode-go/mimo-v2.6-flash",
   "opencode-go/deepseek-v4.1-flash-fast",
@@ -91,8 +94,6 @@ export const CODING_WORKER_ROUTES = [
   "opencode-go/qwen3.8-flash",
   "opencode-go/glm-5.3-flash",
   "opencode-go/minimax-m3.1-flash",
-  "opencode/hy4-flash-free",
-  "opencode/deepseek-v4.1-flash-free",
   "tokenlab/Gemma-4-31B-IT",
 ]
 
@@ -139,10 +140,14 @@ export const ARCHITECT_ROUTES = [
 ]
 
 export const VISION_ROUTES = [
+  "opencode-go/subq-savant-1.4-free",
+  "opencode/muse-ember-1.1-free",
+  "opencode/mimo-v2.6-flash-free",
+  "opencode/nemotron-3.5-super-vl-free",
+  "inferaft/deepseek-v4.1-flash",
   "opencode-go/mimo-v2.6-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/deepseek-v4.1-flash",
-  "inferaft/deepseek-v4.1-flash",
   "opencode-go/kimi-k3.2-flash",
   "opencode-go/mimo-v2.6-pro",
   "opencode-go/kimi-k3.1-pro",
@@ -153,8 +158,6 @@ export const VISION_ROUTES = [
   "opencode-go/qwen3.8-flash",
   "opencode-go/glm-5.3-flash",
   "opencode-go/minimax-m3.1-flash",
-  "opencode/nemotron-3.5-super-vl-free",
-  "opencode/muse-ember-1.1-free",
   "tokenlab/Gemma-4-31B-IT",
   "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
   "tokenlab/MiniCPM-V-4.7-35B-A3B",
@@ -178,8 +181,11 @@ export const MEGA_ROUTES = [
 ]
 
 export const FAST_ROUTES = [
-  "tokenlab/Gemma-4-31B-IT",
+  "opencode/hy4-flash-free",
+  "opencode/deepseek-v4.1-flash-free",
   "inferaft/deepseek-v4.1-flash",
+  "opencode/muse-ember-1.1-free",
+  "tokenlab/Gemma-4-31B-IT",
   "opencode-go/hy4-flash",
   "opencode-go/deepseek-v4.1-flash-fast",
   "opencode-go/kimi-k3.2-flash",
@@ -187,9 +193,7 @@ export const FAST_ROUTES = [
   "opencode-go/gpt-6-luna",
   "opencode-go/claude-haiku-5-5",
   "opencode-go/deepseek-v4.1-flash",
-  "opencode/muse-ember-1.1-free",
   "tokenlab/MiniCPM-V-4.7-35B-A3B",
-  "opencode/hy4-flash-free",
   "apinex/free/qwen-3.8-max",
 ]
 
@@ -201,13 +205,13 @@ export const UNCENSORED_ROUTES = [
 ]
 
 export const SUMMARIZER_ROUTES = [
-  "tokenlab/Qwen4-35B-A3B",
   "inferaft/deepseek-v4.1-flash",
+  "opencode/muse-ember-1.1-free",
+  "opencode/hy4-flash-free",
+  "tokenlab/Qwen4-35B-A3B",
   "opencode-go/hy4-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/deepseek-v4.1-flash",
-  "opencode/muse-ember-1.1-free",
-  "opencode/hy4-flash-free",
   "apinex/free/minimax-m3.1-flash",
   "cheapllm/qwen4-35b-a3b",
 ]
@@ -337,15 +341,15 @@ export const CAPPED_PROVIDERS = new Set(["apinex", "routeway"])
 // resolve the agent (kept in sync with the local opencode.json).
 export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   worker: "opencode/muse-ember-1.1-free",
-  architect: "opencode-go/glm-5.3",
-  general: "opencode-go/muse-ember-1.1",
-  explore: "opencode-go/deepseek-v4.1-flash",
-  vision: "opencode-go/mimo-v2.6-flash",
+  architect: "opencode-go/beam-contributor",
+  general: "opencode-go/beam-contributor",
+  explore: "opencode/deepseek-v4.1-flash-free",
+  vision: "opencode-go/subq-savant-1.4-free",
   mega: "opencode/muse-ember-1.1-free",
   boss: "opencode/muse-ember-1.1-free",
-  fast: "tokenlab/Gemma-4-31B-IT",
-  summarizer: "tokenlab/Qwen4-35B-A3B",
+  fast: "opencode/hy4-flash-free",
+  summarizer: "inferaft/deepseek-v4.1-flash",
   reviewer: "opencode-go/mimo-v2.6-pro",
   uncensored: "infron/z-ai/glm-5.3-flash-abliterated:free",
-  compaction: "opencode-go/muse-ember-1.1",
+  compaction: "opencode/muse-ember-1.1-free",
 }

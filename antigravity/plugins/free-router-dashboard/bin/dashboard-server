@@ -1,0 +1,1063 @@
+#!/usr/bin/env python3
+"""Antigravity MCP App server for the Free Router Usage & Quota Dashboard.
+
+Exposes:
+- Resource `ui://free-router/dashboard.html` (text/html;profile=mcp-app)
+- Tool `open_free_router_dashboard` (entrypoints: aux_pane + global + inline)
+- App-only tools `app_get_snapshot`, `app_refresh_quotas`, `app_reset_cooldowns`
+
+Reads live state directly from `~/.gemini/config/free-router` without ever
+exposing API keys, credentials, or secret values.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime as _dt
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+# Dedicated stream for MCP JSON-RPC framing (bound inside main() before
+# redirecting sys.stdout to sys.stderr).
+_RPC_OUT = sys.stdout
+
+PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+FREE_ROUTER_DIR = Path.home() / ".gemini" / "config" / "free-router"
+APP_URI = "ui://free-router/dashboard.html"
+APP_MIME = "text/html;profile=mcp-app"
+
+_SDK_CACHE: tuple[tuple[int, int], str] | None = None
+
+if str(FREE_ROUTER_DIR) not in sys.path:
+    sys.path.insert(0, str(FREE_ROUTER_DIR))
+
+PROVIDER_META: dict[str, dict[str, str]] = {
+    "opencode-go": {"name": "OpenCode Go", "tier": "subscription", "tier_label": "Go $10/mo", "accent": "#6366F1"},
+    "openrouter": {"name": "OpenRouter Free", "tier": "free", "tier_label": "$0 Free", "accent": "#8B5CF6"},
+    "openrouter_paid": {"name": "OpenRouter Paid", "tier": "paid_cap", "tier_label": "Paid Cap", "accent": "#F59E0B"},
+    "groq": {"name": "Groq", "tier": "free", "tier_label": "$0 Free", "accent": "#F97316"},
+    "inferaft": {"name": "Inferaft", "tier": "free", "tier_label": "$0 · 5M tok/j", "accent": "#0EA5E9"},
+    "infron": {"name": "Infron AI", "tier": "free", "tier_label": "$0 Free", "accent": "#06B6D4"},
+    "apinex": {"name": "Apinex", "tier": "free", "tier_label": "$0 Free", "accent": "#10B981"},
+    "tokenlab": {"name": "TokenLab AMD", "tier": "free", "tier_label": "$0 Free", "accent": "#EF4444"},
+    "cheapllm": {"name": "CheapLLM", "tier": "free", "tier_label": "$0 Free", "accent": "#14B8A6"},
+    "routeway": {"name": "Routeway", "tier": "free", "tier_label": "$0 Free", "accent": "#EC4899"},
+    "opencode": {"name": "OpenCode Zen", "tier": "free", "tier_label": "$0 Zen", "accent": "#3B82F6"},
+    "gemini": {"name": "Google Gemini", "tier": "free", "tier_label": "API", "accent": "#4285F4"},
+    "cerebras": {"name": "Cerebras", "tier": "free", "tier_label": "$0 Free", "accent": "#A855F7"},
+    "sambanova": {"name": "SambaNova", "tier": "free", "tier_label": "$0 Free", "accent": "#22C55E"},
+    "nvidia": {"name": "NVIDIA NIM", "tier": "free", "tier_label": "$0 Free", "accent": "#84CC16"},
+    "mistral": {"name": "Mistral", "tier": "paid", "tier_label": "API", "accent": "#FB923C"},
+    "deepseek": {"name": "DeepSeek", "tier": "paid", "tier_label": "API", "accent": "#2563EB"},
+    "openai": {"name": "OpenAI", "tier": "paid", "tier_label": "API", "accent": "#10A37F"},
+    "anthropic": {"name": "Anthropic", "tier": "paid", "tier_label": "API", "accent": "#D97757"},
+    "xai": {"name": "xAI", "tier": "paid", "tier_label": "API", "accent": "#64748B"},
+    "fireworks": {"name": "Fireworks", "tier": "paid", "tier_label": "API", "accent": "#E11D48"},
+    "together": {"name": "Together AI", "tier": "paid", "tier_label": "API", "accent": "#0EA5E9"},
+    "moonshot": {"name": "Moonshot", "tier": "paid", "tier_label": "API", "accent": "#6366F1"},
+    "perplexity": {"name": "Perplexity", "tier": "paid", "tier_label": "API", "accent": "#14B8A6"},
+    "huggingface": {"name": "Hugging Face", "tier": "free", "tier_label": "API", "accent": "#FACC15"},
+    "github-models": {"name": "GitHub Models", "tier": "free", "tier_label": "$0 Free", "accent": "#94A3B8"},
+    "zai": {"name": "Z.AI", "tier": "paid", "tier_label": "API", "accent": "#7C3AED"},
+    "ollama": {"name": "Ollama", "tier": "local", "tier_label": "Local", "accent": "#38BDF8"},
+    "lmstudio": {"name": "LM Studio", "tier": "local", "tier_label": "Local", "accent": "#60A5FA"},
+}
+
+NON_LLM_PROVIDERS = frozenset({"artificial-analysis"})
+
+CHAIN_SPECS = [
+    ("analyze", "Analyze", "DEEPSEEK_ANALYZE_PRIMARY", "DEEPSEEK_ANALYZE_MODELS"),
+    ("analyze_mega", "Analyze Mega", "DEEPSEEK_ANALYZE_MEGA_PRIMARY", "DEEPSEEK_ANALYZE_MEGA_MODELS"),
+    ("draft", "Draft", "DEEPSEEK_DRAFT_PRIMARY", "DEEPSEEK_DRAFT_MODELS"),
+    ("ask", "Ask", "DEEPSEEK_ASK_PRIMARY", "DEEPSEEK_ASK_MODELS"),
+    ("agent", "Agent (OpenCode)", "OPENCODE_PRIMARY_MODELS", "OPENCODE_FALLBACK_MODELS"),
+]
+
+
+def _split_csv(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in str(raw).split(","):
+        item = part.strip()
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _read_json_safe(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _provider_meta(prov: str) -> dict[str, str]:
+    if prov in PROVIDER_META:
+        return PROVIDER_META[prov]
+    return {
+        "name": prov.replace("-", " ").replace("_", " ").title(),
+        "tier": "free",
+        "tier_label": "API",
+        "accent": "#64748B",
+    }
+
+
+def _systemd_timers() -> list[dict[str, Any]]:
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "list-timers", "--all", "--no-pager", "--no-legend"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if proc.returncode != 0:
+            return []
+        timers: list[dict[str, Any]] = []
+        for line in proc.stdout.splitlines():
+            if "free-router" not in line and "ai-config-sync" not in line:
+                continue
+            raw = line.strip()
+            parts = raw.split()
+            unit = next((p for p in parts if p.endswith(".timer")), "")
+            if not unit:
+                continue
+            # Extract human-readable relative NEXT and LAST intervals when present.
+            # Typical format: "Wed 2026-12-23 11:40:24 CET 3h 18min Wed 2026-12-23 05:33:03 CET 2h 48min ago unit.timer unit.service"
+            unit_idx = raw.find(unit)
+            prefix = raw[:unit_idx].strip() if unit_idx > 0 else raw
+            next_in = ""
+            last_ago = ""
+            # Match two timestamps separated by relative durations (or "n/a" / "-")
+            m = re.match(
+                r"^(?:[A-Za-z]{3}\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\S+|n/a|-)\s+"
+                r"(.+?)\s+"
+                r"([A-Za-z]{3}\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\S+|n/a|-)\s+"
+                r"(.+?)$",
+                prefix,
+            )
+            if m:
+                next_in = m.group(1).strip()
+                last_dt = m.group(2).strip()
+                last_ago = m.group(3).strip()
+                if next_in in ("-", "n/a"):
+                    next_in = ""
+                if last_ago in ("-", "n/a"):
+                    # Fall back to short date (YYYY-MM-DD) when systemd prints "-" for PASSED
+                    dm = re.search(r"(\d{4}-\d{2}-\d{2})", last_dt)
+                    last_ago = dm.group(1) if dm else ""
+                elif last_ago.endswith(" ago"):
+                    last_ago = "il y a " + last_ago[:-4].strip()
+            label_map = {
+                "free-router-sync.timer": "Synchronisation modèles",
+                "free-router-bench.timer": "Benchmarks périodiques",
+                "ai-config-sync.timer": "Sauvegarde ai-config",
+            }
+            timers.append(
+                {
+                    "unit": unit,
+                    "label": label_map.get(unit, unit.removesuffix(".timer")),
+                    "next_in": next_in,
+                    "last_ago": last_ago,
+                    "raw": raw,
+                }
+            )
+        return timers
+    except Exception:
+        return []
+
+
+def _load_modules() -> tuple[Any, Any, Any, Any, Any, Any]:
+    import common as ds_common
+    import optimize as ds_optimize
+    import quota as ds_quota
+    import router as ds_router
+    import server as ds_server
+
+    try:
+        import opencode_catalog as ds_oc_catalog
+    except Exception:
+        ds_oc_catalog = None
+
+    return ds_server, ds_router, ds_quota, ds_optimize, ds_oc_catalog, ds_common
+
+
+def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
+    """Assemble a complete, secret-free dashboard snapshot from free-router."""
+    now = time.time()
+    ds_server, ds_router, ds_quota, ds_optimize, ds_oc_catalog, ds_common = _load_modules()
+
+    cfg = ds_server.load_config()
+    oc_providers = ds_server.load_opencode_providers()
+    discovered_keys = set(ds_server.discover_local_provider_keys().keys())
+
+    if refresh_quota:
+        q_snap = ds_quota.refresh_quota_sync(cfg, force=True, timeout=6.0)
+    else:
+        q_snap = ds_quota.get_quota_snapshot(cfg, refresh=False, refresh_async=True)
+
+    status_snap = ds_router.get_status_snapshot(cfg, refresh_quota=False, quota_snapshot=q_snap)
+    raw_providers: dict[str, dict[str, Any]] = status_snap.get("providers") or {}
+    raw_cooldowns: dict[str, dict[str, Any]] = status_snap.get("cooldowns") or {}
+    raw_stats: dict[str, dict[str, Any]] = status_snap.get("stats") or {}
+    raw_history: dict[str, dict[str, dict[str, Any]]] = status_snap.get("history") or {}
+
+    # Load rolling benchmark profiles + maintenance metadata
+    try:
+        bench_history = ds_optimize.load_history()
+        rolling_profiles = ds_optimize.compute_rolling_profiles(bench_history)
+        history_runs = len(bench_history.get("runs") or [])
+    except Exception:
+        rolling_profiles = {}
+        history_runs = 0
+
+    maint_state = _read_json_safe(FREE_ROUTER_DIR / "maintenance-state.json")
+    bench_results = _read_json_safe(FREE_ROUTER_DIR / "bench-results.json")
+    pub_bench = _read_json_safe(FREE_ROUTER_DIR / "public-benchmarks.json")
+
+    # Load 3-day runtime health & OpenCode Go catalog metadata when available
+    runtime_health: dict[str, dict[str, Any]] = {}
+    try:
+        if hasattr(ds_router, "get_runtime_health"):
+            runtime_health = ds_router.get_runtime_health(window_days=3, now=now) or {}
+    except Exception:
+        runtime_health = {}
+
+    go_catalog_models: dict[str, dict[str, Any]] = {}
+    try:
+        if ds_oc_catalog is not None and hasattr(ds_oc_catalog, "get_go_models"):
+            go_catalog_models = ds_oc_catalog.get_go_models() or {}
+    except Exception:
+        go_catalog_models = {}
+
+    # Parse chains & map models/providers to their chains
+    chains_out: list[dict[str, Any]] = []
+    chain_providers: set[str] = set()
+    model_chains: dict[str, list[dict[str, str]]] = {}
+    provider_chains: dict[str, list[str]] = {}
+    all_chain_models: set[str] = set()
+
+    for chain_id, chain_label, prim_key, fb_key in CHAIN_SPECS:
+        primaries = _split_csv(cfg.get(prim_key))
+        prim_set = set(primaries)
+        fallbacks = [m for m in _split_csv(cfg.get(fb_key)) if m not in prim_set]
+        chains_out.append(
+            {
+                "id": chain_id,
+                "label": chain_label,
+                "primary": primaries,
+                "fallback": fallbacks,
+            }
+        )
+        for role, items in (("primary", primaries), ("fallback", fallbacks)):
+            for lbl in items:
+                all_chain_models.add(lbl)
+                prov = ds_router.provider_from_label(lbl)
+                if prov:
+                    chain_providers.add(prov)
+                    if chain_id not in provider_chains.setdefault(prov, []):
+                        provider_chains[prov].append(chain_id)
+                model_chains.setdefault(lbl, []).append({"chain": chain_id, "role": role})
+
+    # Determine configured providers (never exposing any key material)
+    configured_provs: set[str] = set()
+    for p in discovered_keys:
+        if p not in NON_LLM_PROVIDERS:
+            configured_provs.add(p)
+    for p in oc_providers.keys():
+        if p not in NON_LLM_PROVIDERS:
+            configured_provs.add(str(p).strip().lower())
+    configured_provs.update(chain_providers)
+    # Include openrouter_paid whenever openrouter is configured and has budget/limit info
+    orr = (q_snap or {}).get("openrouter") or {}
+    if "openrouter" in configured_provs and (orr.get("limit") is not None or orr.get("limit_remaining") is not None):
+        configured_provs.add("openrouter_paid")
+
+    # Build unified model list
+    all_model_labels = (
+        set(raw_stats.keys())
+        | set(raw_cooldowns.keys())
+        | all_chain_models
+        | {lbl for lbl in rolling_profiles.keys() if ds_router.provider_from_label(lbl) in configured_provs}
+    )
+
+    models_out: list[dict[str, Any]] = []
+    prov_agg: dict[str, dict[str, Any]] = {}
+
+    for lbl in sorted(all_model_labels):
+        prov = ds_router.provider_from_label(lbl)
+        model_id = lbl.split("/", 1)[1] if "/" in lbl else lbl
+        st = raw_stats.get(lbl) or {}
+        cd = raw_cooldowns.get(lbl) or {}
+        prof = rolling_profiles.get(lbl) or {}
+
+        ok = int(st.get("ok", 0) or 0)
+        err = int(st.get("err", 0) or 0)
+        total = ok + err
+        success_rate = round((ok / total) * 100.0, 1) if total > 0 else None
+        avg_s = float(st.get("avg_s", 0.0) or 0.0)
+        in_tok = int(st.get("in_tok", 0) or 0)
+        out_tok = int(st.get("out_tok", 0) or 0)
+        last_ok = float(st.get("last_ok", 0.0) or 0.0)
+        last_err = float(st.get("last_err", 0.0) or 0.0)
+        last_used = max(last_ok, last_err)
+        cd_s = float(cd.get("remaining_s", 0.0) or 0.0)
+        cd_reason = str(cd.get("reason") or "")
+
+        bench_status = prof.get("status")
+        bench_overall = prof.get("overall")
+        rh = runtime_health.get(lbl) or {}
+        r_ok = int(rh.get("ok", 0) or 0)
+        r_err = int(rh.get("err", 0) or 0)
+        r_tot = r_ok + r_err
+        recent_sr = round((r_ok / r_tot) * 100.0, 1) if r_tot > 0 else None
+        fail_streak = int(rh.get("fail_streak", 0) or 0)
+
+        go_info = go_catalog_models.get(model_id) if prov == "opencode-go" else None
+        go_tier = str(go_info.get("tier") or "") if isinstance(go_info, dict) else ""
+        ctx_win = int(go_info.get("ctx") or 0) if isinstance(go_info, dict) else 0
+        has_vision = bool(go_info.get("vision")) if isinstance(go_info, dict) else False
+        turns_5h = int(go_info.get("turns_5h") or 0) if isinstance(go_info, dict) else 0
+
+        models_out.append(
+            {
+                "label": lbl,
+                "provider": prov,
+                "model_id": model_id,
+                "ok": ok,
+                "err": err,
+                "total": total,
+                "success_rate": success_rate,
+                "recent_ok": r_ok,
+                "recent_err": r_err,
+                "recent_total": r_tot,
+                "recent_success_rate": recent_sr,
+                "fail_streak": fail_streak,
+                "avg_s": avg_s,
+                "in_tok": in_tok,
+                "out_tok": out_tok,
+                "last_ok": last_ok,
+                "last_err": last_err,
+                "last_err_reason": str(st.get("last_err_reason") or ""),
+                "last_used": last_used,
+                "cooldown_s": cd_s,
+                "cooldown_reason": cd_reason,
+                "bench_status": bench_status,
+                "bench_overall": round(float(bench_overall) * 100.0, 1) if isinstance(bench_overall, (int, float)) else None,
+                "bench_latency_s": prof.get("avg_latency_s"),
+                "bench_errors": (prof.get("latest_errors") or [])[:3],
+                "go_tier": go_tier,
+                "ctx": ctx_win,
+                "vision": has_vision,
+                "turns_5h": turns_5h,
+                "chains": model_chains.get(lbl) or [],
+            }
+        )
+
+        agg = prov_agg.setdefault(
+            prov,
+            {
+                "ok": 0,
+                "err": 0,
+                "lat_weighted": 0.0,
+                "lat_ok": 0,
+                "in_tok": 0,
+                "out_tok": 0,
+                "model_count": 0,
+                "active_cooldowns": 0,
+                "bench_healthy": 0,
+                "bench_ok": 0,
+                "bench_degraded": 0,
+                "bench_unhealthy": 0,
+                "last_used": 0.0,
+            },
+        )
+        agg["ok"] += ok
+        agg["err"] += err
+        if ok > 0 and avg_s > 0:
+            agg["lat_weighted"] += avg_s * ok
+            agg["lat_ok"] += ok
+        agg["in_tok"] += in_tok
+        agg["out_tok"] += out_tok
+        agg["model_count"] += 1
+        if cd_s > 0:
+            agg["active_cooldowns"] += 1
+        if bench_status == "healthy":
+            agg["bench_healthy"] += 1
+        elif bench_status == "ok":
+            agg["bench_ok"] += 1
+        elif bench_status == "degraded_temp":
+            agg["bench_degraded"] += 1
+        elif bench_status in ("unhealthy", "hard_dead"):
+            agg["bench_unhealthy"] += 1
+        if last_used > agg["last_used"]:
+            agg["last_used"] = last_used
+
+    models_out.sort(key=lambda m: (-float(m.get("last_used") or 0.0), -int(m.get("total") or 0), str(m.get("label") or "")))
+
+    # Read raw provider cooldown reasons from router-state.json
+    raw_state_disk = _read_json_safe(FREE_ROUTER_DIR / "router-state.json")
+    prov_cd_map = raw_state_disk.get("provider_cooldowns") or {}
+
+    # Build provider cards
+    all_prov_ids = set(raw_providers.keys()) | configured_provs | set(prov_agg.keys())
+    all_prov_ids -= NON_LLM_PROVIDERS
+
+    go_snap = (q_snap or {}).get("opencode_go") or {}
+    headers_snap = (q_snap or {}).get("headers") or {}
+    tw_snap = (q_snap or {}).get("token_windows") or {}
+    today_str = str(status_snap.get("today") or _dt.datetime.fromtimestamp(now, tz=_dt.timezone.utc).strftime("%Y-%m-%d"))
+    today_hist = raw_history.get(today_str) or {}
+
+    providers_out: list[dict[str, Any]] = []
+    for prov in sorted(all_prov_ids):
+        p_info = raw_providers.get(prov) or {}
+        meta = _provider_meta(prov)
+        agg = prov_agg.get(prov) or {}
+        t_hist = today_hist.get(prov) or {}
+
+        pacing = ds_quota.get_provider_pacing(q_snap, prov, "", now=now)
+        is_configured = prov in configured_provs
+        has_key = prov in discovered_keys or (prov == "openrouter_paid" and "openrouter" in discovered_keys)
+
+        live_quota: dict[str, Any] | None = None
+        if prov == "opencode-go" and (go_snap.get("fetched_at") or go_snap.get("last_error")):
+            live_quota = {
+                "kind": "opencode_go",
+                "mode": str(go_snap.get("mode") or "normal"),
+                "reason": str(go_snap.get("reason") or ""),
+                "rate_limited": bool(go_snap.get("rate_limited")),
+                "pace_limited": bool(go_snap.get("pace_limited")),
+                "monthly_pace_cap": go_snap.get("monthly_pace_cap"),
+                "weekly_pace_cap": go_snap.get("weekly_pace_cap"),
+                "unlock_reviewer": bool(go_snap.get("unlock_reviewer")),
+                "unlock_heavy": bool(go_snap.get("unlock_heavy")),
+                "rolling": go_snap.get("rolling") or {},
+                "weekly": go_snap.get("weekly") or {},
+                "monthly": go_snap.get("monthly") or {},
+                "fetched_at": go_snap.get("fetched_at"),
+                "last_error": go_snap.get("last_error"),
+            }
+        elif prov == "openrouter" and (orr.get("fetched_at") or orr.get("last_error")):
+            live_quota = {
+                "kind": "openrouter_free",
+                "mode": str(orr.get("free_mode") or "normal"),
+                "reason": str(orr.get("free_reason") or ""),
+                "used": orr.get("free_daily_used"),
+                "remaining": orr.get("free_daily_remaining"),
+                "limit": orr.get("free_daily_limit"),
+                "is_free_tier": bool(orr.get("is_free_tier")),
+                "fetched_at": orr.get("fetched_at"),
+                "last_error": orr.get("last_error"),
+            }
+        elif prov == "openrouter_paid" and (orr.get("fetched_at") or orr.get("last_error")):
+            live_quota = {
+                "kind": "openrouter_paid",
+                "limit": orr.get("limit"),
+                "limit_remaining": orr.get("limit_remaining"),
+                "usage": orr.get("usage"),
+                "usage_daily": orr.get("usage_daily"),
+                "paid_blocked": bool(orr.get("paid_blocked")),
+                "fetched_at": orr.get("fetched_at"),
+                "last_error": orr.get("last_error"),
+            }
+        elif prov in ds_common.DEFAULT_PROVIDER_TOKEN_WINDOWS or isinstance(tw_snap.get(prov), dict):
+            twp = ds_quota.compute_token_window_pacing(prov, tw_snap.get(prov) if isinstance(tw_snap.get(prov), dict) else None, now)
+            if twp.get("rolling_5h_limit", 0) > 0 or twp.get("daily_limit", 0) > 0:
+                r5_rst = float(twp.get("rolling_5h_reset_at") or 0.0)
+                day_rst = float(twp.get("daily_reset_at") or 0.0)
+                live_quota = {
+                    "kind": "token_window",
+                    "mode": "blocked" if twp.get("hard_block") else str(twp.get("mode") or "normal"),
+                    "hard_block": bool(twp.get("hard_block")),
+                    "reason": str(twp.get("reason") or ""),
+                    "five_hour": {
+                        "used": twp.get("rolling_5h_used", 0),
+                        "limit": twp.get("rolling_5h_limit", 0),
+                        "remaining": twp.get("rolling_5h_remaining", 0),
+                        "percent": twp.get("rolling_5h_pct", 0.0),
+                        "hours_left": round(max(0.0, (r5_rst - now) / 3600.0), 2) if r5_rst > now else 0.0,
+                    },
+                    "daily": {
+                        "used": twp.get("daily_used", 0),
+                        "limit": twp.get("daily_limit", 0),
+                        "remaining": twp.get("daily_remaining", 0),
+                        "percent": twp.get("daily_pct", 0.0),
+                        "hours_left": round(max(0.0, (day_rst - now) / 3600.0), 2) if day_rst > now else 0.0,
+                    },
+                }
+
+        hdr_entry = headers_snap.get(prov)
+        rate_headers: dict[str, Any] | None = None
+        if isinstance(hdr_entry, dict):
+            hp = ds_quota.compute_header_pacing(hdr_entry, now)
+            if hp.get("reason") != "stale":
+                rate_headers = {
+                    "mode": hp.get("mode", "normal"),
+                    "reason": hp.get("reason", ""),
+                    "limit_requests": hdr_entry.get("limit_requests"),
+                    "remaining_requests": hdr_entry.get("remaining_requests"),
+                    "reset_requests_at": hdr_entry.get("reset_requests_at"),
+                    "limit_tokens": hdr_entry.get("limit_tokens"),
+                    "remaining_tokens": hdr_entry.get("remaining_tokens"),
+                    "reset_tokens_at": hdr_entry.get("reset_tokens_at"),
+                    "retry_after_at": hdr_entry.get("retry_after_at"),
+                    "updated_at": hdr_entry.get("updated_at"),
+                }
+
+        ok = int(agg.get("ok", 0))
+        err = int(agg.get("err", 0))
+        tot = ok + err
+        sr = round((ok / tot) * 100.0, 1) if tot > 0 else None
+        avg_s = round(agg["lat_weighted"] / agg["lat_ok"], 2) if agg.get("lat_ok", 0) > 0 else 0.0
+
+        cd_s = float(p_info.get("cooldown_s", 0.0) or 0.0)
+        cd_reason = str((prov_cd_map.get(prov) or {}).get("reason") or "") if cd_s > 0 else ""
+
+        providers_out.append(
+            {
+                "id": prov,
+                "name": meta["name"],
+                "tier": meta["tier"],
+                "tier_label": meta["tier_label"],
+                "accent": meta["accent"],
+                "configured": is_configured,
+                "has_key": has_key,
+                "rpm_60s": int(p_info.get("rpm_60s", 0) or 0),
+                "rpm_cap": p_info.get("rpm_cap"),
+                "today": int(p_info.get("today", 0) or 0),
+                "today_in_tok": int(t_hist.get("in_tok", 0) or 0),
+                "today_out_tok": int(t_hist.get("out_tok", 0) or 0),
+                "primary_rpd_cap": p_info.get("primary_rpd_cap"),
+                "hard_rpd_cap": p_info.get("hard_rpd_cap"),
+                "cooldown_s": cd_s,
+                "cooldown_reason": cd_reason,
+                "pacing": {
+                    "mode": pacing.get("mode", "normal"),
+                    "reason": pacing.get("reason", ""),
+                    "hard_block": bool(pacing.get("hard_block")),
+                    "unlock_reviewer": bool(pacing.get("unlock_reviewer")),
+                    "unlock_heavy": bool(pacing.get("unlock_heavy")),
+                },
+                "live_quota": live_quota,
+                "rate_headers": rate_headers,
+                "ok": ok,
+                "err": err,
+                "success_rate": sr,
+                "avg_s": avg_s,
+                "in_tok": int(agg.get("in_tok", 0)),
+                "out_tok": int(agg.get("out_tok", 0)),
+                "model_count": int(agg.get("model_count", 0)),
+                "active_model_cooldowns": int(agg.get("active_cooldowns", 0)),
+                "bench_healthy": int(agg.get("bench_healthy", 0)),
+                "bench_ok": int(agg.get("bench_ok", 0)),
+                "bench_degraded": int(agg.get("bench_degraded", 0)),
+                "bench_unhealthy": int(agg.get("bench_unhealthy", 0)),
+                "last_used": float(agg.get("last_used", 0.0)),
+                "chains": provider_chains.get(prov) or [],
+            }
+        )
+
+    # Sort providers: configured first, live-quota & active today first, then alphabetical
+    def _prov_sort_key(p: dict[str, Any]) -> tuple[int, int, int, int, str]:
+        return (
+            0 if p["configured"] else 1,
+            0 if p["live_quota"] is not None else 1,
+            -int(p["today"]),
+            -(int(p["ok"]) + int(p["err"])),
+            p["id"],
+        )
+
+    providers_out.sort(key=_prov_sort_key)
+
+    # Build continuous 14-day history series
+    history_days: list[dict[str, Any]] = []
+    for offset in range(13, -1, -1):
+        d_str = _dt.datetime.fromtimestamp(now - offset * 86400.0, tz=_dt.timezone.utc).strftime("%Y-%m-%d")
+        bucket = raw_history.get(d_str) or {}
+        by_prov: dict[str, dict[str, int]] = {}
+        day_req = 0
+        day_ok = 0
+        day_err = 0
+        day_in = 0
+        day_out = 0
+        for p_id, row in sorted(bucket.items()):
+            if not isinstance(row, dict):
+                continue
+            r = int(row.get("req", 0) or 0)
+            o = int(row.get("ok", 0) or 0)
+            e = int(row.get("err", 0) or 0)
+            it = int(row.get("in_tok", 0) or 0)
+            ot = int(row.get("out_tok", 0) or 0)
+            if r or o or e or it or ot:
+                by_prov[p_id] = {"req": r, "ok": o, "err": e, "in_tok": it, "out_tok": ot}
+                day_req += r
+                day_ok += o
+                day_err += e
+                day_in += it
+                day_out += ot
+        history_days.append(
+            {
+                "day": d_str,
+                "req": day_req,
+                "ok": day_ok,
+                "err": day_err,
+                "in_tok": day_in,
+                "out_tok": day_out,
+                "by_provider": by_prov,
+            }
+        )
+
+    # Compute summary KPIs
+    cfg_provs = [p for p in providers_out if p["configured"]]
+    cfg_prov_ids = {p["id"] for p in cfg_provs}
+    total_today = sum(p["today"] for p in cfg_provs)
+    today_in_tok = sum(p["today_in_tok"] for p in cfg_provs)
+    today_out_tok = sum(p["today_out_tok"] for p in cfg_provs)
+    today_bucket = history_days[-1] if history_days else {}
+    today_ok = int(today_bucket.get("ok", 0) or 0)
+    today_err = int(today_bucket.get("err", 0) or 0)
+    today_sr = round((today_ok / (today_ok + today_err)) * 100.0, 1) if (today_ok + today_err) > 0 else None
+
+    total_rpm = sum(p["rpm_60s"] for p in cfg_provs)
+    total_ok = sum(p["ok"] for p in cfg_provs)
+    total_err = sum(p["err"] for p in cfg_provs)
+    total_in_tok = sum(p["in_tok"] for p in cfg_provs)
+    total_out_tok = sum(p["out_tok"] for p in cfg_provs)
+
+    # Explicit active cooldowns list (provider + model) without double-counting ambiguity
+    cooldowns_out: list[dict[str, Any]] = []
+    for p in cfg_provs:
+        if p["cooldown_s"] > 0:
+            cooldowns_out.append(
+                {
+                    "kind": "provider",
+                    "id": p["id"],
+                    "name": p["name"],
+                    "provider": p["id"],
+                    "remaining_s": round(p["cooldown_s"], 1),
+                    "reason": p["cooldown_reason"] or "rate_limit",
+                }
+            )
+    for m in models_out:
+        if m["cooldown_s"] > 0 and m["provider"] in cfg_prov_ids:
+            cooldowns_out.append(
+                {
+                    "kind": "model",
+                    "id": m["label"],
+                    "name": m["model_id"],
+                    "provider": m["provider"],
+                    "remaining_s": round(m["cooldown_s"], 1),
+                    "reason": m["cooldown_reason"] or m["last_err_reason"] or "cooldown",
+                }
+            )
+    cooldowns_out.sort(key=lambda c: (-c["remaining_s"], c["id"]))
+    active_cds = len(cooldowns_out)
+
+    # True median latency across configured models with successful calls
+    lat_vals = [m["avg_s"] for m in models_out if m["provider"] in cfg_prov_ids and m["ok"] > 0 and m["avg_s"] > 0]
+    median_lat = float(statistics.median(lat_vals)) if lat_vals else 0.0
+    lat_w_sum = sum(m["avg_s"] * m["ok"] for m in models_out if m["provider"] in cfg_prov_ids and m["ok"] > 0 and m["avg_s"] > 0)
+    lat_w_cnt = sum(m["ok"] for m in models_out if m["provider"] in cfg_prov_ids and m["ok"] > 0 and m["avg_s"] > 0)
+    weighted_lat = (lat_w_sum / lat_w_cnt) if lat_w_cnt > 0 else 0.0
+
+    bench_counts = {"healthy": 0, "ok": 0, "degraded_temp": 0, "unhealthy": 0, "hard_dead": 0}
+    for prof in rolling_profiles.values():
+        st = prof.get("status")
+        if st in bench_counts:
+            bench_counts[st] += 1
+
+    last_changes_raw = maint_state.get("last_changes") or []
+    last_changes = [str(x) for x in last_changes_raw[:8]] if isinstance(last_changes_raw, list) else []
+
+    return {
+        "snapshot_ts": round(now, 1),
+        "today": today_str,
+        "summary": {
+            "configured_providers": len(cfg_provs),
+            "active_today_providers": sum(1 for p in cfg_provs if p["today"] > 0),
+            "total_providers_known": len(providers_out),
+            "requests_today": total_today,
+            "today_ok": today_ok,
+            "today_err": today_err,
+            "today_success_rate": today_sr,
+            "today_in_tok": today_in_tok,
+            "today_out_tok": today_out_tok,
+            "rpm_60s": total_rpm,
+            "total_ok": total_ok,
+            "total_err": total_err,
+            "success_rate": round((total_ok / (total_ok + total_err)) * 100.0, 1) if (total_ok + total_err) > 0 else None,
+            "median_latency_s": round(median_lat, 2),
+            "weighted_latency_s": round(weighted_lat, 2),
+            "active_cooldowns": active_cds,
+            "total_in_tok": total_in_tok,
+            "total_out_tok": total_out_tok,
+        },
+        "cooldowns": cooldowns_out,
+        "providers": providers_out,
+        "models": models_out,
+        "chains": chains_out,
+        "history": history_days,
+        "system": {
+            "smart_routing": str(cfg.get("DEEPSEEK_SMART_ROUTING", "1")).strip().lower() not in ("0", "false", "no", "off"),
+            "quota_updated_at": (q_snap or {}).get("updated_at"),
+            "last_sync": maint_state.get("last_sync"),
+            "last_changes": last_changes,
+            "last_bench": bench_results.get("timestamp"),
+            "history_runs": history_runs,
+            "public_benchmarks_updated": pub_bench.get("updated_at") or pub_bench.get("fetched_at"),
+            "bench_summary": {
+                "total": len(rolling_profiles),
+                **bench_counts,
+            },
+            "artificial_analysis_configured": "artificial-analysis" in discovered_keys,
+            "timers": _systemd_timers(),
+        },
+    }
+
+
+def _summarize_snapshot_text(snap: dict[str, Any]) -> str:
+    s = snap["summary"]
+    lines = [
+        f"Free Router Dashboard ({snap['today']}): "
+        f"{s['configured_providers']} providers configurés, "
+        f"{s['requests_today']} req aujourd'hui (60s={s['rpm_60s']}), "
+        f"cooldowns actifs={s['active_cooldowns']}.",
+    ]
+    for p in snap["providers"]:
+        if not p["configured"]:
+            continue
+        extras: list[str] = []
+        lq = p.get("live_quota")
+        if lq and lq.get("kind") == "opencode_go":
+            r = lq.get("rolling") or {}
+            w = lq.get("weekly") or {}
+            extras.append(f"5h={r.get('percent', '?')}% wk={w.get('percent', '?')}% [{lq.get('mode', 'normal').upper()}]")
+        elif lq and lq.get("kind") == "openrouter_free":
+            extras.append(f"free={lq.get('remaining', '?')}/{lq.get('limit', '?')} [{lq.get('mode', 'normal').upper()}]")
+        elif lq and lq.get("kind") == "openrouter_paid":
+            rem = lq.get("limit_remaining")
+            lim = lq.get("limit")
+            if isinstance(rem, (int, float)) and isinstance(lim, (int, float)):
+                extras.append(f"budget=${rem:.2f}/${lim:.2f}")
+        elif lq and lq.get("kind") == "token_window":
+            fh = lq.get("five_hour") or {}
+            dy = lq.get("daily") or {}
+            extras.append(f"5h={fh.get('percent', 0):.1f}% day={dy.get('percent', 0):.1f}% [{str(lq.get('mode', 'normal')).upper()}]")
+        cap = f"/{p['primary_rpd_cap']}" if p.get("primary_rpd_cap") else (f"/{p['hard_rpd_cap']}" if p.get("hard_rpd_cap") else "")
+        extra_s = f" | {' · '.join(extras)}" if extras else ""
+        lines.append(f"- {p['name']}: today={p['today']}{cap}, rpm={p['rpm_60s']}/{p.get('rpm_cap') or '∞'}{extra_s}")
+    return "\n".join(lines)
+
+
+def _inline_sdk_module(sdk_js: str) -> str:
+    """Convert trailing ES `export{a as b,...};` into a local const `__MCP_EXT_APPS__` object."""
+    cleaned = re.sub(r"(?://[^\n]*\n?|/\*[\s\S]*?\*/|\s)+$", "", sdk_js)
+    m = re.search(r"export\s*\{([^}]+)\}\s*;?\s*$", cleaned)
+    if not m:
+        raise RuntimeError("Unexpected @modelcontextprotocol/ext-apps bundle export footer")
+    mappings: list[str] = []
+    for part in m.group(1).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if " as " in part:
+            local_name, export_name = [x.strip() for x in part.split(" as ", 1)]
+            mappings.append(f"{export_name}:{local_name}")
+        else:
+            mappings.append(f"{part}:{part}")
+    if not mappings:
+        raise RuntimeError("Empty @modelcontextprotocol/ext-apps export list")
+    body = cleaned[: m.start()]
+    return f"{body}\nconst __MCP_EXT_APPS__ = {{{','.join(mappings)}}};\n"
+
+
+def _load_inlined_sdk(sdk_path: Path) -> str:
+    global _SDK_CACHE
+    st = sdk_path.stat()
+    sig = (st.st_mtime_ns, st.st_size)
+    if _SDK_CACHE is not None and _SDK_CACHE[0] == sig:
+        return _SDK_CACHE[1]
+    sdk_inlined = _inline_sdk_module(sdk_path.read_text(encoding="utf-8"))
+    _SDK_CACHE = (sig, sdk_inlined)
+    return sdk_inlined
+
+
+def load_app_html() -> str:
+    """Read ui/app.html and inline ui/vendor/app-with-deps.js into one self-contained HTML doc."""
+    override = os.environ.get("FREE_ROUTER_DASHBOARD_HTML", "").strip()
+    html_path = Path(override).expanduser() if override else (PLUGIN_ROOT / "ui" / "app.html")
+    sdk_path = PLUGIN_ROOT / "ui" / "vendor" / "app-with-deps.js"
+    html = html_path.read_text(encoding="utf-8")
+    sdk_inlined = _load_inlined_sdk(sdk_path)
+    placeholder = "/*__MCP_EXT_APPS_SDK__*/"
+    if placeholder not in html:
+        raise RuntimeError(f"Missing {placeholder} marker in {html_path}")
+    return html.replace(placeholder, sdk_inlined, 1)
+
+
+TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "open_free_router_dashboard",
+        "title": "Free Router",
+        "description": (
+            "Ouvre le tableau de bord interactif Free Router montrant tous les providers et APIs configurés, "
+            "les quotas live (OpenCode Go, OpenRouter, headers rate-limit), RPM/RPD, tokens, latences, cooldowns et santé."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh": {
+                    "type": "boolean",
+                    "description": "Optionnel : forcer le rafraîchissement des quotas distants avant d'afficher.",
+                },
+                "provider": {
+                    "type": "string",
+                    "description": "Optionnel : filtrer directement sur un provider précis (ex: opencode-go, openrouter, groq).",
+                },
+                "tab": {
+                    "type": "string",
+                    "enum": ["providers", "models", "chains"],
+                    "description": "Optionnel : ouvrir directement l'onglet demandé (providers, models, chains).",
+                },
+            },
+        },
+        "_meta": {
+            "ui": {"resourceUri": APP_URI},
+            "com.google.antigravity/ui": {
+                "entrypoints": [
+                    {"type": "aux_pane", "title": "Free Router"},
+                    {"type": "global", "title": "Free Router"},
+                ]
+            },
+        },
+    },
+    {
+        "name": "app_get_snapshot",
+        "description": "App-only: read live Free Router usage and quota snapshot.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh": {"type": "boolean"},
+            },
+        },
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "app_refresh_quotas",
+        "description": "App-only: force-refresh live quotas from remote providers and return fresh snapshot.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "app_reset_cooldowns",
+        "description": "App-only: reset all active model and provider cooldowns and return fresh snapshot.",
+        "inputSchema": {"type": "object", "properties": {}},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+]
+
+
+def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
+    try:
+        if not isinstance(args, dict):
+            args = {}
+        if name == "open_free_router_dashboard":
+            refresh = bool(args.get("refresh", False))
+            snap = build_dashboard_snapshot(refresh_quota=refresh)
+            if args.get("provider"):
+                snap["initial_provider"] = str(args["provider"]).strip().lower()
+            if args.get("tab") in ("providers", "models", "chains"):
+                snap["initial_tab"] = str(args["tab"])
+            return {
+                "content": [{"type": "text", "text": _summarize_snapshot_text(snap)}],
+                "structuredContent": snap,
+                "isError": False,
+            }
+        if name == "app_get_snapshot":
+            snap = build_dashboard_snapshot(refresh_quota=bool(args.get("refresh", False)))
+            return {
+                "content": [{"type": "text", "text": "Snapshot updated."}],
+                "structuredContent": snap,
+                "isError": False,
+            }
+        if name == "app_refresh_quotas":
+            snap = build_dashboard_snapshot(refresh_quota=True)
+            return {
+                "content": [{"type": "text", "text": "Live quotas refreshed."}],
+                "structuredContent": snap,
+                "isError": False,
+            }
+        if name == "app_reset_cooldowns":
+            _, ds_router, _, _, _, _ = _load_modules()
+            ds_router.reset_cooldowns()
+            snap = build_dashboard_snapshot(refresh_quota=False)
+            return {
+                "content": [{"type": "text", "text": "Cooldowns cleared."}],
+                "structuredContent": snap,
+                "isError": False,
+            }
+        return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
+    except Exception as exc:
+        return {"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True}
+
+
+def _send(obj: dict[str, Any]) -> None:
+    _RPC_OUT.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    _RPC_OUT.flush()
+
+
+def main() -> None:
+    global _RPC_OUT
+    _RPC_OUT = sys.stdout
+    sys.stdout = sys.stderr
+    for raw_line in sys.stdin:
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(msg, dict):
+            continue
+
+        req_id = msg.get("id")
+        method = msg.get("method")
+        params = msg.get("params")
+
+        if req_id is None:
+            continue
+
+        if params is None:
+            params = {}
+        elif not isinstance(params, dict):
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: expected JSON object"},
+                }
+            )
+            continue
+
+        try:
+            if method == "initialize":
+                proto = params.get("protocolVersion") or "2024-11-05"
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": proto,
+                            "capabilities": {"tools": {}, "resources": {}},
+                            "serverInfo": {"name": "free-router-dashboard", "version": "1.1.0"},
+                        },
+                    }
+                )
+            elif method == "ping":
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif method == "tools/list":
+                _send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+            elif method == "tools/call":
+                call_args = params.get("arguments")
+                if call_args is not None and not isinstance(call_args, dict):
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32602, "message": "Invalid tool arguments: expected JSON object"},
+                        }
+                    )
+                    continue
+                result = handle_tool_call(str(params.get("name") or ""), call_args or {})
+                _send({"jsonrpc": "2.0", "id": req_id, "result": result})
+            elif method == "resources/list":
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "resources": [
+                                {
+                                    "uri": APP_URI,
+                                    "name": "Free Router Usage Dashboard",
+                                    "description": "Interactive dashboard for Free Router APIs, providers, quotas, routing chains, and model health.",
+                                    "mimeType": APP_MIME,
+                                    "_meta": {"ui": {"prefersBorder": False}},
+                                }
+                            ]
+                        },
+                    }
+                )
+            elif method == "resources/read":
+                uri = str(params.get("uri") or "")
+                if uri != APP_URI:
+                    _send(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32002, "message": f"Resource not found: {uri}"},
+                        }
+                    )
+                else:
+                    try:
+                        html = load_app_html()
+                        _send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {
+                                    "contents": [
+                                        {
+                                            "uri": APP_URI,
+                                            "mimeType": APP_MIME,
+                                            "text": html,
+                                            "_meta": {"ui": {"prefersBorder": False}},
+                                        }
+                                    ]
+                                },
+                            }
+                        )
+                    except Exception as exc:
+                        _send(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "error": {"code": -32603, "message": f"Failed to load dashboard UI: {exc}"},
+                            }
+                        )
+            else:
+                _send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    }
+                )
+        except BrokenPipeError:
+            break
+        except Exception as exc:
+            _send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32603, "message": f"Internal server error: {exc}"},
+                }
+            )
+
+
+if __name__ == "__main__":
+    main()

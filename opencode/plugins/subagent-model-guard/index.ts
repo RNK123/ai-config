@@ -80,7 +80,7 @@ const DEFAULT_MAX_PER_PROVIDER = 2
 const DEFAULT_OPENROUTER_PER_MINUTE = 20
 const DEFAULT_OPENROUTER_WINDOW_MS = 60_000
 const DEFAULT_MAX_FOLLOW_UPS_PER_CHILD = 1
-const FALLBACK_ROUTE = "tokenlab/DeepSeek-V4.1-Flash"
+const FALLBACK_ROUTE = "opencode/muse-ember-1.1-free"
 const MAX_TRACKED_SESSIONS = 500
 const MAX_ACTIVE_ENTRIES = 500
 const RECENT_ENDED_TTL_MS = 30_000
@@ -668,7 +668,12 @@ export default {
         if (pacing.tokenWindows?.[parsed.provider]?.hardBlock) continue
         const isGoQuota = parsed.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(parsed.key)
         if (opts.skipGoQuota && isGoQuota) continue
-        if (pacing.mode === "conserve" && isGoQuota && (pacing.rateLimited || overlay.goProKeys.has(parsed.key) || getGoPeakMultiplier(parsed.key, overlay) > 1)) continue
+        if (
+          (pacing.mode === "conserve" || pacing.paceLimited) &&
+          isGoQuota &&
+          (pacing.rateLimited || pacing.paceLimited || overlay.goProKeys.has(parsed.key) || getGoPeakMultiplier(parsed.key, overlay) > 1)
+        )
+          continue
         const dedupKey = parsed.provider === "opencode-go" && overlay.goOffQuotaKeys.has(parsed.key) ? "opencode-go-free" : parsed.provider
         if (seen.has(dedupKey)) continue
         const allowedKeys = overlay.agentFreeKeys[agent]
@@ -723,12 +728,16 @@ export default {
               `Utilise une route gratuite ou Go autorisée pour ${agent} : ${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,
           )
         }
-        if (route.provider === "opencode-go" && pacing.mode === "conserve") {
+        if (route.provider === "opencode-go" && (pacing.mode === "conserve" || pacing.paceLimited)) {
           const alts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), skipGoQuota: true })
           if (alts.length > 0) {
-            logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `go-conserve-p1 (${pacing.reason})`)
+            const tag = pacing.paceLimited ? "go-pace-limited-p1" : "go-conserve-p1"
+            logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `${tag} (${pacing.reason})`)
+            const headline = pacing.paceLimited
+              ? `Budget linéaire OpenCode Go (30j/7j) dépassé (${pacing.reason})`
+              : `Mode CONSERVE OpenCode Go actif (${pacing.reason})`
             throw new Error(
-              `[subagent-model-guard] Mode CONSERVE OpenCode Go actif (${pacing.reason}) : évite la route Go haut-coût "${route.display}". ` +
+              `[subagent-model-guard] ${headline} : évite la route Go haut-coût "${route.display}". ` +
                 `Utilise une route $0 ou hors-quota Go pour ${agent} : ${altText(alts)}.`,
             )
           }
@@ -795,13 +804,17 @@ export default {
             `Utilise une autre route gratuite autorisée pour ${agent} : ${altText(alts)}.`,
         )
       }
-      if (route.provider === "opencode-go" && pacing.mode === "conserve" && !overlay.goOffQuotaKeys.has(route.key)) {
-        if (pacing.rateLimited || overlay.goProKeys.has(route.key)) {
+      if (route.provider === "opencode-go" && (pacing.mode === "conserve" || pacing.paceLimited) && !overlay.goOffQuotaKeys.has(route.key)) {
+        if (pacing.rateLimited || pacing.paceLimited || overlay.goProKeys.has(route.key)) {
           const alts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), skipGoQuota: true })
           if (alts.length > 0) {
-            logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `go-conserve (${pacing.reason})`)
+            const tag = pacing.paceLimited ? "go-pace-limited" : "go-conserve"
+            logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `${tag} (${pacing.reason})`)
+            const headline = pacing.paceLimited
+              ? `Budget linéaire OpenCode Go (30j/7j) dépassé (${pacing.reason})`
+              : `Mode CONSERVE OpenCode Go actif (${pacing.reason})`
             throw new Error(
-              `[subagent-model-guard] Mode CONSERVE OpenCode Go actif (${pacing.reason}) : évite "${route.display}" pour protéger le quota Go. ` +
+              `[subagent-model-guard] ${headline} : évite "${route.display}" pour protéger le quota Go. ` +
                 `Utilise une route $0 ou hors-quota Go pour ${agent} : ${altText(alts)}.`,
             )
           }

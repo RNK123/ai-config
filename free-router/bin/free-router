@@ -203,7 +203,10 @@ def cmd_quota(ns: argparse.Namespace) -> None:
     import server as ds_server
 
     cfg = ds_server.load_config()
-    snap = ds_quota.get_quota_snapshot(cfg, refresh=bool(ns.refresh), refresh_async=False)
+    if ns.refresh:
+        snap = ds_quota.refresh_quota_sync(cfg, force=True)
+    else:
+        snap = ds_quota.get_quota_snapshot(cfg, refresh=False, refresh_async=False)
     if ns.json:
         print(json.dumps(snap, indent=2, sort_keys=True))
         return

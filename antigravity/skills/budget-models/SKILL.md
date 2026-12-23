@@ -7,9 +7,9 @@ description: >-
 
 # OpenCode Go
 ## off_quota
-- beam-contributor: $None/mo, ~None turns/5h, ctx 1048576, peak *2=False, ZDR=False
-- iceman-contributor-free: $None/mo, ~None turns/5h, ctx 1048576, peak *2=False, ZDR=False
-- subq-savant-1.4-free: $None/mo, ~None turns/5h, ctx 4194304, peak *2=False, ZDR=False
+- beam-contributor: $0 (off-quota), unlimited, ctx 1048576, peak *2=False, ZDR=False
+- iceman-contributor-free: $0 (off-quota), unlimited, ctx 1048576, peak *2=False, ZDR=False
+- subq-savant-1.4-free: $0 (off-quota), unlimited, ctx 4194304, peak *2=False, ZDR=False
 ## eco
 - claude-haiku-5-5: $15.0/mo, ~1500 turns/5h, ctx 1000000, peak *2=False, ZDR=False
 - deepseek-v4.1-flash: $100.0/mo, ~9523 turns/5h, ctx 1000000, peak *2=True, ZDR=True

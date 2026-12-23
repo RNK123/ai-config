@@ -95,6 +95,11 @@ MIRRORED_DIRS = (
     ("free-router/src", ".gemini/config/free-router", {".py"}),
     ("opencode/plugins", ".config/opencode/plugins", {".ts", ".js", ".mjs", ".json", ".md"}),
     ("antigravity/skills", ".gemini/config/skills", {".md", ".json", ".sh", ".py", ".mjs", ".js"}),
+    (
+        "antigravity/plugins/free-router-dashboard",
+        ".gemini/config/plugins/free-router-dashboard",
+        {"", ".json", ".svg", ".html", ".js", ".css", ".py", ".md"},
+    ),
 )
 
 
@@ -427,6 +432,9 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
     agy_skills_dst, agy_skills_home, agy_skills_exts = MIRRORED_DIRS[2]
     plan.update(collect_directory_plan(HOME / agy_skills_home, agy_skills_dst, allowed_exts=agy_skills_exts))
 
+    agy_dash_dst, agy_dash_home, agy_dash_exts = MIRRORED_DIRS[3]
+    plan.update(collect_directory_plan(HOME / agy_dash_home, agy_dash_dst, allowed_exts=agy_dash_exts))
+
     mcp_cfg = HOME / ".gemini/config/mcp_config.json"
     if mcp_cfg.is_file() and not mcp_cfg.is_symlink():
         add_file("antigravity/mcp_config.free-router.json", sanitize_mcp_config(mcp_cfg))
@@ -497,8 +505,8 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
     if cordis.is_file() and not cordis.is_symlink():
         add_file("dsh/cordis.patch.yml.template", sanitize_cordis_patch_yml(cordis))
 
-    # 5) Resource/benchmark wrappers & sync wrapper
-    for tool in ("bg-build", "bench-run", "ai-config-sync"):
+    # 5) Resource/benchmark wrappers & sync/verify wrappers
+    for tool in ("bg-build", "bench-run", "ai-config-sync", "ai-config-verify"):
         src = HOME / ".local/bin" / tool
         if src.is_file() and not src.is_symlink():
             add_file(f"bin/{tool}", sanitize_text_file(src), executable=True)

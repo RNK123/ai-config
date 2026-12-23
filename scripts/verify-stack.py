@@ -1,0 +1,900 @@
+#!/usr/bin/env python3
+"""Zero-leak end-to-end verification for the ai-config stack.
+
+Exit 0 iff every check is PASS or SKIP; exit 1 if any check is FAIL.
+Never prints raw contents of protected secret files.
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any
+
+HOME = Path.home()
+HOME_STR = str(HOME)
+REPO_DIR = Path(__file__).resolve().parent.parent
+SRC_DIR = REPO_DIR / "free-router" / "src"
+if str(SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(SRC_DIR))
+
+PROTECTED_BASENAMES = {
+    "free-router.env", "service.json", ".credentials.yaml",
+    "byok-secrets.json", ".netrc",
+}
+NON_HEAVY_AGENTS = (
+    "boss", "worker", "general", "explore", "architect", "vision",
+    "mega", "fast", "uncensored", "summarizer", "compaction",
+)
+GO_SNAPSHOT_KEYS = (
+    "mode", "rate_limited", "pace_limited", "monthly_pace_cap",
+    "weekly_pace_cap", "rolling", "weekly", "monthly",
+)
+
+
+@dataclass
+class CheckResult:
+    name: str
+    status: str  # PASS | FAIL | SKIP
+    detail: str = ""
+    errors: list[str] = field(default_factory=list)
+
+    def add(self, msg: str) -> None:
+        self.errors.append(_redact_secrets(msg))
+
+    @property
+    def final_detail(self) -> str:
+        if self.errors:
+            return _redact_secrets("; ".join(self.errors))
+        return _redact_secrets(self.detail)
+
+
+_REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"Bearer\s+[A-Za-z0-9._~+/\-]{8,}", re.I), "Bearer [REDACTED]"),
+    (re.compile(r"\bsk-(?:or-v1-|ant-|proj-|svcacct-)?[A-Za-z0-9_\-]{8,}", re.I), "[REDACTED]"),
+    (re.compile(r"\bgsk_[A-Za-z0-9_]{8,}"), "[REDACTED]"),
+    (re.compile(r"\bghp_[A-Za-z0-9_]{8,}"), "[REDACTED]"),
+    (re.compile(r"\bgho_[A-Za-z0-9_]{8,}"), "[REDACTED]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"), "[REDACTED]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{8,}"), "[REDACTED]"),
+    (re.compile(r"\bxoxe-[A-Za-z0-9\-]{8,}"), "[REDACTED]"),
+    (re.compile(r"((?:api[_-]?key|apikey)\s*[=:]\s*)[^\s\"',;]+", re.I), r"\1[REDACTED]"),
+    (re.compile(r"((?:API_KEY)\s*[=:]\s*)[^\s\"',;]+"), r"\1[REDACTED]"),
+    (re.compile(r"([?&](?:key|token|api[_-]?key|access_token|auth|password)\s*[=:])[^&\s\"']+", re.I), r"\1[REDACTED]"),
+    (re.compile(r"((?:key|token)\s*=\s*)[^\s\"',;&]+", re.I), r"\1[REDACTED]"),
+    (re.compile(r"(Authorization\s*:\s*)[^\s\"']+", re.I), r"\1[REDACTED]"),
+    (re.compile(r"-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*?-----END [^-]*PRIVATE KEY-----"), "[REDACTED]"),
+]
+
+
+def _redact_secrets(text: str) -> str:
+    """Mask bearer/sk/gsk/ghp/xox/apiKey/API_KEY/key=/token= secrets in *text*."""
+    if not isinstance(text, str):
+        text = str(text)
+    out = text
+    for pat, repl in _REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _is_protected(path: Path) -> bool:
+    if path.name in PROTECTED_BASENAMES:
+        return True
+    parts = set(path.parts)
+    return ".ssh" in parts and path.name.startswith("id_")
+
+
+def _pass(name: str, detail: str = "") -> CheckResult:
+    return CheckResult(name, "PASS", _redact_secrets(detail))
+
+
+def _fail(name: str, errors: list[str]) -> CheckResult:
+    return CheckResult(name, "FAIL", "", [_redact_secrets(e) for e in errors])
+
+
+def _skip(name: str, detail: str = "") -> CheckResult:
+    return CheckResult(name, "SKIP", _redact_secrets(detail))
+
+
+def _run(cmd: list[str], *, cwd: Path | None = None, timeout: float = 300.0) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        cmd, cwd=str(cwd) if cwd else None, shell=False, capture_output=True,
+        text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
+    )
+
+
+def _tail(text: str, max_chars: int = 1200) -> str:
+    t = _redact_secrets(text or "")
+    return t[-max_chars:] if len(t) > max_chars else t
+
+
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def _load_module_from_path(path: Path, mod_name: str) -> Any:
+    loader = importlib.machinery.SourceFileLoader(mod_name, str(path))
+    spec = importlib.util.spec_from_loader(mod_name, loader)
+    if spec is None:
+        raise ImportError(f"cannot create spec for {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    try:
+        loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(mod_name, None)
+        raise
+    return mod
+
+
+# ---------------------------------------------------------------------------
+# Check 1: unit tests
+# ---------------------------------------------------------------------------
+
+def check_unit_tests(skip: bool) -> CheckResult:
+    name = "unit_tests"
+    if skip:
+        return _skip(name, "--skip-tests given")
+    errors: list[str] = []
+    tests_dir = REPO_DIR / "tests"
+    if not tests_dir.is_dir():
+        return _fail(name, [f"missing tests directory: {tests_dir}"])
+    try:
+        r = _run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+                 cwd=REPO_DIR, timeout=600)
+        if r.returncode != 0:
+            errors.append(f"python unittest rc={r.returncode}: {_tail(r.stderr or r.stdout)}")
+    except subprocess.TimeoutExpired:
+        errors.append("python unittest timed out")
+    except OSError as exc:
+        errors.append(f"python unittest failed to run: {exc}")
+    node_tests = sorted(tests_dir.glob("test_*.mjs"))
+    if not node_tests:
+        errors.append("no node tests found: tests/test_*.mjs is empty")
+    else:
+        try:
+            r = _run(["node", "--test", *[str(p) for p in node_tests]], cwd=REPO_DIR, timeout=300)
+            if r.returncode != 0:
+                errors.append(f"node --test rc={r.returncode}: {_tail(r.stderr or r.stdout)}")
+        except subprocess.TimeoutExpired:
+            errors.append("node --test timed out")
+        except OSError as exc:
+            errors.append(f"node --test failed to run: {exc}")
+    return _fail(name, errors) if errors else _pass(name, "python unittest + node --test passed")
+
+
+# ---------------------------------------------------------------------------
+# Check 2: dashboard snapshot + UI
+# ---------------------------------------------------------------------------
+
+def check_dashboard() -> CheckResult:
+    name = "dashboard_snapshot_and_ui"
+    errors: list[str] = []
+    server_path = HOME / ".gemini/config/plugins/free-router-dashboard/bin/dashboard-server"
+    mod: Any = None
+    try:
+        mod = _load_module_from_path(server_path, "free_router_dashboard_server_verify")
+    except Exception as exc:  # never crash main()
+        return _fail(name, [f"dashboard-server import/load failed: {type(exc).__name__}: {exc}"])
+    snap: Any = None
+    try:
+        snap = mod.build_dashboard_snapshot(refresh_quota=False)
+    except Exception as exc:
+        errors.append(f"build_dashboard_snapshot raised {type(exc).__name__}: {exc}")
+        return _fail(name, errors)
+    if not isinstance(snap, dict):
+        errors.append("dashboard snapshot is not a dict")
+        return _fail(name, errors)
+    for key in ("providers", "models", "chains", "summary"):
+        if not snap.get(key):
+            errors.append(f"snapshot.{key} missing or empty")
+    system_block = snap.get("system")
+    if not isinstance(system_block, dict) or not isinstance(system_block.get("timers"), list):
+        errors.append("snapshot.system.timers is not a list")
+    providers = snap.get("providers") if isinstance(snap.get("providers"), list) else []
+    prov = next((p for p in providers if isinstance(p, dict) and
+                 (p.get("id") == "opencode-go" or p.get("provider") == "opencode-go")), None)
+    if prov is None:
+        errors.append("provider opencode-go not found in snapshot")
+    else:
+        lq = prov.get("live_quota")
+        if isinstance(lq, dict) and lq.get("kind") == "opencode_go":
+            for k in GO_SNAPSHOT_KEYS:
+                if k not in lq:
+                    errors.append(f"opencode-go live_quota missing key: {k}")
+    ui_path = HOME / ".gemini/config/plugins/free-router-dashboard/ui/app.html"
+    if not ui_path.is_file():
+        errors.append(f"missing dashboard UI: {ui_path}")
+    else:
+        try:
+            html = _read_text(ui_path)
+        except OSError as exc:
+            errors.append(f"cannot read dashboard UI: {exc}")
+            html = ""
+        m = re.search(r'<script\s+type="module"[^>]*>(.*?)</script>', html, re.S | re.I)
+        if not m:
+            errors.append("no <script type=\"module\"> block in dashboard UI")
+        else:
+            tmp_path: Path | None = None
+            try:
+                fd, tmp_name = tempfile.mkstemp(suffix=".mjs", prefix="dashboard-ui-")
+                tmp_path = Path(tmp_name)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(m.group(1))
+                try:
+                    r = _run(["node", "--check", str(tmp_path)], timeout=60)
+                    if r.returncode != 0:
+                        errors.append(f"node --check on UI module rc={r.returncode}: {_tail(r.stderr or r.stdout)}")
+                except subprocess.TimeoutExpired:
+                    errors.append("node --check on UI module timed out")
+                except OSError as exc:
+                    errors.append(f"node --check failed to run: {exc}")
+            except OSError as exc:
+                errors.append(f"cannot write temp UI module: {exc}")
+            finally:
+                if tmp_path is not None:
+                    tmp_path.unlink(missing_ok=True)
+            for field in ("avg_s", "bench_latency_s", "median_latency_s", "weighted_latency_s"):
+                if field in m.group(1):
+                    errors.append(f"dashboard UI module references latency field: {field}")
+    return _fail(name, errors) if errors else _pass(name, "snapshot shape, opencode-go quota keys, UI syntax/cleanliness OK")
+
+
+# ---------------------------------------------------------------------------
+# Check 3: live config invariants
+# ---------------------------------------------------------------------------
+
+def _parse_env_file(path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE in memory; strip quotes and inline # comments. Never printed raw."""
+    out: dict[str, str] = {}
+    for raw in _read_text(path).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if len(val) >= 2 and val[0] in "\"'" and val[-1] == val[0]:
+            val = val[1:-1]
+        else:
+            # strip inline comment outside quotes (simple: ' #')
+            if " #" in val:
+                val = val.split(" #", 1)[0].strip()
+            val = val.strip("\"'")
+        if key:
+            out[key] = val
+    return out
+
+
+def _cordis_defaults(path: Path) -> list[str]:
+    """Return provider/model labels for agent-default-model and subagent defaultModel."""
+    labels: list[str] = []
+    text = _read_text(path)
+    try:
+        import yaml  # type: ignore
+        data = yaml.safe_load(text)
+    except ImportError:
+        data = None
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        def walk(obj: Any, ctx: str = "") -> None:
+            if isinstance(obj, dict):
+                if ctx in ("agent-default-model", "defaultModel", "subagent-model-selection-settings"):
+                    prov, model = obj.get("provider"), obj.get("model")
+                    if isinstance(prov, str) and isinstance(model, str) and prov and model:
+                        labels.append(f"{prov}/{model}")
+                for k, v in obj.items():
+                    walk(v, str(k))
+            elif isinstance(obj, list):
+                for item in obj:
+                    walk(item, ctx)
+        walk(data)
+        if labels:
+            return labels
+    # Fallback block parser: track current section by known keys.
+    section = ""
+    prov: str | None = None
+    model: str | None = None
+
+    def flush() -> None:
+        nonlocal prov, model
+        if prov and model:
+            labels.append(f"{prov}/{model}")
+        prov = model = None
+
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "agent-default-model" in stripped:
+            flush(); section = "agent-default-model"; continue
+        if "subagent-model-selection-settings" in stripped:
+            flush(); section = "subagent"; continue
+        if "defaultModel" in stripped and section == "subagent":
+            flush(); section = "defaultModel"; continue
+        m = re.match(r"(provider|model)\s*:\s*(.+)$", stripped)
+        if m and section in ("agent-default-model", "defaultModel"):
+            val = m.group(2).split(" #", 1)[0].strip().strip("\"'")
+            if m.group(1) == "provider":
+                prov = val
+            else:
+                model = val
+                if prov and model:
+                    labels.append(f"{prov}/{model}"); prov = model = None
+    flush()
+    return labels
+
+
+def check_live_config(policy: Any, quota: Any) -> CheckResult:
+    name = "live_config_invariants"
+    errors: list[str] = []
+    # --- free-router.env: primaries must not contain metered opencode-go
+    env_path = HOME / ".gemini/config/free-router.env"
+    if not env_path.is_file():
+        errors.append(f"missing live free-router.env: {env_path}")
+    else:
+        try:
+            env = _parse_env_file(env_path)
+        except OSError as exc:
+            errors.append(f"cannot read free-router.env: {exc}"); env = {}
+        primary_keys = [k for k in env if k == "PRIMARY_MODELS" or k.endswith("_PRIMARY")]
+        if not primary_keys:
+            errors.append("free-router.env: zero *_PRIMARY / PRIMARY_MODELS keys found")
+        for key in primary_keys:
+            for label in (p.strip() for p in env.get(key, "").split(",") if p.strip()):
+                if label.lower().startswith("opencode-go/") and not policy.is_go_off_quota(label):
+                    errors.append(f"free-router.env {key}: metered Go model in primary: {label}")
+    # --- opencode.json: top model + non-heavy agents must be RENEWING_FREE
+    oc_path = HOME / ".config/opencode/opencode.json"
+    if not oc_path.is_file():
+        errors.append(f"missing live opencode.json: {oc_path}")
+    else:
+        try:
+            oc = json.loads(_read_text(oc_path))
+            if not isinstance(oc, dict):
+                raise ValueError("top level is not an object")
+        except Exception as exc:
+            errors.append(f"opencode.json corrupt/unparseable: {exc}"); oc = {}
+        candidates: list[tuple[str, str]] = []
+        if isinstance(oc.get("model"), str) and oc["model"]:
+            candidates.append(("model", oc["model"]))
+        agents = oc.get("agents") if isinstance(oc.get("agents"), dict) else {}
+        for role in NON_HEAVY_AGENTS:
+            cfg = agents.get(role)
+            if isinstance(cfg, dict) and isinstance(cfg.get("model"), str) and cfg["model"]:
+                candidates.append((f"agents.{role}.model", cfg["model"]))
+        for where, model_str in candidates:
+            if policy.provider_cost_bucket(model_str) != policy.BUCKET_RENEWING_FREE:
+                errors.append(f"opencode.json {where}={model_str} bucket != BUCKET_RENEWING_FREE")
+    # --- cordis.patch.yml (optional): defaults must be RENEWING/SECONDARY free
+    cordis_path = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
+    if cordis_path.is_file():
+        try:
+            labels = _cordis_defaults(cordis_path)
+        except Exception as exc:
+            errors.append(f"cordis.patch.yml unparseable: {exc}"); labels = []
+        if not labels:
+            errors.append("cordis.patch.yml: no agent-default-model/subagent defaultModel found")
+        for lbl in labels:
+            if policy.provider_cost_bucket(lbl) not in (policy.BUCKET_RENEWING_FREE, policy.BUCKET_SECONDARY_FREE):
+                errors.append(f"cordis.patch.yml default {lbl} in forbidden bucket (GO_ECO/GO_PRO/PAID)")
+    # --- quota-state.json + pacing
+    q_path = HOME / ".gemini/config/free-router/quota-state.json"
+    if not q_path.is_file():
+        errors.append(f"missing quota-state.json: {q_path}")
+    else:
+        try:
+            q_snap = json.loads(_read_text(q_path))
+            if not isinstance(q_snap, dict):
+                raise ValueError("top level is not an object")
+        except Exception as exc:
+            errors.append(f"quota-state.json corrupt/unparseable: {exc}"); q_snap = {}
+        go = q_snap.get("opencode_go") if isinstance(q_snap, dict) else None
+        if not isinstance(go, dict) or not go:
+            errors.append("quota-state.json: opencode_go dict missing/empty")
+        else:
+            for k in GO_SNAPSHOT_KEYS + ("fetched_at",):
+                if k not in go:
+                    errors.append(f"quota-state.json opencode_go missing key: {k}")
+            try:
+                now_ts = float(go.get("fetched_at") or 0.0)
+            except (TypeError, ValueError):
+                now_ts = 0.0; errors.append("quota-state.json opencode_go.fetched_at is not numeric")
+            try:
+                p_free = quota.get_provider_pacing(q_snap, "opencode-go", "opencode-go/beam-contributor", now=now_ts)
+                if not (p_free.get("mode") == "normal" and p_free.get("demote_primary") is False and p_free.get("rank") == 0):
+                    errors.append(f"off-quota Go pacing wrong: mode={p_free.get('mode')} demote={p_free.get('demote_primary')} rank={p_free.get('rank')}")
+            except Exception as exc:
+                errors.append(f"quota.get_provider_pacing(off-quota) raised: {exc}")
+            def _pct(win: Any) -> float | None:
+                if isinstance(win, dict):
+                    try:
+                        return float(win.get("percent"))
+                    except (TypeError, ValueError):
+                        return None
+                return None
+            m_pct, w_pct = _pct(go.get("monthly")), _pct(go.get("weekly"))
+            m_cap, w_cap = go.get("monthly_pace_cap"), go.get("weekly_pace_cap")
+            over = False
+            if m_pct is not None and isinstance(m_cap, (int, float)) and m_pct > float(m_cap):
+                over = True
+            if w_pct is not None and isinstance(w_cap, (int, float)) and w_pct > float(w_cap):
+                over = True
+            if over:
+                if go.get("pace_limited") is not True:
+                    errors.append("over pace cap but pace_limited is not True")
+                if go.get("mode") != "conserve":
+                    errors.append("over pace cap but mode != conserve")
+                try:
+                    p_m = quota.get_provider_pacing(q_snap, "opencode-go", "opencode-go/deepseek-v4.1-flash", now=now_ts)
+                    if not (p_m.get("demote_primary") is True and isinstance(p_m.get("rank"), (int, float)) and p_m["rank"] >= 2):
+                        errors.append(f"over-cap metered pacing wrong: demote={p_m.get('demote_primary')} rank={p_m.get('rank')}")
+                except Exception as exc:
+                    errors.append(f"quota.get_provider_pacing(metered) raised: {exc}")
+            else:
+                if go.get("pace_limited") is not False:
+                    errors.append("under pace caps but pace_limited is not False")
+    return _fail(name, errors) if errors else _pass(name, "live env/opencode/cordis/quota invariants OK")
+
+
+# ---------------------------------------------------------------------------
+# Check 4: cross-layer rules audit
+# ---------------------------------------------------------------------------
+
+def _extract_block(text: str, start_marker: str) -> str | None:
+    idx = text.find(start_marker)
+    if idx < 0:
+        return None
+    brace = text.find("{", idx)
+    if brace < 0:
+        # const COMPACTION_TYPES = new Set([ ... ])
+        end = text.find("]", idx)
+        return text[idx:end + 1] if end >= 0 else text[idx:idx + 2000]
+    depth = 0
+    for i in range(brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[idx:i + 1]
+    return text[idx:]
+
+
+def _parse_boot_sec(path: Path) -> float | None:
+    if not path.is_file():
+        return None
+    m = re.search(r"^\s*OnBootSec\s*=\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|m|min|h|hr)?\s*$",
+                  _read_text(path), re.M)
+    if not m:
+        return None
+    val = float(m.group(1)); unit = (m.group(2) or "s").lower()
+    mult = {"ms": 0.001, "s": 1.0, "sec": 1.0, "m": 60.0, "min": 60.0, "h": 3600.0, "hr": 3600.0}[unit]
+    return val * mult
+
+
+def check_cross_layer() -> CheckResult:
+    name = "cross_layer_rules_audit"
+    errors: list[str] = []
+
+    def req(rel: str) -> str | None:
+        p = REPO_DIR / rel
+        if not p.is_file():
+            errors.append(f"missing required repo file: {rel}"); return None
+        try:
+            return _read_text(p)
+        except OSError as exc:
+            errors.append(f"unreadable {rel}: {exc}"); return None
+
+    gemini = req("antigravity/GEMINI.md")
+    if gemini is not None:
+        if len(gemini.splitlines()) >= 40:
+            errors.append("antigravity/GEMINI.md must be < 40 lines")
+        if "ai-config-verify" not in gemini:
+            errors.append("antigravity/GEMINI.md missing ai-config-verify")
+    root_gemini_path = REPO_DIR / "GEMINI.md"
+    if root_gemini_path.is_file():
+        root_gemini = _read_text(root_gemini_path)
+        if len(root_gemini.splitlines()) >= 40:
+            errors.append("GEMINI.md must be < 40 lines")
+        if "ai-config-verify" not in root_gemini:
+            errors.append("GEMINI.md missing ai-config-verify")
+    skill = req("antigravity/skills/swarm-routing/SKILL.md")
+    if skill is not None and not any("Neon (xHigh)" in ln and "coordinator-only" in ln for ln in skill.splitlines()):
+        errors.append("swarm-routing SKILL.md: 'Neon (xHigh)' + 'coordinator-only' not on same line")
+    guard = req("antigravity/hooks/rule-guard.mjs")
+    if guard is not None:
+        head = "\n".join(guard.splitlines()[:25])
+        for tok in ("> 250L", "> 200L", "> 60L", "> 100L", "215K"):
+            if tok in head:
+                errors.append(f"rule-guard.mjs first 25 lines contain stale token: {tok}")
+        body = _extract_block(guard, "function handleInvokeSubagentGuard")
+        if body is None:
+            errors.append("rule-guard.mjs: handleInvokeSubagentGuard not found")
+        else:
+            if "flash_lite" not in body:
+                errors.append("handleInvokeSubagentGuard missing flash_lite")
+            if "flash" not in body:
+                errors.append("handleInvokeSubagentGuard missing flash")
+            if "Helium/Neon" in body:
+                errors.append("handleInvokeSubagentGuard must NOT mention Helium/Neon")
+        comp = _extract_block(guard, "const COMPACTION_TYPES")
+        if comp is None:
+            errors.append("rule-guard.mjs: COMPACTION_TYPES block not found")
+        elif "CHECKPOINT" in comp or "SUMMARY" in comp:
+            errors.append("COMPACTION_TYPES must NOT contain CHECKPOINT or SUMMARY")
+        hascap = next((ln for ln in guard.splitlines() if "const hasCap =" in ln), None)
+        if hascap is None:
+            errors.append("rule-guard.mjs: 'const hasCap =' line not found")
+        elif "140k" in hascap or "140,000" in hascap:
+            errors.append("hasCap line must NOT contain 140k / 140,000")
+        if "200_000" not in guard:
+            errors.append("rule-guard.mjs missing 200_000 in context bucket ladder")
+        if "230_000" not in guard:
+            errors.append("rule-guard.mjs missing 230_000 in context bucket ladder")
+    agy = req("antigravity/agy-guard.json")
+    if agy is not None:
+        try:
+            parsed = json.loads(agy)
+            if parsed.get("contextCapTokens") != 200000:
+                errors.append("agy-guard.json contextCapTokens != 200000")
+            if parsed.get("contextCapMidTurnTokens") != 230000:
+                errors.append("agy-guard.json contextCapMidTurnTokens != 230000")
+        except Exception as exc:
+            errors.append(f"agy-guard.json unparseable: {exc}")
+    shell = req("antigravity/hooks/rule-guard-shell.mjs")
+    if shell is not None:
+        if "buildProtectedSecretCmdRe" not in shell:
+            errors.append("rule-guard-shell.mjs missing buildProtectedSecretCmdRe")
+        if "PROTECTED_SECRET_CMD_RE = buildProtectedSecretCmdRe(" not in shell:
+            errors.append("rule-guard-shell.mjs missing PROTECTED_SECRET_CMD_RE assignment")
+        fn_body = _extract_block(shell, "function buildProtectedSecretCmdRe")
+        assign = next((ln for ln in shell.splitlines() if "PROTECTED_SECRET_CMD_RE = buildProtectedSecretCmdRe(" in ln), "")
+        combined = (fn_body or "") + assign
+        if r"free-router\.env" in combined:
+            errors.append(r"rule-guard-shell.mjs must NOT hardcode free-router\.env in builder/assignment")
+    fr_boot = _parse_boot_sec(REPO_DIR / "free-router/systemd/free-router-sync.timer")
+    ai_boot = _parse_boot_sec(REPO_DIR / "systemd/ai-config-sync.timer")
+    if fr_boot is None:
+        errors.append("free-router-sync.timer OnBootSec missing/unparseable")
+    if ai_boot is None:
+        errors.append("ai-config-sync.timer OnBootSec missing/unparseable")
+    if fr_boot is not None and ai_boot is not None and (ai_boot - fr_boot) < 900:
+        errors.append(f"timer stagger <900s: ai={ai_boot}s free-router={fr_boot}s diff={ai_boot-fr_boot}s")
+    # opencode template agents vs routes.ts BUILTIN_AGENT_DEFAULTS
+    tmpl_raw = req("opencode/opencode.json.template")
+    routes = req("opencode/plugins/subagent-model-guard/routes.ts")
+    if tmpl_raw is not None and routes is not None:
+        try:
+            tmpl = json.loads(tmpl_raw)
+            if not isinstance(tmpl, dict):
+                raise ValueError("template not an object")
+        except Exception as exc:
+            errors.append(f"opencode.json.template unparseable: {exc}"); tmpl = {}
+        block = _extract_block(routes, "BUILTIN_AGENT_DEFAULTS")
+        if block is None:
+            errors.append("routes.ts BUILTIN_AGENT_DEFAULTS not found")
+        else:
+            entries = re.findall(r"(\w+)\s*:\s*[\"']([^\"']+)[\"']", block)
+            if not entries:
+                errors.append("routes.ts BUILTIN_AGENT_DEFAULTS has no parseable entries")
+            agents_t = tmpl.get("agents") if isinstance(tmpl.get("agents"), dict) else {}
+            for role, model in entries:
+                got = (agents_t.get(role) or {}).get("model") if isinstance(agents_t.get(role), dict) else None
+                if got != model:
+                    errors.append(f"agent default mismatch {role}: template={got!r} routes.ts={model!r}")
+    return _fail(name, errors) if errors else _pass(name, "cross-layer rules audit OK")
+
+
+# ---------------------------------------------------------------------------
+# Check 5: repo <-> live parity
+# ---------------------------------------------------------------------------
+
+def _expand_home(text: str) -> str:
+    return text.replace("$HOME", HOME_STR)
+
+
+def check_parity() -> CheckResult:
+    name = "repo_live_parity"
+    problems: list[str] = []
+
+    def compare_text(src_rel: str, dst: Path, *, exec_bit: bool | None = None) -> None:
+        src = REPO_DIR / src_rel
+        if not src.is_file():
+            problems.append(f"missing repo file: {src_rel}"); return
+        if not dst.is_file():
+            problems.append(f"missing live file for {src_rel}: {dst}"); return
+        try:
+            expected = _expand_home(_read_text(src))
+            actual = _read_text(dst)
+        except OSError as exc:
+            problems.append(f"unreadable parity pair {src_rel}: {exc}"); return
+        if expected != actual:
+            problems.append(f"drift: {src_rel} -> {dst}")
+        if exec_bit is True and not os.access(dst, os.X_OK):
+            problems.append(f"non-executable live: {dst} (from {src_rel})")
+        if exec_bit is not None and exec_bit == os.access(src, os.X_OK) and os.access(dst, os.X_OK) != os.access(src, os.X_OK):
+            problems.append(f"exec-bit drift: {src_rel} -> {dst}")
+
+    def compare_verbatim(src: Path, dst: Path, *, exec_bit: bool = False) -> None:
+        rel = str(src.relative_to(REPO_DIR)) if str(src).startswith(str(REPO_DIR)) else str(src)
+        if not dst.is_file():
+            problems.append(f"missing live file for {rel}: {dst}"); return
+        try:
+            if src.read_bytes() != dst.read_bytes():
+                problems.append(f"drift: {rel} -> {dst}")
+        except OSError as exc:
+            problems.append(f"unreadable parity pair {rel}: {exc}"); return
+        if exec_bit and not os.access(dst, os.X_OK):
+            problems.append(f"non-executable live: {dst} (from {rel})")
+
+    def tree_text(src_dir_rel: str, dst_root: Path, *, exec_preserve: bool = False,
+                  x_ok_match: bool = False, skip_parts: set[str] | None = None) -> None:
+        src_root = REPO_DIR / src_dir_rel
+        if not src_root.is_dir():
+            problems.append(f"missing repo dir: {src_dir_rel}"); return
+        skip_parts = skip_parts or set()
+        for src in sorted(src_root.rglob("*")):
+            if not src.is_file() or src.is_symlink():
+                continue
+            if any(p in skip_parts for p in src.parts) or src.suffix == ".pyc":
+                continue
+            rel = src.relative_to(src_root)
+            dst = dst_root / rel
+            eb: bool | None = None
+            if x_ok_match:
+                eb = os.access(src, os.X_OK)
+            compare_text(str(src.relative_to(REPO_DIR)), dst, exec_bit=eb)
+            if exec_preserve and dst.is_file() and os.access(src, os.X_OK) != os.access(dst, os.X_OK):
+                problems.append(f"exec-bit drift: {src} -> {dst}")
+
+    compare_text("antigravity/GEMINI.md", HOME / ".gemini/config/GEMINI.md")
+    compare_text("antigravity/agy-guard.json", HOME / ".gemini/config/agy-guard.json")
+    compare_text("antigravity/hooks.json", HOME / ".gemini/config/hooks.json")
+    tree_text("antigravity/hooks", HOME / ".gemini/config/hooks", x_ok_match=True)
+    tree_text("antigravity/skills", HOME / ".gemini/config/skills", exec_preserve=True)
+    tree_text("antigravity/plugins/free-router-dashboard",
+              HOME / ".gemini/config/plugins/free-router-dashboard",
+              x_ok_match=True, skip_parts={"__pycache__"})
+    # free-router/src/*.py -> live (text-expanded; exec not required)
+    fr_src = REPO_DIR / "free-router/src"
+    if fr_src.is_dir():
+        for src in sorted(fr_src.glob("*.py")):
+            compare_text(str(src.relative_to(REPO_DIR)), HOME / ".gemini/config/free-router" / src.name)
+    else:
+        problems.append("missing repo dir: free-router/src")
+
+    compare_text("free-router/bin/free-router", HOME / ".local/bin/free-router", exec_bit=True)
+    compare_text("opencode/AGENTS.md", HOME / ".config/opencode/AGENTS.md")
+
+    oc_plugins = REPO_DIR / "opencode/plugins"
+    if oc_plugins.is_dir():
+        for src in sorted(oc_plugins.rglob("*")):
+            if not src.is_file() or src.is_symlink():
+                continue
+            if any(p in ("__pycache__", "node_modules", ".git") for p in src.parts) or src.suffix == ".pyc":
+                continue
+            compare_verbatim(src, HOME / ".config/opencode/plugins" / src.relative_to(oc_plugins))
+    else:
+        problems.append("missing repo dir: opencode/plugins")
+
+    for tool in ("bg-build", "bench-run", "ai-config-sync", "ai-config-verify"):
+        src = REPO_DIR / "bin" / tool
+        if not src.is_file():
+            problems.append(f"missing repo bin: bin/{tool}")
+        else:
+            compare_verbatim(src, HOME / ".local/bin" / tool, exec_bit=True)
+
+    for src_dir_rel, pattern in (("free-router/systemd", "free-router-*"), ("systemd", "ai-config-sync.*")):
+        sdir = REPO_DIR / src_dir_rel
+        if not sdir.is_dir():
+            problems.append(f"missing repo dir: {src_dir_rel}")
+            continue
+        for unit in sorted(sdir.glob(pattern)):
+            if unit.suffix in (".service", ".timer") and unit.is_file():
+                compare_text(str(unit.relative_to(REPO_DIR)), HOME / ".config/systemd/user" / unit.name)
+
+    compare_text("rtk/config.toml", HOME / ".config/rtk/config.toml")
+    for hook in ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout"):
+        compare_text(f"git-hooks/{hook}", HOME / ".local/share/git-hooks" / hook, exec_bit=True)
+
+    if problems:
+        return _fail(name, problems[:20])
+    return _pass(name, "all managed repo files match live installation")
+
+
+# ---------------------------------------------------------------------------
+# Check 6: leak scan
+# ---------------------------------------------------------------------------
+
+def _import_policy_and_quota() -> tuple[Any | None, Any | None, list[str]]:
+    errs: list[str] = []
+    pol = qmod = None
+    try:
+        import policy as _policy  # type: ignore[import-not-found]
+        pol = _policy
+    except Exception as exc:
+        errs.append(f"failed to import free-router/src/policy.py: {exc}")
+    try:
+        import quota as _quota  # type: ignore[import-not-found]
+        qmod = _quota
+    except Exception as exc:
+        errs.append(f"failed to import free-router/src/quota.py: {exc}")
+    return pol, qmod, errs
+
+
+def check_leak_scan() -> CheckResult:
+    name = "leak_scan"
+    script = REPO_DIR / "scripts/export-sync.py"
+    if not script.is_file():
+        return _fail(name, ["missing scripts/export-sync.py"])
+    try:
+        proc = _run([sys.executable, str(script), "--scan-only"], cwd=REPO_DIR, timeout=60)
+    except subprocess.TimeoutExpired:
+        return _fail(name, ["export-sync --scan-only timed out"])
+    combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+    if proc.returncode != 0 or "[LEAK]" in combined or "ABORT:" in combined:
+        return _fail(name, [f"export-sync --scan-only failed (rc={proc.returncode}): {_tail(combined, 600)}"])
+    return _pass(name, "export-sync --scan-only clean (0 leaks)")
+
+
+# ---------------------------------------------------------------------------
+# Check 7: optional --live-ping (STRICTLY renewing-free / 0%-quota, zero metered Go)
+# ---------------------------------------------------------------------------
+
+def _read_metered_go_daily(state_path: Path) -> int:
+    if not state_path.is_file():
+        return 0
+    try:
+        data = json.loads(_read_text(state_path))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    daily = data.get("provider_daily")
+    if not isinstance(daily, dict):
+        return 0
+    val = daily.get("opencode-go", 0)
+    return int(val) if isinstance(val, (int, float)) and not isinstance(val, bool) else 0
+
+
+def check_live_ping(enabled: bool, policy: Any | None) -> CheckResult:
+    name = "live_ping"
+    if not enabled:
+        return _skip(name, "pass --live-ping to execute live renewing-free LLM ping")
+    if policy is None:
+        return _fail(name, ["policy.py unavailable"])
+
+    live_fr_dir = HOME / ".gemini/config/free-router"
+    server_path = live_fr_dir / "server.py"
+    if not server_path.is_file():
+        return _fail(name, [f"missing live server.py: {server_path}"])
+
+    state_path = live_fr_dir / "router-state.json"
+    before_metered = _read_metered_go_daily(state_path)
+
+    saved_path = list(sys.path)
+    try:
+        if str(live_fr_dir) not in sys.path:
+            sys.path.insert(0, str(live_fr_dir))
+        ds_server = _load_module_from_path(server_path, "_verify_live_free_router_server")
+        cfg = ds_server.load_config()
+    except Exception as exc:
+        return _fail(name, [f"failed to load live free-router server/config: {exc}"])
+    finally:
+        sys.path[:] = saved_path
+
+    raw_pool: list[str] = []
+    for k in ("DEEPSEEK_ASK_PRIMARY", "DEEPSEEK_ASK_MODELS"):
+        val = str(cfg.get(k) or "")
+        for item in val.split(","):
+            lbl = item.strip()
+            if lbl and lbl not in raw_pool:
+                raw_pool.append(lbl)
+
+    free_candidates = [
+        lbl for lbl in raw_pool
+        if policy.provider_cost_bucket(lbl) == policy.BUCKET_RENEWING_FREE
+    ]
+    if not free_candidates:
+        return _fail(name, ["no renewing-free / 0%-quota candidates found in live ASK chain"])
+
+    ping_cfg = dict(cfg)
+    chain_csv = ",".join(free_candidates)
+    ping_cfg["VERIFY_PING_PRIMARY"] = chain_csv
+    ping_cfg["VERIFY_PING_MODELS"] = chain_csv
+
+    try:
+        text, model_used = ds_server.call_openai_http(
+            [{"role": "user", "content": "Reply with exactly OK."}],
+            32,
+            ping_cfg,
+            chain_key="VERIFY_PING_MODELS",
+            primary_key="VERIFY_PING_PRIMARY",
+            allow_reasoning_fallback=False,
+            per_attempt_timeout_override=25,
+        )
+    except Exception as exc:
+        return _fail(name, [f"live renewing-free ping failed: {exc}"])
+
+    errors: list[str] = []
+    if not str(text or "").strip():
+        errors.append(f"empty reply from {model_used}")
+    if policy.provider_cost_bucket(str(model_used)) != policy.BUCKET_RENEWING_FREE:
+        errors.append(f"ping routed to non-renewing-free model: {model_used}")
+
+    after_metered = _read_metered_go_daily(state_path)
+    if after_metered > before_metered:
+        errors.append(
+            f"metered opencode-go counter increased during free ping ({before_metered} -> {after_metered})"
+        )
+
+    if errors:
+        return _fail(name, errors)
+    return _pass(name, f"live renewing-free ping OK via {model_used} (0 metered Go calls)")
+
+
+# ---------------------------------------------------------------------------
+# CLI entrypoint
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="End-to-end verification of the ai-config stack.")
+    parser.add_argument("--live-ping", action="store_true", help="Run a live renewing-free LLM ping (0 metered Go).")
+    parser.add_argument("--json", dest="as_json", action="store_true", help="Output JSON report.")
+    parser.add_argument("--quiet", action="store_true", help="Print failures and final summary only.")
+    parser.add_argument("--skip-tests", action="store_true", help="Skip unit tests for quick config verification.")
+    args = parser.parse_args(argv)
+
+    policy, quota, imp_errs = _import_policy_and_quota()
+    live_cfg_res = (
+        _fail("live_config_invariants", imp_errs)
+        if imp_errs
+        else check_live_config(policy, quota)
+    )
+
+    checks: list[CheckResult] = [
+        check_unit_tests(args.skip_tests),
+        check_dashboard(),
+        live_cfg_res,
+        check_cross_layer(),
+        check_parity(),
+        check_leak_scan(),
+        check_live_ping(args.live_ping, policy),
+    ]
+
+    passed = sum(1 for c in checks if c.status == "PASS")
+    failed = sum(1 for c in checks if c.status == "FAIL")
+    skipped = sum(1 for c in checks if c.status == "SKIP")
+
+    if args.as_json:
+        payload = {
+            "ok": failed == 0,
+            "summary": {"pass": passed, "fail": failed, "skip": skipped},
+            "checks": [asdict(c) for c in checks],
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        for c in checks:
+            if args.quiet and c.status == "PASS":
+                continue
+            print(f"[{c.status}] {c.name}: {c.detail}")
+            for err in c.errors:
+                print(f"       - {err}")
+        print(f"\nSummary: {passed} PASS, {failed} FAIL, {skipped} SKIP")
+
+    return 0 if failed == 0 else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

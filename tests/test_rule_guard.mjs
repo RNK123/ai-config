@@ -14,6 +14,8 @@ import {
   handleRunCommandGuard,
   handleSwarmGuard,
   handleInvokeSubagentGuard,
+  handlePreInvocationGuard,
+  readLatestContextInfo,
   checkSecretCommand,
   checkForcePushCommand,
   isProtectedSecretPath,
@@ -21,6 +23,8 @@ import {
   rewriteBuildOrBenchCommand,
 } from '../antigravity/hooks/rule-guard.mjs';
 import {
+  buildProtectedSecretCmdRe,
+  PROTECTED_SECRET_REL_PATHS,
   splitShellChains,
   splitShellPipes,
   extractVerifiedCliToolUsage,
@@ -598,4 +602,61 @@ test('fast-syntax-check omits raw Python SyntaxError line text', () => {
   const out = JSON.parse(r.stdout || '{}');
   assert.match(out.overwriteResult || '', /SyntaxError/);
   assert.doesNotMatch(out.overwriteResult || '', /super_secret_xyz/);
+});
+
+test('Step 4 regressions: Neon xHigh coordinator-only, subagent msg, COMPACT no false-reset, single-source secret regex', () => {
+  // 1. Neon (xHigh) denied for swarm workers, allowed for coordinator model switch
+  const wAdd = handleSwarmGuard({ toolCall: { name: 'swarm', args: { action: 'add', name: 'deep', model: 'Gemini Neon (xHigh)', brief: 'Audit' } } });
+  assert.equal(wAdd.decision, 'deny');
+  assert.match(wAdd.reason || '', /coordinator-only/i);
+  const wMod = handleSwarmGuard({ toolCall: { name: 'swarm', args: { action: 'model', name: 'deep', model: 'Neon (xHigh)' } } });
+  assert.equal(wMod.decision, 'deny');
+  const coordMod = handleSwarmGuard({ toolCall: { name: 'swarm', args: { action: 'model', name: 'coordinator', model: 'Neon (xHigh)' } } });
+  assert.equal(coordMod.decision, 'allow');
+
+  // 2. InvokeSubagentGuard forbidden model recommends flash_lite / flash (not Helium/Neon)
+  const subDeny = handleInvokeSubagentGuard({ toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'Opus' } } });
+  assert.equal(subDeny.decision, 'deny');
+  assert.match(subDeny.reason || '', /flash_lite/);
+  assert.match(subDeny.reason || '', /flash/);
+  assert.doesNotMatch(subDeny.reason || '', /Helium\/Neon/);
+
+  // 3. hasCap rejects stale 140k-only briefs
+  const sw140 = handleSwarmGuard({
+    cwd: tmpDir,
+    toolCall: {
+      name: 'swarm',
+      args: { action: 'add', name: 'w1', model: 'Helium (Low)', brief: 'Use free-router analyze -i, free-router agent, bg-build, stay under 140k.' },
+    },
+  });
+  assert.equal(sw140.decision, 'allow');
+  assert.match(sw140.overwrite?.brief || '', /stay < 200K tokens/);
+
+  // 4. COMPACT false-reset fix: CHECKPOINT/SUMMARY and token-less tail do NOT reset context; COMPACTION resets; 230K fires
+  const cid = convId();
+  const trPath = path.join(tmpDir, 'transcript.jsonl');
+  fs.writeFileSync(
+    trPath,
+    JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 186000, cache_read_tokens: 0 }) + '\n' +
+    JSON.stringify({ type: 'CHECKPOINT', note: 'turn checkpoint' }) + '\n' +
+    JSON.stringify({ type: 'SUMMARY', note: 'status summary' }) + '\n'
+  );
+  assert.deepEqual(readLatestContextInfo(trPath), { tokens: 186000, compacted: false });
+  const w185 = handlePreInvocationGuard({ conversationId: cid, transcriptPath: trPath });
+  assert.match(w185.injectSteps?.[0]?.systemMessage?.systemMessage || '', /186K \/ 200K/);
+
+  // Real COMPACTION resets state so subsequent 232K fires 230K mid-turn cap
+  fs.appendFileSync(trPath, JSON.stringify({ type: 'COMPACTION' }) + '\n');
+  assert.deepEqual(readLatestContextInfo(trPath), { tokens: 0, compacted: true });
+  handlePreInvocationGuard({ conversationId: cid, transcriptPath: trPath });
+  fs.appendFileSync(trPath, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 232000, cache_read_tokens: 0 }) + '\n');
+  const w230 = handlePreInvocationGuard({ conversationId: cid, transcriptPath: trPath });
+  assert.match(w230.injectSteps?.[0]?.systemMessage?.systemMessage || '', /230K/);
+
+  // 5. buildProtectedSecretCmdRe derives patterns from PROTECTED_SECRET_REL_PATHS (including backups)
+  const customRe = buildProtectedSecretCmdRe([...PROTECTED_SECRET_REL_PATHS, '.config/custom/token.secret']);
+  assert.ok(customRe.test('cat ~/.config/custom/token.secret'));
+  assert.ok(customRe.test('cat ~/.config/custom/token.secret.bak'));
+  assert.ok(customRe.test('cat ~/.gemini/config/free-router.env.bak'));
+  assert.ok(customRe.test('cat ~/.gemini/config/free-router.e*'));
 });

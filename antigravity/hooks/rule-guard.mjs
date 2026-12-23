@@ -5,18 +5,19 @@
 //   1. PreToolUse(call_mcp_tool): validates & records free-router (analyze/draft/agent) & codegraph usage.
 //   2. PostToolUse(call_mcp_tool|run_command): tracks genuine free-router errors to unlock safe fallback.
 //   3. PreToolUse(read_file|view_file): hard-blocks protected secrets; enforces free_analyze_files for
-//      files > 250L (single > 150L, cumulative > 180L), >= 2 files > 200L in 10m, and ByteOffset bypasses
-//      with NO blind 2x repeat escape hatch when free-router is installed.
+//      files > 180L (single > 120L, cumulative > 150L unanalyzed; <= 160L / 350L analyzed; <= 110L at >= 185K),
+//      >= 2 files > 120L in 10m, and ByteOffset bypasses with NO blind 2x repeat escape hatch when free-router is installed.
 //   4. PreToolUse(write_file|write_to_file|edit_file|...): hard-blocks secret writes; enforces
-//      free_write_draft for new files > 60L (draftable) / > 100L (general) with NO blind repeat, NO
-//      Append=true bypass, NO 1-line stub + overwrite/edit bypass, and NO global draft-unlock bypass.
+//      free_write_draft for new files > 45L (draftable) / > 75L (general) and free_agent_task for
+//      bulk edits (>= 3 files & > 150L, or >= 4 files), with NO blind repeat, NO Append=true bypass,
+//      NO 1-line stub + overwrite/edit bypass, and NO global draft-unlock bypass.
 //   5. PreToolUse(run_command): blocks secret reads/env dumps; blocks shell read/write bypasses of
 //      free-router (cat/head/tail/sed/awk/rtk read/heredocs/inline scripts); asks on git push --force;
 //      verifies CLI free-router/codegraph usage; enforces codegraph before repeated repo-wide search;
 //      auto-wraps heavy builds/tests/benchmarks with bg-build/bench-run and caps parallelism at 4.
-//   6. PreToolUse(swarm|invoke_subagent): blocks Carbon/Opus/Helium-xHigh; blocks parallel inherit;
-//      auto-appends mandatory rule footer to swarm briefs.
-//   7. PreInvocation: tracks latest context size and injects warnings at 170K / 185K / 200K / 215K.
+//   6. PreToolUse(swarm|invoke_subagent): blocks Carbon/Opus/Helium-xHigh (and Neon-xHigh on /swarm workers);
+//      blocks parallel inherit; auto-appends mandatory rule footer to swarm & subagent briefs.
+//   7. PreInvocation: tracks latest context size and injects warnings at 170K / 185K / 200K / 230K.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -80,6 +81,7 @@ const LOCK_WAIT_MS = 600;
 const STATE_DIR = path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
 
 const FORBIDDEN_SWARM_MODEL_RE = /\b(carbon|opus)\b|helium.*xhigh|xhigh.*helium/i;
+const NEON_XHIGH_RE = /\bneon\b.*xhigh|xhigh.*\bneon\b/i;
 const STEP_OUTPUT_PATH_RE = /\/\.system_generated\/steps\/\d+\/output\.txt$/;
 
 const SWARM_BRIEF_FOOTER =
@@ -970,6 +972,7 @@ export function handleSwarmGuard(payload) {
   if (action !== 'add' && action !== 'model') return { decision: 'allow' };
 
   const model = String(args.model || '');
+  const targetName = String(args.name || '').trim().toLowerCase();
   if (model && FORBIDDEN_SWARM_MODEL_RE.test(model)) {
     return {
       decision: 'deny',
@@ -978,15 +981,24 @@ export function handleSwarmGuard(payload) {
         `Use Helium (Low/Medium/High) or Neon (Low/Medium/High) per tier ladder.`,
     };
   }
+  const targetsWorker = action === 'add' || (action === 'model' && targetName && targetName !== 'coordinator');
+  if (model && targetsWorker && NEON_XHIGH_RE.test(model)) {
+    return {
+      decision: 'deny',
+      reason:
+        `[rule-guard] Model "${model}" violates swarm-routing policy (Neon xHigh is coordinator-only; never assign to workers). ` +
+        `Use Helium (Low/Medium/High) or Neon (Low/Medium/High) per tier ladder.`,
+    };
+  }
 
   if (action === 'add') {
-    const name = String(args.name || '').toLowerCase();
+    const name = targetName;
     const brief = typeof args.brief === 'string' ? args.brief : '';
     if (name !== 'monitor' && brief.trim()) {
       const hasFrAnalyze = /free-router\s+analyze\s+-i\b/i.test(brief);
       const hasFrAgent = /free-router\s+agent\b/i.test(brief);
       const hasBg = /bg-build|bench-run/i.test(brief);
-      const hasCap = /140k|140,000|170k|170,000|200k|200,000|context cap/i.test(brief);
+      const hasCap = /\b(?:170k|170,000|185k|185,000|200k|200,000)\b|context cap/i.test(brief);
       const cwd = typeof payload?.cwd === 'string' ? payload.cwd : '';
       let needsCg = false;
       if (cwd) {
@@ -1021,7 +1033,7 @@ export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
       decision: 'deny',
       reason:
         `[rule-guard] Subagent model "${modelRaw}" violates model ladder policy (never use Carbon/Opus or Helium xHigh). ` +
-        `Use "flash_lite", "flash", or Helium/Neon tiers.`,
+        `Use "flash_lite" (trivial recon), "flash" (browser / bounded mid-scope), or "inherit" (sequentially; never parallel).`,
     };
   }
 
@@ -1242,19 +1254,22 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
 }
 
 const COMPACTION_TYPES = new Set([
-  'CHECKPOINT',
-  'CONVERSATION_HISTORY',
   'COMPACT',
   'COMPACTION',
-  'SUMMARY',
+  'CONTEXT_COMPACT',
+  'CONTEXT_COMPACTION',
+  'CORTEX_STEP_TYPE_COMPACT',
+  'CORTEX_STEP_TYPE_COMPACTION',
 ]);
 
-function readLatestContextTokens(transcriptPath) {
-  if (!transcriptPath || typeof transcriptPath !== 'string') return 0;
+export function readLatestContextInfo(transcriptPath) {
+  if (!transcriptPath || typeof transcriptPath !== 'string') {
+    return { tokens: null, compacted: false };
+  }
   try {
     const st = fs.statSync(transcriptPath);
-    if (!st.isFile() || st.size === 0) return 0;
-    const readSize = Math.min(st.size, 65536);
+    if (!st.isFile() || st.size === 0) return { tokens: null, compacted: false };
+    const readSize = Math.min(st.size, 131072);
     const fd = fs.openSync(transcriptPath, 'r');
     try {
       const buf = Buffer.allocUnsafe(readSize);
@@ -1264,20 +1279,16 @@ function readLatestContextTokens(transcriptPath) {
         const line = lines[i].trim();
         if (!line || !line.startsWith('{')) continue;
         const hasTokens = line.includes('"input_tokens"');
-        const maybeCompact =
-          line.includes('CHECKPOINT') ||
-          line.includes('COMPACT') ||
-          line.includes('CONVERSATION_HISTORY') ||
-          line.includes('SUMMARY');
+        const maybeCompact = line.includes('COMPACT');
         if (!hasTokens && !maybeCompact) continue;
         try {
           const obj = JSON.parse(line);
           const rawType = String(obj.type ?? obj.stepType ?? obj.step_type ?? '').toUpperCase();
-          if (COMPACTION_TYPES.has(rawType)) return 0;
+          if (COMPACTION_TYPES.has(rawType)) return { tokens: 0, compacted: true };
           if (!hasTokens) continue;
           const inp = Number(obj.input_tokens || 0);
           const cr = Number(obj.cache_read_tokens || 0);
-          if (inp + cr > 0) return inp + cr;
+          if (inp + cr > 0) return { tokens: inp + cr, compacted: false };
         } catch {
           // ignore partial leading line
         }
@@ -1286,9 +1297,9 @@ function readLatestContextTokens(transcriptPath) {
       fs.closeSync(fd);
     }
   } catch {
-    return 0;
+    return { tokens: null, compacted: false };
   }
-  return 0;
+  return { tokens: null, compacted: false };
 }
 
 export function handlePreInvocationGuard(payload) {
@@ -1296,18 +1307,30 @@ export function handlePreInvocationGuard(payload) {
   if (/^\/compact\b/i.test(rawUserInput)) return {};
 
   const transcriptPath = payload?.transcriptPath || '';
-  const totalCtx = readLatestContextTokens(transcriptPath);
+  const { tokens: totalCtx, compacted } = readLatestContextInfo(transcriptPath);
   const convId = payload?.conversationId || transcriptPath || 'default';
 
   return withSessionLock(convId, () => {
     const state = loadState(convId);
 
+    if (compacted) {
+      if ((state.lastCtxTokens || 0) !== 0 || (state.lastCtxBucket || 0) !== 0) {
+        state.lastCtxTokens = 0;
+        state.lastCtxBucket = 0;
+        saveState(convId, state);
+      }
+      return {};
+    }
+
+    // No token-bearing step found in tail window (e.g. large tool outputs or missing file):
+    // preserve last known context state instead of false-resetting warnings/read-caps.
+    if (totalCtx === null) {
+      return {};
+    }
+
     let stateDirty = false;
     if (totalCtx > 0 && state.lastCtxTokens !== totalCtx) {
       state.lastCtxTokens = totalCtx;
-      stateDirty = true;
-    } else if (totalCtx === 0 && (state.lastCtxTokens || 0) > 0) {
-      state.lastCtxTokens = 0;
       stateDirty = true;
     }
 
@@ -1321,7 +1344,7 @@ export function handlePreInvocationGuard(payload) {
     }
 
     const bucket =
-      totalCtx >= 215_000 ? 215 : totalCtx >= 200_000 ? 200 : totalCtx >= 185_000 ? 185 : 170;
+      totalCtx >= 230_000 ? 230 : totalCtx >= 200_000 ? 200 : totalCtx >= 185_000 ? 185 : 170;
     if ((state.lastCtxBucket || 0) >= bucket) {
       if (stateDirty) saveState(convId, state);
       return {};
@@ -1332,16 +1355,19 @@ export function handlePreInvocationGuard(payload) {
 
     const kLabel = `${Math.round(totalCtx / 1000)}K`;
     const urgency =
-      bucket >= 200
-        ? `CONTEXT CAP REACHED (${kLabel} >= 200K hard limit). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). ` +
-          `If you are a /swarm worker or subagent: do NOT run agy-guard rollover; finish your current edit/check and report back NOW. ` +
-          `If you are a main session: if the task is DONE (or <= 3-5 turns from finishing), finish and reply directly (update HANDOFF.md; do NOT spawn an empty rollover thread just to wait). ` +
-          `Only if substantial work remains: (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Next), ` +
-          `(2) run \`agy-guard rollover --archive --prompt "<concise next step from HANDOFF.md>"\` via run_command, ` +
-          `(3) reply with the clickable \`[Ouvrir le nouveau fil](conversation://<new-id>)\` link + brief summary and STOP (no further tool calls). If rollover fails, tell the user to run /compact.`
-        : bucket >= 185
-          ? `Context is at ${kLabel} / 200K (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 200K.`
-          : `Context is approaching the 200K hard limit (${kLabel} / 200K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 200K.`;
+      bucket >= 230
+        ? `MID-TURN CONTEXT HARD CAP REACHED (${kLabel} >= 230K agy-guard mid-turn cap). STOP all tool expansion NOW (read cap ${HIGH_CTX_MAX_READ_LINES}L). ` +
+          `If /swarm worker or subagent: return immediately. If main session: update <project>/HANDOFF.md (< 40L), run \`agy-guard rollover --archive --prompt "<next step>"\`, reply with the new thread link and STOP (or tell the user to run /compact).`
+        : bucket >= 200
+          ? `CONTEXT CAP REACHED (${kLabel} >= 200K hard limit; mid-turn cap 230K). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). ` +
+            `If you are a /swarm worker or subagent: do NOT run agy-guard rollover; finish your current edit/check and report back NOW. ` +
+            `If you are a main session: if the task is DONE (or <= 3-5 turns from finishing), finish and reply directly (update HANDOFF.md; do NOT spawn an empty rollover thread just to wait). ` +
+            `Only if substantial work remains: (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Next), ` +
+            `(2) run \`agy-guard rollover --archive --prompt "<concise next step from HANDOFF.md>"\` via run_command, ` +
+            `(3) reply with the clickable \`[Ouvrir le nouveau fil](conversation://<new-id>)\` link + brief summary and STOP (no further tool calls). If rollover fails, tell the user to run /compact.`
+          : bucket >= 185
+            ? `Context is at ${kLabel} / 200K (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 200K.`
+            : `Context is approaching the 200K hard limit (${kLabel} / 200K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 200K.`;
 
     return {
       injectSteps: [

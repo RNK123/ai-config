@@ -1,0 +1,2138 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Free Router</title>
+  <style>
+    :root {
+      color-scheme: dark light;
+      --bg-1: var(--color-background-primary, #0b101b);
+      --bg-2: var(--color-background-secondary, #111827);
+      --bg-3: var(--color-background-tertiary, #1a2335);
+      --tx-1: var(--color-text-primary, #f1f5f9);
+      --tx-2: var(--color-text-secondary, #cbd5e1);
+      --tx-3: var(--color-text-tertiary, #94a3b8);
+      --bd-1: var(--color-border-primary, rgba(148, 163, 184, 0.2));
+      --bd-2: var(--color-border-secondary, rgba(148, 163, 184, 0.11));
+      --ok: var(--color-text-success, #34d399);
+      --warn: var(--color-text-warning, #fbbf24);
+      --err: var(--color-text-danger, #f87171);
+      --info: var(--color-text-info, #38bdf8);
+      --ok-bg: rgba(52, 211, 153, 0.14);
+      --warn-bg: rgba(251, 191, 36, 0.15);
+      --err-bg: rgba(248, 113, 113, 0.15);
+      --info-bg: rgba(56, 189, 248, 0.14);
+      --ring: var(--color-ring-primary, #6366f1);
+      --shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+      --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --radius: 12px;
+      --radius-sm: 8px;
+    }
+    [data-theme="light"] {
+      --bg-1: var(--color-background-primary, #f8fafc);
+      --bg-2: var(--color-background-secondary, #ffffff);
+      --bg-3: var(--color-background-tertiary, #f1f5f9);
+      --tx-1: var(--color-text-primary, #0f172a);
+      --tx-2: var(--color-text-secondary, #334155);
+      --tx-3: var(--color-text-tertiary, #64748b);
+      --bd-1: var(--color-border-primary, rgba(15, 23, 42, 0.14));
+      --bd-2: var(--color-border-secondary, rgba(15, 23, 42, 0.08));
+      --ok: var(--color-text-success, #059669);
+      --warn: var(--color-text-warning, #b45309);
+      --err: var(--color-text-danger, #dc2626);
+      --info: var(--color-text-info, #0284c7);
+      --ok-bg: rgba(5, 150, 105, 0.11);
+      --warn-bg: rgba(217, 119, 6, 0.13);
+      --err-bg: rgba(220, 38, 38, 0.11);
+      --info-bg: rgba(2, 132, 199, 0.11);
+      --ring: var(--color-ring-primary, #4f46e5);
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.12);
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-1);
+      color: var(--tx-1);
+      font-family: var(--font);
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+    button, input, select { font: inherit; color: inherit; }
+    button { cursor: pointer; }
+    .num { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--mono); }
+    .dim { color: var(--tx-3); }
+    .ok-tx { color: var(--ok); }
+    .warn-tx { color: var(--warn); }
+    .err-tx { color: var(--err); }
+    .info-tx { color: var(--info); }
+
+    .shell {
+      max-width: 1120px;
+      margin: 0 auto;
+      padding: 14px 16px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    /* Topbar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand-mark {
+      width: 30px;
+      height: 30px;
+      border-radius: 9px;
+      background: linear-gradient(135deg, #38bdf8, #6366f1 55%, #10b981);
+      color: #fff;
+      font-weight: 800;
+      font-size: 12px;
+      letter-spacing: 0.03em;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+    }
+    .brand-title { font-weight: 700; font-size: 15px; letter-spacing: -0.01em; }
+    .brand-sub {
+      font-size: 11.5px;
+      color: var(--tx-3);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 999px;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .dot.ok { background: var(--ok); }
+    .dot.warn { background: var(--warn); }
+    .dot.err { background: var(--err); }
+    .dot.muted { background: var(--tx-3); opacity: 0.6; }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .seg {
+      display: inline-flex;
+      background: var(--bg-2);
+      border: 1px solid var(--bd-1);
+      border-radius: 9px;
+      padding: 2px;
+      gap: 2px;
+    }
+    .seg-btn {
+      border: none;
+      background: transparent;
+      color: var(--tx-2);
+      padding: 5px 10px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      transition: background 0.14s, color 0.14s;
+      white-space: nowrap;
+    }
+    .seg-btn:hover { color: var(--tx-1); }
+    .seg-btn.active {
+      background: var(--bg-3);
+      color: var(--tx-1);
+      box-shadow: inset 0 0 0 1px var(--bd-1);
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 6px 10px;
+      border-radius: var(--radius-sm);
+      border: 1px solid var(--bd-1);
+      background: var(--bg-2);
+      color: var(--tx-1);
+      font-size: 12px;
+      font-weight: 600;
+      transition: background 0.14s, border-color 0.14s, opacity 0.14s;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { background: var(--bg-3); }
+    .btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn.warn {
+      background: var(--warn-bg);
+      border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+      color: var(--warn);
+    }
+    .btn.warn:hover:not(:disabled) { background: color-mix(in srgb, var(--warn) 24%, transparent); }
+    .btn.sm { padding: 4px 8px; font-size: 11.5px; }
+    .link-btn {
+      border: none;
+      background: transparent;
+      color: var(--tx-2);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 2px 4px;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+    .link-btn:hover { color: var(--tx-1); }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .spin { display: inline-block; animation: spin 0.85s linear infinite; }
+
+    /* Banners */
+    .banner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: var(--radius);
+      border: 1px solid var(--bd-1);
+      background: var(--bg-2);
+      flex-wrap: wrap;
+    }
+    .banner.warn {
+      background: var(--warn-bg);
+      border-color: color-mix(in srgb, var(--warn) 38%, transparent);
+    }
+    .banner.err {
+      background: var(--err-bg);
+      border-color: color-mix(in srgb, var(--err) 38%, transparent);
+    }
+    .banner-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1; }
+    .banner-title { font-weight: 700; font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+    .banner-items { display: flex; flex-wrap: wrap; gap: 6px; }
+    .banner-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--bg-2);
+      border: 1px solid var(--bd-1);
+      font-size: 11.5px;
+      color: var(--tx-1);
+    }
+    .banner-chip.clickable { cursor: pointer; }
+    .banner-chip.clickable:hover { border-color: var(--ring); }
+
+    /* KPI Strip */
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 10px;
+    }
+    .stat {
+      background: var(--bg-2);
+      border: 1px solid var(--bd-1);
+      border-radius: var(--radius);
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      min-width: 0;
+    }
+    .stat-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--tx-3);
+    }
+    .stat-val {
+      font-size: 21px;
+      font-weight: 750;
+      letter-spacing: -0.02em;
+      line-height: 1.2;
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .stat-unit { font-size: 12.5px; font-weight: 500; color: var(--tx-2); }
+    .stat-sub {
+      font-size: 11.5px;
+      color: var(--tx-3);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .quota-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 2px;
+    }
+    .q-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border-radius: 8px;
+      background: var(--bg-3);
+      border: 1px solid var(--bd-2);
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--tx-1);
+      transition: border-color 0.14s, transform 0.12s;
+    }
+    .q-chip:hover { border-color: var(--ring); }
+    .q-chip .q-lbl { color: var(--tx-3); font-weight: 500; }
+
+    /* Pills & Badges */
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .pill.ok { background: var(--ok-bg); color: var(--ok); }
+    .pill.warn { background: var(--warn-bg); color: var(--warn); }
+    .pill.err { background: var(--err-bg); color: var(--err); }
+    .pill.info { background: var(--info-bg); color: var(--info); }
+    .pill.neutral { background: var(--bg-3); color: var(--tx-2); border-color: var(--bd-2); }
+    .pill.clickable { cursor: pointer; }
+    .pill.clickable:hover { border-color: var(--ring); }
+
+    /* Provider Grid */
+    .prov-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+      gap: 10px;
+    }
+    .p-card {
+      background: var(--bg-2);
+      border: 1px solid var(--bd-1);
+      border-radius: var(--radius);
+      padding: 12px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      cursor: pointer;
+      transition: border-color 0.14s, background 0.14s;
+      min-width: 0;
+    }
+    .p-card:hover { border-color: var(--ring); background: color-mix(in srgb, var(--bg-2) 85%, var(--bg-3)); }
+    .p-card.idle { opacity: 0.82; }
+    .p-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .p-name-wrap {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .p-name {
+      font-weight: 700;
+      font-size: 13.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .tier-tag {
+      font-size: 10.5px;
+      color: var(--tx-3);
+      background: var(--bg-3);
+      padding: 1px 6px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+
+    /* Meters & Bars */
+    .meter-block { display: flex; flex-direction: column; gap: 5px; }
+    .meter-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .meter-main { font-weight: 700; color: var(--tx-1); }
+    .meter-sub { font-size: 11.5px; color: var(--tx-3); font-weight: 500; }
+    .bar {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: var(--bg-3);
+      overflow: hidden;
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--ok);
+      transition: width 0.25s ease;
+    }
+    .bar-fill.warn { background: var(--warn); }
+    .bar-fill.err { background: var(--err); }
+    .bar-fill.neutral { background: var(--info); }
+
+    .go-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 6px;
+    }
+    .go-cell {
+      background: var(--bg-3);
+      border: 1px solid var(--bd-2);
+      border-radius: 8px;
+      padding: 6px 7px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .go-top {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--tx-2);
+    }
+    .go-rst { font-size: 10.5px; color: var(--tx-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .p-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding-top: 7px;
+      border-top: 1px solid var(--bd-2);
+      font-size: 11.5px;
+      color: var(--tx-2);
+    }
+
+    /* Generic Card & Chart */
+    .card {
+      background: var(--bg-2);
+      border: 1px solid var(--bd-1);
+      border-radius: var(--radius);
+      padding: 13px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .card-title { font-weight: 700; font-size: 13.5px; }
+    .card-sub { font-size: 11.5px; color: var(--tx-3); }
+
+    .chart-wrap { display: flex; flex-direction: column; gap: 6px; }
+    .chart-bars {
+      display: grid;
+      grid-template-columns: repeat(14, minmax(0, 1fr));
+      gap: 5px;
+      height: 112px;
+      align-items: end;
+      padding-top: 6px;
+      border-bottom: 1px solid var(--bd-2);
+    }
+    .day-col {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      justify-content: flex-end;
+      align-items: stretch;
+      cursor: pointer;
+      padding: 0 1px;
+      border-radius: 4px 4px 0 0;
+    }
+    .day-col:hover { background: color-mix(in srgb, var(--tx-3) 10%, transparent); }
+    .bar-stack {
+      display: flex;
+      flex-direction: column-reverse;
+      width: 100%;
+      border-radius: 4px 4px 0 0;
+      overflow: hidden;
+      min-height: 2px;
+    }
+    .bar-seg { width: 100%; min-height: 2px; }
+    .bar-empty { width: 100%; height: 2px; background: var(--bd-1); border-radius: 2px; }
+    .chart-axis {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--tx-3);
+    }
+    .legend {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      font-size: 11.5px;
+      color: var(--tx-2);
+    }
+    .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+
+    /* Filters & Models Table */
+    .quick-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .q-filter {
+      border: 1px solid var(--bd-1);
+      background: var(--bg-2);
+      color: var(--tx-2);
+      border-radius: 999px;
+      padding: 4px 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .q-filter:hover { color: var(--tx-1); background: var(--bg-3); }
+    .q-filter.active {
+      background: color-mix(in srgb, var(--ring) 18%, var(--bg-2));
+      border-color: var(--ring);
+      color: var(--tx-1);
+    }
+    .filters {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .input, .select {
+      background: var(--bg-2);
+      border: 1px solid var(--bd-1);
+      border-radius: var(--radius-sm);
+      padding: 6px 10px;
+      font-size: 12.5px;
+      color: var(--tx-1);
+      outline: none;
+    }
+    .input { flex: 1; min-width: 170px; }
+    .input:focus, .select:focus { border-color: var(--ring); }
+    .filter-count { font-size: 11.5px; color: var(--tx-3); margin-left: auto; }
+
+    .table-wrap {
+      background: var(--bg-2);
+      border: 1px solid var(--bd-1);
+      border-radius: var(--radius);
+      overflow-x: auto;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      table-layout: fixed;
+    }
+    th, td {
+      padding: 9px 10px;
+      text-align: left;
+      border-bottom: 1px solid var(--bd-2);
+      vertical-align: middle;
+    }
+    tr:last-child td { border-bottom: none; }
+    th {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--tx-3);
+      background: var(--bg-3);
+      user-select: none;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    th:hover { color: var(--tx-1); }
+    .col-model { width: 56%; }
+    .col-calls { width: 22%; text-align: right; }
+    .col-recent { width: 22%; text-align: right; }
+    tbody tr:hover { background: color-mix(in srgb, var(--bg-3) 55%, transparent); }
+
+    .m-main { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .m-id {
+      font-weight: 650;
+      font-size: 12.5px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .m-meta {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+      font-size: 11px;
+      color: var(--tx-3);
+    }
+    .m-sub { font-size: 11px; color: var(--tx-3); margin-top: 1px; }
+    .m-sub.warn { color: var(--warn); font-weight: 600; }
+    .m-sub.err { color: var(--err); font-weight: 600; }
+    .mini-badge {
+      display: inline-block;
+      padding: 0 5px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 700;
+      background: var(--bg-3);
+      color: var(--tx-2);
+      border: 1px solid var(--bd-2);
+    }
+    .mini-badge.ok { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
+    .mini-badge.warn { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+    .mini-badge.err { background: var(--err-bg); color: var(--err); border-color: transparent; }
+    .mini-badge.info { background: var(--info-bg); color: var(--info); border-color: transparent; }
+
+    /* Chains & System View */
+    .chain-list { display: flex; flex-direction: column; gap: 6px; }
+    .chain-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: var(--radius-sm);
+      background: var(--bg-3);
+      border: 1px solid var(--bd-2);
+      cursor: pointer;
+      transition: border-color 0.14s;
+    }
+    .chain-row:hover { border-color: var(--ring); }
+    .chain-row.next-up {
+      border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+      background: color-mix(in srgb, var(--ok-bg) 45%, var(--bg-3));
+    }
+    .chain-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+    .chain-rank {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--tx-3);
+      width: 24px;
+      flex-shrink: 0;
+      text-align: center;
+    }
+    .chain-right { display: flex; align-items: center; gap: 8px; flex-shrink: 0; font-size: 11.5px; }
+
+    .sys-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+    }
+    .sys-box {
+      background: var(--bg-3);
+      border: 1px solid var(--bd-2);
+      border-radius: var(--radius-sm);
+      padding: 10px 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .sys-k { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--tx-3); }
+    .bench-bar {
+      display: flex;
+      height: 8px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--bg-2);
+      gap: 1px;
+    }
+    .timer-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 6px 0;
+      border-bottom: 1px solid var(--bd-2);
+      font-size: 12px;
+    }
+    .timer-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .change-list {
+      margin: 0;
+      padding-left: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11.5px;
+      color: var(--tx-2);
+    }
+
+    /* Unconfigured & Footer */
+    .unconf-wrap {
+      background: var(--bg-2);
+      border: 1px solid var(--bd-1);
+      border-radius: var(--radius);
+      padding: 12px 13px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .unconf-group { display: flex; flex-direction: column; gap: 5px; }
+    .unconf-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .unconf-chip {
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: var(--bg-3);
+      border: 1px solid var(--bd-2);
+      font-size: 11.5px;
+      color: var(--tx-2);
+    }
+    .footer-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 11.5px;
+      color: var(--tx-3);
+      padding-top: 4px;
+    }
+
+    /* States, Tooltip & Toast */
+    .loading, .empty {
+      text-align: center;
+      padding: 30px 16px;
+      color: var(--tx-3);
+      font-size: 13px;
+    }
+    .tooltip {
+      position: fixed;
+      z-index: 60;
+      pointer-events: none;
+      background: var(--bg-2);
+      color: var(--tx-1);
+      border: 1px solid var(--bd-1);
+      border-radius: 10px;
+      padding: 9px 11px;
+      box-shadow: var(--shadow);
+      font-size: 11.5px;
+      max-width: 260px;
+      opacity: 0;
+      visibility: hidden;
+      transition: opacity 0.12s ease;
+    }
+    .tooltip.show { opacity: 1; visibility: visible; }
+    .tt-title { font-weight: 700; margin-bottom: 4px; }
+    .tt-row { display: flex; justify-content: space-between; gap: 12px; margin-top: 2px; }
+
+    .toast {
+      position: fixed;
+      right: 14px;
+      bottom: 14px;
+      z-index: 70;
+      background: var(--bg-3);
+      color: var(--tx-1);
+      border: 1px solid var(--bd-1);
+      border-radius: 9px;
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      box-shadow: var(--shadow);
+      opacity: 0;
+      transform: translateY(8px);
+      pointer-events: none;
+      transition: opacity 0.16s, transform 0.16s;
+    }
+    .toast.show { opacity: 1; transform: translateY(0); }
+
+    /* Responsive adjustments for Antigravity narrow aux_pane */
+    @media (max-width: 680px) {
+      .shell { padding: 10px 12px 20px; gap: 11px; }
+      .summary { grid-template-columns: 1fr; gap: 8px; }
+      .stat { padding: 10px 11px; }
+      .stat-val { font-size: 18px; }
+      th, td { padding: 7px 6px; font-size: 12px; }
+      .col-model { width: 50%; }
+      .col-calls { width: 25%; }
+      .col-recent { width: 25%; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell" id="app-root">
+    <div class="loading">Chargement de Free Router…</div>
+  </div>
+  <div class="tooltip" id="chart-tooltip"></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script type="module">
+/*__MCP_EXT_APPS_SDK__*/
+
+const {
+  App,
+  applyDocumentTheme,
+  applyHostStyleVariables,
+  applyHostFonts,
+} = __MCP_EXT_APPS__;
+
+const app = new App({ name: "Free Router", version: "1.1.0" }, {});
+
+const state = {
+  snap: null,
+  view: "providers",
+  selectedProvider: "",
+  modelFilter: "all", // all | active | alert | healthy | degraded
+  modelSearch: "",
+  modelSort: { key: "last_used", dir: "desc" },
+  selectedChain: "analyze",
+  showFallbacks: false,
+  showUnconfigured: false,
+  chartMetric: "req", // req | tok
+  busyRefresh: false,
+  busyReset: false,
+  lastClientSyncMs: 0,
+  initialApplied: false,
+  pendingRender: false,
+  cdRefreshScheduled: false,
+  error: "",
+  netError: "",
+};
+
+const rootEl = document.getElementById("app-root");
+const tooltipEl = document.getElementById("chart-tooltip");
+const toastEl = document.getElementById("toast");
+let toastTimer = null;
+
+const MONTHS_FR = ["jan", "fév", "mar", "avr", "mai", "jun", "jul", "aoû", "sep", "oct", "nov", "déc"];
+
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
+}
+
+function esc(v) {
+  return String(v ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtInt(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return "0";
+  return Math.round(v).toLocaleString("fr-FR");
+}
+
+function fmtCompact(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return "0";
+  if (Math.abs(v) >= 1e6) return `${(v / 1e6).toFixed(2).replace(".", ",")} M`;
+  if (Math.abs(v) >= 1e3) return `${(v / 1e3).toFixed(1).replace(".", ",")} k`;
+  return String(Math.round(v));
+}
+
+function fmtDec(n, digits = 1) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return "—";
+  return v.toFixed(digits).replace(".", ",");
+}
+
+function fmtDuration(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  if (s < 60) return `${s} s`;
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  if (m < 60) return r ? `${m} min ${r} s` : `${m} min`;
+  const h = Math.floor(m / 60);
+  const rm = m % 60;
+  return rm ? `${h} h ${rm}` : `${h} h`;
+}
+
+function fmtHours(h) {
+  const v = Number(h);
+  if (!Number.isFinite(v) || v <= 0) return "bientôt";
+  if (v < 1) return `${Math.max(1, Math.round(v * 60))} min`;
+  if (v < 48) {
+    const hrs = Math.floor(v);
+    const mins = Math.round((v - hrs) * 60);
+    return mins > 0 && hrs < 12 ? `${hrs} h ${String(mins).padStart(2, "0")}` : `${hrs} h`;
+  }
+  return `${Math.round(v / 24)} j`;
+}
+
+function fmtAgo(ts) {
+  if (!ts) return "jamais";
+  const epoch = typeof ts === "number" ? ts : Date.parse(String(ts)) / 1000;
+  if (!Number.isFinite(epoch) || epoch <= 0) return "—";
+  const diff = Math.max(0, Math.round(Date.now() / 1000 - epoch));
+  if (diff < 10) return "à l'instant";
+  if (diff < 60) return `il y a ${diff} s`;
+  if (diff < 3600) return `il y a ${Math.floor(diff / 60)} min`;
+  if (diff < 86400) return `il y a ${Math.floor(diff / 3600)} h`;
+  return `il y a ${Math.floor(diff / 86400)} j`;
+}
+
+function fmtShortDay(iso) {
+  if (!iso || typeof iso !== "string") return "";
+  const parts = iso.split("-");
+  if (parts.length !== 3) return iso;
+  const d = parseInt(parts[2], 10);
+  const m = parseInt(parts[1], 10) - 1;
+  return `${d} ${MONTHS_FR[m] || parts[1]}`;
+}
+
+function translateReason(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const low = s.toLowerCase();
+  if (low.includes("timeout")) return "Délai dépassé";
+  if (low.includes("429") || low.includes("rate_limit")) return "Limite atteinte (429)";
+  if (low.includes("502") || low.includes("503") || low.includes("504") || low.includes("5xx")) return "Erreur serveur (5xx)";
+  if (low.includes("401") || low.includes("403") || low.includes("auth")) return "Erreur d'authentification";
+  if (low.includes("404")) return "Modèle introuvable (404)";
+  if (low.includes("empty")) return "Réponse vide";
+  if (low.includes("network") || low.includes("conn")) return "Erreur réseau";
+  return s.length > 38 ? `${s.slice(0, 36)}…` : s;
+}
+
+function goTierLabel(tier) {
+  const map = {
+    off_quota: ["Off-quota", "ok"],
+    eco: ["Éco", "info"],
+    pro: ["Pro", "neutral"],
+    reviewer: ["Reviewer", "warn"],
+    heavy: ["Heavy", "err"],
+  };
+  return map[tier] || null;
+}
+
+function benchBadge(status) {
+  if (status === "healthy") return ["Sain", "ok"];
+  if (status === "ok") return ["Correct", "info"];
+  if (status === "degraded_temp") return ["Dégradé", "warn"];
+  if (status === "unhealthy" || status === "hard_dead") return ["Indisponible", "err"];
+  return null;
+}
+
+function pctClass(pct) {
+  if (pct >= 85) return "err";
+  if (pct >= 65) return "warn";
+  return "";
+}
+
+function rateClass(rate) {
+  if (rate == null) return "dim";
+  if (rate >= 85) return "ok-tx";
+  if (rate >= 65) return "warn-tx";
+  return "err-tx";
+}
+
+function liveCooldown(sec) {
+  const base = Number(sec || 0);
+  if (base <= 0) return 0;
+  const elapsed = (Date.now() - state.lastClientSyncMs) / 1000;
+  return Math.max(0, base - Math.max(0, elapsed));
+}
+
+function providerScore(p) {
+  let sc = 0;
+  if (p.live_quota) sc += 2000;
+  if (p.today > 0) sc += 500 + p.today;
+  if ((p.ok || 0) + (p.err || 0) > 0) sc += 100;
+  return sc;
+}
+
+function isModelAlert(m) {
+  const lastOk = Number(m.last_ok || 0);
+  const lastErr = Number(m.last_err || 0);
+  const errAgeS = lastErr > 0 ? Math.max(0, Date.now() / 1000 - lastErr) : Infinity;
+  return liveCooldown(m.cooldown_s) > 0 || (m.fail_streak || 0) > 0 || (m.err > 0 && lastErr > lastOk && errAgeS < 1800);
+}
+
+function isModelDegraded(m) {
+  return m.bench_status === "degraded_temp" || m.bench_status === "unhealthy" || m.bench_status === "hard_dead";
+}
+
+function hasServerTools() {
+  try {
+    const caps = app.getHostCapabilities?.();
+    if (!caps) return true;
+    return caps.serverTools !== false;
+  } catch {
+    return true;
+  }
+}
+
+function isUserEditingControl() {
+  const ae = document.activeElement;
+  if (!ae || !rootEl.contains(ae)) return false;
+  return ae.tagName === "INPUT" || ae.tagName === "SELECT" || ae.tagName === "TEXTAREA";
+}
+
+/* ---------- Rendering: KPIs & Banners ---------- */
+
+function renderQuotaChips(providers) {
+  const chips = [];
+  for (const p of providers) {
+    const lq = p.live_quota;
+    if (!lq) continue;
+    if (lq.kind === "opencode_go" && lq.rolling) {
+      const pct = Number(lq.rolling.percent || 0);
+      chips.push(
+        `<button type="button" class="q-chip num" data-jump-prov="${esc(p.id)}" title="Voir les modèles OpenCode Go">
+          <span class="dot" style="background:${esc(p.accent)}"></span>
+          <span class="q-lbl">OpenCode Go 5h</span>
+          <span class="${pctClass(pct) ? pctClass(pct) + "-tx" : ""}">${pct.toFixed(0)}%</span>
+        </button>`
+      );
+    } else if (lq.kind === "openrouter_free" && lq.limit) {
+      chips.push(
+        `<button type="button" class="q-chip num" data-jump-prov="${esc(p.id)}" title="Voir les modèles OpenRouter Free">
+          <span class="dot" style="background:${esc(p.accent)}"></span>
+          <span class="q-lbl">OpenRouter Free</span>
+          <span>${fmtInt(lq.remaining)}/${fmtInt(lq.limit)}</span>
+        </button>`
+      );
+    } else if (lq.kind === "openrouter_paid" && lq.limit) {
+      chips.push(
+        `<button type="button" class="q-chip num" data-jump-prov="${esc(p.id)}" title="Voir les modèles OpenRouter Payant">
+          <span class="dot" style="background:${esc(p.accent)}"></span>
+          <span class="q-lbl">Budget OpenRouter</span>
+          <span>$${Number(lq.limit_remaining || 0).toFixed(2)}</span>
+        </button>`
+      );
+    } else if (lq.kind === "token_window" && lq.five_hour) {
+      const pct5 = Number(lq.five_hour.percent || 0);
+      const pctD = Number(lq.daily?.percent || 0);
+      const maxPct = Math.max(pct5, pctD);
+      chips.push(
+        `<button type="button" class="q-chip num" data-jump-prov="${esc(p.id)}" title="Quota tokens ${esc(p.name)} (5h / 24h UTC)">
+          <span class="dot" style="background:${esc(p.accent)}"></span>
+          <span class="q-lbl">${esc(p.name)} 5h/j</span>
+          <span class="${pctClass(maxPct) ? pctClass(maxPct) + "-tx" : ""}">${pct5.toFixed(0)}% / ${pctD.toFixed(0)}%</span>
+        </button>`
+      );
+    }
+  }
+  return chips.length
+    ? `<div class="quota-chips">${chips.join("")}</div>`
+    : `<div class="stat-sub">Aucun quota distant suivi</div>`;
+}
+
+function renderBanners(snap) {
+  const parts = [];
+  if (state.netError) {
+    parts.push(`
+      <div class="banner err">
+        <div class="banner-main">
+          <div class="banner-title err-tx">Synchronisation impossible</div>
+          <div class="card-sub">${esc(state.netError)}</div>
+        </div>
+        <button type="button" class="btn sm" id="btn-retry-sync">Réessayer</button>
+      </div>`);
+  }
+
+  const activeCds = (snap.cooldowns || []).filter((c) => liveCooldown(c.remaining_s) > 0);
+  const blockedProvs = (snap.providers || []).filter(
+    (p) => p.configured && (p.pacing?.hard_block || p.live_quota?.rate_limited || (p.live_quota?.last_error && !p.live_quota?.fetched_at))
+  );
+
+  if (activeCds.length || blockedProvs.length) {
+    const chips = [];
+    for (const c of activeCds.slice(0, 6)) {
+      const rem = liveCooldown(c.remaining_s);
+      chips.push(
+        `<button type="button" class="banner-chip clickable num" data-jump-prov="${esc(c.provider)}" data-jump-alert="1" title="Voir dans Modèles">
+          <span class="dot warn"></span>
+          <strong>${esc(c.name)}</strong>
+          <span class="dim">${esc(translateReason(c.reason))}</span>
+          <span class="warn-tx" data-cd-sec="${esc(c.remaining_s)}">${fmtDuration(rem)}</span>
+        </button>`
+      );
+    }
+    for (const p of blockedProvs) {
+      const msg = p.pacing?.hard_block
+        ? "Quota bloqué"
+        : p.live_quota?.rate_limited
+          ? "Débit limité"
+          : `Quota : ${p.live_quota?.last_error}`;
+      chips.push(
+        `<button type="button" class="banner-chip clickable" data-jump-prov="${esc(p.id)}">
+          <span class="dot err"></span>
+          <strong>${esc(p.name)}</strong>
+          <span class="err-tx">${esc(msg)}</span>
+        </button>`
+      );
+    }
+    const label = activeCds.length
+      ? `${activeCds.length} ${activeCds.length > 1 ? "pauses actives" : "pause active"}`
+      : "Alerte quota provider";
+    parts.push(`
+      <div class="banner ${blockedProvs.length ? "err" : "warn"}">
+        <div class="banner-main">
+          <div class="banner-title ${blockedProvs.length ? "err-tx" : "warn-tx"}">${label}</div>
+          <div class="banner-items">${chips.join("")}</div>
+        </div>
+        ${activeCds.length ? `<button type="button" class="btn sm warn" id="btn-reset-banner" ${state.busyReset ? "disabled" : ""}>Lever les pauses</button>` : ""}
+      </div>`);
+  }
+  return parts.join("");
+}
+
+/* ---------- Rendering: Tab 1 (Providers & History) ---------- */
+
+function renderProviderMeter(p, maxToday) {
+  const lq = p.live_quota;
+
+  if (lq && lq.kind === "opencode_go") {
+    if (lq.last_error && !lq.fetched_at) {
+      return `<div class="meter-sub err-tx">Quota indisponible : ${esc(lq.last_error)}</div>`;
+    }
+    const wins = [
+      ["5 h", lq.rolling],
+      ["7 j", lq.weekly],
+      ["30 j", lq.monthly],
+    ];
+    const extras = [];
+    if (lq.mode && lq.mode !== "normal") extras.push(`mode ${lq.mode}`);
+    if (lq.unlock_reviewer) extras.push("reviewer actif");
+    if (lq.unlock_heavy) extras.push("heavy actif");
+    return `
+      <div class="go-grid">
+        ${wins.map(([lbl, w]) => {
+          const pct = Math.min(100, Math.max(0, Number(w?.percent || 0)));
+          return `
+            <div class="go-cell">
+              <div class="go-top"><span>${lbl}</span><strong class="num">${pct.toFixed(0)}%</strong></div>
+              <div class="bar"><div class="bar-fill ${pctClass(pct)}" style="width:${pct}%"></div></div>
+              <div class="go-rst">réinit. ${fmtHours(w?.hours_left)}</div>
+            </div>`;
+        }).join("")}
+      </div>
+      ${extras.length ? `<div class="meter-sub info-tx">${esc(extras.join(" · "))}</div>` : ""}`;
+  }
+
+  if (lq && lq.kind === "openrouter_free") {
+    const lim = Number(lq.limit || 0);
+    const rem = Number(lq.remaining ?? 0);
+    const used = Number(lq.used ?? Math.max(0, lim - rem));
+    const pct = lim > 0 ? Math.min(100, (used / lim) * 100) : 0;
+    return `
+      <div class="meter-block">
+        <div class="meter-row num">
+          <span class="meter-main">${fmtInt(rem)} / ${fmtInt(lim)} <span class="meter-sub">restantes</span></span>
+          <span class="meter-sub">${fmtInt(used)} utilisées</span>
+        </div>
+        <div class="bar"><div class="bar-fill ${pctClass(pct)}" style="width:${pct}%"></div></div>
+      </div>`;
+  }
+
+  if (lq && lq.kind === "openrouter_paid") {
+    const lim = Number(lq.limit || 0);
+    const rem = Number(lq.limit_remaining ?? 0);
+    const used = Number(lq.usage ?? Math.max(0, lim - rem));
+    const pct = lim > 0 ? Math.min(100, (used / lim) * 100) : 0;
+    const capNote = p.hard_rpd_cap ? ` · cap ${p.hard_rpd_cap}/j` : "";
+    return `
+      <div class="meter-block">
+        <div class="meter-row num">
+          <span class="meter-main">$${rem.toFixed(2)} <span class="meter-sub">/ $${lim.toFixed(2)} restants</span></span>
+          <span class="meter-sub">$${used.toFixed(2)} dépensé${capNote}</span>
+        </div>
+        <div class="bar"><div class="bar-fill ${pctClass(pct)}" style="width:${pct}%"></div></div>
+      </div>`;
+  }
+
+  if (lq && lq.kind === "token_window") {
+    const wins = [
+      ["5 h", lq.five_hour],
+      ["Jour UTC", lq.daily],
+    ];
+    return `
+      <div class="go-grid" style="grid-template-columns:repeat(2,minmax(0,1fr))">
+        ${wins.map(([lbl, w]) => {
+          const pct = Math.min(100, Math.max(0, Number(w?.percent || 0)));
+          const used = fmtCompact(Number(w?.used || 0));
+          const lim = fmtCompact(Number(w?.limit || 0));
+          const rst = Number(w?.hours_left || 0) > 0 ? `réinit. ${fmtHours(w.hours_left)}` : "fenêtre glissante";
+          return `
+            <div class="go-cell">
+              <div class="go-top"><span>${lbl}</span><strong class="num">${used}/${lim} (${pct.toFixed(0)}%)</strong></div>
+              <div class="bar"><div class="bar-fill ${pctClass(pct)}" style="width:${pct}%"></div></div>
+              <div class="go-rst">${rst}</div>
+            </div>`;
+        }).join("")}
+      </div>
+      ${lq.mode && lq.mode !== "normal" ? `<div class="meter-sub warn-tx">${esc(lq.mode)} · ${esc(lq.reason || "")}</div>` : ""}`;
+  }
+
+  const today = Number(p.today || 0);
+  const cap = p.primary_rpd_cap ? Number(p.primary_rpd_cap) : (p.hard_rpd_cap ? Number(p.hard_rpd_cap) : null);
+  if (cap) {
+    const pct = Math.min(100, (today / cap) * 100);
+    const rightTxt = p.rpm_60s > 0
+      ? `${p.rpm_60s}/${p.rpm_cap || "∞"} req/min`
+      : `${Math.round(pct)}% du plafond`;
+    return `
+      <div class="meter-block">
+        <div class="meter-row num">
+          <span class="meter-main">${fmtInt(today)} / ${fmtInt(cap)} <span class="meter-sub">req/jour</span></span>
+          <span class="meter-sub">${esc(rightTxt)}</span>
+        </div>
+        <div class="bar"><div class="bar-fill ${pctClass(pct)}" style="width:${pct}%"></div></div>
+      </div>`;
+  }
+
+  const rh = p.rate_headers;
+  if (rh && rh.limit_requests && rh.remaining_requests != null) {
+    const lim = Number(rh.limit_requests);
+    const rem = Number(rh.remaining_requests);
+    const usedPct = lim > 0 ? Math.min(100, ((lim - rem) / lim) * 100) : 0;
+    const rstSec = rh.reset_requests_at ? Math.max(0, Math.round(rh.reset_requests_at - Date.now() / 1000)) : 0;
+    const rightTxt = today > 0
+      ? `${fmtInt(today)} req aujourd'hui`
+      : (rstSec > 0 ? `réinit. ${fmtDuration(rstSec)}` : "API en direct");
+    return `
+      <div class="meter-block">
+        <div class="meter-row num">
+          <span class="meter-main">${fmtInt(rem)} / ${fmtInt(lim)} <span class="meter-sub">req restantes</span></span>
+          <span class="meter-sub">${esc(rightTxt)}</span>
+        </div>
+        <div class="bar"><div class="bar-fill ${pctClass(usedPct)}" style="width:${usedPct}%"></div></div>
+      </div>`;
+  }
+
+  const pct = maxToday > 0 && today > 0 ? Math.max(5, Math.min(100, (today / maxToday) * 100)) : 0;
+  const rightTxt = p.rpm_60s > 0 ? `${p.rpm_60s}/${p.rpm_cap || "∞"} req/min` : (p.rpm_cap ? `max ${p.rpm_cap} req/min` : "");
+  return `
+    <div class="meter-block">
+      <div class="meter-row num">
+        <span class="meter-main">${today > 0 ? `${fmtInt(today)} <span class="meter-sub">req aujourd'hui</span>` : `<span class="meter-sub">Aucune requête aujourd'hui</span>`}</span>
+        <span class="meter-sub">${esc(rightTxt)}</span>
+      </div>
+      <div class="bar"><div class="bar-fill neutral" style="width:${pct}%"></div></div>
+    </div>`;
+}
+
+function renderProviderCard(p, maxToday) {
+  const cd = liveCooldown(p.cooldown_s);
+  const isIdle = !p.live_quota && !p.today && !(p.ok + p.err);
+  let badge = "";
+  if (p.pacing?.hard_block) {
+    badge = `<span class="pill err">Bloqué</span>`;
+  } else if (cd > 0) {
+    badge = `<span class="pill warn num">En pause <span data-cd-sec="${esc(p.cooldown_s)}">${fmtDuration(cd)}</span></span>`;
+  } else if (p.live_quota?.rate_limited) {
+    badge = `<span class="pill err">Limité</span>`;
+  } else if (p.active_model_cooldowns > 0) {
+    badge = `<span class="pill warn">${p.active_model_cooldowns} mod. en pause</span>`;
+  } else if (p.today > 0 && p.live_quota) {
+    badge = `<span class="pill neutral num">${fmtInt(p.today)} req</span>`;
+  }
+
+  const totalCalls = (p.ok || 0) + (p.err || 0);
+  const totalTok = (p.in_tok || 0) + (p.out_tok || 0);
+  const leftMeta = totalCalls > 0
+    ? `<span class="num">${fmtInt(totalCalls)} appel${totalCalls > 1 ? "s" : ""}</span>${p.last_used > 0 ? ` <span class="dim num">· <span data-ago-ts="${esc(p.last_used)}">${fmtAgo(p.last_used)}</span></span>` : ""}`
+    : `<span class="dim">Jamais sollicité</span>`;
+
+  let rightMeta = `<span class="dim num">${p.model_count || 0} modèles</span>`;
+  if (totalTok > 0) {
+    rightMeta = `<span class="num">${fmtCompact(totalTok)} tok</span>`;
+  } else if (p.model_count > 0 && p.bench_healthy > 0) {
+    rightMeta = `<span class="ok-tx num">${p.bench_healthy}/${p.model_count} sains</span>`;
+  }
+
+  return `
+    <div class="p-card ${isIdle ? "idle" : ""}" data-provider="${esc(p.id)}" title="Afficher les modèles de ${esc(p.name)}">
+      <div class="p-head">
+        <div class="p-name-wrap">
+          <span class="dot" style="background:${esc(p.accent)}"></span>
+          <span class="p-name">${esc(p.name)}</span>
+          <span class="tier-tag">${esc(p.tier_label || "")}</span>
+        </div>
+        ${badge}
+      </div>
+      ${renderProviderMeter(p, maxToday)}
+      <div class="p-foot">
+        <span>${leftMeta}</span>
+        <span>${rightMeta}</span>
+      </div>
+    </div>`;
+}
+
+function renderHistoryChart(history, provMap) {
+  const days = history || [];
+  const isTok = state.chartMetric === "tok";
+  const dayVal = (d) => isTok ? (d.in_tok || 0) + (d.out_tok || 0) : (d.req || 0);
+  const provVal = (row) => isTok ? (row?.in_tok || 0) + (row?.out_tok || 0) : (row?.req || 0);
+
+  const total14 = days.reduce((a, d) => a + dayVal(d), 0);
+  const maxDay = Math.max(1, ...days.map(dayVal));
+  const usedProvs = new Set();
+  for (const d of days) {
+    for (const [k, row] of Object.entries(d.by_provider || {})) {
+      if (provVal(row) > 0) usedProvs.add(k);
+    }
+  }
+  const provOrder = [...usedProvs];
+
+  const firstDay = days[0]?.day ? fmtShortDay(days[0].day) : "";
+  const midDay = days[Math.floor(days.length / 2)]?.day ? fmtShortDay(days[Math.floor(days.length / 2)].day) : "";
+  const lastDay = days[days.length - 1]?.day ? fmtShortDay(days[days.length - 1].day) : "";
+
+  return `
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-title">Activité sur 14 jours</div>
+          <div class="card-sub num">${isTok ? `${fmtCompact(total14)} tokens` : `${fmtInt(total14)} requêtes`} au total · pic ${isTok ? fmtCompact(maxDay) : fmtInt(maxDay)}/jour</div>
+        </div>
+        <div class="seg" role="group" aria-label="Métrique du graphique">
+          <button type="button" class="seg-btn ${!isTok ? "active" : ""}" data-chart-metric="req">Requêtes</button>
+          <button type="button" class="seg-btn ${isTok ? "active" : ""}" data-chart-metric="tok">Tokens</button>
+        </div>
+      </div>
+      ${total14 === 0 ? `<div class="empty" style="padding:18px 0">Aucune activité enregistrée sur les 14 derniers jours.</div>` : `
+        <div class="chart-wrap">
+          <div class="chart-bars">
+            ${days.map((d, idx) => {
+              const val = dayVal(d);
+              if (val <= 0) {
+                return `<div class="day-col" data-day-idx="${idx}"><div class="bar-empty"></div></div>`;
+              }
+              const hPct = Math.max(5, Math.round((val / maxDay) * 100));
+              const segs = provOrder
+                .map((pid) => {
+                  const v = provVal(d.by_provider?.[pid]);
+                  if (v <= 0) return "";
+                  const share = (v / val) * 100;
+                  const color = provMap[pid]?.accent || "#6366f1";
+                  return `<div class="bar-seg" style="height:${share.toFixed(1)}%;background:${esc(color)}"></div>`;
+                })
+                .join("");
+              return `<div class="day-col" data-day-idx="${idx}"><div class="bar-stack" style="height:${hPct}%">${segs}</div></div>`;
+            }).join("")}
+          </div>
+          <div class="chart-axis">
+            <span>${esc(firstDay)}</span>
+            <span>${esc(midDay)}</span>
+            <span>${esc(lastDay)}</span>
+          </div>
+        </div>
+        ${provOrder.length ? `
+          <div class="legend">
+            ${provOrder.map((pid) => `
+              <span class="legend-item">
+                <span class="dot" style="background:${esc(provMap[pid]?.accent || "#6366f1")}"></span>
+                <span>${esc(provMap[pid]?.name || pid)}</span>
+              </span>`).join("")}
+          </div>` : ""}
+      `}
+    </div>`;
+}
+
+function renderUnconfiguredPanel(unconfigured) {
+  const groups = [
+    ["Gratuits", unconfigured.filter((p) => p.tier === "free")],
+    ["Locaux", unconfigured.filter((p) => p.tier === "local")],
+    ["API / Payants", unconfigured.filter((p) => p.tier !== "free" && p.tier !== "local")],
+  ].filter(([, items]) => items.length > 0);
+
+  return `
+    <div class="unconf-wrap">
+      <div class="card-sub">Ajoutez une clé dans <span class="mono">~/.gemini/config/free-router.env</span> pour activer un provider supplémentaire :</div>
+      ${groups.map(([title, items]) => `
+        <div class="unconf-group">
+          <div class="sys-k">${esc(title)} (${items.length})</div>
+          <div class="unconf-chips">
+            ${items.map((p) => `<span class="unconf-chip">${esc(p.name)}</span>`).join("")}
+          </div>
+        </div>`).join("")}
+    </div>`;
+}
+
+function renderProvidersView(snap) {
+  const configured = (snap.providers || [])
+    .filter((p) => p.configured)
+    .sort((a, b) => providerScore(b) - providerScore(a));
+  const unconfigured = (snap.providers || []).filter((p) => !p.configured);
+  const maxToday = Math.max(1, ...configured.map((p) => p.today || 0));
+  const provMap = Object.fromEntries((snap.providers || []).map((p) => [p.id, p]));
+
+  return `
+    ${configured.length
+      ? `<div class="prov-grid">${configured.map((p) => renderProviderCard(p, maxToday)).join("")}</div>`
+      : `<div class="card"><div class="empty">Aucun provider configuré. Ajoutez vos clés dans <span class="mono">~/.gemini/config/free-router.env</span>.</div></div>`}
+    ${renderHistoryChart(snap.history, provMap)}
+    ${state.showUnconfigured && unconfigured.length ? renderUnconfiguredPanel(unconfigured) : ""}
+    <div class="footer-bar">
+      <div>
+        ${unconfigured.length ? `<button type="button" class="link-btn" id="toggle-unconf">${state.showUnconfigured ? "Masquer les providers non configurés" : `+ ${unconfigured.length} providers disponibles non configurés`}</button>` : ""}
+      </div>
+      <div>${snap.system?.smart_routing ? "Routage intelligent actif" : "Routage standard"} · synchro auto 20 s</div>
+    </div>`;
+}
+
+/* ---------- Rendering: Tab 2 (Models) ---------- */
+
+function getFilteredModels(snap) {
+  const q = state.modelSearch.trim().toLowerCase();
+  let rows = (snap.models || []).slice();
+  if (state.selectedProvider) {
+    rows = rows.filter((m) => m.provider === state.selectedProvider);
+  }
+  if (state.modelFilter === "active") {
+    rows = rows.filter((m) => (m.total || 0) > 0);
+  } else if (state.modelFilter === "alert") {
+    rows = rows.filter(isModelAlert);
+  } else if (state.modelFilter === "healthy") {
+    rows = rows.filter((m) => m.bench_status === "healthy");
+  } else if (state.modelFilter === "degraded") {
+    rows = rows.filter(isModelDegraded);
+  }
+  if (q) {
+    rows = rows.filter((m) =>
+      (m.label || "").toLowerCase().includes(q) ||
+      (m.provider || "").toLowerCase().includes(q) ||
+      (m.go_tier || "").toLowerCase().includes(q)
+    );
+  }
+  const { key, dir } = state.modelSort;
+  const mul = dir === "asc" ? 1 : -1;
+  rows.sort((a, b) => {
+    const getVal = (m) => {
+      if (key === "last_used") return m.last_used > 0 ? m.last_used : null;
+      return m[key];
+    };
+    const va = getVal(a);
+    const vb = getVal(b);
+    if (va == null && vb == null) {
+      return ((b.total || 0) - (a.total || 0)) || String(a.label || "").localeCompare(String(b.label || ""));
+    }
+    if (va == null) return 1;
+    if (vb == null) return -1;
+    if (typeof va === "string") return va.localeCompare(String(vb)) * mul;
+    const diff = (Number(va) - Number(vb)) * mul;
+    return diff !== 0 ? diff : ((b.total || 0) - (a.total || 0));
+  });
+  return rows;
+}
+
+function renderModelRows(rows, provMap) {
+  if (!rows.length) {
+    return `<tr><td colspan="3" class="empty">Aucun modèle ne correspond aux filtres.</td></tr>`;
+  }
+  return rows.map((m) => {
+    const p = provMap[m.provider];
+    const cd = liveCooldown(m.cooldown_s);
+    const tok = (m.in_tok || 0) + (m.out_tok || 0);
+    const lastOk = Number(m.last_ok || 0);
+    const lastErr = Number(m.last_err || 0);
+    const errAgeS = lastErr > 0 ? Math.max(0, Date.now() / 1000 - lastErr) : Infinity;
+    const isErrLast = m.err > 0 && lastErr > lastOk;
+    const isErrActive = isErrLast && ((m.fail_streak || 0) > 0 || errAgeS < 1800);
+
+    const tags = [];
+    tags.push(`<span>${esc(p?.name || m.provider)}</span>`);
+    const gt = goTierLabel(m.go_tier);
+    if (gt) tags.push(`<span class="mini-badge ${gt[1]}">${esc(gt[0])}</span>`);
+    if (m.vision) tags.push(`<span class="mini-badge">Vision</span>`);
+    const bb = benchBadge(m.bench_status);
+    if (bb) tags.push(`<span class="mini-badge ${bb[1]}">${esc(bb[0])}</span>`);
+
+    let sub = "";
+    if (cd > 0) {
+      const rTxt = translateReason(m.cooldown_reason || m.last_err_reason);
+      sub = `<div class="m-sub warn num">En pause <span data-cd-sec="${esc(m.cooldown_s)}">${fmtDuration(cd)}</span>${rTxt ? ` · ${esc(rTxt)}` : ""}</div>`;
+    } else if (isErrActive && m.last_err_reason) {
+      sub = `<div class="m-sub err">${esc(translateReason(m.last_err_reason))}</div>`;
+    } else if (isErrLast && m.last_err_reason) {
+      sub = `<div class="m-sub dim">Dernier échec : ${esc(translateReason(m.last_err_reason))}</div>`;
+    }
+
+    const useRecent = (m.recent_total || 0) > 0;
+    const shownOk = useRecent ? (m.recent_ok || 0) : (m.ok || 0);
+    const shownTotal = useRecent ? (m.recent_total || 0) : (m.total || 0);
+    const titleParts = [];
+    if (useRecent) titleParts.push(`3 derniers jours : ${m.recent_ok}/${m.recent_total}`);
+    if (m.total > 0) titleParts.push(`Cumul : ${m.ok}/${m.total}`);
+    if (m.last_err_reason && m.err > 0) titleParts.push(`Dernière erreur : ${translateReason(m.last_err_reason)} (${fmtAgo(lastErr)})`);
+    const callsTitle = titleParts.length ? ` title="${esc(titleParts.join(" · "))}"` : "";
+
+    return `
+      <tr>
+        <td class="col-model">
+          <div class="m-main">
+            <span class="dot" style="background:${esc(p?.accent || "#6366f1")}"></span>
+            <span class="m-id" title="${esc(m.label)}">${esc(m.model_id || m.label)}</span>
+          </div>
+          <div class="m-meta">${tags.join("")}</div>
+          ${sub}
+        </td>
+        <td class="col-calls num"${callsTitle}>
+          ${shownTotal > 0 ? `<strong>${fmtInt(shownOk)}</strong><span class="dim">/${fmtInt(shownTotal)}</span>` : `<span class="dim">—</span>`}
+          ${tok > 0 ? `<div class="m-sub">${fmtCompact(tok)} tok</div>` : ""}
+        </td>
+        <td class="col-recent num">
+          ${m.last_used ? `<span data-ago-ts="${esc(m.last_used)}">${fmtAgo(m.last_used)}</span>` : `<span class="dim">—</span>`}
+        </td>
+      </tr>`;
+  }).join("");
+}
+
+function renderModelsView(snap) {
+  const all = snap.models || [];
+  const provMap = Object.fromEntries((snap.providers || []).map((p) => [p.id, p]));
+  const configured = (snap.providers || []).filter((p) => p.configured);
+  const rows = getFilteredModels(snap);
+  const arrow = (k) => state.modelSort.key === k ? (state.modelSort.dir === "asc" ? " ↑" : " ↓") : "";
+
+  const counts = {
+    all: all.length,
+    active: all.filter((m) => (m.total || 0) > 0).length,
+    alert: all.filter(isModelAlert).length,
+    healthy: all.filter((m) => m.bench_status === "healthy").length,
+    degraded: all.filter(isModelDegraded).length,
+  };
+  const qPills = [
+    ["all", "Tous", counts.all],
+    ["active", "Utilisés", counts.active],
+    ["alert", "En alerte", counts.alert],
+    ["healthy", "Sains", counts.healthy],
+    ["degraded", "Dégradés", counts.degraded],
+  ];
+
+  return `
+    <div class="quick-pills">
+      ${qPills.map(([id, lbl, cnt]) => `
+        <button type="button" class="q-filter num ${state.modelFilter === id ? "active" : ""}" data-mfilter="${id}">
+          <span>${lbl}</span><span class="dim">${cnt}</span>
+        </button>`).join("")}
+    </div>
+    <div class="filters">
+      <input class="input" id="model-search" type="search" placeholder="Rechercher un modèle, provider ou tier…" value="${esc(state.modelSearch)}" />
+      <select class="select" id="model-prov" aria-label="Filtrer par provider">
+        <option value="">Tous les providers</option>
+        ${configured.map((p) => `<option value="${esc(p.id)}" ${state.selectedProvider === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
+      </select>
+      ${state.selectedProvider ? `<button type="button" class="btn sm" id="clear-prov">✕ ${esc(provMap[state.selectedProvider]?.name || state.selectedProvider)}</button>` : ""}
+      <span class="filter-count num" id="model-count">${rows.length} / ${all.length} modèles</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th class="col-model" data-sort="model_id">Modèle${arrow("model_id")}</th>
+            <th class="col-calls" data-sort="total">Appels${arrow("total")}</th>
+            <th class="col-recent" data-sort="last_used">Dernière utilisation${arrow("last_used")}</th>
+          </tr>
+        </thead>
+        <tbody id="models-tbody">
+          ${renderModelRows(rows, provMap)}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+/* ---------- Rendering: Tab 3 (Chains & System) ---------- */
+
+function renderChainModelRow(lbl, idx, modelMap, provMap, isNext) {
+  const m = modelMap[lbl];
+  const provId = m?.provider || (lbl.includes("/") ? lbl.split("/", 1)[0] : "");
+  const modelId = m?.model_id || (lbl.includes("/") ? lbl.slice(lbl.indexOf("/") + 1) : lbl);
+  const p = provMap[provId];
+  const cd = m ? liveCooldown(m.cooldown_s) : 0;
+  const provBlocked = Boolean(p?.pacing?.hard_block || (p && liveCooldown(p.cooldown_s) > 0));
+  const gt = goTierLabel(m?.go_tier);
+  const bb = benchBadge(m?.bench_status);
+  let statusPill = "";
+  if (isNext) {
+    statusPill = `<span class="pill ok">Prochain</span>`;
+  } else if (cd > 0) {
+    statusPill = `<span class="pill warn num">Pause <span data-cd-sec="${esc(m.cooldown_s)}">${fmtDuration(cd)}</span></span>`;
+  } else if (provBlocked) {
+    statusPill = `<span class="pill err">Provider bloqué</span>`;
+  } else if (bb && (m?.bench_status === "degraded_temp" || m?.bench_status === "unhealthy" || m?.bench_status === "hard_dead")) {
+    statusPill = `<span class="pill ${bb[1]}">${esc(bb[0])}</span>`;
+  }
+
+  return `
+    <div class="chain-row ${isNext ? "next-up" : ""}" data-chain-model="${esc(modelId)}" data-chain-prov="${esc(provId)}" title="Ouvrir ce modèle dans l'onglet Modèles">
+      <div class="chain-left">
+        <span class="chain-rank num">#${idx + 1}</span>
+        <span class="dot" style="background:${esc(p?.accent || "#6366f1")}"></span>
+        <div style="min-width:0">
+          <div class="m-id">${esc(modelId)}</div>
+          <div class="m-meta">
+            <span>${esc(p?.name || provId)}</span>
+            ${gt ? `<span class="mini-badge ${gt[1]}">${esc(gt[0])}</span>` : ""}
+            ${bb && m?.bench_status === "healthy" ? `<span class="mini-badge ok">Sain</span>` : ""}
+          </div>
+        </div>
+      </div>
+      <div class="chain-right num">
+        ${statusPill}
+      </div>
+    </div>`;
+}
+
+function renderChainsView(snap) {
+  const chains = snap.chains || [];
+  const provMap = Object.fromEntries((snap.providers || []).map((p) => [p.id, p]));
+  const modelMap = Object.fromEntries((snap.models || []).map((m) => [m.label, m]));
+  const activeChain = chains.find((c) => c.id === state.selectedChain) || chains[0];
+
+  const isEligible = (lbl) => {
+    const m = modelMap[lbl];
+    const provId = m?.provider || (lbl.includes("/") ? lbl.split("/", 1)[0] : "");
+    const p = provMap[provId];
+    if (m && liveCooldown(m.cooldown_s) > 0) return false;
+    if (p && (liveCooldown(p.cooldown_s) > 0 || p.pacing?.hard_block)) return false;
+    if (m && (m.bench_status === "unhealthy" || m.bench_status === "hard_dead")) return false;
+    return true;
+  };
+
+  let chainHtml = `<div class="empty">Aucune chaîne configurée.</div>`;
+  if (activeChain) {
+    const prims = activeChain.primary || [];
+    const fbs = activeChain.fallback || [];
+    const nextIdx = prims.findIndex(isEligible);
+    chainHtml = `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <div class="card-title">Chaîne « ${esc(activeChain.label)} »</div>
+            <div class="card-sub num">${prims.length} prioritaires · ${fbs.length} secours</div>
+          </div>
+          <div class="quick-pills">
+            ${chains.map((c) => `
+              <button type="button" class="q-filter ${c.id === activeChain.id ? "active" : ""}" data-chain-id="${esc(c.id)}">
+                ${esc(c.label)}
+              </button>`).join("")}
+          </div>
+        </div>
+        <div class="chain-list">
+          ${prims.length
+            ? prims.map((lbl, i) => renderChainModelRow(lbl, i, modelMap, provMap, i === nextIdx)).join("")
+            : `<div class="empty" style="padding:14px 0">Aucun modèle prioritaire défini.</div>`}
+        </div>
+        ${fbs.length ? `
+          <div style="margin-top:4px">
+            <button type="button" class="link-btn" id="toggle-fb">
+              ${state.showFallbacks ? "Masquer les modèles de secours" : `Afficher les ${fbs.length} modèles de secours`}
+            </button>
+          </div>
+          ${state.showFallbacks ? `
+            <div class="chain-list">
+              ${fbs.map((lbl, i) => renderChainModelRow(lbl, i, modelMap, provMap, false)).join("")}
+            </div>` : ""}` : ""}
+      </div>`;
+  }
+
+  const sys = snap.system || {};
+  const bs = sys.bench_summary || {};
+  const bTot = Math.max(1, Number(bs.total || 0));
+  const bUnhealthy = (bs.unhealthy || 0) + (bs.hard_dead || 0);
+  const timers = sys.timers || [];
+  const changes = sys.last_changes || [];
+
+  return `
+    ${chainHtml}
+    <div class="card">
+      <div class="card-head">
+        <div>
+          <div class="card-title">État du système & benchmarks</div>
+          <div class="card-sub">${sys.smart_routing ? "Routage intelligent actif" : "Routage standard"} · ${sys.artificial_analysis_configured ? "Artificial Analysis actif" : "Artificial Analysis non configuré"}</div>
+        </div>
+        <span class="pill ${sys.smart_routing ? "ok" : "neutral"}">${sys.smart_routing ? "Auto-optimisé" : "Manuel"}</span>
+      </div>
+      <div class="sys-grid">
+        <div class="sys-box">
+          <div class="sys-k">Santé benchmark (${bs.total || 0} modèles)</div>
+          <div class="bench-bar">
+            ${bs.healthy ? `<div style="width:${(bs.healthy / bTot) * 100}%;background:var(--ok)"></div>` : ""}
+            ${bs.ok ? `<div style="width:${(bs.ok / bTot) * 100}%;background:var(--info)"></div>` : ""}
+            ${bs.degraded_temp ? `<div style="width:${(bs.degraded_temp / bTot) * 100}%;background:var(--warn)"></div>` : ""}
+            ${bUnhealthy ? `<div style="width:${(bUnhealthy / bTot) * 100}%;background:var(--err)"></div>` : ""}
+          </div>
+          <div class="card-sub num">
+            <span class="ok-tx">${bs.healthy || 0} sains</span> ·
+            <span class="info-tx">${bs.ok || 0} OK</span> ·
+            <span class="warn-tx">${bs.degraded_temp || 0} dégradés</span>${bUnhealthy ? ` · <span class="err-tx">${bUnhealthy} HS</span>` : ""}
+          </div>
+        </div>
+        <div class="sys-box">
+          <div class="sys-k">Synchronisation</div>
+          <div class="card-sub">Dernière synchro : <strong style="color:var(--tx-1)">${fmtAgo(sys.last_sync)}</strong></div>
+          <div class="card-sub">Dernier benchmark : <strong style="color:var(--tx-1)">${fmtAgo(sys.last_bench)}</strong> (${sys.history_runs || 0} run${(sys.history_runs || 0) > 1 ? "s" : ""})</div>
+        </div>
+      </div>
+      ${timers.length ? `
+        <div class="sys-box">
+          <div class="sys-k">Tâches planifiées (systemd)</div>
+          ${timers.map((t) => `
+            <div class="timer-row">
+              <strong>${esc(t.label || t.unit)}</strong>
+              <span class="card-sub num">
+                ${t.next_in ? `Prochain : ${esc(t.next_in)}` : ""}${t.next_in && t.last_ago ? " · " : ""}${t.last_ago ? `Dernier : ${esc(t.last_ago)}` : ""}
+              </span>
+            </div>`).join("")}
+        </div>` : ""}
+      ${changes.length ? `
+        <div class="sys-box">
+          <div class="sys-k">Derniers ajustements automatiques</div>
+          <ul class="change-list">
+            ${changes.slice(0, 6).map((c) => `<li>${esc(c.length > 140 ? `${c.slice(0, 138)}…` : c)}</li>`).join("")}
+          </ul>
+        </div>` : ""}
+    </div>`;
+}
+
+/* ---------- Main Render ---------- */
+
+function render() {
+  if (state.error) {
+    rootEl.innerHTML = `
+      <div class="card">
+        <div class="empty err-tx">Impossible de charger Free Router : ${esc(state.error)}</div>
+        <div style="text-align:center"><button type="button" class="btn" id="btn-retry-boot">Réessayer</button></div>
+      </div>`;
+    document.getElementById("btn-retry-boot")?.addEventListener("click", () => fetchSnapshot(false));
+    return;
+  }
+
+  const snap = state.snap;
+  if (!snap) {
+    rootEl.innerHTML = `<div class="loading">Chargement de Free Router…</div>`;
+    return;
+  }
+
+  const s = snap.summary || {};
+  const todayTok = (s.today_in_tok || 0) + (s.today_out_tok || 0);
+  const allTok = (s.total_in_tok || 0) + (s.total_out_tok || 0);
+  const activeCds = (snap.cooldowns || []).filter((c) => liveCooldown(c.remaining_s) > 0).length;
+  const configured = (snap.providers || []).filter((p) => p.configured);
+  const canTools = hasServerTools();
+
+  let bodyHtml = "";
+  if (state.view === "providers") bodyHtml = renderProvidersView(snap);
+  else if (state.view === "models") bodyHtml = renderModelsView(snap);
+  else bodyHtml = renderChainsView(snap);
+
+  rootEl.innerHTML = `
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-mark">FR</div>
+        <div>
+          <div class="brand-title">Free Router</div>
+          <div class="brand-sub">
+            <span class="dot ${activeCds > 0 ? "warn" : "ok"}"></span>
+            <span class="num">${s.configured_providers || configured.length} APIs actives · mis à jour <span data-ago-ts="${esc(snap.snapshot_ts)}">${fmtAgo(snap.snapshot_ts)}</span></span>
+          </div>
+        </div>
+      </div>
+      <div class="controls">
+        <div class="seg" role="tablist">
+          <button type="button" class="seg-btn ${state.view === "providers" ? "active" : ""}" role="tab" aria-selected="${state.view === "providers"}" data-view="providers">Aperçu</button>
+          <button type="button" class="seg-btn ${state.view === "models" ? "active" : ""}" role="tab" aria-selected="${state.view === "models"}" data-view="models">Modèles (${(snap.models || []).length})</button>
+          <button type="button" class="seg-btn ${state.view === "chains" ? "active" : ""}" role="tab" aria-selected="${state.view === "chains"}" data-view="chains">Chaînes</button>
+        </div>
+        ${canTools ? `
+          <button type="button" class="btn" id="btn-refresh" ${state.busyRefresh ? "disabled" : ""} title="Rafraîchir les quotas en direct">
+            <span class="${state.busyRefresh ? "spin" : ""}">↻</span> Actualiser
+          </button>
+          ${activeCds > 0 ? `
+            <button type="button" class="btn warn num" id="btn-reset" ${state.busyReset ? "disabled" : ""} title="Lever toutes les pauses actives">
+              Lever pauses (${activeCds})
+            </button>` : ""}` : ""}
+      </div>
+    </div>
+
+    ${renderBanners(snap)}
+
+    <div class="summary">
+      <div class="stat">
+        <div class="stat-label">Aujourd'hui</div>
+        <div class="stat-val num">
+          <span>${fmtInt(s.requests_today)}</span>
+          <span class="stat-unit">requêtes</span>
+          ${s.rpm_60s > 0 ? `<span class="pill info">${s.rpm_60s} /min</span>` : ""}
+        </div>
+        <div class="stat-sub num">
+          <span>${todayTok > 0 ? `${fmtCompact(todayTok)} tok aujourd'hui` : `${fmtCompact(allTok)} tok cumulés`}</span>
+          <span>· ${s.active_today_providers || 0}/${s.configured_providers || 0} APIs</span>
+          ${activeCds > 0 ? `<button type="button" class="pill warn clickable" id="kpi-cd">${activeCds} en pause</button>` : ""}
+        </div>
+      </div>
+      <div class="stat">
+        <div class="stat-label">Quotas en direct</div>
+        ${renderQuotaChips(configured)}
+      </div>
+    </div>
+
+    ${bodyHtml}
+  `;
+
+  bindEvents(snap);
+}
+
+/* ---------- Event Wiring & Tooltip ---------- */
+
+function bindEvents(snap) {
+  rootEl.querySelectorAll("[data-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.view;
+      if (next && next !== state.view) {
+        state.view = next;
+        render();
+      }
+    });
+  });
+
+  document.getElementById("btn-refresh")?.addEventListener("click", callRefreshQuotas);
+  document.getElementById("btn-reset")?.addEventListener("click", callResetCooldowns);
+  document.getElementById("btn-reset-banner")?.addEventListener("click", callResetCooldowns);
+  document.getElementById("btn-retry-sync")?.addEventListener("click", () => fetchSnapshot(false));
+
+  document.getElementById("kpi-cd")?.addEventListener("click", () => {
+    state.selectedProvider = "";
+    state.modelFilter = "alert";
+    state.view = "models";
+    render();
+  });
+
+  rootEl.querySelectorAll("[data-jump-prov]").forEach((el) => {
+    el.addEventListener("click", () => {
+      state.selectedProvider = el.dataset.jumpProv || "";
+      state.modelFilter = el.dataset.jumpAlert === "1" ? "alert" : "all";
+      state.view = "models";
+      render();
+    });
+  });
+
+  rootEl.querySelectorAll(".p-card[data-provider]").forEach((card) => {
+    card.addEventListener("click", () => {
+      state.selectedProvider = card.dataset.provider || "";
+      state.modelFilter = "all";
+      state.view = "models";
+      render();
+    });
+  });
+
+  document.getElementById("toggle-unconf")?.addEventListener("click", () => {
+    state.showUnconfigured = !state.showUnconfigured;
+    render();
+  });
+
+  rootEl.querySelectorAll("[data-chart-metric]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const m = btn.dataset.chartMetric;
+      if (m && m !== state.chartMetric) {
+        state.chartMetric = m;
+        render();
+      }
+    });
+  });
+
+  // Models tab events
+  rootEl.querySelectorAll("[data-mfilter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.modelFilter = btn.dataset.mfilter || "all";
+      render();
+    });
+  });
+
+  const searchInput = document.getElementById("model-search");
+  if (searchInput) {
+    const provMap = Object.fromEntries((snap.providers || []).map((p) => [p.id, p]));
+    searchInput.addEventListener("input", (e) => {
+      state.modelSearch = e.target.value;
+      const rows = getFilteredModels(snap);
+      const tbody = document.getElementById("models-tbody");
+      const countEl = document.getElementById("model-count");
+      if (tbody) tbody.innerHTML = renderModelRows(rows, provMap);
+      if (countEl) countEl.textContent = `${rows.length} / ${(snap.models || []).length} modèles`;
+    });
+    searchInput.addEventListener("blur", flushPendingRender);
+  }
+
+  const provSel = document.getElementById("model-prov");
+  if (provSel) {
+    provSel.addEventListener("change", (e) => {
+      state.selectedProvider = e.target.value;
+      render();
+    });
+    provSel.addEventListener("blur", flushPendingRender);
+  }
+
+  document.getElementById("clear-prov")?.addEventListener("click", () => {
+    state.selectedProvider = "";
+    render();
+  });
+
+  rootEl.querySelectorAll("th[data-sort]").forEach((th) => {
+    th.addEventListener("click", () => {
+      const k = th.dataset.sort;
+      if (state.modelSort.key === k) {
+        state.modelSort.dir = state.modelSort.dir === "asc" ? "desc" : "asc";
+      } else {
+        state.modelSort.key = k;
+        state.modelSort.dir = k === "model_id" ? "asc" : "desc";
+      }
+      render();
+    });
+  });
+
+  // Chains tab events
+  rootEl.querySelectorAll("[data-chain-id]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.selectedChain = btn.dataset.chainId || "analyze";
+      state.showFallbacks = false;
+      render();
+    });
+  });
+
+  document.getElementById("toggle-fb")?.addEventListener("click", () => {
+    state.showFallbacks = !state.showFallbacks;
+    render();
+  });
+
+  rootEl.querySelectorAll(".chain-row[data-chain-model]").forEach((row) => {
+    row.addEventListener("click", () => {
+      state.selectedProvider = row.dataset.chainProv || "";
+      state.modelSearch = row.dataset.chainModel || "";
+      state.modelFilter = "all";
+      state.view = "models";
+      render();
+    });
+  });
+
+  // 14-day chart tooltip
+  const provMap = Object.fromEntries((snap.providers || []).map((p) => [p.id, p]));
+  rootEl.querySelectorAll(".day-col[data-day-idx]").forEach((col) => {
+    const idx = Number(col.dataset.dayIdx);
+    const day = (snap.history || [])[idx];
+    if (!day) return;
+    col.addEventListener("mouseenter", (e) => {
+      const tok = (day.in_tok || 0) + (day.out_tok || 0);
+      const topProvs = Object.entries(day.by_provider || {})
+        .sort((a, b) => (b[1]?.req || 0) - (a[1]?.req || 0))
+        .slice(0, 5);
+      tooltipEl.innerHTML = `
+        <div class="tt-title">${esc(fmtShortDay(day.day))} <span class="dim">(${esc(day.day)})</span></div>
+        <div class="tt-row num"><span>Requêtes</span><strong>${fmtInt(day.req)}</strong></div>
+        ${(day.ok || day.err) ? `<div class="tt-row num"><span>Succès / Erreurs</span><span><span class="ok-tx">${fmtInt(day.ok)}</span> / <span class="${day.err ? "err-tx" : "dim"}">${fmtInt(day.err)}</span></span></div>` : ""}
+        ${tok > 0 ? `<div class="tt-row num"><span>Tokens</span><span>${fmtCompact(tok)}</span></div>` : ""}
+        ${topProvs.length ? `<div style="border-top:1px solid var(--bd-2);margin-top:5px;padding-top:4px">${topProvs.map(([pid, row]) => `
+          <div class="tt-row num">
+            <span><span class="dot" style="background:${esc(provMap[pid]?.accent || "#6366f1")};margin-right:4px"></span>${esc(provMap[pid]?.name || pid)}</span>
+            <span>${fmtInt(row.req)}</span>
+          </div>`).join("")}</div>` : ""}`;
+      tooltipEl.classList.add("show");
+      positionTooltip(e);
+    });
+    col.addEventListener("mousemove", positionTooltip);
+    col.addEventListener("mouseleave", () => tooltipEl.classList.remove("show"));
+  });
+}
+
+function positionTooltip(e) {
+  const pad = 12;
+  const rect = tooltipEl.getBoundingClientRect();
+  let x = e.clientX + 12;
+  let y = e.clientY - rect.height - 10;
+  if (x + rect.width > window.innerWidth - pad) x = e.clientX - rect.width - 12;
+  if (y < pad) y = e.clientY + 14;
+  x = Math.max(pad, Math.min(x, window.innerWidth - rect.width - pad));
+  y = Math.max(pad, Math.min(y, window.innerHeight - rect.height - pad));
+  tooltipEl.style.left = `${x}px`;
+  tooltipEl.style.top = `${y}px`;
+}
+
+/* ---------- Live In-Place Ticker & State Updates ---------- */
+
+function tickLiveNodes() {
+  if (!state.snap) return;
+  let expiredAny = false;
+  rootEl.querySelectorAll("[data-cd-sec]").forEach((el) => {
+    const base = Number(el.dataset.cdSec || 0);
+    const rem = liveCooldown(base);
+    el.textContent = rem > 0 ? fmtDuration(rem) : "terminée";
+    if (base > 0 && rem <= 0) expiredAny = true;
+  });
+  rootEl.querySelectorAll("[data-ago-ts]").forEach((el) => {
+    const ts = Number(el.dataset.agoTs || 0);
+    if (ts > 0) el.textContent = fmtAgo(ts);
+  });
+  if (expiredAny && !state.cdRefreshScheduled && !state.busyRefresh && !state.busyReset && hasServerTools()) {
+    state.cdRefreshScheduled = true;
+    setTimeout(() => {
+      state.cdRefreshScheduled = false;
+      fetchSnapshot(true);
+    }, 1200);
+  }
+}
+
+function flushPendingRender() {
+  if (state.pendingRender && !isUserEditingControl()) {
+    state.pendingRender = false;
+    render();
+  }
+}
+
+function applySnapshot(snap, { fromBackground = false } = {}) {
+  if (!snap || typeof snap !== "object") return;
+  state.snap = snap;
+  state.error = "";
+  state.netError = "";
+  state.lastClientSyncMs = Date.now();
+
+  if (!state.initialApplied) {
+    state.initialApplied = true;
+    if (snap.initial_provider) {
+      state.selectedProvider = String(snap.initial_provider).toLowerCase();
+      state.view = "models";
+    } else if (snap.initial_tab && ["providers", "models", "chains"].includes(snap.initial_tab)) {
+      state.view = snap.initial_tab;
+    }
+  }
+
+  if (fromBackground && isUserEditingControl()) {
+    state.pendingRender = true;
+    return;
+  }
+  state.pendingRender = false;
+  render();
+}
+
+async function fetchSnapshot(silent = true) {
+  if (!hasServerTools()) return;
+  try {
+    const res = await app.callServerTool({ name: "app_get_snapshot", arguments: {} });
+    if (res?.isError) throw new Error(res.content?.[0]?.text || "Erreur serveur");
+    if (res?.structuredContent) applySnapshot(res.structuredContent, { fromBackground: silent });
+  } catch (err) {
+    const msg = err?.message || String(err);
+    if (!state.snap) {
+      state.error = msg;
+      render();
+    } else if (!silent) {
+      state.netError = msg;
+      showToast(`Erreur : ${msg}`);
+      render();
+    }
+  }
+}
+
+async function callRefreshQuotas() {
+  if (state.busyRefresh || !hasServerTools()) return;
+  state.busyRefresh = true;
+  render();
+  try {
+    const res = await app.callServerTool({ name: "app_refresh_quotas", arguments: {} });
+    if (res?.isError) throw new Error(res.content?.[0]?.text || "Échec du rafraîchissement");
+    if (res?.structuredContent) applySnapshot(res.structuredContent);
+    showToast("Quotas live actualisés");
+  } catch (err) {
+    const msg = err?.message || String(err);
+    state.netError = msg;
+    showToast(`Erreur : ${msg}`);
+  } finally {
+    state.busyRefresh = false;
+    render();
+  }
+}
+
+async function callResetCooldowns() {
+  if (state.busyReset || !hasServerTools()) return;
+  state.busyReset = true;
+  render();
+  try {
+    const res = await app.callServerTool({ name: "app_reset_cooldowns", arguments: {} });
+    if (res?.isError) throw new Error(res.content?.[0]?.text || "Échec de la réinitialisation");
+    if (res?.structuredContent) applySnapshot(res.structuredContent);
+    showToast("Toutes les pauses ont été levées");
+  } catch (err) {
+    showToast(`Erreur : ${err?.message || err}`);
+  } finally {
+    state.busyReset = false;
+    render();
+  }
+}
+
+/* ---------- MCP Host Theme & Lifecycle ---------- */
+
+function applyThemeContext(ctx) {
+  if (!ctx) return;
+  if (ctx.theme) {
+    applyDocumentTheme(ctx.theme);
+    document.documentElement.dataset.theme = ctx.theme;
+  }
+  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx.styles?.css?.fonts) applyHostFonts(ctx.styles.css.fonts);
+}
+
+app.ontoolinput = ({ arguments: args }) => {
+  state.initialApplied = false;
+  if (args?.provider) {
+    state.selectedProvider = String(args.provider).trim().toLowerCase();
+    state.view = "models";
+    state.initialApplied = true;
+  } else if (args?.tab && ["providers", "models", "chains"].includes(args.tab)) {
+    state.view = args.tab;
+    state.initialApplied = true;
+  }
+};
+
+app.ontoolresult = (result) => {
+  if (result?.structuredContent) applySnapshot(result.structuredContent);
+};
+
+app.ontoolcancelled = () => {
+  state.busyRefresh = false;
+  state.busyReset = false;
+  render();
+};
+
+app.onhostcontextchanged = applyThemeContext;
+
+async function boot() {
+  try {
+    await app.connect();
+    applyThemeContext(app.getHostContext());
+    if (!state.snap) await fetchSnapshot(true);
+
+    setInterval(() => {
+      if (!state.busyRefresh && !state.busyReset) fetchSnapshot(true);
+    }, 20_000);
+
+    setInterval(tickLiveNodes, 1_000);
+  } catch (err) {
+    state.error = err?.message || String(err);
+    render();
+  }
+}
+
+boot();
+  </script>
+</body>
+</html>

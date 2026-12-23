@@ -20,6 +20,9 @@ export interface QuotaPacing {
   unlockReviewer: boolean
   unlockHeavy: boolean
   rateLimited: boolean
+  paceLimited: boolean
+  monthlyPaceCap: number | null
+  weeklyPaceCap: number | null
   openrouterPaidBlocked: boolean
   tokenWindows: Record<string, TokenWindowPacing>
   reason: string
@@ -38,6 +41,9 @@ export const NORMAL_PACING: QuotaPacing = Object.freeze({
   unlockReviewer: false,
   unlockHeavy: false,
   rateLimited: false,
+  paceLimited: false,
+  monthlyPaceCap: null,
+  weeklyPaceCap: null,
   openrouterPaidBlocked: false,
   tokenWindows: Object.freeze({}),
   reason: "",
@@ -172,15 +178,29 @@ export function readQuotaPacing(quotaPath?: string, nowMs: number = Date.now()):
     return { ...NORMAL_PACING, openrouterPaidBlocked, tokenWindows }
   }
 
+  const paceLimited = go.pace_limited === true
   const rawMode = String(go.mode || "normal")
-  const mode: GoPacingMode =
-    rawMode === "burn_heavy" || rawMode === "burn" || rawMode === "conserve" ? rawMode : "normal"
+  const mode: GoPacingMode = paceLimited
+    ? "conserve"
+    : rawMode === "burn_heavy" || rawMode === "burn" || rawMode === "conserve"
+      ? rawMode
+      : "normal"
+
+  const monthlyPaceCap = typeof go.monthly_pace_cap === "number" && Number.isFinite(go.monthly_pace_cap)
+    ? go.monthly_pace_cap
+    : null
+  const weeklyPaceCap = typeof go.weekly_pace_cap === "number" && Number.isFinite(go.weekly_pace_cap)
+    ? go.weekly_pace_cap
+    : null
 
   return {
     mode,
-    unlockReviewer: mode === "burn" || mode === "burn_heavy" || go.unlock_reviewer === true,
-    unlockHeavy: mode === "burn_heavy" || go.unlock_heavy === true,
+    unlockReviewer: !paceLimited && mode !== "conserve" && (mode === "burn" || mode === "burn_heavy" || go.unlock_reviewer === true),
+    unlockHeavy: !paceLimited && mode !== "conserve" && (mode === "burn_heavy" || go.unlock_heavy === true),
     rateLimited: go.rate_limited === true,
+    paceLimited,
+    monthlyPaceCap,
+    weeklyPaceCap,
     openrouterPaidBlocked,
     tokenWindows,
     reason: typeof go.reason === "string" ? go.reason : "",
