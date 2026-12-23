@@ -43,10 +43,12 @@ DEFAULT_PROVIDER_HARD_RPD_CAPS = common.DEFAULT_PROVIDER_HARD_RPD_CAPS
 CAPPED_RPM_PROVIDERS = set(common.CAPPED_RPM_PROVIDERS)
 
 COOLDOWN_RATE_LIMIT_S = 65.0
+COOLDOWN_CONCURRENCY_429_S = 10.0
 COOLDOWN_PROVIDER_429_S = 60.0
 COOLDOWN_PAYLOAD_S = 15.0
 COOLDOWN_FORBIDDEN_S = 1800.0
 COOLDOWN_NOT_FOUND_S = 21600.0
+PAYMENT_402_WINDOW_S = 900.0
 AUTO_SYNC_DEBOUNCE_S = 1800.0
 AUTO_SYNC_BIN = Path.home() / ".local" / "bin" / "free-router"
 COOLDOWN_TRANSIENT_BASE_S = 90.0
@@ -150,6 +152,7 @@ def _empty_state() -> dict[str, Any]:
         "model_history": {},
         "provider_cooldowns": {},
         "model_cooldowns": {},
+        "provider_402_models": {},
         "model_failures": {},
         "last_used": {},
         "stats": {},
@@ -251,6 +254,24 @@ def _prune_state(state: dict[str, Any], now: float) -> None:
             if not isinstance(entry, dict) or float(entry.get("until", 0.0)) <= now:
                 del cd[name]
 
+    p402 = state.setdefault("provider_402_models", {})
+    if isinstance(p402, dict):
+        cutoff_402 = now - PAYMENT_402_WINDOW_S
+        for prov in list(p402.keys()):
+            models = p402.get(prov)
+            if not isinstance(models, dict):
+                del p402[prov]
+                continue
+            kept = {
+                lbl: float(ts_val)
+                for lbl, ts_val in models.items()
+                if isinstance(ts_val, (int, float)) and float(ts_val) > cutoff_402
+            }
+            if kept:
+                p402[prov] = kept
+            else:
+                del p402[prov]
+
     failures = state.setdefault("model_failures", {})
     state.setdefault("last_used", {})
     state.setdefault("stats", {})
@@ -258,6 +279,49 @@ def _prune_state(state: dict[str, Any], now: float) -> None:
         eff_streak, _ = _decayed_streak(state, lbl, now=now, decay_step_s=FAILURE_STREAK_PRUNE_S)
         if eff_streak == 0:
             failures.pop(lbl, None)
+
+
+def _self_heal_stale_daily_cooldowns(
+    state: dict[str, Any],
+    now: float,
+    *,
+    quota_snapshot: dict[str, Any] | None = None,
+    state_path: Path | None = None,
+) -> bool:
+    """Clear persisted http_429_daily provider cooldowns contradicted by token_windows quota."""
+    p_cd = state.get("provider_cooldowns")
+    if not isinstance(p_cd, dict) or not p_cd:
+        return False
+    healed = False
+    snap = quota_snapshot
+    for prov in list(p_cd.keys()):
+        entry = p_cd.get(prov)
+        if not isinstance(entry, dict) or entry.get("reason") != "http_429_daily":
+            continue
+        if snap is None and state_path == STATE_PATH:
+            try:
+                snap = quota_tracker.read_quota_snapshot(now=now)
+            except Exception:
+                return healed
+        if not isinstance(snap, dict):
+            continue
+        tw_entry = (snap.get("token_windows") or {}).get(prov)
+        if prov not in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and not isinstance(tw_entry, dict):
+            continue
+        try:
+            twp = quota_tracker.compute_token_window_pacing(
+                prov, tw_entry if isinstance(tw_entry, dict) else None, now
+            )
+        except Exception:
+            continue
+        if (
+            twp.get("mode") == "normal"
+            and float(twp.get("daily_pct") or 0.0) < 85.0
+            and not twp.get("hard_block")
+        ):
+            del p_cd[prov]
+            healed = True
+    return healed
 
 
 def _read_state_unlocked(state_path: Path, now: float) -> dict[str, Any]:
@@ -270,6 +334,7 @@ def _read_state_unlocked(state_path: Path, now: float) -> dict[str, Any]:
     except Exception:
         return _empty_state()
     _prune_state(data, now)
+    _self_heal_stale_daily_cooldowns(data, now, state_path=state_path)
     return data
 
 
@@ -729,6 +794,8 @@ def _classify_failure(error_text: str, status_code: int | None, kind: str | None
         or "too many requests" in text
     )
     if is_rate_limit:
+        if common.is_concurrency_429(text):
+            return "http_429_concurrency", COOLDOWN_CONCURRENCY_429_S, False
         is_daily = any(
             tok in text
             for tok in (
@@ -786,6 +853,14 @@ def record_failure(
     prov = provider_from_label(label)
     reason, base_cd, provider_level = _classify_failure(error_text, status_code, kind)
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
+        if reason == "http_429_concurrency":
+            state.setdefault("model_cooldowns", {})[label] = {
+                "until": round(ts + COOLDOWN_CONCURRENCY_429_S, 1),
+                "reason": reason,
+                "streak": 0,
+            }
+            return
+
         failures = state.setdefault("model_failures", {})
         streak = int(failures.get(label, 0)) + 1
         failures[label] = streak
@@ -818,16 +893,37 @@ def record_failure(
             "reason": reason,
             "streak": streak,
         }
+        is_multi_model_402 = False
+        if reason == "http_402":
+            p402 = state.setdefault("provider_402_models", {})
+            models_402 = p402.setdefault(prov, {})
+            models_402[label] = round(ts, 1)
+            cutoff_402 = ts - PAYMENT_402_WINDOW_S
+            models_402 = {
+                lbl: float(t_val)
+                for lbl, t_val in models_402.items()
+                if isinstance(t_val, (int, float)) and float(t_val) > cutoff_402
+            }
+            p402[prov] = models_402
+            is_multi_model_402 = len(models_402) >= 2
+
         if provider_level and (
             (reason == "http_429" and prov in CAPPED_RPM_PROVIDERS)
             or reason in ("http_401", "http_429_daily", "http_429_5h")
             or (
                 reason == "http_402"
                 and (
-                    prov in ("openrouter_paid", "opencode-go")
+                    is_multi_model_402
+                    or prov in ("openrouter_paid", "opencode-go")
                     or any(
                         tok in (error_text or "").lower()
-                        for tok in ("insufficient credits", "spending limit", "account balance", "out of credits")
+                        for tok in (
+                            "insufficient credits",
+                            "spending limit",
+                            "account balance",
+                            "out of credits",
+                            "credit balance",
+                        )
                     )
                 )
             )

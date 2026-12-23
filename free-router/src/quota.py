@@ -672,6 +672,14 @@ def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
     if updated <= 0.0 or (now - updated) > HEADER_STALE_S:
         return {**base, "reason": "stale"}
 
+    if int(entry.get("status_code") or 0) == 402:
+        return {
+            **base,
+            "mode": "conserve",
+            "demote_primary": True,
+            "reason": "http 402 payment required",
+        }
+
     # 1. Monthly/user USD budget headers (e.g. AMD TokenLab $5/month user cap)
     budget_lim = entry.get("budget_limit_usd")
     budget_rem = entry.get("budget_remaining_usd")
@@ -1091,7 +1099,7 @@ def record_response_headers(
     budget_rem = _float_hdr("x-ratelimit-remaining-user-budget-usd")
     raw_budget_reset = low.get("x-ratelimit-reset-user-budget-usd")
 
-    if all(
+    if int(status_code) != 402 and all(
         x is None
         for x in (
             lim_req,

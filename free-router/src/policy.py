@@ -46,9 +46,11 @@ DEFAULT_PROVIDER_TOKEN_WINDOWS: dict[str, dict[str, int]] = {
 DEFAULT_PROVIDER_CONCURRENCY_CAPS: dict[str, int] = {
     "apinex": 1,
     "inferaft": 2,
+    "tokenlab": 2,
 }
 CONCURRENCY_429_PATTERNS: tuple[str, ...] = (
     "at a time",
+    "at most",
     "concurrent",
     "concurrency_limit",
     "in-flight",

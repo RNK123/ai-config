@@ -577,6 +577,161 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         self.assertEqual(cfg.get("contextCapMode"), "auto")
         self.assertEqual(cfg.get("contextCapOldAction"), "archive")
 
+    def test_concurrency_429_does_not_poison_router_state(self) -> None:
+        import time as _time
+
+        state_path = Path(self.tmp.name) / "router-state.json"
+        lock_path = Path(self.tmp.name) / ".router.lock"
+        now_ts = _time.time()
+
+        router.record_failure(
+            "inferaft/deepseek-v4.1-flash",
+            'Rate limit atteint (HTTP 429) sur deepseek-v4.1-flash: {"error":{"message":"Free daily tokens run 2 requests at a time"}}',
+            status_code=429,
+            kind="rate_limit",
+            state_path=state_path,
+            lock_path=lock_path,
+            now=now_ts,
+        )
+        router.record_failure(
+            "tokenlab/Gemma-4-31B-IT",
+            'HTTP 429 sur Gemma-4-31B-IT: {"error":{"message":"Rate limit exceeded: at most 2 requests"}}',
+            status_code=429,
+            kind="rate_limit",
+            state_path=state_path,
+            lock_path=lock_path,
+            now=now_ts,
+        )
+
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        self.assertEqual(st.get("provider_cooldowns"), {})
+        self.assertEqual(st.get("model_failures"), {})
+        self.assertEqual(st.get("stats"), {})
+        self.assertEqual(st.get("provider_history"), {})
+        self.assertEqual(st.get("model_history"), {})
+        for lbl in ("inferaft/deepseek-v4.1-flash", "tokenlab/Gemma-4-31B-IT"):
+            mc = st["model_cooldowns"][lbl]
+            self.assertEqual(mc["reason"], "http_429_concurrency")
+            self.assertLessEqual(mc["until"] - now_ts, 15.0)
+            self.assertEqual(mc["streak"], 0)
+
+    def test_self_heal_stale_http_429_daily_cooldown(self) -> None:
+        import time as _time
+
+        now_ts = _time.time()
+        state = {
+            "provider_cooldowns": {
+                "inferaft": {"reason": "http_429_daily", "until": now_ts + 3600.0},
+            }
+        }
+        healthy_snap = {
+            "token_windows": {
+                "inferaft": {"buckets": {}},
+            }
+        }
+        healed = router._self_heal_stale_daily_cooldowns(state, now_ts, quota_snapshot=healthy_snap)
+        self.assertTrue(healed)
+        self.assertNotIn("inferaft", state["provider_cooldowns"])
+
+        # Should NOT clear if daily_pct >= 85% / conserve mode.
+        state_high = {
+            "provider_cooldowns": {
+                "inferaft": {"reason": "http_429_daily", "until": now_ts + 3600.0},
+            }
+        }
+        minute_bucket = str(int(now_ts // 60))
+        high_snap = {
+            "token_windows": {
+                "inferaft": {
+                    "buckets": {minute_bucket: 4_500_000},
+                }
+            }
+        }
+        healed_high = router._self_heal_stale_daily_cooldowns(state_high, now_ts, quota_snapshot=high_snap)
+        self.assertFalse(healed_high)
+        self.assertIn("inferaft", state_high["provider_cooldowns"])
+
+    def test_http_402_header_mode_and_multi_model_provider_cooldown(self) -> None:
+        import time as _time
+
+        q_path = Path(self.tmp.name) / "quota-state.json"
+        q_lock = Path(self.tmp.name) / ".quota.lock"
+        r_path = Path(self.tmp.name) / "router-state.json"
+        r_lock = Path(self.tmp.name) / ".router.lock"
+        now_ts = _time.time()
+
+        # No x-ratelimit-* headers: still recorded with mode=conserve on 402.
+        quota.record_response_headers(
+            "apinex",
+            {},
+            status_code=402,
+            state_path=q_path,
+            lock_path=q_lock,
+            now=now_ts,
+        )
+        q_data = json.loads(q_path.read_text(encoding="utf-8"))
+        self.assertEqual(q_data["headers"]["apinex"]["status_code"], 402)
+        self.assertEqual(q_data["headers"]["apinex"]["mode"], "conserve")
+
+        # Even with healthy x-ratelimit-* headers, 402 must not stay mode=normal.
+        quota.record_response_headers(
+            "apinex",
+            {"x-ratelimit-limit-requests": "20", "x-ratelimit-remaining-requests": "15"},
+            status_code=402,
+            state_path=q_path,
+            lock_path=q_lock,
+            now=now_ts + 1.0,
+        )
+        q_data = json.loads(q_path.read_text(encoding="utf-8"))
+        self.assertEqual(q_data["headers"]["apinex"]["status_code"], 402)
+        self.assertEqual(q_data["headers"]["apinex"]["mode"], "conserve")
+
+        # First model hitting generic 402: model cooldown only.
+        router.record_failure(
+            "apinex/free/deepseek-v4.1-flash-1214",
+            "HTTP 402 payment required",
+            status_code=402,
+            kind="payment_required",
+            state_path=r_path,
+            lock_path=r_lock,
+            now=now_ts,
+        )
+        st = json.loads(r_path.read_text(encoding="utf-8"))
+        self.assertNotIn("apinex", st.get("provider_cooldowns", {}))
+        self.assertIn("apinex/free/deepseek-v4.1-flash-1214", st["model_cooldowns"])
+
+        # Second distinct model hitting 402 within window: triggers 30m provider cooldown.
+        router.record_failure(
+            "apinex/free/minimax-m3.1-flash",
+            "HTTP 402 payment required",
+            status_code=402,
+            kind="payment_required",
+            state_path=r_path,
+            lock_path=r_lock,
+            now=now_ts + 30.0,
+        )
+        st = json.loads(r_path.read_text(encoding="utf-8"))
+        self.assertIn("apinex", st["provider_cooldowns"])
+        self.assertEqual(st["provider_cooldowns"]["apinex"]["reason"], "http_402")
+        self.assertGreaterEqual(st["provider_cooldowns"]["apinex"]["until"] - (now_ts + 30.0), 1790.0)
+
+    def test_tokenlab_concurrency_cap_and_at_most_pattern(self) -> None:
+        import common
+
+        self.assertEqual(common.DEFAULT_PROVIDER_CONCURRENCY_CAPS.get("tokenlab"), 2)
+        self.assertTrue(
+            common.is_concurrency_429(
+                'HTTP 429 sur Gemma-4-31B-IT: {"error":{"message":"Rate limit exceeded: at most 2 requests"}}'
+            )
+        )
+        slot_dir = Path(self.tmp.name) / "slots-tokenlab"
+        with router.acquire_provider_slot("tokenlab", wait_s=0.0, lock_dir=slot_dir) as s1:
+            self.assertTrue(s1)
+            with router.acquire_provider_slot("tokenlab", wait_s=0.0, lock_dir=slot_dir) as s2:
+                self.assertTrue(s2)
+                with router.acquire_provider_slot("tokenlab", wait_s=0.0, lock_dir=slot_dir) as s3:
+                    self.assertFalse(s3)
+
 
 if __name__ == "__main__":
     unittest.main()
