@@ -109,7 +109,7 @@ const SUBAGENT_MCP_FOOTER =
   '- Tier 0 (`free-router` MCP, $0 quota — maximize usage without lowering quality):\n' +
   '  • `free_analyze_files` BEFORE reading >180L files/logs or >=2 files >120L (targeted slices <=160L after).\n' +
   '  • `free_write_draft` for new files >45L (tests/docs/scripts) or >75L (general).\n' +
-  '  • `free_agent_task` for bounded multi-file/bulk edits (>=3 files & >150L, or >=4 files; review `git diff` + verify).\n' +
+  '  • `free_agent_task` for bounded multi-file/bulk edits (>=3 files & >150L, or >=4 files & >=80L; review `git diff` + verify).\n' +
   '  • `free_ask` for first-pass reviews, second opinions, and long synthesis.\n' +
   '- CodeGraph: call `codegraph_explore` BEFORE grep/find/read_file when `.codegraph/` exists.\n' +
   '- Builds/tests: wrap heavy builds/tests with `~/.local/bin/bg-build` (`-j4`) and benchmarks with `~/.local/bin/bench-run`.';
@@ -1113,6 +1113,38 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
 export function handleSwarmGuard(payload) {
   const args = payload?.toolCall?.args || {};
   const action = String(args.action || '').toLowerCase();
+  if (action === 'kill' || action === 'remove' || action === 'stop') {
+    const convId = payload?.conversationId || 'default';
+    const rawNames = [];
+    if (typeof args.name === 'string' && args.name.trim()) rawNames.push(args.name.trim().toLowerCase());
+    if (Array.isArray(args.names)) {
+      for (const n of args.names) {
+        if (typeof n === 'string' && n.trim()) rawNames.push(n.trim().toLowerCase());
+      }
+    }
+    if (args.all === true || rawNames.length > 0) {
+      withSessionLock(convId, () => {
+        const state = loadState(convId);
+        if (!state.swarmNeonWorkers || typeof state.swarmNeonWorkers !== 'object') return;
+        let changed = false;
+        if (args.all === true) {
+          if (Object.keys(state.swarmNeonWorkers).length > 0) {
+            state.swarmNeonWorkers = {};
+            changed = true;
+          }
+        } else {
+          for (const rn of rawNames) {
+            if (Object.prototype.hasOwnProperty.call(state.swarmNeonWorkers, rn)) {
+              delete state.swarmNeonWorkers[rn];
+              changed = true;
+            }
+          }
+        }
+        if (changed) saveState(convId, state);
+      });
+    }
+    return { decision: 'allow' };
+  }
   if (action !== 'add' && action !== 'model') return { decision: 'allow' };
 
   const model = String(args.model || '');
@@ -1160,6 +1192,17 @@ export function handleSwarmGuard(payload) {
       };
     });
     if (selfSwapVerdict) return selfSwapVerdict;
+  }
+
+  if (action === 'model' && model && targetsWorker && targetName && !NEON_MODEL_RE.test(model)) {
+    const convId = payload?.conversationId || 'default';
+    withSessionLock(convId, () => {
+      const state = loadState(convId);
+      if (state.swarmNeonWorkers && Object.prototype.hasOwnProperty.call(state.swarmNeonWorkers, targetName)) {
+        delete state.swarmNeonWorkers[targetName];
+        saveState(convId, state);
+      }
+    });
   }
 
   if (action === 'add') {
@@ -1560,7 +1603,7 @@ export function handlePreInvocationGuard(payload) {
             `(3) reply with the clickable \`[Ouvrir le nouveau fil](conversation://<new-id>)\` link + brief summary and STOP (no further tool calls). If rollover fails, tell the user to run /compact.`
           : bucket >= 185
             ? `Context is at ${kLabel} / 200K (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 200K.`
-            : `Context is approaching the 200K hard limit (${kLabel} / 200K). Use \`free-router analyze -i "<q>" <files>\` / \`free-router draft\` instead of large reads/writes, bound outputs, and plan to wrap up before 200K.`;
+            : `Context is approaching the 200K hard limit (${kLabel} / 200K). Use ${state.isSwarmWorker ? '`free-router analyze -i "<q>" <files>` / `free-router draft`' : '`free_analyze_files` / `free_write_draft`'} instead of large reads/writes, bound outputs, and plan to wrap up before 200K.`;
 
     return {
       injectSteps: [

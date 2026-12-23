@@ -1177,3 +1177,90 @@ test('handleSwarmGuard enforces n/tasks Neon cap and guards unprompted coordinat
     'allow'
   );
 });
+
+test('handleSwarmGuard releases Neon slots on kill and Helium downgrade', () => {
+  const cid = `neon-lifecycle-${Date.now()}`;
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'author-a', model: 'gemini-4-neon-low', brief: 'Work' } },
+    }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'author-b', model: 'gemini-4-neon-medium', brief: 'Work' } },
+    }).decision,
+    'allow'
+  );
+  // 3rd Neon worker blocked while both active
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'verifier', model: 'gemini-4-neon-low', brief: 'Verify' } },
+    }).decision,
+    'deny'
+  );
+  // Killing author-a frees a Neon slot
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'kill', name: 'author-a' } },
+    }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'verifier', model: 'gemini-4-neon-low', brief: 'Verify' } },
+    }).decision,
+    'allow'
+  );
+  // Downgrading author-b to Helium frees a slot for another Neon worker
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'model', name: 'author-b', model: 'gemini-helium-medium' } },
+    }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'reviewer', model: 'gemini-4-neon-low', brief: 'Review' } },
+    }).decision,
+    'allow'
+  );
+});
+
+test('PreInvocation 170K hint distinguishes standalone MCP vs swarm worker CLI', () => {
+  const mkTranscript = (name) => {
+    const p = path.join(tmpDir, `${name}-${Date.now()}.jsonl`);
+    fs.writeFileSync(p, JSON.stringify({ type: 'PLANNER_RESPONSE', input_tokens: 175000, cache_read_tokens: 0 }) + '\n');
+    return p;
+  };
+  const standalone = handlePreInvocationGuard({
+    conversationId: `ctx170-standalone-${Date.now()}`,
+    transcriptPath: mkTranscript('standalone'),
+    lastUserInput: 'continue',
+  });
+  const sMsg = standalone?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.match(sMsg, /free_analyze_files/);
+
+  const worker = handlePreInvocationGuard({
+    conversationId: `ctx170-worker-${Date.now()}`,
+    transcriptPath: mkTranscript('worker'),
+    isSwarmWorker: true,
+    lastUserInput: 'continue',
+  });
+  const wMsg = worker?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
+  assert.match(wMsg, /free-router analyze/);
+});
