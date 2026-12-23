@@ -1,9 +1,9 @@
 [Unit]
-Description=Run sanitized ai-config Git sync every 6 hours (staggered after free-router-sync)
+Description=Run sanitized ai-config Git sync every 6 hours (staggered 30m after free-router-sync)
 
 [Timer]
 OnBootSec=30min
-OnUnitActiveSec=6h
+OnCalendar=*-*-* 00,06,12,18:30:00
 RandomizedDelaySec=5min
 Persistent=true
 
