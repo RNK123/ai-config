@@ -50,7 +50,7 @@
     "boss": {
       "description": "Orchestrator: plans, decomposes, delegates to specialist subagents in parallel, then verifies results. Free 1M context + vision.",
       "mode": "primary",
-      "model": "infron/deepseek/deepseek-v4.1-flash-1017:free",
+      "model": "opencode/muse-ember-1.1-free",
       "color": "#4f9dff",
       "hidden": true,
       "steps": 25
@@ -97,7 +97,7 @@
     "mega": {
       "description": "Mega-context worker for inputs from 250 KB up to 1M: logs, dumps, monorepos. Free 1M context.",
       "mode": "subagent",
-      "model": "infron/deepseek/deepseek-v4.1-flash-1017:free",
+      "model": "opencode/muse-ember-1.1-free",
       "steps": 20,
       "permissions": [
         {
@@ -231,6 +231,9 @@
         },
         "free/qwen4-35B-A3B": {
           "name": "Qwen4 35B A3B (Free 262K)"
+        },
+        "free/deepseek-v4.1-flash-1214": {
+          "name": "Deepseek V4.1 Flash 1214 (Free 262K)"
         }
       }
     },
@@ -1354,12 +1357,6 @@
         "apiKey": "__YOUR_INFRON_API_KEY__"
       },
       "models": {
-        "deepseek/deepseek-v4.1-flash-1017:free": {
-          "name": "DeepSeek V4.1 Flash 1017 (Free 1M)"
-        },
-        "qwen/qwen3.8-27b:free": {
-          "name": "Qwen 3.8 27B (Free 256K)"
-        },
         "z-ai/glm-5.3-flash-abliterated:free": {
           "name": "GLM 5.3 Flash Abliterated (Free 1M)"
         },

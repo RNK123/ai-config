@@ -148,6 +148,12 @@
           maxTokens: 32768
           input:
           - text
+        - id: free/deepseek-v4.1-flash-1214
+          name: Deepseek V4.1 Flash 1214 (Free 262K)
+          contextWindow: 262144
+          maxTokens: 32768
+          input:
+          - text
       cheapllm:
         displayName: CheapLLM
         apiKeyEnv: CHEAPLLM_API_KEY
@@ -317,20 +323,6 @@
         compat:
           maxTokensField: max_tokens
         models:
-        - id: deepseek/deepseek-v4.1-flash-1017:free
-          name: DeepSeek V4.1 Flash 1017 (Free 1M)
-          contextWindow: 1048576
-          maxTokens: 32768
-          input:
-          - text
-          - image
-        - id: qwen/qwen3.8-27b:free
-          name: Qwen 3.8 27B (Free 256K)
-          contextWindow: 256000
-          maxTokens: 32768
-          input:
-          - text
-          - image
         - id: z-ai/glm-5.3-flash-abliterated:free
           name: GLM 5.3 Flash Abliterated (Free 1M)
           contextWindow: 1048576
@@ -410,13 +402,11 @@
     - provider: openrouter
       model: google/gemma-4-31b-it:free
     - provider: infron
-      model: deepseek/deepseek-v4.1-flash-1017:free
-    - provider: infron
-      model: qwen/qwen3.8-27b:free
-    - provider: infron
       model: z-ai/glm-5.3-flash-abliterated:free
     - provider: infron
       model: qwen/qwen4-35b-a3b-uncensored:free
+    - provider: apinex
+      model: free/deepseek-v4.1-flash-1214
 - id: ui-settings-account
   name: '@deepseek-ai/dsh-client-ui-settings-account'
   config:
