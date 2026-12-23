@@ -92,6 +92,7 @@ def select_dynamic_go_primaries(
     demoted=None,
     max_go=8,
     http_only=True,
+    pub_scores=None,
 ):
     demoted = DEFAULT_DEMOTED_GO_MODELS if demoted is None else set(demoted)
     go_models = (catalog or {}).get("go_models") or {}
@@ -170,17 +171,18 @@ def select_dynamic_go_primaries(
 
     def _score(lbl):
         prof = profiles.get(lbl) or {}
+        ps = (pub_scores or {}).get(lbl) or {}
         gm = go_models.get(lbl.split("/", 1)[-1]) or {}
         rr = float(prof.get("runtime_reliability", 1.0) or 1.0)
         if role in ("analyze", "mega"):
             live = float(prof.get("analyze", prof.get("overall", 0.72)) or 0.72)
-            pub = float(prof.get("pub_general", 0.55) or 0.55)
+            pub = float(prof.get("pub_general", ps.get("pub_general", 0.50)) or 0.50)
         elif role == "draft":
             live = float(prof.get("coding", prof.get("overall", 0.72)) or 0.72)
-            pub = float(prof.get("pub_coding", 0.55) or 0.55)
+            pub = float(prof.get("pub_coding", ps.get("pub_coding", 0.50)) or 0.50)
         else:
             live = float(prof.get("overall", 0.72) or 0.72)
-            pub = float(prof.get("pub_general", 0.55) or 0.55)
+            pub = float(prof.get("pub_general", ps.get("pub_general", 0.50)) or 0.50)
         ctx_bonus = 0.08 if (role in ("analyze", "mega") and (gm.get("ctx") or 0) >= 900_000) else 0.0
         eco_bonus = 0.04 if gm.get("tier") == "eco" else 0.0
         return (0.65 * live + 0.35 * pub + ctx_bonus + eco_bonus) * rr

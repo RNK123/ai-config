@@ -10,7 +10,7 @@ description: >-
 *(Applies automatically whenever `/swarm` is active unless overridden; call `swarm(action="models", all=true)` if exact model IDs are needed.)*
 
 ## Coordinator
-- Prefer `Neon (High)` — never `Carbon`/`Opus`. If started on `Neon (xHigh)` for a non-extreme task, switch self to `Neon (High)` via `swarm(action="model")`.
+- **Never switch your own model or reasoning level** via `swarm(action="model")` unless the user explicitly asks or your current model hits quota/capacity exhaustion (keep whatever model/reasoning level the user selected).
 - **Start & finish hygiene**: On repos with `origin` and a clean tracked tree, run `git pull --ff-only` before spawning authors. Before concluding, review final `git diff`, commit/push verified milestones, update `<project>/HANDOFF.md` (< 40 lines), and kill **all** workers (including `monitor` and `bench`).
 - **Briefs (ALL phases — audits, editors, AND `verifier`)**: Mandate maximum Tier 0 (`~/.local/bin/free-router`) offloading without lowering quality:
   - **Phase 1 audits**: batch files into `~/.local/bin/free-router analyze -i "<q>" <files...>` (> 180L files/logs or ≥ 2 files > 120L); ask follow-ups instead of dumping > 160L slices directly.

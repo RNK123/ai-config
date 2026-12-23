@@ -21,7 +21,7 @@
    - **Tier 2 (`Neon`)**: Escalate `Neon (Low)` → `Medium` → `High` (`xHigh` only for hard root-cause/arch). Keep complex logic, hard debugging, security/perf reviews, and final verification (`git diff` + tests + commits) on `Neon`.
    - **Tier 2.5 (1M multimodal / unblock)**: `opencode-go/*` Eco/Pro models (flat \$10/mo, generous per-model allowances) may be used freely via `free-router` or `opencode run`; load the `budget-models` skill before invoking **Go Heavy** (< 90 turns/5h — `never` auto-spawn) or last-resort paid OpenRouter (\$5 cap).
 3. **`/swarm` & `invoke_subagent`**:
-   - **Active `/swarm`**: Load the `swarm-routing` skill before briefing/spawning workers (`Neon (High)` coordinator, `Helium (Low)` default workers, no cross-phase `fork`, kill idle `Neon` > 3 min).
+   - **Active `/swarm`**: Load the `swarm-routing` skill before briefing/spawning workers (`Helium (Low)` default workers, no cross-phase `fork`, kill idle `Neon` > 3 min).
    - **`invoke_subagent`**: 1–3 lookups directly; `"flash_lite"` trivial recon only; `"flash"` for `browser` and bounded mid-scope (never deep bug/perf/code audits); never parallel `inherit`.
 
 # Project State, Modularity & Git

@@ -424,10 +424,11 @@ def qualify_opencode_candidate(
     cg = round(p2 / t2, 4)
     coding = round(0.55 * cg + 0.45 * bg, 4)
     avg_lat = round((lat1 + lat2) / 2.0, 2)
+    provider_name = model_label.split("/", 1)[0] if "/" in model_label else "opencode"
     model_id = model_label.split("/", 1)[1] if "/" in model_label else model_label
     res = {
         "label": model_label,
-        "provider": "opencode",
+        "provider": provider_name,
         "model": model_id,
         "overall": coding,
         "coding": coding,

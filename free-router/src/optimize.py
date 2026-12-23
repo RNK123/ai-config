@@ -767,6 +767,7 @@ def optimize_configs(
                     role=role_name,
                     demoted=demoted_models,
                     http_only=http_only,
+                    pub_scores=pub_scores,
                 )
             else:
                 selected_go = [g for g in orig_go if g not in demoted_models]

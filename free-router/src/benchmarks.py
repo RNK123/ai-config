@@ -51,6 +51,7 @@ VENDOR_PREFIXES = (
     "qwen",
     "z-ai",
     "zai",
+    "zhipuai",
     "openai",
     "google",
     "nvidia",
@@ -66,12 +67,19 @@ VENDOR_PREFIXES = (
     "liquid",
     "scaledown",
     "reflection",
+    "xiaomi",
+    "stepfun",
+    "xai",
+    "meituan",
+    "subquadratic",
 )
 
 # Explicit canonical aliases where provider model IDs differ from AA/SWE slugs
 CANONICAL_ALIASES: dict[str, list[str]] = {
     "hy4-flash": ["tencent-hy4-flash", "hy4-flash"],
     "hy4": ["tencent-hy4", "hy4"],
+    "beam-contributor": ["reflection-beam"],
+    "beam-1-0-501b-a23b": ["reflection-beam"],
     "glm-5-3-flashx": ["glm-5-3-flash", "glm-5-3"],
     "glm-5-3-flash-abliterated": ["glm-5-3-flash", "glm-5-3"],
     "qwen4-35b-a3b-uncensored": ["qwen4-35b-a3b"],
@@ -120,7 +128,7 @@ def canonicalize_slug(text: str) -> str:
     s = (text or "").strip().lower()
     # Strip known provider/wrapper prefixes if slash-delimited
     parts = [p for p in s.split("/") if p]
-    if parts and parts[0] in ("apinex", "groq", "cheapllm", "tokenlab", "routeway", "openrouter", "infron", "inferaft", "opencode"):
+    if parts and parts[0] in ("apinex", "groq", "cheapllm", "tokenlab", "routeway", "openrouter", "infron", "inferaft", "opencode", "opencode-go"):
         parts = parts[1:]
     if parts and parts[0] == "free":
         parts = parts[1:]
@@ -321,48 +329,47 @@ def _candidate_slugs_for_label(
     canonical_map: dict[str, str] | None = None,
 ) -> list[str]:
     cands: list[str] = []
+
+    def _add_variants(seed: str) -> None:
+        if not seed:
+            return
+        if seed not in cands:
+            cands.append(seed)
+        for alias in CANONICAL_ALIASES.get(seed, []):
+            if alias not in cands:
+                cands.append(alias)
+        no_date = re.sub(r"-\d{4}$", "", seed)
+        if no_date and no_date != seed and no_date not in cands:
+            cands.append(no_date)
+        stripped = re.sub(
+            r"-(?:it|instruct|reasoning|uncensored|abliterated|preview|chat|fast)$",
+            "",
+            no_date,
+        )
+        if stripped and stripped not in cands:
+            cands.append(stripped)
+            for alias in CANONICAL_ALIASES.get(stripped, []):
+                if alias not in cands:
+                    cands.append(alias)
+        if stripped.endswith("flashx"):
+            alt = stripped[:-1]
+            if alt not in cands:
+                cands.append(alt)
+        for pref in ("nvidia-", "tencent-"):
+            if not seed.startswith(pref):
+                v1 = f"{pref}{seed}"
+                if v1 not in cands:
+                    cands.append(v1)
+                if stripped != seed:
+                    v2 = f"{pref}{stripped}"
+                    if v2 not in cands:
+                        cands.append(v2)
+
     if canonical_map:
         canon = canonical_map.get(label)
         if canon:
-            c_base = canonicalize_slug(canon)
-            if c_base:
-                cands.append(c_base)
-                c_no_date = re.sub(r"-\d{4}$", "", c_base)
-                if c_no_date and c_no_date not in cands:
-                    cands.append(c_no_date)
-                c_stripped = re.sub(
-                    r"-(?:it|instruct|reasoning|uncensored|abliterated|preview|chat)$",
-                    "",
-                    c_no_date,
-                )
-                if c_stripped and c_stripped not in cands:
-                    cands.append(c_stripped)
-    base = canonicalize_slug(label)
-    if base not in cands:
-        cands.append(base)
-    for alias in CANONICAL_ALIASES.get(base, []):
-        if alias not in cands:
-            cands.append(alias)
-
-    # Strip trailing 4-digit date tags (e.g. deepseek-v4-1-flash-1017 -> deepseek-v4-1-flash)
-    no_date = re.sub(r"-\d{4}$", "", base)
-    if no_date and no_date != base and no_date not in cands:
-        cands.append(no_date)
-    # Strip -it / -instruct / -reasoning / -uncensored / -abliterated suffixes
-    stripped = re.sub(r"-(?:it|instruct|reasoning|uncensored|abliterated|preview|chat)$", "", no_date)
-    if stripped and stripped not in cands:
-        cands.append(stripped)
-    # Strip trailing 'x' variant (e.g. glm-5-3-flashx -> glm-5-3-flash)
-    if stripped.endswith("flashx"):
-        alt = stripped[:-1]
-        if alt not in cands:
-            cands.append(alt)
-    # Vendor-prefixed AA forms (nvidia-, tencent-)
-    for pref in ("nvidia-", "tencent-"):
-        if not base.startswith(pref):
-            cands.append(f"{pref}{base}")
-            if stripped != base:
-                cands.append(f"{pref}{stripped}")
+            _add_variants(canonicalize_slug(canon))
+    _add_variants(canonicalize_slug(label))
     return cands
 
 
@@ -473,9 +480,10 @@ def lookup_public_scores(
             "aider_pct": aid_val,
         }
 
-    # Neutral prior = median of matched models (so unscored new models are neither boosted nor crushed)
-    neutral_gen = round(statistics.median(matched_gen_vals), 4) if matched_gen_vals else 0.50
-    neutral_code = round(statistics.median(matched_code_vals), 4) if matched_code_vals else neutral_gen
+    # Conservative neutral prior = median of matched models capped at 0.50
+    # so unmatched models never artificially outrank proven strong models.
+    neutral_gen = min(0.50, round(statistics.median(matched_gen_vals), 4)) if matched_gen_vals else 0.50
+    neutral_code = min(0.50, round(statistics.median(matched_code_vals), 4)) if matched_code_vals else neutral_gen
 
     for lbl, row in raw_matched.items():
         if row["pub_general"] is None:

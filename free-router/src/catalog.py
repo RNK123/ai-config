@@ -359,6 +359,7 @@ def _qualify_new_candidates(
     errors: dict[str, str],
     zen_live: list[str],
     env_models: dict[str, list[str]],
+    bench_profiles: dict[str, dict[str, Any]] | None = None,
     recheck_rejected: bool = False,
     max_qualify: int = 6,
     dry_run: bool = False,
@@ -383,8 +384,19 @@ def _qualify_new_candidates(
         if isinstance(acfg, dict) and str(acfg.get("model") or "").startswith("opencode/"):
             configured_zen.add(str(acfg["model"]))
 
-    http_queue: list[tuple[str, str, dict[str, Any]]] = []
-    zen_queue: list[str] = []
+    if bench_profiles is None:
+        try:
+            import optimize as _ds_opt
+            known_bench: set[str] = set(_ds_opt.compute_rolling_profiles(_ds_opt.load_history()).keys())
+        except Exception:
+            known_bench = set()
+    else:
+        known_bench = set(bench_profiles.keys())
+
+    http_unbenched: list[tuple[str, str, dict[str, Any]]] = []
+    http_new: list[tuple[str, str, dict[str, Any]]] = []
+    zen_unbenched: list[str] = []
+    zen_new: list[str] = []
 
     # Priority order: Infron -> Inferaft -> OpenRouter :free -> TokenLab -> APInex free/ -> Groq -> Routeway -> CheapLLM
     for pname in ("infron", "inferaft", "openrouter", "tokenlab", "apinex", "groq", "routeway", "cheapllm"):
@@ -397,25 +409,43 @@ def _qualify_new_candidates(
             if not (isinstance(md, dict) and md.get("status") == "deprecated")
         }
         for mid, raw in sorted(catalogs[pname].items()):
-            if mid in configured or not _is_free_entry(pname, mid, raw):
-                continue
-            if ds_qualify.should_skip_candidate(pname, mid, active_configured):
+            if not _is_free_entry(pname, mid, raw):
                 continue
             lbl = f"{pname}/{mid}"
+            if mid in configured:
+                if mid not in active_configured:
+                    continue
+                if lbl in known_bench:
+                    continue
+            else:
+                if ds_qualify.should_skip_candidate(pname, mid, active_configured):
+                    continue
             if not recheck_rejected and ds_qualify.is_cache_fresh(cache.get(lbl), now):
                 continue
-            http_queue.append((pname, mid, raw))
+            if lbl in known_bench and (cache.get(lbl) or {}).get("status") == "qualified":
+                continue
+            if mid in active_configured:
+                http_unbenched.append((pname, mid, raw))
+            else:
+                http_new.append((pname, mid, raw))
+
+    http_queue = http_unbenched + http_new
 
     for lbl in zen_live:
-        if lbl in configured_zen:
+        if lbl in configured_zen and lbl in known_bench:
             continue
-        if ds_qualify.should_skip_candidate("opencode", lbl.split("/", 1)[1]):
+        if lbl not in configured_zen and ds_qualify.should_skip_candidate("opencode", lbl.split("/", 1)[1]):
             continue
         if not recheck_rejected and ds_qualify.is_cache_fresh(cache.get(lbl), now):
             continue
-        zen_queue.append(lbl)
+        if lbl in known_bench and (cache.get(lbl) or {}).get("status") == "qualified":
+            continue
+        if lbl in configured_zen:
+            zen_unbenched.append(lbl)
+        else:
+            zen_new.append(lbl)
 
-    # Also auto-qualify newly discovered OpenCode Go off_quota/eco/pro models
+    # Also auto-qualify newly discovered OR configured-but-unbenchmarked OpenCode Go off_quota/eco/pro models
     # (never reviewer/heavy; skip eco/pro when quota pacing is in conserve mode).
     try:
         import opencode_catalog as _oc_cat
@@ -439,6 +469,9 @@ def _qualify_new_candidates(
                 if isinstance(acfg, dict) and str(acfg.get("model") or "").startswith("opencode-go/"):
                     configured_go.add(str(acfg["model"]))
 
+            go_unbenched_core: list[str] = []
+            go_unbenched_offq: list[str] = []
+            go_new: list[str] = []
             for mid, gm in sorted(go_models_map.items()):
                 tier = str(gm.get("tier") or "")
                 if tier not in ("off_quota", "eco", "pro"):
@@ -446,13 +479,26 @@ def _qualify_new_candidates(
                 if tier != "off_quota" and go_mode == "conserve":
                     continue
                 lbl = f"opencode-go/{mid}"
-                if lbl in configured_go or lbl in demoted_set:
+                if lbl in demoted_set:
+                    continue
+                if lbl in known_bench and (lbl in configured_go or (cache.get(lbl) or {}).get("status") == "qualified"):
                     continue
                 if not recheck_rejected and ds_qualify.is_cache_fresh(cache.get(lbl), now):
                     continue
-                zen_queue.append(lbl)
+                if lbl in configured_go:
+                    if tier in ("eco", "pro"):
+                        go_unbenched_core.append(lbl)
+                    else:
+                        go_unbenched_offq.append(lbl)
+                else:
+                    go_new.append(lbl)
+            zen_unbenched.extend(go_unbenched_core)
+            zen_new.extend(go_new)
+            zen_new.extend(go_unbenched_offq)
     except Exception:
         pass
+
+    zen_queue = zen_unbenched + zen_new
 
     total_due = len(http_queue) + len(zen_queue)
     if total_due == 0:
@@ -680,6 +726,7 @@ def _sync_free_configs(
             errors=errors,
             zen_live=zen_live,
             env_models=env_models,
+            bench_profiles=profiles,
             recheck_rejected=recheck_rejected,
             max_qualify=max_qualify,
             dry_run=dry_run,
