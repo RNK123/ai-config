@@ -1535,5 +1535,69 @@ class OpencodeHeadlessIsolationTests(unittest.TestCase):
         self.assertFalse(os.path.exists(created_xdg[0]))
 
 
+class OpenCodeGoAllowlistGuardTests(unittest.TestCase):
+    def _write_catalog(self, path: Path) -> None:
+        path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "fetched_at": time.time(),
+                    "go_models": {
+                        "hy4-flash": {"id": "hy4-flash", "tier": "eco", "turns_5h": 2000},
+                        "step-5": {"id": "step-5", "tier": "heavy", "turns_5h": 40},
+                    },
+                    "zen_free_models": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def test_unset_env_uses_live_catalog_and_excludes_heavy_models(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_f = Path(td) / "free-router.env"
+            env_f.write_text("# no allowlist override\n", encoding="utf-8")
+            cat = Path(td) / "opencode-catalog.json"
+            self._write_catalog(cat)
+            cleaned = {k: v for k, v in os.environ.items() if k != "DEEPSEEK_OPENCODE_GO_ALLOWLIST"}
+            with (
+                mock.patch.dict(os.environ, cleaned, clear=True),
+                mock.patch.object(server, "ENV_PATH", env_f),
+                mock.patch.object(server, "discover_local_provider_keys", return_value={}),
+                mock.patch.object(opencode_catalog, "OPENCODE_CATALOG_PATH", cat),
+            ):
+                opencode_catalog._MTIME_CACHE.clear()
+                cfg = server.load_config()
+                self.assertIsNone(cfg.get("DEEPSEEK_OPENCODE_GO_ALLOWLIST"))
+                allow = server._opencode_go_allowlist(cfg)
+                self.assertIn("hy4-flash", allow)
+                self.assertNotIn("step-5", allow)
+                self.assertTrue(server._is_zero_cost_allowed("opencode-go", "hy4-flash", cfg=cfg))
+                self.assertFalse(server._is_zero_cost_allowed("opencode-go", "step-5", cfg=cfg))
+                self.assertFalse(server._is_opencode_model_allowed("opencode-go/step-5", cfg=cfg))
+
+    def test_explicit_env_override_is_honored(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            env_f = Path(td) / "free-router.env"
+            env_f.write_text("# no allowlist override\n", encoding="utf-8")
+            cat = Path(td) / "opencode-catalog.json"
+            self._write_catalog(cat)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"DEEPSEEK_OPENCODE_GO_ALLOWLIST": "step-5,hy4-flash"},
+                    clear=False,
+                ),
+                mock.patch.object(server, "ENV_PATH", env_f),
+                mock.patch.object(server, "discover_local_provider_keys", return_value={}),
+                mock.patch.object(opencode_catalog, "OPENCODE_CATALOG_PATH", cat),
+            ):
+                opencode_catalog._MTIME_CACHE.clear()
+                cfg = server.load_config()
+                self.assertEqual(cfg.get("DEEPSEEK_OPENCODE_GO_ALLOWLIST"), "step-5,hy4-flash")
+                self.assertTrue(server._is_zero_cost_allowed("opencode-go", "step-5", cfg=cfg))
+                self.assertTrue(server._is_zero_cost_allowed("opencode-go", "hy4-flash", cfg=cfg))
+                self.assertFalse(server._is_zero_cost_allowed("opencode-go", "glm-5.3", cfg=cfg))
+
+
 if __name__ == "__main__":
     unittest.main()

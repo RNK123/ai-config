@@ -6,9 +6,11 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "free-router" / "src"))
 
+import autoconfig  # noqa: E402
 import versions  # noqa: E402
 
 
@@ -174,6 +176,32 @@ class VersionSupersedeTests(unittest.TestCase):
             metadata=same_bucket_meta,
         )
         self.assertEqual(kept_same, ["opencode-go/minimax-m4"])
+
+    def test_merge_chain_keeps_healthy_older_when_newer_degraded(self) -> None:
+        profiles = {
+            "opencode-go/subq-savant-1.5": {
+                "status": "degraded_temp",
+                "consecutive_failures": 1,
+                "latest_ok": False,
+                "runtime_degraded": True,
+            },
+            "opencode-go/subq-savant-1.4": {
+                "status": "healthy",
+                "consecutive_failures": 0,
+                "latest_ok": True,
+            },
+        }
+        with mock.patch.object(versions, "load_go_supersede_metadata", return_value=SAVANT_META):
+            kept = autoconfig._merge_chain(
+                ["opencode-go/subq-savant-1.4", "opencode-go/subq-savant-1.5"],
+                [],
+                {"opencode-go"},
+                profiles=profiles,
+            )
+        self.assertEqual(
+            kept,
+            ["opencode-go/subq-savant-1.4", "opencode-go/subq-savant-1.5"],
+        )
 
 
 if __name__ == "__main__":

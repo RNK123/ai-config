@@ -1485,6 +1485,16 @@ def _model_entry_for_opencode(c: ModelCandidate) -> dict[str, Any]:
     return entry
 
 
+def _merge_chain_profiles() -> dict[str, Any]:
+    try:
+        import optimize as ds_optimize
+
+        profiles = ds_optimize.compute_rolling_profiles(ds_optimize.load_history())
+        return profiles if isinstance(profiles, dict) else {}
+    except Exception:
+        return {}
+
+
 def _merge_chain(
     existing: list[str],
     recommended: list[str],
@@ -1493,13 +1503,19 @@ def _merge_chain(
     force_rewire: bool = False,
     limit: int = 24,
     known_providers: set[str] | None = None,
+    profiles: dict[str, Any] | None = None,
 ) -> list[str]:
     """Preserve already-working configured entries in order, drop unconfigured ones, and integrate newly discovered providers."""
     if not recommended and not existing:
         return []
     chain_meta = versions.load_go_supersede_metadata()
+    chain_profiles = profiles if profiles is not None else _merge_chain_profiles()
     if force_rewire:
-        return versions.drop_superseded_versions(recommended[:limit], metadata=chain_meta)
+        return versions.drop_superseded_versions(
+            recommended[:limit],
+            metadata=chain_meta,
+            profiles=chain_profiles,
+        )
 
     kept: list[str] = []
     seen: set[str] = set()
@@ -1512,7 +1528,11 @@ def _merge_chain(
             kept_providers.add(prov)
 
     if not kept:
-        return versions.drop_superseded_versions(recommended[:limit], metadata=chain_meta)
+        return versions.drop_superseded_versions(
+            recommended[:limit],
+            metadata=chain_meta,
+            profiles=chain_profiles,
+        )
 
     # Only integrate recommendations from NEWLY configured providers not already represented
     # across the user's existing chains (or this chain if known_providers is unset),
@@ -1523,7 +1543,7 @@ def _merge_chain(
         if prov and prov not in already_known and lbl not in seen and len(kept) < limit:
             kept.append(lbl)
             seen.add(lbl)
-    return versions.drop_superseded_versions(kept, metadata=chain_meta)
+    return versions.drop_superseded_versions(kept, metadata=chain_meta, profiles=chain_profiles)
 
 
 def run_autoconfig(
