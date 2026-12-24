@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "free-router" / "sr
 
 import autoconfig  # noqa: E402
 import go_sync  # noqa: E402
+import symbiosis  # noqa: E402
 import versions  # noqa: E402
 
 
@@ -296,6 +298,59 @@ class VersionSupersedeTests(unittest.TestCase):
             hist_path.write_text(json.dumps(history), encoding="utf-8")
             profiles = autoconfig._load_bench_profiles(home)
         self.assertIn("infron/demo-savant-1.5:free", profiles)
+
+    def test_tokenlab_v4_dropped_when_v41_in_opencode_peers_only(self) -> None:
+        opencode_data = {
+            "provider": {
+                "tokenlab": {
+                    "models": {
+                        "DeepSeek-V4-Flash": {"name": "V4"},
+                        "DeepSeek-V4.1-Flash": {"name": "V4.1"},
+                    }
+                }
+            }
+        }
+        meta, peers = versions.build_supersede_bundle(opencode_data=opencode_data)
+        chain = [
+            "inferaft/deepseek-v4.1-flash",
+            "tokenlab/DeepSeek-V4-Flash",
+            "opencode-go/beam-contributor",
+        ]
+        kept = versions.drop_superseded_versions(
+            chain,
+            metadata=meta,
+            peers=peers,
+        )
+        self.assertNotIn("tokenlab/DeepSeek-V4-Flash", kept)
+        self.assertIn("inferaft/deepseek-v4.1-flash", kept)
+
+    def test_budget_models_skill_omits_superseded_savant_14(self) -> None:
+        go_models = {
+            "subq-savant-1.4": {
+                "tier": "eco",
+                "monthly_go_usd": 30,
+                "turns_5h": 3000,
+                "ctx": 4_194_304,
+            },
+            "subq-savant-1.5": {
+                "tier": "eco",
+                "monthly_go_usd": 30,
+                "turns_5h": 3000,
+                "ctx": 4_194_304,
+            },
+            "beam-contributor": {"tier": "off_quota", "turns_5h": None, "ctx": 1_000_000},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            skill_path = Path(tmp) / "SKILL.md"
+            changes = symbiosis.regenerate_budget_models_skill(
+                {"go_models": go_models},
+                skill_path=skill_path,
+                dry_run=False,
+            )
+            text = skill_path.read_text(encoding="utf-8")
+        self.assertTrue(changes)
+        self.assertIn("subq-savant-1.5", text)
+        self.assertNotIn("subq-savant-1.4", text)
 
     def test_merge_chain_keeps_healthy_older_when_newer_degraded(self) -> None:
         profiles = {

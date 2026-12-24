@@ -24,6 +24,14 @@ except Exception:  # pragma: no cover
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
 
+try:
+    import versions as versions
+except Exception:  # pragma: no cover
+    try:
+        from . import versions as versions
+    except Exception:  # pragma: no cover
+        versions = None  # type: ignore[assignment]
+
 STATE_DIR = Path.home() / ".gemini/config/free-router"
 DYNAMIC_ROUTES_PATH = STATE_DIR / "dynamic-routes.json"
 BUDGET_MODELS_SKILL_PATH = Path.home() / ".gemini/config/skills/budget-models/SKILL.md"
@@ -662,6 +670,21 @@ def regenerate_budget_models_skill(catalog, env_cfg=None, *, skill_path=BUDGET_M
         return []
     demoted = parse_demoted_models(env_cfg)
     env_cfg = env_cfg or {}
+    go_labels = [f"opencode-go/{mid}" for mid in go_models]
+    if versions is not None:
+        supersede_meta, supersede_peers = versions.build_supersede_bundle(
+            go_models=go_models,
+            extra_labels=go_labels,
+        )
+        kept_go = set(
+            versions.drop_superseded_versions(
+                go_labels,
+                metadata=supersede_meta,
+                peers=supersede_peers,
+            )
+        )
+    else:
+        kept_go = set(go_labels)
     lines = []
     lines.append("---")
     lines.append("name: budget-models")
@@ -681,6 +704,8 @@ def regenerate_budget_models_skill(catalog, env_cfg=None, *, skill_path=BUDGET_M
         lines.append(f"## {t}")
         for mid, gm in sorted(tiers[t]):
             label = f"opencode-go/{mid}"
+            if label not in kept_go:
+                continue
             note = " [demoted in free-router]" if label in demoted else ""
             usd = gm.get("monthly_go_usd")
             turns = gm.get("turns_5h")

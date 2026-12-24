@@ -518,33 +518,34 @@ def _qualify_new_candidates(
         for pname, models in catalogs.items()
         for mid in models
     ]
-    live_go_labels: list[str] = []
-    go_meta: dict[str, dict[str, Any]] = {}
+    go_models_live: dict[str, dict[str, Any]] = {}
     try:
         import opencode_catalog as _oc_cat_live
         go_models_live = _oc_cat_live.get_go_models()
-        live_go_labels = [f"opencode-go/{mid}" for mid in go_models_live]
-        go_meta = versions.metadata_from_go_catalog(go_models_live)
     except Exception:
-        live_go_labels = []
-        go_meta = {}
-    live_peers = live_http_labels + list(zen_live) + live_go_labels
+        go_models_live = {}
+    env_flat = [lbl for chains in env_models.values() for lbl in chains]
+    supersede_meta, supersede_peers = versions.build_supersede_bundle(
+        opencode_data=opencode_data,
+        go_models=go_models_live,
+        extra_labels=live_http_labels + list(zen_live) + env_flat,
+    )
     http_queue = [
         item for item in http_queue
         if not versions.is_superseded_version(
             f"{item[0]}/{item[1]}",
-            live_peers,
+            supersede_peers,
             profiles=bench_profiles,
-            metadata=go_meta,
+            metadata=supersede_meta,
         )
     ]
     zen_queue = [
         lbl for lbl in zen_queue
         if not versions.is_superseded_version(
             lbl,
-            live_peers,
+            supersede_peers,
             profiles=bench_profiles,
-            metadata=go_meta,
+            metadata=supersede_meta,
         )
     ]
 
@@ -766,6 +767,12 @@ def _sync_free_configs(
 
     # 2b) OpenCode Go add/retire from live opencode-catalog.json go_models
     go_models = _load_go_models_for_sync()
+    env_peer_labels = [lbl for chains in env_models.values() for lbl in chains]
+    supersede_meta, supersede_peers = versions.build_supersede_bundle(
+        opencode_data=opencode_data,
+        go_models=go_models,
+        extra_labels=env_peer_labels,
+    )
     added_go_oc_labels: list[str] = []
     if go_sync.catalog_is_trustworthy(go_models):
         referenced_go = go_sync.collect_referenced_go_labels(
@@ -895,12 +902,12 @@ def _sync_free_configs(
             items = [x.strip() for x in v.strip().split(",") if x.strip()]
             orig = list(items)
             items = [x for x in items if x not in retired_labels]
-            go_meta = versions.load_go_supersede_metadata(go_models)
             before_supersede = list(items)
             items = versions.drop_superseded_versions(
                 items,
                 profiles=profiles,
-                metadata=go_meta,
+                metadata=supersede_meta,
+                peers=supersede_peers,
             )
             dropped_superseded = [lbl for lbl in before_supersede if lbl not in items]
             if key == "OPENCODE_MODEL" and not items:
@@ -927,7 +934,8 @@ def _sync_free_configs(
             items = versions.drop_superseded_versions(
                 items,
                 profiles=profiles,
-                metadata=go_meta,
+                metadata=supersede_meta,
+                peers=supersede_peers,
             )
             for lbl in before_supersede:
                 if lbl not in items and lbl not in dropped_superseded:
