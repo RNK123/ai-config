@@ -799,11 +799,16 @@ def optimize_configs(
         prof["pub_matched"] = bool(ps.get("matched", False))
 
     go_models_meta = oc_cat.get("go_models") if isinstance(oc_cat, dict) else None
-    supersede_meta = versions.metadata_from_go_catalog(go_models_meta if isinstance(go_models_meta, dict) else None)
+    supersede_meta, supersede_peers = versions.build_supersede_bundle(
+        opencode_data=opencode_data,
+        go_models=go_models_meta if isinstance(go_models_meta, dict) else None,
+        extra_labels=list(meta.keys()),
+    )
     http_free = versions.drop_superseded_versions(
         [lbl for lbl, m in meta.items() if not m["paid"] and m["provider"] != "opencode"],
         profiles=profiles,
         metadata=supersede_meta,
+        peers=supersede_peers,
     )
     mega_free = [lbl for lbl in http_free if meta[lbl]["ctx"] >= 900_000]
     oc_agent_pool = versions.drop_superseded_versions(
@@ -813,6 +818,7 @@ def optimize_configs(
         ],
         profiles=profiles,
         metadata=supersede_meta,
+        peers=supersede_peers,
     )
 
     # Live quality gates (ensure ONLY proven reliable live endpoints enter *_PRIMARY)
@@ -971,6 +977,7 @@ def optimize_configs(
             new_items,
             profiles=profiles,
             metadata=supersede_meta,
+            peers=supersede_peers,
         )
         go_active = bool(live_go_set) or bool(str(env_cfg.get("OPENCODE_GO_API_KEY") or "").strip())
         new_items = go_sync.prefer_go_head_when_go_active(key, new_items, go_active=go_active)

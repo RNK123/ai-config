@@ -361,6 +361,78 @@ def load_go_supersede_metadata(
     return metadata_from_go_catalog(go_models)
 
 
+def labels_from_opencode_data(opencode_data: Mapping[str, Any] | None) -> list[str]:
+    """Collect provider/model labels from an opencode.json payload."""
+    out: list[str] = []
+    if not isinstance(opencode_data, Mapping):
+        return out
+    for pname, pdata in (opencode_data.get("provider") or {}).items():
+        if not isinstance(pdata, Mapping):
+            continue
+        for mid, mdata in (pdata.get("models") or {}).items():
+            if isinstance(mdata, Mapping) and mdata.get("status") == "deprecated":
+                continue
+            mid_s = str(mid or "").strip()
+            if mid_s:
+                out.append(f"{pname}/{mid_s}")
+    return out
+
+
+def metadata_from_opencode_providers(
+    opencode_data: Mapping[str, Any] | None,
+) -> dict[str, dict[str, Any]]:
+    """Minimal cost-bucket metadata for configured opencode.json provider models."""
+    out: dict[str, dict[str, Any]] = {}
+    for lbl in labels_from_opencode_data(opencode_data):
+        out[lbl] = {"cost_bucket": provider_cost_bucket(lbl)}
+    return out
+
+
+def collect_supersede_peers(
+    *,
+    opencode_data: Mapping[str, Any] | None = None,
+    go_models: Mapping[str, Mapping[str, Any]] | None = None,
+    extra: Iterable[str] | None = None,
+) -> list[str]:
+    """Union of catalog/provider labels used as supersede comparison peers (not rewritten)."""
+    peers: list[str] = []
+    peers.extend(labels_from_opencode_data(opencode_data))
+    if isinstance(go_models, Mapping):
+        for mid in go_models:
+            mid_s = str(mid or "").strip()
+            if mid_s:
+                peers.append(f"opencode-go/{mid_s}")
+    for lbl in extra or []:
+        raw = str(lbl or "").strip()
+        if raw:
+            peers.append(raw)
+    return list(dict.fromkeys(peers))
+
+
+def build_supersede_bundle(
+    *,
+    opencode_data: Mapping[str, Any] | None = None,
+    go_models: Mapping[str, Mapping[str, Any]] | None = None,
+    candidates: Iterable[Any] | None = None,
+    extra_labels: Iterable[str] | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Merged supersede metadata plus peer universe for drop_superseded_versions."""
+    metadata: dict[str, dict[str, Any]] = {}
+    metadata.update(metadata_from_go_catalog(go_models if isinstance(go_models, Mapping) else None))
+    metadata.update(metadata_from_opencode_providers(opencode_data))
+    if candidates is not None:
+        metadata.update(metadata_from_candidates(candidates))
+    peers = collect_supersede_peers(
+        opencode_data=opencode_data,
+        go_models=go_models if isinstance(go_models, Mapping) else None,
+        extra=extra_labels,
+    )
+    for key in metadata:
+        if key not in peers:
+            peers.append(key)
+    return metadata, list(dict.fromkeys(peers))
+
+
 def metadata_from_go_catalog(go_models: Mapping[str, Mapping[str, Any]] | None) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     if not isinstance(go_models, Mapping):

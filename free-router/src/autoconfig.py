@@ -1379,13 +1379,26 @@ def discover_all_models(
                 )
             )
 
-    cand_meta = versions.metadata_from_candidates(candidates)
-    cand_meta.update(versions.load_go_supersede_metadata())
+    oc_data_for_peers: dict[str, Any] | None = None
+    if home is not None:
+        oc_peer_path = home / ".config" / "opencode" / "opencode.json"
+        if oc_peer_path.is_file():
+            try:
+                oc_data_for_peers = json.loads(oc_peer_path.read_text(encoding="utf-8"))
+            except Exception:
+                oc_data_for_peers = None
+    cand_meta, cand_peers = versions.build_supersede_bundle(
+        opencode_data=oc_data_for_peers,
+        go_models=go_models_live if isinstance(go_models_live, dict) else None,
+        candidates=candidates,
+        extra_labels=[c.label for c in candidates],
+    )
     kept_labels = set(
         versions.drop_superseded_versions(
             [c.label for c in candidates],
             profiles=bench_profiles,
             metadata=cand_meta,
+            peers=cand_peers,
         )
     )
     candidates = [c for c in candidates if c.label in kept_labels]
@@ -1517,18 +1530,26 @@ def _merge_chain(
     limit: int = 24,
     known_providers: set[str] | None = None,
     profiles: dict[str, Any] | None = None,
+    supersede_meta: dict[str, Any] | None = None,
+    supersede_peers: list[str] | None = None,
 ) -> list[str]:
     """Preserve already-working configured entries in order, drop unconfigured ones, and integrate newly discovered providers."""
     if not recommended and not existing:
         return []
-    chain_meta = versions.load_go_supersede_metadata()
+    chain_meta = supersede_meta if supersede_meta is not None else versions.load_go_supersede_metadata()
+    chain_peers = supersede_peers
     chain_profiles = profiles if profiles is not None else _merge_chain_profiles(None)
-    if force_rewire:
+
+    def _drop(items: list[str]) -> list[str]:
         return versions.drop_superseded_versions(
-            recommended[:limit],
+            items,
             metadata=chain_meta,
             profiles=chain_profiles,
+            peers=chain_peers,
         )
+
+    if force_rewire:
+        return _drop(recommended[:limit])
 
     kept: list[str] = []
     seen: set[str] = set()
@@ -1541,11 +1562,7 @@ def _merge_chain(
             kept_providers.add(prov)
 
     if not kept:
-        return versions.drop_superseded_versions(
-            recommended[:limit],
-            metadata=chain_meta,
-            profiles=chain_profiles,
-        )
+        return _drop(recommended[:limit])
 
     # Only integrate recommendations from NEWLY configured providers not already represented
     # across the user's existing chains (or this chain if known_providers is unset),
@@ -1556,7 +1573,7 @@ def _merge_chain(
         if prov and prov not in already_known and lbl not in seen and len(kept) < limit:
             kept.append(lbl)
             seen.add(lbl)
-    return versions.drop_superseded_versions(kept, metadata=chain_meta, profiles=chain_profiles)
+    return _drop(kept)
 
 
 def run_autoconfig(
@@ -1608,8 +1625,21 @@ def run_autoconfig(
     if not candidates:
         return summary
 
+    oc_data_for_bundle: dict[str, Any] = {}
+    if oc_path.is_file():
+        try:
+            oc_data_for_bundle = json.loads(oc_path.read_text(encoding="utf-8"))
+        except Exception:
+            oc_data_for_bundle = {}
+
     # Partition HTTP candidates vs OpenCode CLI candidates
     go_models_cfg = go_sync.load_go_models(refresh=False)
+    supersede_meta, supersede_peers = versions.build_supersede_bundle(
+        opencode_data=oc_data_for_bundle,
+        go_models=go_models_cfg if isinstance(go_models_cfg, dict) else None,
+        candidates=candidates,
+        extra_labels=[c.label for c in candidates],
+    )
     http_cands = []
     for c in candidates:
         if c.protocol not in ("openai", "anthropic"):
@@ -1949,6 +1979,8 @@ def run_autoconfig(
                     limit=limit,
                     known_providers=existing_env_providers,
                     profiles=bench_profiles,
+                    supersede_meta=supersede_meta,
+                    supersede_peers=supersede_peers,
                 )
                 retired_go = go_sync.retired_go_labels(cur_items, go_models_cfg)
                 merged = go_sync.apply_go_chain_policy(
@@ -1959,7 +1991,15 @@ def run_autoconfig(
                     add_missing=True,
                     profiles=bench_profiles,
                 )
-                go_active = "opencode-go" in providers or _is_env_key_configured(env_kv.get("OPENCODE_GO_API_KEY", ""))
+                merged = versions.drop_superseded_versions(
+                    merged,
+                    metadata=supersede_meta,
+                    peers=supersede_peers,
+                    profiles=bench_profiles,
+                )
+                go_active = "opencode-go" in providers or _is_env_key_configured(
+                    env_kv.get("OPENCODE_GO_API_KEY", "")
+                )
                 merged = go_sync.prefer_go_head_when_go_active(key, merged, go_active=go_active)
                 if (merged or (key == "OPENCODE_FALLBACK_MODELS" and not rec_items)) and merged != cur_items:
                     new_lines.append(f"{key}={','.join(merged)}")
