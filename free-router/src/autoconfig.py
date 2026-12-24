@@ -1244,22 +1244,20 @@ def discover_all_models(
     probe_live: bool = True,
     timeout: float = 7.0,
     opencode_bin: str = "",
+    home: Path | None = None,
+    bench_profiles: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[ModelCandidate], dict[str, str]]:
     """Fetch & normalize live models across all discovered providers in parallel.
 
     Falls back cleanly to existing opencode.json models or curated provider defaults when offline.
     """
     pub_cache: dict[str, Any] = {}
-    bench_profiles: dict[str, dict[str, Any]] = {}
+    if bench_profiles is None:
+        bench_profiles = _load_bench_profiles(home)
     try:
         import benchmarks as ds_benchmarks
         if ds_benchmarks.CACHE_PATH.is_file():
             pub_cache = json.loads(ds_benchmarks.CACHE_PATH.read_text(encoding="utf-8", errors="replace"))
-    except Exception:
-        pass
-    try:
-        import optimize as ds_optimize
-        bench_profiles = ds_optimize.compute_rolling_profiles(ds_optimize.load_history())
     except Exception:
         pass
 
@@ -1485,14 +1483,29 @@ def _model_entry_for_opencode(c: ModelCandidate) -> dict[str, Any]:
     return entry
 
 
-def _merge_chain_profiles() -> dict[str, Any]:
+def _bench_history_path(home: Path | None = None) -> Path:
+    h = home if home is not None else Path.home()
+    return h / ".gemini" / "config" / "free-router" / "bench-history.json"
+
+
+def _load_bench_profiles(home: Path | None = None) -> dict[str, Any]:
+    """Rolling bench profiles; honors ``home`` for tests while ``load_history`` stays mockable."""
     try:
         import optimize as ds_optimize
 
-        profiles = ds_optimize.compute_rolling_profiles(ds_optimize.load_history())
+        hist_path = _bench_history_path(home)
+        if home is not None and home != Path.home() and hist_path.is_file():
+            history = ds_optimize.load_history(hist_path)
+        else:
+            history = ds_optimize.load_history()
+        profiles = ds_optimize.compute_rolling_profiles(history)
         return profiles if isinstance(profiles, dict) else {}
     except Exception:
         return {}
+
+
+def _merge_chain_profiles(home: Path | None = None) -> dict[str, Any]:
+    return _load_bench_profiles(home)
 
 
 def _merge_chain(
@@ -1509,7 +1522,7 @@ def _merge_chain(
     if not recommended and not existing:
         return []
     chain_meta = versions.load_go_supersede_metadata()
-    chain_profiles = profiles if profiles is not None else _merge_chain_profiles()
+    chain_profiles = profiles if profiles is not None else _merge_chain_profiles(None)
     if force_rewire:
         return versions.drop_superseded_versions(
             recommended[:limit],
@@ -1561,6 +1574,7 @@ def run_autoconfig(
     h = home if home is not None else Path.home()
     env_map = os.environ if env is None else env
     include_paid = include_paid_fallback or str(env_map.get("FREE_ROUTER_INCLUDE_PAID_FALLBACK", "")).strip().lower() in ("1", "true", "yes")
+    bench_profiles = _load_bench_profiles(h)
 
     oc_path = h / ".config" / "opencode" / "opencode.json"
     fr_env_path = h / ".gemini" / "config" / "free-router.env"
@@ -1572,6 +1586,8 @@ def run_autoconfig(
         probe_live=probe_live,
         timeout=timeout,
         opencode_bin=oc_bin if probe_live else "",
+        home=h,
+        bench_profiles=bench_profiles,
     )
 
     configured_providers = set(providers.keys())
@@ -1932,6 +1948,7 @@ def run_autoconfig(
                     force_rewire=force_rewire,
                     limit=limit,
                     known_providers=existing_env_providers,
+                    profiles=bench_profiles,
                 )
                 retired_go = go_sync.retired_go_labels(cur_items, go_models_cfg)
                 merged = go_sync.apply_go_chain_policy(
@@ -1940,6 +1957,7 @@ def run_autoconfig(
                     go_models_cfg,
                     retired=retired_go,
                     add_missing=True,
+                    profiles=bench_profiles,
                 )
                 if (merged or (key == "OPENCODE_FALLBACK_MODELS" and not rec_items)) and merged != cur_items:
                     new_lines.append(f"{key}={','.join(merged)}")

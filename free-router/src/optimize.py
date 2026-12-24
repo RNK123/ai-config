@@ -960,6 +960,7 @@ def optimize_configs(
             go_models_meta if isinstance(go_models_meta, dict) else {},
             retired=retired_go,
             add_missing=True,
+            profiles=profiles,
         )
 
         new_items = versions.drop_superseded_versions(

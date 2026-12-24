@@ -131,6 +131,7 @@ def eligible_live_go(
     *,
     http_only: bool = False,
     off_quota_only: bool = False,
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
     if not isinstance(go_models, Mapping):
         return []
@@ -146,7 +147,12 @@ def eligible_live_go(
             continue
         out.append(go_label(str(mid)))
     meta = versions.metadata_from_go_catalog(go_models)
-    return versions.drop_superseded_versions(out, metadata=meta, peers=live_go_labels(go_models))
+    return versions.drop_superseded_versions(
+        out,
+        metadata=meta,
+        peers=live_go_labels(go_models),
+        profiles=profiles,
+    )
 
 
 def is_http_chain_key(key: str) -> bool:
@@ -163,6 +169,7 @@ def filter_chain_go_models(
     *,
     key: str,
     retired: Iterable[str] | None = None,
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
     retired_set = {str(x) for x in (retired or [])}
     live = live_go_labels(go_models) if catalog_is_trustworthy(go_models) else set()
@@ -186,13 +193,20 @@ def filter_chain_go_models(
         kept.append(lbl)
     meta = versions.metadata_from_go_catalog(go_models if isinstance(go_models, Mapping) else None)
     peers = list(live) if live else None
-    return versions.drop_superseded_versions(kept, metadata=meta, peers=peers)
+    return versions.drop_superseded_versions(
+        kept,
+        metadata=meta,
+        peers=peers,
+        profiles=profiles,
+    )
 
 
 def additions_for_key(
     key: str,
     current: Iterable[str],
     go_models: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
     """Newly discovered eligible Go models to append for this env key."""
     if not catalog_is_trustworthy(go_models):
@@ -201,11 +215,13 @@ def additions_for_key(
     http_key = is_http_chain_key(key)
     primary = is_primary_key(key)
     if primary:
-        candidates = eligible_live_go(go_models, http_only=http_key, off_quota_only=True)
+        candidates = eligible_live_go(
+            go_models, http_only=http_key, off_quota_only=True, profiles=profiles
+        )
     elif key in OPENCODE_CHAIN_KEYS or key == "OPENCODE_FALLBACK_MODELS":
-        candidates = eligible_live_go(go_models, http_only=False, off_quota_only=False)
+        candidates = eligible_live_go(go_models, http_only=False, off_quota_only=False, profiles=profiles)
     elif http_key:
-        candidates = eligible_live_go(go_models, http_only=True, off_quota_only=False)
+        candidates = eligible_live_go(go_models, http_only=True, off_quota_only=False, profiles=profiles)
     else:
         return []
     # PRIMARY: never insert metered Go; off_quota may append after existing free models.
@@ -222,13 +238,18 @@ def apply_go_chain_policy(
     *,
     retired: Iterable[str] | None = None,
     add_missing: bool = True,
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[str]:
-    filtered = filter_chain_go_models(items, go_models, key=key, retired=retired)
+    filtered = filter_chain_go_models(
+        items, go_models, key=key, retired=retired, profiles=profiles
+    )
     if add_missing:
-        for lbl in additions_for_key(key, filtered, go_models):
+        for lbl in additions_for_key(key, filtered, go_models, profiles=profiles):
             if lbl not in filtered:
                 filtered.append(lbl)
-        filtered = filter_chain_go_models(filtered, go_models, key=key, retired=retired)
+        filtered = filter_chain_go_models(
+            filtered, go_models, key=key, retired=retired, profiles=profiles
+        )
     return filtered
 
 
