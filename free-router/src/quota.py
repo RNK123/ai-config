@@ -1220,7 +1220,7 @@ def get_provider_pacing(
         return default
     ts = time.time() if now is None else now
 
-    # Off-quota $0 OpenCode Go models (beam-contributor, iceman-contributor-free, subq-savant-1.4-free)
+    # Off-quota $0 OpenCode Go models (beam-contributor, iceman-contributor-free)
     if prov == "opencode-go" and is_opencode_go_off_quota(label):
         return {**default, "mode": "normal", "rank": 0, "lift_primary_rpd": True, "reason": "off-quota $0"}
 

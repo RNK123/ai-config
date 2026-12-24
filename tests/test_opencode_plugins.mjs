@@ -284,6 +284,13 @@ describe("subagent-model-guard/routes.ts invariants", () => {
           `BUILTIN_AGENT_DEFAULTS.${agent} drifted from opencode.json.template`,
         )
       }
+      const allowed = routes.AGENT_FREE_ROUTES[agent]
+      if (Array.isArray(allowed)) {
+        assert.ok(
+          allowed.map((r) => r.toLowerCase()).includes(model.toLowerCase()),
+          `BUILTIN_AGENT_DEFAULTS.${agent} route "${model}" is missing from AGENT_FREE_ROUTES.${agent}`,
+        )
+      }
     }
   })
 })

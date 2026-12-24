@@ -3,7 +3,6 @@
 // plus Tier P1/Go-reviewer and Tier P2/Go-heavy). Exact ids, case-insensitive.
 
 export const GO_OFF_QUOTA_ROUTES = [
-  "opencode-go/subq-savant-1.4-free",
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
 ]
@@ -12,6 +11,8 @@ export const GO_ECO_ROUTES = [
   "opencode-go/hy4-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/deepseek-v4.1-flash",
+  "opencode-go/subq-savant-1.5",
+  "opencode-go/subq-savant-1.4",
   "opencode-go/mimo-v2.6-flash",
   "opencode-go/glm-5.3-flash",
   "opencode-go/longcat-2.5",
@@ -141,11 +142,13 @@ export const ARCHITECT_ROUTES = [
 ]
 
 export const VISION_ROUTES = [
-  "opencode-go/subq-savant-1.4-free",
+  "opencode/hy4-flash-free",
   "opencode/muse-ember-1.1-free",
   "opencode/mimo-v2.6-flash-free",
   "opencode/nemotron-3.5-super-vl-free",
   "inferaft/deepseek-v4.1-flash",
+  "opencode-go/subq-savant-1.5",
+  "opencode-go/subq-savant-1.4",
   "opencode-go/mimo-v2.6-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/deepseek-v4.1-flash",
@@ -168,7 +171,6 @@ export const VISION_ROUTES = [
 export const MEGA_ROUTES = [
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
-  "opencode-go/subq-savant-1.4-free",
   "opencode/muse-ember-1.1-free",
   "tokenlab/DeepSeek-V4.1-Flash",
   "inferaft/deepseek-v4.1-flash",
@@ -349,7 +351,7 @@ export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   architect: "opencode-go/beam-contributor",
   general: "opencode-go/beam-contributor",
   explore: "opencode-go/iceman-contributor-free",
-  vision: "opencode-go/subq-savant-1.4-free",
+  vision: "opencode/hy4-flash-free",
   mega: "opencode-go/beam-contributor",
   boss: "opencode-go/beam-contributor",
   fast: "opencode-go/iceman-contributor-free",
