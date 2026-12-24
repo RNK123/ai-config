@@ -760,7 +760,8 @@ def optimize_configs(
     analyze_live = lambda p: 0.55 * p["analyze"] + 0.25 * p["overall"] + 0.20 * p["coding"]
     agent_live = lambda p: 0.45 * p["agent"] + 0.40 * p["coding"] + 0.15 * p["overall"]
 
-    # Hybrid ranking scores: 65% live rolling endpoint quality + 35% public benchmark strength (AA + SWE + Aider)
+    # Hybrid ranking scores: 65% live rolling endpoint quality + 35% public benchmark strength
+    # (AA + SWE + Aider + Arena human preference + Terminal-Bench + Bug Hunt)
     ask_score = lambda p: 0.65 * ask_live(p) + 0.35 * p.get("pub_general", 0.50)
     draft_score = lambda p: 0.65 * draft_live(p) + 0.35 * p.get("pub_coding", 0.50)
     analyze_score = lambda p: 0.65 * analyze_live(p) + 0.35 * p.get("pub_general", 0.50)
@@ -998,7 +999,9 @@ def run_maintain(
         aa_meta = pub_cache.get("aa_meta") or {}
         print(
             f"Public benchmarks: AA v{aa_meta.get('version', '?')} ({aa_meta.get('scored_count', 0)} scored), "
-            f"SWE-bench ({len(pub_cache.get('swebench') or {})}), Aider ({len(pub_cache.get('aider') or {})})"
+            f"SWE-bench ({len(pub_cache.get('swebench') or {})}), Aider ({len(pub_cache.get('aider') or {})}), "
+            f"Arena ({len(pub_cache.get('arena_text') or {})}/{len(pub_cache.get('arena_webdev') or {})}/{len(pub_cache.get('arena_agent') or {})}), "
+            f"TB ({len(pub_cache.get('terminalbench') or {})}), BugHunt ({len(pub_cache.get('bughunt') or {})})"
             + (" [refreshed]" if pub_refreshed else " [cached]")
         )
 
@@ -1234,7 +1237,9 @@ def run_health(check_budget: bool = False) -> int:
             print(
                 f"  Public benchs   : {pc.get('fetched_at', 'unknown')} "
                 f"(AA v{am.get('version', '?')}: {am.get('scored_count', 0)}, "
-                f"SWE: {len(pc.get('swebench') or {})}, Aider: {len(pc.get('aider') or {})})"
+                f"SWE: {len(pc.get('swebench') or {})}, Aider: {len(pc.get('aider') or {})}, "
+                f"Arena: {len(pc.get('arena_text') or {})}, TB: {len(pc.get('terminalbench') or {})}, "
+                f"BugHunt: {len(pc.get('bughunt') or {})})"
             )
     except Exception:
         pass
