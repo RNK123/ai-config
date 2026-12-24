@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""Unit tests for merging standalone OpenCode SQLite usage into the dashboard."""
+
+from __future__ import annotations
+
+import datetime as dt
+import importlib.machinery
+import importlib.util
+import json
+import os
+import sqlite3
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DASHBOARD_SERVER = REPO_ROOT / "antigravity/plugins/free-router-dashboard/bin/dashboard-server"
+
+
+def _load_dashboard():
+    loader = importlib.machinery.SourceFileLoader("free_router_dashboard_server_test", str(DASHBOARD_SERVER))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    if spec is None:
+        raise ImportError(f"cannot load {DASHBOARD_SERVER}")
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+dash = _load_dashboard()
+
+
+def _utc_today() -> str:
+    return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _ms(ts: float | None = None) -> int:
+    return int((ts if ts is not None else time.time()) * 1000)
+
+
+def _assistant_payload(
+    *,
+    provider_id: str,
+    model_id: str,
+    created_ms: int,
+    finish: str = "stop",
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    error: dict | None = None,
+    latency_ms: int = 1500,
+) -> dict:
+    payload = {
+        "time": {
+            "created": created_ms,
+            "completed": created_ms + latency_ms,
+        },
+        "agent": "build",
+        "model": {"id": model_id, "providerID": provider_id, "variant": "default"},
+        "content": [],
+        "finish": finish,
+        "cost": 0,
+        "tokens": {"input": input_tokens, "output": output_tokens, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    }
+    if error is not None:
+        payload["error"] = error
+        payload["finish"] = "error"
+    return payload
+
+
+def _write_opencode_db(path: Path, rows: list[tuple[str, int, dict | str]], *, wal: bool = False) -> None:
+    conn = sqlite3.connect(str(path))
+    try:
+        if wal:
+            conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute(
+            """
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                type TEXT,
+                seq INTEGER,
+                time_created INTEGER,
+                time_updated INTEGER,
+                data TEXT
+            )
+            """
+        )
+        for idx, (msg_type, created_ms, data) in enumerate(rows, start=1):
+            blob = data if isinstance(data, str) else json.dumps(data)
+            conn.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (f"msg-{idx}", "ses-1", msg_type, idx, created_ms, created_ms, blob),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class _FakeRouter:
+    def __init__(self, *, today: str, stats: dict, history: dict, providers: dict | None = None):
+        self.today = today
+        self.stats = stats
+        self.history = history
+        self.providers = providers or {}
+
+    def provider_from_label(self, label: str) -> str:
+        return dash._dashboard_provider_from_label(label)
+
+    def get_status_snapshot(self, cfg, refresh_quota=False, quota_snapshot=None):
+        return {
+            "today": self.today,
+            "providers": self.providers,
+            "cooldowns": {},
+            "stats": self.stats,
+            "history": self.history,
+        }
+
+    def get_runtime_health(self, window_days=3, now=None):
+        return {}
+
+
+class _FakeServer:
+    def __init__(self, discovered: dict | None = None):
+        self._discovered = discovered or {}
+
+    def load_config(self):
+        return {
+            "OPENCODE_PRIMARY_MODELS": "",
+            "OPENCODE_FALLBACK_MODELS": "",
+            "DEEPSEEK_SMART_ROUTING": "1",
+        }
+
+    def load_opencode_providers(self):
+        return {}
+
+    def discover_local_provider_keys(self):
+        return dict(self._discovered)
+
+
+class _FakeQuota:
+    def get_quota_snapshot(self, cfg, refresh=False, refresh_async=True):
+        return {}
+
+    def refresh_quota_sync(self, cfg, force=True, timeout=6.0):
+        return {}
+
+    def get_provider_pacing(self, q_snap, prov, model, now=None):
+        return {"mode": "normal", "reason": "", "hard_block": False}
+
+    def compute_token_window_pacing(self, prov, snap, now):
+        return {}
+
+    def compute_header_pacing(self, entry, now):
+        return {"reason": "stale"}
+
+
+class _FakeOptimize:
+    def load_history(self):
+        return {"runs": []}
+
+    def compute_rolling_profiles(self, history):
+        return {}
+
+
+class _FakeCommon:
+    DEFAULT_PROVIDER_TOKEN_WINDOWS = {}
+
+
+class DashboardOpenCodeMergeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.db_path = self.tmp / "opencode.db"
+        dash._OPENCODE_USAGE_CACHE = None
+        self._env = mock.patch.dict(os.environ, {"OPENCODE_DB_PATH": str(self.db_path)}, clear=False)
+        self._env.start()
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        dash._OPENCODE_USAGE_CACHE = None
+
+    def _snapshot(self, *, stats=None, history=None, providers=None, today=None, discovered=None):
+        today = today or _utc_today()
+        fake_router = _FakeRouter(
+            today=today,
+            stats=stats or {},
+            history=history or {},
+            providers=providers or {},
+        )
+        with mock.patch.object(
+            dash,
+            "_load_modules",
+            return_value=(
+                _FakeServer(discovered=discovered),
+                fake_router,
+                _FakeQuota(),
+                _FakeOptimize(),
+                None,
+                _FakeCommon(),
+            ),
+        ), mock.patch.object(dash, "_systemd_timers", return_value=[]), mock.patch.object(
+            dash, "FREE_ROUTER_DIR", self.tmp / "free-router"
+        ):
+            return dash.build_dashboard_snapshot(refresh_quota=False)
+
+    def test_parse_maps_provider_and_model_label(self):
+        created = _ms()
+        event = dash._parse_opencode_message(
+            "assistant",
+            created,
+            json.dumps(
+                _assistant_payload(
+                    provider_id="infron",
+                    model_id="z-ai/glm-5.3-flash-abliterated:free",
+                    created_ms=created,
+                    input_tokens=31178,
+                    output_tokens=1064,
+                )
+            ),
+        )
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertEqual(event["label"], "infron/z-ai/glm-5.3-flash-abliterated:free")
+        self.assertEqual(event["ok"], 1)
+        self.assertEqual(event["in_tok"], 31178)
+        self.assertEqual(event["out_tok"], 1064)
+
+    def test_merge_assistant_and_compaction_with_router_stats(self):
+        now_ms = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    now_ms,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="z-ai/glm-5.3-flash-abliterated:free",
+                        created_ms=now_ms,
+                        input_tokens=100,
+                        output_tokens=20,
+                    ),
+                ),
+                (
+                    "compaction",
+                    now_ms + 10,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="z-ai/glm-5.3-flash-abliterated:free",
+                        created_ms=now_ms + 10,
+                        input_tokens=50,
+                        output_tokens=5,
+                    ),
+                ),
+                (
+                    "user",
+                    now_ms + 20,
+                    {"text": "ignore me"},
+                ),
+            ],
+        )
+        today = _utc_today()
+        snap = self._snapshot(
+            stats={
+                "infron/z-ai/glm-5.3-flash-abliterated:free": {
+                    "ok": 3,
+                    "err": 1,
+                    "avg_s": 2.0,
+                    "in_tok": 1000,
+                    "out_tok": 200,
+                    "last_ok": 1_700_000_000.0,
+                    "last_err": 1_700_000_100.0,
+                    "last_err_reason": "http_429",
+                }
+            },
+            history={
+                today: {
+                    "infron": {"req": 4, "ok": 3, "err": 1, "in_tok": 1000, "out_tok": 200},
+                }
+            },
+            providers={"infron": {"today": 4, "rpm_60s": 0}},
+        )
+        model = next(m for m in snap["models"] if m["label"] == "infron/z-ai/glm-5.3-flash-abliterated:free")
+        self.assertEqual(model["ok"], 5)
+        self.assertEqual(model["err"], 1)
+        self.assertEqual(model["total"], 6)
+        self.assertEqual(model["in_tok"], 1150)
+        self.assertEqual(model["out_tok"], 225)
+        self.assertGreater(model["last_used"], 1_700_000_100.0)
+        self.assertGreater(model["avg_s"], 0.0)
+
+        provider = next(p for p in snap["providers"] if p["id"] == "infron")
+        self.assertEqual(provider["ok"], 5)
+        self.assertEqual(provider["err"], 1)
+        self.assertEqual(provider["in_tok"], 1150)
+        self.assertEqual(provider["out_tok"], 225)
+        self.assertEqual(provider["today"], 6)
+        self.assertEqual(provider["today_in_tok"], 1150)
+        self.assertEqual(provider["today_out_tok"], 225)
+
+    def test_today_requests_and_active_apis_include_opencode(self):
+        now_ms = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    now_ms,
+                    _assistant_payload(
+                        provider_id="openrouter",
+                        model_id="google/gemma-4-31b-it:free",
+                        created_ms=now_ms,
+                        input_tokens=10,
+                        output_tokens=4,
+                    ),
+                )
+            ],
+        )
+        snap = self._snapshot(stats={}, history={}, providers={})
+        self.assertEqual(snap["summary"]["requests_today"], 1)
+        self.assertEqual(snap["summary"]["active_today_providers"], 1)
+        self.assertEqual(snap["summary"]["today_in_tok"], 10)
+        self.assertEqual(snap["summary"]["today_out_tok"], 4)
+        model = next(m for m in snap["models"] if m["label"] == "openrouter/google/gemma-4-31b-it:free")
+        self.assertEqual(model["ok"], 1)
+        self.assertEqual(model["total"], 1)
+        self.assertGreater(model["last_used"], 0)
+
+    def test_error_rows_increment_err_and_last_error(self):
+        created = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    created,
+                    _assistant_payload(
+                        provider_id="openrouter",
+                        model_id="google/gemma-4-31b-it:free",
+                        created_ms=created,
+                        finish="error",
+                        error={"type": "provider.rate-limit", "message": "Rate limit exceeded"},
+                    ),
+                )
+            ],
+        )
+        usage = dash.load_opencode_usage(db_path=self.db_path)
+        row = usage["models"]["openrouter/google/gemma-4-31b-it:free"]
+        self.assertEqual(row["ok"], 0)
+        self.assertEqual(row["err"], 1)
+        self.assertEqual(row["last_err_reason"], "rate_limit")
+        self.assertGreater(row["last_err"], 0)
+
+        snap = self._snapshot()
+        model = next(m for m in snap["models"] if m["label"] == "openrouter/google/gemma-4-31b-it:free")
+        self.assertEqual(model["err"], 1)
+        self.assertEqual(model["ok"], 0)
+        self.assertEqual(model["last_err_reason"], "rate_limit")
+        self.assertGreater(model["last_err"], 0)
+        self.assertEqual(snap["summary"]["requests_today"], 1)
+        self.assertEqual(snap["summary"]["today_err"], 1)
+
+    def test_missing_and_empty_db_are_graceful(self):
+        missing = self.tmp / "does-not-exist.db"
+        self.assertEqual(dash.load_opencode_usage(db_path=missing), dash._empty_opencode_usage())
+
+        empty = self.tmp / "empty.db"
+        empty.write_bytes(b"")
+        self.assertEqual(dash.load_opencode_usage(db_path=empty)["models"], {})
+
+        no_table = self.tmp / "no-table.db"
+        conn = sqlite3.connect(str(no_table))
+        conn.execute("CREATE TABLE other (id INTEGER)")
+        conn.commit()
+        conn.close()
+        self.assertEqual(dash.load_opencode_usage(db_path=no_table)["models"], {})
+
+        snap = self._snapshot(
+            stats={"infron/demo": {"ok": 2, "err": 0, "avg_s": 1.0, "in_tok": 8, "out_tok": 2, "last_ok": 10.0}},
+            providers={"infron": {"today": 2}},
+            discovered={"infron": "present"},
+        )
+        self.assertEqual(snap["summary"]["requests_today"], 2)
+        model = next(m for m in snap["models"] if m["label"] == "infron/demo")
+        self.assertEqual(model["ok"], 2)
+
+    def test_malformed_json_rows_are_skipped(self):
+        created = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                ("assistant", created, "{not-json"),
+                (
+                    "assistant",
+                    created + 1,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="ok-model",
+                        created_ms=created + 1,
+                        input_tokens=3,
+                        output_tokens=1,
+                    ),
+                ),
+            ],
+        )
+        usage = dash.load_opencode_usage(db_path=self.db_path)
+        self.assertEqual(list(usage["models"]), ["infron/ok-model"])
+        self.assertEqual(usage["models"]["infron/ok-model"]["ok"], 1)
+
+    def test_cache_invalidation_when_db_changes(self):
+        created = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    created,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="cached-model",
+                        created_ms=created,
+                        input_tokens=1,
+                        output_tokens=1,
+                    ),
+                )
+            ],
+        )
+        first = dash.load_opencode_usage(db_path=self.db_path)
+        self.assertEqual(first["models"]["infron/cached-model"]["ok"], 1)
+
+        with mock.patch.object(dash, "_parse_opencode_db", wraps=dash._parse_opencode_db) as parse_mock:
+            second = dash.load_opencode_usage(db_path=self.db_path)
+            self.assertEqual(second["models"]["infron/cached-model"]["ok"], 1)
+            parse_mock.assert_not_called()
+
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "msg-2",
+                "ses-1",
+                "assistant",
+                2,
+                created + 5,
+                created + 5,
+                json.dumps(
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="cached-model",
+                        created_ms=created + 5,
+                        input_tokens=2,
+                        output_tokens=2,
+                    )
+                ),
+            ),
+        )
+        conn.commit()
+        conn.close()
+        st = self.db_path.stat()
+        os.utime(self.db_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+
+        third = dash.load_opencode_usage(db_path=self.db_path)
+        self.assertEqual(third["models"]["infron/cached-model"]["ok"], 2)
+        self.assertEqual(third["models"]["infron/cached-model"]["in_tok"], 3)
+
+    def test_cache_invalidation_when_wal_changes(self):
+        created = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    created,
+                    _assistant_payload(
+                        provider_id="opencode",
+                        model_id="muse-ember-1.1-free",
+                        created_ms=created,
+                    ),
+                )
+            ],
+            wal=True,
+        )
+        first = dash.load_opencode_usage(db_path=self.db_path)
+        self.assertEqual(first["models"]["opencode/muse-ember-1.1-free"]["ok"], 1)
+
+        writer = sqlite3.connect(str(self.db_path))
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute(
+            "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                "msg-wal",
+                "ses-1",
+                "assistant",
+                2,
+                created + 9,
+                created + 9,
+                json.dumps(
+                    _assistant_payload(
+                        provider_id="opencode",
+                        model_id="muse-ember-1.1-free",
+                        created_ms=created + 9,
+                    )
+                ),
+            ),
+        )
+        writer.commit()
+        wal_path = Path(str(self.db_path) + "-wal")
+        self.assertTrue(wal_path.is_file())
+        second = dash.load_opencode_usage(db_path=self.db_path)
+        writer.close()
+        self.assertEqual(second["models"]["opencode/muse-ember-1.1-free"]["ok"], 2)
+
+    def test_readonly_connect_never_mutates_db(self):
+        created = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    created,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="ro-model",
+                        created_ms=created,
+                    ),
+                )
+            ],
+        )
+        before = self.db_path.read_bytes()
+        mtime_before = self.db_path.stat().st_mtime_ns
+        dash.load_opencode_usage(db_path=self.db_path)
+        self.assertEqual(self.db_path.read_bytes(), before)
+        self.assertEqual(self.db_path.stat().st_mtime_ns, mtime_before)
+
+        conn = dash._connect_opencode_db_ro(self.db_path)
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                conn.execute("CREATE TABLE should_fail (id INTEGER)")
+        finally:
+            conn.close()
+
+    def test_locked_db_does_not_fail_snapshot(self):
+        created = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    created,
+                    _assistant_payload(provider_id="infron", model_id="locked", created_ms=created),
+                )
+            ],
+        )
+        with mock.patch.object(dash, "_connect_opencode_db_ro", side_effect=sqlite3.OperationalError("database is locked")):
+            usage = dash.load_opencode_usage(db_path=self.db_path)
+            self.assertEqual(usage["models"], {})
+            snap = self._snapshot(providers={"infron": {"today": 0}}, discovered={"infron": "present"})
+        self.assertIn("summary", snap)
+        self.assertEqual(snap["summary"]["requests_today"], 0)
+        recovered = dash.load_opencode_usage(db_path=self.db_path)
+        self.assertEqual(recovered["models"]["infron/locked"]["ok"], 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
