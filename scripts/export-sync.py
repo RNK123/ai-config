@@ -529,6 +529,21 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
         if hook_src.is_file() and not hook_src.is_symlink():
             add_file(f"git-hooks/{hook_name}", sanitize_text_file(hook_src), executable=True)
 
+    tmpl = plan.get("opencode/opencode.json.template")
+    routes = plan.get("opencode/plugins/subagent-model-guard/routes.ts")
+    if tmpl and routes:
+        try:
+            fr_src = str(REPO_DIR / "free-router" / "src")
+            if fr_src not in sys.path:
+                sys.path.insert(0, fr_src)
+            import routes_sync  # noqa: E402
+
+            updated, notes = routes_sync.align_routes_plan_with_template(tmpl[0], routes[0])
+            if notes and updated != routes[0]:
+                plan["opencode/plugins/subagent-model-guard/routes.ts"] = (updated, routes[1])
+        except Exception:
+            pass
+
     return plan
 
 

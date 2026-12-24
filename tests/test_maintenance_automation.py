@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Focused tests for hands-free Go sync, routes.ts default alignment, and DRAFT ranking."""
+
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+_REPO_SRC = Path(__file__).resolve().parents[1] / "free-router" / "src"
+if str(_REPO_SRC) not in sys.path:
+    sys.path.insert(0, str(_REPO_SRC))
+
+import catalog  # noqa: E402
+import go_sync  # noqa: E402
+import optimize  # noqa: E402
+import routes_sync  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+ROUTES_TS = REPO_ROOT / "opencode" / "plugins" / "subagent-model-guard" / "routes.ts"
+TEMPLATE_JSON = REPO_ROOT / "opencode" / "opencode.json.template"
+
+
+def _go_catalog() -> dict[str, dict]:
+    return {
+        "beam-contributor": {
+            "tier": "off_quota",
+            "apis": ["chat-completions"],
+            "featured": False,
+            "vision": False,
+            "tools": True,
+            "cost_in": 0.0,
+            "cost_out": 0.0,
+        },
+        "iceman-contributor-free": {
+            "tier": "off_quota",
+            "apis": ["chat-completions"],
+            "featured": False,
+            "vision": False,
+            "tools": True,
+            "cost_in": 0.0,
+            "cost_out": 0.0,
+        },
+        "glm-5.3": {
+            "tier": "eco",
+            "apis": ["chat-completions"],
+            "featured": True,
+            "vision": False,
+            "tools": True,
+            "cost_in": 1.4,
+            "cost_out": 4.4,
+            "monthly_go_usd": 200,
+        },
+        "subq-savant-1.5": {
+            "tier": "eco",
+            "apis": ["responses"],
+            "featured": True,
+            "vision": True,
+            "tools": True,
+            "cost_in": 0.4,
+            "cost_out": 1.2,
+            "monthly_go_usd": 180,
+        },
+        "gpt-6-luna": {
+            "tier": "eco",
+            "apis": ["responses"],
+            "featured": True,
+            "vision": True,
+            "tools": True,
+            "cost_in": 0.5,
+            "cost_out": 1.5,
+            "monthly_go_usd": 180,
+        },
+        "gpt-5.6-luna": {
+            "tier": "eco",
+            "apis": ["responses"],
+            "featured": True,
+            "vision": True,
+            "tools": True,
+            "cost_in": 0.6,
+            "cost_out": 1.8,
+            "monthly_go_usd": 180,
+        },
+    }
+
+
+class GoCatalogSyncTests(unittest.TestCase):
+    def test_sync_adds_eligible_go_retires_missing_and_guards_http_chains(self) -> None:
+        go_models = _go_catalog()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_path = tmp_path / "free-router.env"
+            oc_path = tmp_path / "opencode.json"
+            cp_path = tmp_path / "cordis.patch.yml"
+            env_path.write_text(
+                "\n".join(
+                    [
+                        "DEEPSEEK_DRAFT_PRIMARY=groq/openai/gpt-oss-120b,opencode-go/beam-contributor,opencode-go/glm-5.3",
+                        "DEEPSEEK_DRAFT_MODELS=groq/openai/gpt-oss-120b,opencode-go/subq-savant-1.4,opencode-go/gpt-5.6-luna,opencode-go/beam-contributor",
+                        "OPENCODE_FALLBACK_MODELS=opencode/hy4-flash-free,opencode-go/subq-savant-1.4,opencode-go/gpt-5.6-luna,opencode-go/beam-contributor",
+                        "OPENCODE_PRIMARY_MODELS=opencode/hy4-flash-free,opencode-go/beam-contributor,opencode-go/glm-5.3",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            oc_path.write_text(
+                json.dumps(
+                    {
+                        "model": "opencode-go/beam-contributor",
+                        "agents": {"vision": {"model": "opencode-go/subq-savant-1.4"}},
+                        "provider": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cp_path.write_text("[]\n", encoding="utf-8")
+            env_models = catalog._parse_env_models(env_path)
+            with (
+                mock.patch.object(catalog, "ENV_FILE", env_path),
+                mock.patch.object(catalog, "OPENCODE_JSON", oc_path),
+                mock.patch.object(catalog, "CORDIS_YML", cp_path),
+                mock.patch.object(catalog, "ROUTES_TS", tmp_path / "routes.ts"),
+                mock.patch.object(catalog, "DYNAMIC_ROUTES_JSON", tmp_path / "dynamic-routes.json"),
+                mock.patch.object(catalog, "_load_go_models_for_sync", return_value=go_models),
+                mock.patch.object(optimize, "load_history", return_value={"runs": []}),
+            ):
+                changes = catalog._sync_free_configs(
+                    opencode_data=json.loads(oc_path.read_text(encoding="utf-8")),
+                    cordis_docs=[],
+                    cordis_header="",
+                    catalogs={},
+                    errors={},
+                    zen_live=[],
+                    env_models=env_models,
+                    dry_run=False,
+                )
+
+            written = env_path.read_text(encoding="utf-8")
+            parsed = catalog._parse_env_models(env_path)
+            self.assertTrue(any("subq-savant-1.4" in c for c in changes))
+            self.assertNotIn("opencode-go/subq-savant-1.4", written)
+            self.assertIn("opencode-go/subq-savant-1.5", parsed["OPENCODE_FALLBACK_MODELS"])
+            self.assertNotIn("opencode-go/subq-savant-1.5", parsed["DEEPSEEK_DRAFT_MODELS"])
+            self.assertNotIn("opencode-go/subq-savant-1.5", parsed["DEEPSEEK_DRAFT_PRIMARY"])
+            self.assertIn("opencode-go/glm-5.3", parsed["DEEPSEEK_DRAFT_MODELS"])
+            self.assertIn("opencode-go/glm-5.3", parsed["OPENCODE_FALLBACK_MODELS"])
+            self.assertNotIn("opencode-go/glm-5.3", parsed["DEEPSEEK_DRAFT_PRIMARY"])
+            self.assertNotIn("opencode-go/glm-5.3", parsed["OPENCODE_PRIMARY_MODELS"])
+            self.assertNotIn("opencode-go/gpt-5.6-luna", parsed["OPENCODE_FALLBACK_MODELS"])
+            self.assertIn("opencode-go/gpt-6-luna", parsed["OPENCODE_FALLBACK_MODELS"])
+            self.assertNotIn("opencode-go/gpt-6-luna", parsed["DEEPSEEK_DRAFT_MODELS"])
+            healed = json.loads(oc_path.read_text(encoding="utf-8"))
+            self.assertNotEqual(healed["agents"]["vision"]["model"], "opencode-go/subq-savant-1.4")
+
+    def test_http_policy_never_adds_responses_only_or_metered_primary(self) -> None:
+        go_models = _go_catalog()
+        draft_models = go_sync.apply_go_chain_policy(
+            "DEEPSEEK_DRAFT_MODELS",
+            ["groq/openai/gpt-oss-120b"],
+            go_models,
+        )
+        self.assertIn("opencode-go/glm-5.3", draft_models)
+        self.assertNotIn("opencode-go/subq-savant-1.5", draft_models)
+        self.assertNotIn("opencode-go/gpt-6-luna", draft_models)
+
+        fallback = go_sync.apply_go_chain_policy(
+            "OPENCODE_FALLBACK_MODELS",
+            ["opencode/hy4-flash-free"],
+            go_models,
+        )
+        self.assertIn("opencode-go/subq-savant-1.5", fallback)
+        self.assertIn("opencode-go/gpt-6-luna", fallback)
+        self.assertNotIn("opencode-go/gpt-5.6-luna", fallback)
+
+        primary = go_sync.apply_go_chain_policy(
+            "DEEPSEEK_DRAFT_PRIMARY",
+            ["groq/openai/gpt-oss-120b", "opencode-go/glm-5.3"],
+            go_models,
+        )
+        self.assertNotIn("opencode-go/glm-5.3", primary)
+        self.assertIn("opencode-go/beam-contributor", primary)
+        self.assertEqual(primary[0], "groq/openai/gpt-oss-120b")
+
+
+class RoutesDefaultAlignmentTests(unittest.TestCase):
+    def test_optimize_style_agent_heal_keeps_routes_and_cross_layer_parity(self) -> None:
+        routes_text = ROUTES_TS.read_text(encoding="utf-8")
+        stale = routes_text.replace(
+            'vision: "opencode/hy4-flash-free"',
+            'vision: "opencode-go/subq-savant-1.4"',
+        )
+        self.assertIn('vision: "opencode-go/subq-savant-1.4"', stale)
+        template = json.loads(TEMPLATE_JSON.read_text(encoding="utf-8"))
+        template["agents"]["vision"]["model"] = "opencode/hy4-flash-free"
+        updated, changes = routes_sync.align_routes_text(
+            stale,
+            routes_sync.agent_defaults_from_opencode(template),
+            retired=["opencode-go/subq-savant-1.4"],
+        )
+        self.assertTrue(changes)
+        defaults = routes_sync.parse_builtin_defaults(updated)
+        self.assertEqual(defaults["vision"], "opencode/hy4-flash-free")
+        self.assertIn("opencode/hy4-flash-free", routes_sync._array_entries(updated, "VISION_ROUTES"))
+        self.assertNotIn("opencode-go/subq-savant-1.4", updated)
+
+        agents = template.get("agents") or {}
+        for role, model in defaults.items():
+            got = (agents.get(role) or {}).get("model")
+            if got:
+                self.assertEqual(got, model, f"cross_layer mismatch for {role}")
+
+    def test_align_routes_file_writes_live_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            routes_path = Path(tmp) / "routes.ts"
+            routes_path.write_text(ROUTES_TS.read_text(encoding="utf-8"), encoding="utf-8")
+            notes = routes_sync.align_routes_file(
+                routes_path,
+                {"vision": "opencode/muse-ember-1.1-free", "worker": "opencode-go/beam-contributor"},
+            )
+            self.assertTrue(notes)
+            parsed = routes_sync.parse_builtin_defaults(routes_path.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["vision"], "opencode/muse-ember-1.1-free")
+            self.assertIn(
+                "opencode/muse-ember-1.1-free",
+                routes_sync._array_entries(routes_path.read_text(encoding="utf-8"), "VISION_ROUTES"),
+            )
+
+
+class DraftRealWorldCodingWeightTests(unittest.TestCase):
+    def _profile(self, **kwargs):
+        base = {
+            "coding": 1.0,
+            "overall": 1.0,
+            "clean_rate": 1.0,
+            "avg_latency_s": 4.0,
+            "consecutive_failures": 0,
+            "latest_ok": True,
+            "runtime_degraded": False,
+            "pub_coding": 0.50,
+            "pub_matched": False,
+        }
+        base.update(kwargs)
+        return base
+
+    def test_real_world_coding_outranks_fast_easy_local_perfect_scores(self) -> None:
+        labels = [
+            "groq/qwen/qwen3.8-27b",
+            "groq/openai/gpt-oss-120b",
+            "tokenlab/DeepSeek-V4.1-Flash",
+            "inferaft/deepseek-v4.1-flash",
+            "openrouter/z-ai/glm-5.3:free",
+        ]
+        profiles = {
+            "groq/qwen/qwen3.8-27b": self._profile(
+                avg_latency_s=0.8,
+                pub_coding=0.23,
+                pub_matched=True,
+            ),
+            "groq/openai/gpt-oss-120b": self._profile(
+                coding=0.96,
+                overall=0.95,
+                avg_latency_s=1.4,
+                pub_coding=0.71,
+                pub_matched=True,
+            ),
+            "tokenlab/DeepSeek-V4.1-Flash": self._profile(
+                coding=0.94,
+                overall=0.93,
+                avg_latency_s=3.2,
+                pub_coding=0.78,
+                pub_matched=True,
+            ),
+            "inferaft/deepseek-v4.1-flash": self._profile(
+                coding=0.93,
+                overall=0.92,
+                avg_latency_s=3.8,
+                pub_coding=0.76,
+                pub_matched=True,
+            ),
+            "openrouter/z-ai/glm-5.3:free": self._profile(
+                coding=0.90,
+                overall=0.90,
+                avg_latency_s=5.0,
+                pub_coding=0.69,
+                pub_matched=True,
+            ),
+        }
+        ranked = optimize._rank_candidates(
+            labels,
+            profiles,
+            optimize.draft_rank_score,
+            max_per_capped_in_top=1,
+            top_window=5,
+            coding_rank=True,
+        )
+        self.assertLess(
+            ranked.index("groq/openai/gpt-oss-120b"),
+            ranked.index("groq/qwen/qwen3.8-27b"),
+        )
+        self.assertLess(
+            ranked.index("inferaft/deepseek-v4.1-flash"),
+            ranked.index("groq/qwen/qwen3.8-27b"),
+        )
+        primaries = optimize._select_primaries(
+            ranked,
+            profiles,
+            optimize.draft_primary_gate,
+            max_count=11,
+            skip_weak_public_coding=True,
+        )
+        self.assertNotEqual(primaries[1] if len(primaries) > 1 else None, "groq/qwen/qwen3.8-27b")
+        self.assertNotIn("groq/qwen/qwen3.8-27b", primaries[:2])
+        self.assertGreater(
+            optimize.draft_rank_score(profiles["tokenlab/DeepSeek-V4.1-Flash"]),
+            optimize.draft_rank_score(profiles["groq/qwen/qwen3.8-27b"]),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

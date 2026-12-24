@@ -107,7 +107,9 @@ def select_dynamic_go_primaries(
         if not http_only:
             return True
         apis = set(gm.get("apis") or [])
-        return not apis or bool(apis & {"chat-completions", "responses", "messages"})
+        # HTTP free-router speaks /chat/completions only. responses/messages-only
+        # Go models stay on the OpenCode CLI path.
+        return not apis or "chat-completions" in apis
 
     for lbl in orig_go or []:
         if not lbl.startswith("opencode-go/"):

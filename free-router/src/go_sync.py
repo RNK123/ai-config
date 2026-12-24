@@ -1,0 +1,268 @@
+"""Hands-free OpenCode Go catalog sync for free-router chains.
+
+Uses live ``opencode-catalog.json`` ``go_models`` to retire missing
+``opencode-go/*`` ids, add newly discovered eligible Go models, keep
+``responses``-only models out of HTTP ``DEEPSEEK_*`` chains, and drop
+superseded same-family siblings.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Iterable, Mapping
+
+import versions
+
+MIN_LIVE_GO = 3
+ELIGIBLE_TIERS = frozenset({"off_quota", "eco"})
+HTTP_CHAIN_PREFIXES = ("DEEPSEEK_",)
+OPENCODE_CHAIN_KEYS = frozenset(
+    {"OPENCODE_MODEL", "OPENCODE_PRIMARY_MODELS", "OPENCODE_FALLBACK_MODELS"}
+)
+PRIMARY_KEYS_SUFFIX = "_PRIMARY"
+
+
+def load_go_models(*, refresh: bool = False) -> dict[str, dict[str, Any]]:
+    try:
+        import opencode_catalog as oc_cat
+    except Exception:
+        return {}
+    try:
+        if refresh:
+            cat = oc_cat.refresh_opencode_catalog(force=False)
+        else:
+            cat = oc_cat.load_opencode_catalog()
+    except Exception:
+        cat = {}
+    gm = cat.get("go_models") if isinstance(cat, dict) else None
+    return gm if isinstance(gm, dict) else {}
+
+
+def go_label(mid: str) -> str:
+    mid = str(mid or "").strip()
+    if mid.startswith("opencode-go/"):
+        return mid
+    return f"opencode-go/{mid}"
+
+
+def go_mid(label: str) -> str:
+    raw = str(label or "").strip()
+    if raw.startswith("opencode-go/"):
+        return raw.split("/", 1)[1]
+    return raw
+
+
+def go_supports_http_chat(meta: Mapping[str, Any] | None) -> bool:
+    """HTTP free-router uses /chat/completions. Empty apis stay allowed."""
+    if not isinstance(meta, Mapping):
+        return True
+    apis = [str(a).strip().lower() for a in (meta.get("apis") or []) if str(a).strip()]
+    if not apis:
+        return True
+    return "chat-completions" in apis
+
+
+def go_is_off_quota(meta: Mapping[str, Any] | None) -> bool:
+    return isinstance(meta, Mapping) and str(meta.get("tier") or "") == "off_quota"
+
+
+def go_is_sync_eligible(mid: str, meta: Mapping[str, Any] | None) -> bool:
+    """Eligible for automatic fallback/route sync: off_quota/eco, or featured vision/coding."""
+    if not isinstance(meta, Mapping):
+        return False
+    tier = str(meta.get("tier") or "")
+    if tier in ELIGIBLE_TIERS:
+        return True
+    if not meta.get("featured"):
+        return False
+    if meta.get("vision") or meta.get("tools"):
+        return True
+    low = str(mid or "").lower()
+    return any(tok in low for tok in ("coder", "code", "savant", "flash", "deepseek"))
+
+
+def live_go_labels(go_models: Mapping[str, Mapping[str, Any]] | None) -> set[str]:
+    if not isinstance(go_models, Mapping):
+        return set()
+    return {go_label(mid) for mid in go_models}
+
+
+def catalog_is_trustworthy(go_models: Mapping[str, Any] | None) -> bool:
+    return isinstance(go_models, Mapping) and len(go_models) >= MIN_LIVE_GO
+
+
+def collect_referenced_go_labels(
+    *,
+    env_models: Mapping[str, Iterable[str]] | None = None,
+    opencode_data: Mapping[str, Any] | None = None,
+    extra: Iterable[str] | None = None,
+) -> set[str]:
+    found: set[str] = set()
+    for items in (env_models or {}).values():
+        for lbl in items:
+            if str(lbl).startswith("opencode-go/"):
+                found.add(str(lbl))
+    data = opencode_data or {}
+    top = str(data.get("model") or "")
+    if top.startswith("opencode-go/"):
+        found.add(top)
+    agents = data.get("agents") or data.get("agent") or {}
+    if isinstance(agents, Mapping):
+        for cfg in agents.values():
+            if isinstance(cfg, Mapping) and str(cfg.get("model") or "").startswith("opencode-go/"):
+                found.add(str(cfg["model"]))
+    for lbl in extra or []:
+        if str(lbl).startswith("opencode-go/"):
+            found.add(str(lbl))
+    return found
+
+
+def retired_go_labels(
+    referenced: Iterable[str],
+    go_models: Mapping[str, Mapping[str, Any]] | None,
+) -> set[str]:
+    if not catalog_is_trustworthy(go_models):
+        return set()
+    live = live_go_labels(go_models)
+    return {lbl for lbl in referenced if lbl.startswith("opencode-go/") and lbl not in live}
+
+
+def eligible_live_go(
+    go_models: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    http_only: bool = False,
+    off_quota_only: bool = False,
+) -> list[str]:
+    if not isinstance(go_models, Mapping):
+        return []
+    out: list[str] = []
+    for mid, meta in sorted(go_models.items()):
+        if not isinstance(meta, Mapping):
+            continue
+        if not go_is_sync_eligible(str(mid), meta):
+            continue
+        if off_quota_only and not go_is_off_quota(meta):
+            continue
+        if http_only and not go_supports_http_chat(meta):
+            continue
+        out.append(go_label(str(mid)))
+    meta = versions.metadata_from_go_catalog(go_models)
+    return versions.drop_superseded_versions(out, metadata=meta, peers=live_go_labels(go_models))
+
+
+def is_http_chain_key(key: str) -> bool:
+    return str(key).startswith("DEEPSEEK_")
+
+
+def is_primary_key(key: str) -> bool:
+    return str(key).endswith(PRIMARY_KEYS_SUFFIX) or key == "OPENCODE_PRIMARY_MODELS"
+
+
+def filter_chain_go_models(
+    items: Iterable[str],
+    go_models: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    key: str,
+    retired: Iterable[str] | None = None,
+) -> list[str]:
+    retired_set = {str(x) for x in (retired or [])}
+    live = live_go_labels(go_models) if catalog_is_trustworthy(go_models) else set()
+    http_key = is_http_chain_key(key)
+    primary = is_primary_key(key)
+    kept: list[str] = []
+    for lbl in items:
+        if lbl in retired_set:
+            continue
+        if lbl.startswith("opencode-go/"):
+            if live and lbl not in live:
+                continue
+            meta = (go_models or {}).get(go_mid(lbl)) if isinstance(go_models, Mapping) else None
+            if http_key and isinstance(meta, Mapping) and not go_supports_http_chat(meta):
+                continue
+            if primary and isinstance(meta, Mapping) and not go_is_off_quota(meta):
+                # Keep an already-present off-quota miss only when catalog is empty.
+                # Metered Go never belongs in *_PRIMARY.
+                if catalog_is_trustworthy(go_models):
+                    continue
+        kept.append(lbl)
+    meta = versions.metadata_from_go_catalog(go_models if isinstance(go_models, Mapping) else None)
+    peers = list(live) if live else None
+    return versions.drop_superseded_versions(kept, metadata=meta, peers=peers)
+
+
+def additions_for_key(
+    key: str,
+    current: Iterable[str],
+    go_models: Mapping[str, Mapping[str, Any]] | None,
+) -> list[str]:
+    """Newly discovered eligible Go models to append for this env key."""
+    if not catalog_is_trustworthy(go_models):
+        return []
+    present = set(current)
+    http_key = is_http_chain_key(key)
+    primary = is_primary_key(key)
+    if primary:
+        candidates = eligible_live_go(go_models, http_only=http_key, off_quota_only=True)
+    elif key in OPENCODE_CHAIN_KEYS or key == "OPENCODE_FALLBACK_MODELS":
+        candidates = eligible_live_go(go_models, http_only=False, off_quota_only=False)
+    elif http_key:
+        candidates = eligible_live_go(go_models, http_only=True, off_quota_only=False)
+    else:
+        return []
+    # PRIMARY: never insert metered Go; off_quota may append after existing free models.
+    # MODELS/FALLBACK: add eligible Go (HTTP-filtered for DEEPSEEK_*).
+    if key == "OPENCODE_MODEL":
+        return []
+    return [lbl for lbl in candidates if lbl not in present]
+
+
+def apply_go_chain_policy(
+    key: str,
+    items: list[str],
+    go_models: Mapping[str, Mapping[str, Any]] | None,
+    *,
+    retired: Iterable[str] | None = None,
+    add_missing: bool = True,
+) -> list[str]:
+    filtered = filter_chain_go_models(items, go_models, key=key, retired=retired)
+    if add_missing:
+        for lbl in additions_for_key(key, filtered, go_models):
+            if lbl not in filtered:
+                filtered.append(lbl)
+        filtered = filter_chain_go_models(filtered, go_models, key=key, retired=retired)
+    return filtered
+
+
+def prune_dynamic_routes_payload(
+    payload: dict[str, Any],
+    *,
+    retired: Iterable[str],
+    opencode_data: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    retired_set = {str(x) for x in retired if x}
+    out = dict(payload)
+    for key, value in list(out.items()):
+        if isinstance(value, list):
+            out[key] = [item for item in value if str(item) not in retired_set]
+        elif isinstance(value, dict) and key == "suggestion_pools":
+            pools = {}
+            for role, rows in value.items():
+                if isinstance(rows, list):
+                    pools[role] = [item for item in rows if str(item) not in retired_set]
+                else:
+                    pools[role] = rows
+            out[key] = pools
+        elif isinstance(value, dict) and key == "builtin_agent_defaults":
+            defaults = dict(value)
+            data = opencode_data or {}
+            if str(data.get("model") or ""):
+                defaults["default"] = data.get("model")
+            agents = data.get("agents") or {}
+            if isinstance(agents, Mapping):
+                for role, cfg in agents.items():
+                    if isinstance(cfg, Mapping) and cfg.get("model"):
+                        defaults[role] = cfg.get("model")
+            for role, model in list(defaults.items()):
+                if str(model) in retired_set:
+                    defaults.pop(role, None)
+            out[key] = defaults
+    return out

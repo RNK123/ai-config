@@ -26,6 +26,8 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import common
+import go_sync
+import routes_sync
 import versions
 
 try:
@@ -43,6 +45,7 @@ OPENCODE_JSON = Path.home() / ".config" / "opencode" / "opencode.json"
 CORDIS_YML = Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
 ENV_FILE = Path.home() / ".gemini" / "config" / "free-router.env"
 OPENCODE_BIN = Path.home() / ".local" / "bin" / "opencode"
+ROUTES_TS = Path.home() / ".config" / "opencode" / "plugins" / "subagent-model-guard" / "routes.ts"
 
 MAX_HISTORY_RUNS = 8
 ROLLING_WEIGHTS = (0.55, 0.30, 0.15)
@@ -389,6 +392,7 @@ def _rank_candidates(
     max_per_capped_in_top: int = 2,
     top_window: int = 5,
     prefer_high_rpm: bool = False,
+    coding_rank: bool = False,
 ) -> list[str]:
     """Sort candidates by composite quality + latency while spreading 4-RPM providers in top slots."""
     def _key(lbl: str) -> tuple[int, int, int, int, float, float]:
@@ -409,6 +413,13 @@ def _rank_candidates(
         else:
             healthy_tier = 0
         sc = score_fn(p)
+        if coding_rank:
+            # DRAFT ranking: real-world coding score dominates. Sub-second latency and
+            # high-RPM bonuses cannot lift a weak bug-fix model over a stronger coder.
+            rpm_tier = 0
+            rpm_bonus = 0.0
+            lat_pen = min(float(p["avg_latency_s"]), 60.0) / 5000.0
+            return (healthy_tier, clean_tier, renewing_tier, rpm_tier, round(sc - lat_pen, 5), 0.0)
         rpm_tier = 1 if (prefer_high_rpm and prov in HIGH_RPM_PROVIDERS and sc >= 0.90) else 0
         # Slight headroom bonus for >=10 RPM providers vs 4-RPM providers when scores are near-tied (~96-100%)
         rpm_bonus = 0.035 if prov in HIGH_RPM_PROVIDERS else 0.0
@@ -435,6 +446,33 @@ def _rank_candidates(
     return top + deferred
 
 
+def draft_live_score(p: dict[str, Any]) -> float:
+    return 0.60 * float(p.get("coding", 0.0)) + 0.25 * float(p.get("overall", 0.0)) + 0.15 * float(p.get("clean_rate", 0.0))
+
+
+def draft_rank_score(p: dict[str, Any]) -> float:
+    """DRAFT rank: real-world coding public signals outweigh easy local 100% scores."""
+    live = draft_live_score(p)
+    pub = float(p.get("pub_coding", 0.50))
+    matched = bool(p.get("pub_matched"))
+    if matched and pub < 0.45:
+        # Cap easy local tests so a 100% toy suite cannot mask poor bug-fix scores.
+        live = min(live, 0.42 + 0.58 * pub)
+    score = 0.38 * live + 0.62 * pub
+    lat = float(p.get("avg_latency_s") or 0.0)
+    if not (matched and pub < 0.45):
+        score += 0.015 * max(0.0, 1.0 - min(lat, 8.0) / 8.0)
+    return score
+
+
+def draft_primary_gate(p: dict[str, Any]) -> float:
+    live = draft_live_score(p)
+    pub = float(p.get("pub_coding", 0.50))
+    if p.get("pub_matched") and pub < 0.40:
+        return min(live, 0.50 + 0.50 * pub)
+    return 0.45 * live + 0.55 * pub if p.get("pub_matched") else live
+
+
 def _select_primaries(
     ranked: list[str],
     profiles: dict[str, dict[str, Any]],
@@ -444,6 +482,7 @@ def _select_primaries(
     max_count: int = 10,
     min_count: int = 4,
     allow_uncensored: bool = False,
+    skip_weak_public_coding: bool = False,
 ) -> list[str]:
     def _eligible(lbl: str, thresh: float) -> bool:
         if not allow_uncensored and _is_uncensored_label(lbl):
@@ -453,13 +492,24 @@ def _select_primaries(
             return False
         if p.get("runtime_degraded"):
             return False
+        if skip_weak_public_coding and p.get("pub_matched") and float(p.get("pub_coding", 0.50)) < 0.40:
+            return False
         return p["consecutive_failures"] == 0 and p["latest_ok"] and live_gate_fn(p) >= thresh
 
     prim = [lbl for lbl in ranked if _eligible(lbl, min_score)][:max_count]
     if len(prim) < min_count:
         prim = [lbl for lbl in ranked if _eligible(lbl, 0.75)][:max_count]
     if not prim:
-        prim = [lbl for lbl in ranked if not _is_uncensored_label(lbl)][:min_count] or ranked[:min_count]
+        fallback = [
+            lbl for lbl in ranked
+            if not _is_uncensored_label(lbl)
+            and not (
+                skip_weak_public_coding
+                and (profiles.get(lbl) or {}).get("pub_matched")
+                and float((profiles.get(lbl) or {}).get("pub_coding", 0.50)) < 0.40
+            )
+        ]
+        prim = fallback[:min_count] or [lbl for lbl in ranked if not _is_uncensored_label(lbl)][:min_count] or ranked[:min_count]
     return prim
 
 
@@ -767,27 +817,33 @@ def optimize_configs(
 
     # Live quality gates (ensure ONLY proven reliable live endpoints enter *_PRIMARY)
     ask_live = lambda p: 0.45 * p["reasoning"] + 0.35 * p["overall"] + 0.20 * p["coding"]
-    draft_live = lambda p: 0.60 * p["coding"] + 0.25 * p["overall"] + 0.15 * p["clean_rate"]
+    draft_live = draft_live_score
     analyze_live = lambda p: 0.55 * p["analyze"] + 0.25 * p["overall"] + 0.20 * p["coding"]
     agent_live = lambda p: 0.45 * p["agent"] + 0.40 * p["coding"] + 0.15 * p["overall"]
 
     # Hybrid ranking scores: 65% live rolling endpoint quality + 35% public benchmark strength
     # (AA + SWE + Aider + Arena human preference + Terminal-Bench + Bug Hunt)
     ask_score = lambda p: 0.65 * ask_live(p) + 0.35 * p.get("pub_general", 0.50)
-    draft_score = lambda p: 0.65 * draft_live(p) + 0.35 * p.get("pub_coding", 0.50)
+    draft_score = draft_rank_score
     analyze_score = lambda p: 0.65 * analyze_live(p) + 0.35 * p.get("pub_general", 0.50)
     agent_score = lambda p: 0.65 * agent_live(p) + 0.35 * p.get("pub_agent", 0.50)
     fallback_score = lambda p: 0.65 * p["overall"] + 0.35 * p.get("pub_general", 0.50)
 
     ask_ranked = _rank_candidates(http_free, profiles, ask_score, max_per_capped_in_top=2, top_window=5)
-    draft_ranked = _rank_candidates(http_free, profiles, draft_score, max_per_capped_in_top=1, top_window=5)
+    draft_ranked = _rank_candidates(http_free, profiles, draft_score, max_per_capped_in_top=1, top_window=5, coding_rank=True)
     analyze_ranked = _rank_candidates(http_free, profiles, analyze_score, max_per_capped_in_top=1, top_window=5)
     mega_ranked = _rank_candidates(mega_free, profiles, analyze_score, max_per_capped_in_top=2, top_window=5, prefer_high_rpm=True)
     fallback_ranked = _rank_candidates(http_free, profiles, fallback_score, max_per_capped_in_top=2, top_window=6)
     oc_ranked = _rank_candidates(oc_agent_pool, profiles, agent_score, max_per_capped_in_top=0, top_window=6, prefer_high_rpm=True)
 
     ask_primary = _select_primaries(ask_ranked, profiles, ask_live, max_count=10)
-    draft_primary = _select_primaries(draft_ranked, profiles, draft_live, max_count=11)
+    draft_primary = _select_primaries(
+        draft_ranked,
+        profiles,
+        draft_primary_gate,
+        max_count=11,
+        skip_weak_public_coding=True,
+    )
     analyze_primary = _select_primaries(analyze_ranked, profiles, analyze_live, max_count=11)
     mega_primary = _select_primaries(mega_ranked, profiles, analyze_live, max_count=6, min_count=3)
     oc_primary = _select_primaries(oc_ranked, profiles, agent_live, max_count=6, min_count=3)
@@ -890,6 +946,22 @@ def optimize_configs(
                 if p_lbl not in new_items:
                     new_items.append(p_lbl)
 
+        go_models_meta = oc_cat.get("go_models") if isinstance(oc_cat, dict) else None
+        retired_go = set()
+        if go_sync.catalog_is_trustworthy(go_models_meta if isinstance(go_models_meta, dict) else None):
+            live_go_labels = go_sync.live_go_labels(go_models_meta)
+            retired_go = {
+                lbl for lbl in orig_items
+                if lbl.startswith("opencode-go/") and lbl not in live_go_labels
+            }
+        new_items = go_sync.apply_go_chain_policy(
+            key,
+            new_items,
+            go_models_meta if isinstance(go_models_meta, dict) else {},
+            retired=retired_go,
+            add_missing=True,
+        )
+
         new_items = versions.drop_superseded_versions(
             new_items,
             profiles=profiles,
@@ -916,6 +988,22 @@ def optimize_configs(
         side_changes.extend(ds_symbiosis.heal_cordis_defaults(CORDIS_YML, meta, profiles, dry_run=dry_run))
         side_changes.extend(ds_symbiosis.generate_dynamic_routes(opencode_data, meta, profiles, oc_cat, dry_run=dry_run))
         side_changes.extend(ds_symbiosis.regenerate_budget_models_skill(oc_cat, env_cfg, dry_run=dry_run))
+    retired_for_routes = set()
+    go_models_meta = oc_cat.get("go_models") if isinstance(oc_cat, dict) else None
+    if go_sync.catalog_is_trustworthy(go_models_meta if isinstance(go_models_meta, dict) else None):
+        live_go_labels = go_sync.live_go_labels(go_models_meta)
+        retired_for_routes = {
+            lbl for lbl in go_sync.collect_referenced_go_labels(opencode_data=opencode_data)
+            if lbl not in live_go_labels
+        }
+    side_changes.extend(
+        routes_sync.align_routes_with_opencode(
+            opencode_data,
+            routes_paths=[ROUTES_TS],
+            retired=retired_for_routes,
+            dry_run=dry_run,
+        )
+    )
     changes.extend(side_changes)
 
     if (not env_changed and not oc_changes) or dry_run:

@@ -820,7 +820,7 @@ def lookup_public_scores(
                 agent_parts.append((0.18, v))
             if aa_row.get("code") is not None:
                 v = min(1.0, float(aa_row["code"]) / max_code)
-                code_parts.append((0.40, v))
+                code_parts.append((0.22, v))
             if aa_row.get("agent") is not None:
                 v = min(1.0, float(aa_row["agent"]) / max_agent)
                 agent_parts.append((0.40, v))
@@ -832,14 +832,14 @@ def lookup_public_scores(
         if swe_val is not None:
             sources.append(f"SWE:{swe_slug}")
             v = min(1.0, float(swe_val) / max_swe)
-            code_parts.append((0.30, v))
+            code_parts.append((0.42, v))
             agent_parts.append((0.28, v))
             gen_parts.append((0.12, v))
 
         if aid_val is not None:
             sources.append(f"Aider:{aid_slug}")
             v = min(1.0, float(aid_val) / max_aider)
-            code_parts.append((0.22, v))
+            code_parts.append((0.30, v))
             gen_parts.append((0.08, v))
 
         if txt_val is not None:
@@ -850,7 +850,7 @@ def lookup_public_scores(
         if web_val is not None:
             sources.append(f"CodeArena:{web_slug}")
             v = _norm_ratio(float(web_val), web_max, web_min)
-            code_parts.append((0.40, v))
+            code_parts.append((0.48, v))
 
         if agt_val is not None:
             sources.append(f"AgentArena:{agt_slug}")
@@ -862,12 +862,12 @@ def lookup_public_scores(
                 sources.append(f"TB:{tb_slug}")
             v = min(1.0, float(tb_val) / max_tb)
             agent_parts.append((0.45, v))
-            code_parts.append((0.12, v))
+            code_parts.append((0.22, v))
 
         if bh_val is not None:
             sources.append(f"BugHunt:{bh_slug}")
             v = min(1.0, float(bh_val) / max_bh)
-            code_parts.append((0.35, v))
+            code_parts.append((0.58, v))
             agent_parts.append((0.22, v))
             gen_parts.append((0.10, v))
 

@@ -22,6 +22,8 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import common
+import go_sync
+import routes_sync
 import versions
 
 # Cost tiers (lower = preferred first for automatic routing)
@@ -1352,6 +1354,33 @@ def discover_all_models(
     if probe_live and (opencode_bin or shutil.which("opencode")):
         candidates.extend(_discover_zen_models(opencode_bin))
 
+    go_models_live = go_sync.load_go_models(refresh=bool(probe_live))
+    if go_models_live and "opencode-go" in providers:
+        existing_go = {c.model_id for c in candidates if c.provider == "opencode-go"}
+        go_prov = providers["opencode-go"]
+        for mid, meta in sorted(go_models_live.items()):
+            if mid in existing_go or not isinstance(meta, dict):
+                continue
+            if not go_sync.go_is_sync_eligible(str(mid), meta):
+                continue
+            raw = {
+                "id": mid,
+                "name": meta.get("name") or mid,
+                "limit": {"context": int(meta.get("ctx") or 0), "output": int(meta.get("max_out") or 16384)},
+                "vision": bool(meta.get("vision")),
+                "tools": bool(meta.get("tools")),
+            }
+            candidates.append(
+                _build_candidate(
+                    go_prov,
+                    str(mid),
+                    raw,
+                    live_verified=True,
+                    pub_scores=pub_scores,
+                    bench_profiles=bench_profiles,
+                )
+            )
+
     cand_meta = versions.metadata_from_candidates(candidates)
     cand_meta.update(versions.load_go_supersede_metadata())
     kept_labels = set(
@@ -1544,7 +1573,16 @@ def run_autoconfig(
         return summary
 
     # Partition HTTP candidates vs OpenCode CLI candidates
-    http_cands = [c for c in candidates if c.protocol in ("openai", "anthropic")]
+    go_models_cfg = go_sync.load_go_models(refresh=False)
+    http_cands = []
+    for c in candidates:
+        if c.protocol not in ("openai", "anthropic"):
+            continue
+        if c.provider == "opencode-go":
+            meta = go_models_cfg.get(c.model_id) if isinstance(go_models_cfg, dict) else None
+            if isinstance(meta, dict) and not go_sync.go_supports_http_chat(meta):
+                continue
+        http_cands.append(c)
     clean_http = [c for c in http_cands if not c.uncensored] or http_cands
 
     free_or_sub_http = [c for c in clean_http if c.cost_tier <= TIER_SUBSCRIPTION]
@@ -1555,7 +1593,13 @@ def run_autoconfig(
     # - If user has ANY free/local/free-tier/subscription providers, NEVER put paid-per-token providers in *_PRIMARY.
     # - If user has ONLY budget/paid providers, gracefully wire them (preferring mini/flash/haiku/chat) so everything works!
     if free_or_sub_http:
-        primary_source = free_or_sub_http
+        # Quota-consuming Go models stay in fallback chains; *_PRIMARY keeps 0%-quota/free first.
+        primary_source = [
+            c for c in free_or_sub_http
+            if c.provider != "opencode-go"
+            or go_sync.go_is_off_quota((go_models_cfg or {}).get(c.model_id) or {})
+            or (not go_models_cfg and common.is_go_off_quota(c.label))
+        ] or [c for c in free_or_sub_http if c.provider != "opencode-go"] or free_or_sub_http
         fallback_source = list(free_or_sub_http) + list(budget_http)
         if include_paid:
             fallback_source.extend(paid_http)
@@ -1743,6 +1787,15 @@ def run_autoconfig(
             if oc_changed and not dry_run:
                 common.atomic_write_json(oc_path, oc_data, mode=0o600)
 
+            routes_path = h / ".config" / "opencode" / "plugins" / "subagent-model-guard" / "routes.ts"
+            route_notes = routes_sync.align_routes_with_opencode(
+                oc_data,
+                routes_paths=[routes_path],
+                dry_run=dry_run,
+                home=h,
+            )
+            changes.extend(route_notes)
+
     # --- 2) Update ~/.gemini/config/free-router.env ---
     if fr_env_path.is_file():
         env_lines = fr_env_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -1859,6 +1912,14 @@ def run_autoconfig(
                     force_rewire=force_rewire,
                     limit=limit,
                     known_providers=existing_env_providers,
+                )
+                retired_go = go_sync.retired_go_labels(cur_items, go_models_cfg)
+                merged = go_sync.apply_go_chain_policy(
+                    key,
+                    merged,
+                    go_models_cfg,
+                    retired=retired_go,
+                    add_missing=True,
                 )
                 if (merged or (key == "OPENCODE_FALLBACK_MODELS" and not rec_items)) and merged != cur_items:
                     new_lines.append(f"{key}={','.join(merged)}")
