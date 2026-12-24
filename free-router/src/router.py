@@ -14,7 +14,8 @@ Design principles:
   and daily primary RPD budgets (e.g. OpenRouter 700/day, Infron 700/day,
   Groq 180/day) BEFORE issuing a request, avoiding 429 stalls.
 - Automatic failure cooldowns: 429 -> 65s (+ provider cooldown on capped
-  providers), 401/403 -> 30m, 404 -> 6h, 5xx/timeout/degenerate -> 90s..30m backoff.
+  providers), overload 429 -> model-only 60s..10m escalating, 401/403 -> 30m,
+  404 -> 6h, 5xx/timeout/degenerate -> 90s..30m backoff.
 """
 
 from __future__ import annotations
@@ -43,6 +44,9 @@ DEFAULT_PROVIDER_HARD_RPD_CAPS = common.DEFAULT_PROVIDER_HARD_RPD_CAPS
 CAPPED_RPM_PROVIDERS = set(common.CAPPED_RPM_PROVIDERS)
 
 COOLDOWN_RATE_LIMIT_S = 65.0
+COOLDOWN_OVERLOAD_STEPS_S = (60.0, 120.0, 300.0, 600.0)
+COOLDOWN_OVERLOAD_MAX_S = 600.0
+COOLDOWN_HTTP_429_RETRY_AFTER_MAX_S = 3600.0
 COOLDOWN_CONCURRENCY_429_S = 10.0
 COOLDOWN_PROVIDER_429_S = 60.0
 COOLDOWN_PAYLOAD_S = 15.0
@@ -668,12 +672,28 @@ def plan_and_claim_first(
         eligible_fallback = [lbl for _, lbl in eligible_fallback_scored]
         deferred_fallback.sort(key=lambda item: item[0])
 
+        eligible_count = len(eligible_primary) + len(rpd_demoted_primary) + len(eligible_fallback)
+        deferred_primary_kept = deferred_primary
+        deferred_fallback_kept = deferred_fallback
+        if eligible_count > 0:
+            # Keep cooling models as last resort, but never re-hit an overloaded
+            # model while at least one non-cooling candidate is available.
+            model_cds = state.get("model_cooldowns") or {}
+
+            def _keep_deferred(item: tuple[tuple[float, int], str]) -> bool:
+                info = model_cds.get(item[1])
+                reason = str(info.get("reason", "")) if isinstance(info, dict) else ""
+                return reason != "http_429_overloaded"
+
+            deferred_primary_kept = [item for item in deferred_primary if _keep_deferred(item)]
+            deferred_fallback_kept = [item for item in deferred_fallback if _keep_deferred(item)]
+
         plan: list[tuple[str, bool, bool]] = (
             [(lbl, True, False) for _, lbl in eligible_primary]
             + [(lbl, False, False) for lbl in rpd_demoted_primary]
             + [(lbl, False, False) for lbl in eligible_fallback]
-            + [(lbl, False, True) for _, lbl in deferred_primary]
-            + [(lbl, False, True) for _, lbl in deferred_fallback]
+            + [(lbl, False, True) for _, lbl in deferred_primary_kept]
+            + [(lbl, False, True) for _, lbl in deferred_fallback_kept]
         )
 
         claimed = plan[0][0] if plan else None
@@ -742,7 +762,8 @@ def record_success(
         state.setdefault("provider_cooldowns", {}).pop(provider_from_label(label), None)
         failures = state.setdefault("model_failures", {})
         prev_streak = max(0, int(failures.get(label, 0)))
-        if prev_streak <= 1:
+        last_reason = str((state.get("stats") or {}).get(label, {}).get("last_err_reason") or "")
+        if last_reason == "http_429_overloaded" or prev_streak <= 1:
             failures.pop(label, None)
         else:
             failures[label] = prev_streak // 2
@@ -767,12 +788,11 @@ COOLDOWN_DAILY_429_FALLBACK_S = 3600.0
 COOLDOWN_DAILY_429_MAX_S = 86400.0
 
 
-def _parse_retry_after_seconds(text: str) -> float | None:
-    """Extract provider-supplied retry delay (e.g. 'Please try again after 16513 seconds' or retryAfterMs)."""
+def _parse_retry_after_seconds_raw(text: str) -> float | None:
+    """Extract provider-supplied retry delay without applying a cooldown floor."""
     m_ms = re.search(r"retryafterms[\"']?\s*[:=]\s*(\d+)\b", text)
     if m_ms:
-        secs = float(int(m_ms.group(1))) / 1000.0
-        return max(COOLDOWN_RATE_LIMIT_S, min(COOLDOWN_DAILY_429_MAX_S, secs))
+        return float(int(m_ms.group(1))) / 1000.0
     for pat in (
         r"try\s+again\s+(?:after|in)\s+(\d+)\s*(?:s|sec|secs|second|seconds)?\b",
         r"retry[- ]after[:\s=]+(\d+)\b",
@@ -780,9 +800,44 @@ def _parse_retry_after_seconds(text: str) -> float | None:
     ):
         m = re.search(pat, text)
         if m:
-            secs = float(int(m.group(1)))
-            return max(COOLDOWN_RATE_LIMIT_S, min(COOLDOWN_DAILY_429_MAX_S, secs))
+            return float(int(m.group(1)))
     return None
+
+
+def _parse_retry_after_seconds(text: str) -> float | None:
+    """Extract provider-supplied retry delay (e.g. 'Please try again after 16513 seconds' or retryAfterMs)."""
+    secs = _parse_retry_after_seconds_raw(text)
+    if secs is None:
+        return None
+    return max(COOLDOWN_RATE_LIMIT_S, min(COOLDOWN_DAILY_429_MAX_S, secs))
+
+
+def _is_quota_exhaustion_429(text: str) -> bool:
+    return any(
+        tok in text
+        for tok in (
+            "gousagelimiterror",
+            "go usage limit",
+            "go-usage-limit",
+        )
+    )
+
+
+def _is_overload_429(text: str, status_code: int | None, kind: str | None) -> bool:
+    if _is_quota_exhaustion_429(text):
+        return False
+    overloaded = "overloaded" in text
+    server_error_429 = "server_error" in text and (
+        status_code == 429 or kind == "rate_limit" or bool(re.search(r"\bhttp\s+429\b|\b429\b", text))
+    )
+    return overloaded or server_error_429
+
+
+def _overload_cooldown_s(streak: int, retry_after_s: float | None) -> float:
+    idx = min(max(int(streak), 1) - 1, len(COOLDOWN_OVERLOAD_STEPS_S) - 1)
+    stepped = COOLDOWN_OVERLOAD_STEPS_S[idx]
+    retry = float(retry_after_s) if retry_after_s is not None and retry_after_s > 0 else 0.0
+    return min(COOLDOWN_OVERLOAD_MAX_S, max(retry, stepped))
 
 
 def _classify_failure(error_text: str, status_code: int | None, kind: str | None) -> tuple[str, float, bool]:
@@ -834,7 +889,13 @@ def _classify_failure(error_text: str, status_code: int | None, kind: str | None
         if is_5h:
             cd_5h = _parse_retry_after_seconds(text) or 900.0
             return "http_429_5h", cd_5h, True
-        return "http_429", COOLDOWN_RATE_LIMIT_S, True
+        if _is_overload_429(text, status_code, kind):
+            return "http_429_overloaded", COOLDOWN_OVERLOAD_STEPS_S[0], False
+        retry_after = _parse_retry_after_seconds_raw(text)
+        cd_429 = COOLDOWN_RATE_LIMIT_S
+        if retry_after is not None and retry_after > cd_429:
+            cd_429 = min(COOLDOWN_HTTP_429_RETRY_AFTER_MAX_S, retry_after)
+        return "http_429", cd_429, True
     if kind == "payment_required" or status_code == 402 or re.search(r"http\s+402\b", text):
         return "http_402", COOLDOWN_FORBIDDEN_S, True
     if (
@@ -888,8 +949,11 @@ def record_failure(
 
         if reason in ("http_429_daily", "http_429_5h"):
             cd_s = base_cd
+        elif reason == "http_429_overloaded":
+            retry_after = _parse_retry_after_seconds_raw((error_text or "").lower())
+            cd_s = _overload_cooldown_s(streak, retry_after)
         elif reason == "http_429":
-            cd_s = COOLDOWN_RATE_LIMIT_S
+            cd_s = base_cd
         elif reason == "http_413":
             cd_s = COOLDOWN_PAYLOAD_S
         elif reason == "http_404":
