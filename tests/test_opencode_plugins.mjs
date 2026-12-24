@@ -305,6 +305,28 @@ describe("subagent-model-guard/routes.ts invariants", () => {
       }
     }
   })
+
+  test("rare high-stakes agents use Go Eco/Pro defaults while high-volume roles stay off-quota", () => {
+    assert.equal(template.model, "opencode-go/beam-contributor")
+    assert.equal(templateAgents.reviewer?.model, "opencode-go/deepseek-v4.1-flash")
+    assert.equal(templateAgents.architect?.model, "opencode-go/kimi-k3.2-flash")
+    assert.equal(templateAgents.boss?.model, "opencode-go/kimi-k3.1-pro")
+    assert.equal(templateAgents.mega?.model, "opencode-go/deepseek-v4.1-flash")
+    for (const role of ["worker", "general", "summarizer", "compaction"]) {
+      assert.equal(templateAgents[role]?.model, "opencode-go/beam-contributor", `${role} must stay off-quota`)
+    }
+    for (const role of ["fast", "explore"]) {
+      assert.equal(templateAgents[role]?.model, "opencode-go/iceman-contributor-free", `${role} must stay off-quota`)
+    }
+    assert.equal(templateAgents.vision?.model, "opencode/hy4-flash-free")
+    assert.equal(templateAgents.uncensored?.model, "routeway/gemma-4-26b-a4b-it-chimerax:free")
+    assert.ok(routes.GO_ECO_ROUTES.includes("opencode-go/deepseek-v4.1-flash"))
+    assert.ok(routes.GO_PRO_ROUTES.includes("opencode-go/kimi-k3.2-flash"))
+    assert.ok(routes.GO_PRO_ROUTES.includes("opencode-go/kimi-k3.1-pro"))
+    assert.ok(routes.BOSS_ROUTES.includes("opencode-go/kimi-k3.1-pro"))
+    assert.equal(routes.PRIMARY_ROUTES.includes("opencode-go/kimi-k3.1-pro"), false)
+    assert.equal(routes.AGENT_FREE_ROUTES.build.includes("opencode-go/kimi-k3.1-pro"), false)
+  })
 })
 
 // ---------------------------------------------------------------------------
