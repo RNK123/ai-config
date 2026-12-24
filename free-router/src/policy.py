@@ -22,7 +22,7 @@ BUCKET_PAID = 4
 DEFAULT_PROVIDER_RPM_CAPS: dict[str, int] = {
     "anthropic": 15, "apinex": 4, "cerebras": 15, "cheapllm": 10,
     "deepseek": 20, "fireworks": 15, "gemini": 10, "github-models": 10,
-    "groq": 12, "huggingface": 10, "inferaft": 15, "infron": 15,
+    "groq": 9, "huggingface": 10, "inferaft": 15, "infron": 15,
     "lmstudio": 60, "mistral": 10, "moonshot": 15, "nvidia": 15,
     "ollama": 60, "openai": 20, "opencode": 15, "opencode-go": 25,
     "openrouter": 15, "openrouter_paid": 6, "perplexity": 10,
@@ -30,7 +30,7 @@ DEFAULT_PROVIDER_RPM_CAPS: dict[str, int] = {
     "xai": 15, "zai": 15,
 }
 DEFAULT_PROVIDER_PRIMARY_RPD_CAPS: dict[str, int] = {
-    "groq": 180,
+    "groq": 90,
     "infron": 700,
     "opencode-go": 250,
     "openrouter": 700,
