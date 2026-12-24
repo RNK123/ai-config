@@ -215,6 +215,18 @@ describe("subagent-model-guard/routes.ts invariants", () => {
     }
   })
 
+  test("Go eco and vision routes keep Savant 1.5 without superseded 1.4", () => {
+    assert.ok(routes.GO_ECO_ROUTES.includes("opencode-go/subq-savant-1.5"))
+    assert.equal(routes.GO_ECO_ROUTES.includes("opencode-go/subq-savant-1.4"), false)
+    assert.ok(routes.VISION_ROUTES.includes("opencode-go/subq-savant-1.5"))
+    assert.equal(routes.VISION_ROUTES.includes("opencode-go/subq-savant-1.4"), false)
+    assert.equal(routes.BUILTIN_AGENT_DEFAULTS.vision, "opencode/hy4-flash-free")
+    const agentsMd = readFileSync(join(REPO_ROOT, "opencode", "AGENTS.md"), "utf8")
+    assert.ok(agentsMd.includes("opencode-go/subq-savant-1.5") || agentsMd.includes("subq-savant-1.5"))
+    assert.equal(agentsMd.includes("opencode-go/subq-savant-1.4"), false)
+    assert.equal(agentsMd.includes("`subq-savant-1.4`"), false)
+  })
+
   test("GO_ECO_ROUTES and GO_OFF_QUOTA_ROUTES are cleanly separated", () => {
     const eco = new Set(routes.GO_ECO_ROUTES.map((r) => r.toLowerCase()))
     for (const route of routes.GO_OFF_QUOTA_ROUTES) {

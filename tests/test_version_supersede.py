@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Unit tests for same-provider model-family version supersede."""
+
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "free-router" / "src"))
+
+import versions  # noqa: E402
+
+
+def _go_meta(label: str, *, tier: str, cost: float, quota: float, bucket: int) -> dict:
+    return {
+        label: {
+            "tier": tier,
+            "cost": cost,
+            "quota": quota,
+            "cost_bucket": bucket,
+        }
+    }
+
+
+SAVANT_META = {
+    **_go_meta("opencode-go/subq-savant-1.4", tier="eco", cost=30.0, quota=3000, bucket=2),
+    **_go_meta("opencode-go/subq-savant-1.5", tier="eco", cost=30.0, quota=3000, bucket=2),
+}
+
+
+class VersionSupersedeTests(unittest.TestCase):
+    def test_savant_14_dropped_for_healthy_same_bucket_15(self) -> None:
+        kept = versions.drop_superseded_versions(
+            [
+                "opencode-go/subq-savant-1.4",
+                "opencode-go/subq-savant-1.5",
+                "opencode-go/hy4-flash",
+            ],
+            metadata=SAVANT_META,
+        )
+        self.assertEqual(
+            kept,
+            ["opencode-go/subq-savant-1.5", "opencode-go/hy4-flash"],
+        )
+        self.assertTrue(
+            versions.is_superseded_version(
+                "opencode-go/subq-savant-1.4",
+                ["opencode-go/subq-savant-1.5"],
+                metadata=SAVANT_META,
+            )
+        )
+
+    def test_variants_sizes_and_providers_are_not_collapsed(self) -> None:
+        labels = [
+            "opencode-go/mimo-v2.6-flash",
+            "opencode-go/mimo-v2.6-pro",
+            "openrouter/openai/gpt-oss-20b:free",
+            "openrouter/openai/gpt-oss-120b:free",
+            "infron/qwen/qwen4-35b-a3b:free",
+            "infron/qwen/qwen4-35b-a3b-uncensored:free",
+            "opencode/subq-savant-1.4-free",
+            "opencode-go/subq-savant-1.5",
+            "opencode-go/deepseek-v4.1-flash",
+            "opencode-go/deepseek-v4.1-flash-fast",
+        ]
+        meta = {
+            **SAVANT_META,
+            **_go_meta("opencode-go/mimo-v2.6-flash", tier="eco", cost=60.0, quota=8571, bucket=2),
+            **_go_meta("opencode-go/mimo-v2.6-pro", tier="pro", cost=15.0, quota=732, bucket=3),
+            **_go_meta("opencode-go/deepseek-v4.1-flash", tier="eco", cost=100.0, quota=9523, bucket=2),
+            **_go_meta("opencode-go/deepseek-v4.1-flash-fast", tier="pro", cost=20.0, quota=952, bucket=3),
+        }
+        kept = versions.drop_superseded_versions(labels, metadata=meta)
+        self.assertEqual(kept, labels)
+
+        flash = versions.parse_model_family("opencode-go/mimo-v2.6-flash")
+        pro = versions.parse_model_family("opencode-go/mimo-v2.6-pro")
+        self.assertNotEqual(flash.family_key, pro.family_key)
+
+        small = versions.parse_model_family("openrouter/openai/gpt-oss-20b:free")
+        large = versions.parse_model_family("openrouter/openai/gpt-oss-120b:free")
+        self.assertNotEqual(small.family_key, large.family_key)
+
+        standard = versions.parse_model_family("infron/qwen/qwen4-35b-a3b:free")
+        uncensored = versions.parse_model_family("infron/qwen/qwen4-35b-a3b-uncensored:free")
+        self.assertNotEqual(standard.family_key, uncensored.family_key)
+
+        zen = versions.parse_model_family("opencode/subq-savant-1.4-free")
+        go = versions.parse_model_family("opencode-go/subq-savant-1.5")
+        self.assertNotEqual(zen.provider, go.provider)
+
+    def test_older_kept_when_newer_unhealthy(self) -> None:
+        profiles = {
+            "opencode-go/subq-savant-1.5": {
+                "status": "hard_dead",
+                "consecutive_failures": 2,
+                "latest_ok": False,
+            },
+            "opencode-go/subq-savant-1.4": {
+                "status": "healthy",
+                "consecutive_failures": 0,
+                "latest_ok": True,
+            },
+        }
+        kept = versions.drop_superseded_versions(
+            ["opencode-go/subq-savant-1.4", "opencode-go/subq-savant-1.5"],
+            profiles=profiles,
+            metadata=SAVANT_META,
+        )
+        self.assertEqual(
+            kept,
+            ["opencode-go/subq-savant-1.4", "opencode-go/subq-savant-1.5"],
+        )
+
+        degraded = {
+            "opencode-go/subq-savant-1.5": {
+                "status": "degraded_temp",
+                "consecutive_failures": 1,
+                "latest_ok": False,
+                "runtime_degraded": True,
+            }
+        }
+        kept_degraded = versions.drop_superseded_versions(
+            ["opencode-go/subq-savant-1.4", "opencode-go/subq-savant-1.5"],
+            profiles=degraded,
+            metadata=SAVANT_META,
+        )
+        self.assertIn("opencode-go/subq-savant-1.4", kept_degraded)
+
+    def test_older_kept_when_newer_is_more_expensive_or_different_bucket(self) -> None:
+        expensive_meta = {
+            **_go_meta("opencode-go/subq-savant-1.4", tier="eco", cost=30.0, quota=3000, bucket=2),
+            **_go_meta("opencode-go/subq-savant-1.5", tier="eco", cost=90.0, quota=3000, bucket=2),
+        }
+        kept_cost = versions.drop_superseded_versions(
+            ["opencode-go/subq-savant-1.4", "opencode-go/subq-savant-1.5"],
+            metadata=expensive_meta,
+        )
+        self.assertEqual(
+            kept_cost,
+            ["opencode-go/subq-savant-1.4", "opencode-go/subq-savant-1.5"],
+        )
+
+        tighter_quota_meta = {
+            **_go_meta("opencode-go/subq-savant-1.4", tier="eco", cost=30.0, quota=3000, bucket=2),
+            **_go_meta("opencode-go/subq-savant-1.5", tier="eco", cost=30.0, quota=400, bucket=2),
+        }
+        kept_quota = versions.drop_superseded_versions(
+            ["opencode-go/subq-savant-1.4", "opencode-go/subq-savant-1.5"],
+            metadata=tighter_quota_meta,
+        )
+        self.assertIn("opencode-go/subq-savant-1.4", kept_quota)
+
+        different_bucket_meta = {
+            **_go_meta("opencode-go/minimax-m3", tier="eco", cost=60.0, quota=1739, bucket=2),
+            **_go_meta("opencode-go/minimax-m4", tier="pro", cost=15.0, quota=236, bucket=3),
+        }
+        kept_bucket = versions.drop_superseded_versions(
+            ["opencode-go/minimax-m3", "opencode-go/minimax-m4"],
+            metadata=different_bucket_meta,
+        )
+        self.assertEqual(
+            kept_bucket,
+            ["opencode-go/minimax-m3", "opencode-go/minimax-m4"],
+        )
+
+        same_bucket_meta = {
+            **_go_meta("opencode-go/minimax-m3", tier="eco", cost=60.0, quota=1739, bucket=2),
+            **_go_meta("opencode-go/minimax-m4", tier="eco", cost=60.0, quota=1739, bucket=2),
+        }
+        kept_same = versions.drop_superseded_versions(
+            ["opencode-go/minimax-m3", "opencode-go/minimax-m4"],
+            metadata=same_bucket_meta,
+        )
+        self.assertEqual(kept_same, ["opencode-go/minimax-m4"])
+
+
+if __name__ == "__main__":
+    unittest.main()
