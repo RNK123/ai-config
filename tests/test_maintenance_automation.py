@@ -229,6 +229,141 @@ class RoutesDefaultAlignmentTests(unittest.TestCase):
                 routes_sync._array_entries(routes_path.read_text(encoding="utf-8"), "VISION_ROUTES"),
             )
 
+    def test_high_stakes_defaults_align_without_touching_primary_routes(self) -> None:
+        template = json.loads(TEMPLATE_JSON.read_text(encoding="utf-8"))
+        agents = template.get("agents") or {}
+        self.assertEqual(template.get("model"), "opencode-go/beam-contributor")
+        self.assertEqual(agents["reviewer"]["model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(agents["architect"]["model"], "opencode-go/kimi-k3.2-flash")
+        self.assertEqual(agents["boss"]["model"], "opencode-go/kimi-k3.1-pro")
+        self.assertEqual(agents["mega"]["model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(agents["worker"]["model"], "opencode-go/beam-contributor")
+        self.assertEqual(agents["general"]["model"], "opencode-go/beam-contributor")
+        self.assertEqual(agents["fast"]["model"], "opencode-go/iceman-contributor-free")
+        self.assertEqual(agents["explore"]["model"], "opencode-go/iceman-contributor-free")
+        self.assertEqual(agents["summarizer"]["model"], "opencode-go/beam-contributor")
+        self.assertEqual(agents["compaction"]["model"], "opencode-go/beam-contributor")
+
+        routes_text = ROUTES_TS.read_text(encoding="utf-8")
+        stale = (
+            routes_text.replace(
+                'architect: "opencode-go/kimi-k3.2-flash"',
+                'architect: "opencode-go/beam-contributor"',
+            )
+            .replace(
+                'boss: "opencode-go/kimi-k3.1-pro"',
+                'boss: "opencode-go/beam-contributor"',
+            )
+            .replace(
+                'mega: "opencode-go/deepseek-v4.1-flash"',
+                'mega: "opencode-go/beam-contributor"',
+            )
+            .replace(
+                'reviewer: "opencode-go/deepseek-v4.1-flash"',
+                'reviewer: "opencode-go/mimo-v2.6-pro"',
+            )
+        )
+        updated, changes = routes_sync.align_routes_text(
+            stale,
+            routes_sync.agent_defaults_from_opencode(template),
+        )
+        self.assertTrue(changes)
+        defaults = routes_sync.parse_builtin_defaults(updated)
+        self.assertEqual(defaults["architect"], "opencode-go/kimi-k3.2-flash")
+        self.assertEqual(defaults["boss"], "opencode-go/kimi-k3.1-pro")
+        self.assertEqual(defaults["mega"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(defaults["reviewer"], "opencode-go/deepseek-v4.1-flash")
+        self.assertIn("opencode-go/kimi-k3.1-pro", routes_sync._array_entries(updated, "BOSS_ROUTES"))
+        self.assertNotIn("opencode-go/kimi-k3.1-pro", routes_sync._array_entries(updated, "PRIMARY_ROUTES"))
+        self.assertIn("opencode-go/kimi-k3.2-flash", routes_sync._array_entries(updated, "ARCHITECT_ROUTES"))
+        self.assertIn("opencode-go/deepseek-v4.1-flash", routes_sync._array_entries(updated, "MEGA_ROUTES"))
+        self.assertIn("opencode-go/deepseek-v4.1-flash", routes_sync._array_entries(updated, "REVIEWER_FREE_ROUTES"))
+
+
+class OptimizeHealPreservesHighStakesGoDefaultsTests(unittest.TestCase):
+    def test_heal_keeps_live_go_defaults_for_reviewer_architect_boss_and_mega(self) -> None:
+        opencode_data = {
+            "model": "opencode-go/beam-contributor",
+            "agents": {
+                "reviewer": {"model": "opencode-go/deepseek-v4.1-flash"},
+                "architect": {"model": "opencode-go/kimi-k3.2-flash"},
+                "boss": {"model": "opencode-go/kimi-k3.1-pro"},
+                "mega": {"model": "opencode-go/deepseek-v4.1-flash"},
+                "worker": {"model": "opencode-go/beam-contributor"},
+                "general": {"model": "opencode-go/beam-contributor"},
+                "fast": {"model": "opencode-go/iceman-contributor-free"},
+                "explore": {"model": "opencode-go/iceman-contributor-free"},
+                "summarizer": {"model": "opencode-go/beam-contributor"},
+                "compaction": {"model": "opencode-go/beam-contributor"},
+            },
+        }
+        healthy = {
+            "overall": 0.99,
+            "coding": 0.99,
+            "reasoning": 0.99,
+            "analyze": 0.99,
+            "agent": 0.99,
+            "clean_rate": 1.0,
+            "avg_latency_s": 1.0,
+            "consecutive_failures": 0,
+            "latest_ok": True,
+            "runtime_degraded": False,
+            "samples": 3,
+            "status": "healthy",
+            "pub_coding": 0.99,
+            "pub_agent": 0.99,
+            "pub_general": 0.99,
+        }
+        weaker = dict(healthy)
+        weaker.update({"overall": 0.70, "coding": 0.70, "reasoning": 0.70, "analyze": 0.70, "agent": 0.70})
+        meta = {
+            "inferaft/deepseek-v4.1-flash": {
+                "provider": "inferaft",
+                "id": "deepseek-v4.1-flash",
+                "ctx": 1_000_000,
+                "vision": True,
+                "uncensored": False,
+                "paid": False,
+            },
+            "opencode/hy4-flash-free": {
+                "provider": "opencode",
+                "id": "hy4-flash-free",
+                "ctx": 262144,
+                "vision": False,
+                "uncensored": False,
+                "paid": False,
+            },
+        }
+        profiles = {
+            "inferaft/deepseek-v4.1-flash": healthy,
+            "opencode-go/beam-contributor": healthy,
+            "opencode-go/deepseek-v4.1-flash": weaker,
+            "opencode-go/kimi-k3.2-flash": weaker,
+            "opencode-go/kimi-k3.1-pro": weaker,
+        }
+        go_models = [
+            "opencode-go/beam-contributor",
+            "opencode-go/iceman-contributor-free",
+            "opencode-go/deepseek-v4.1-flash",
+            "opencode-go/kimi-k3.2-flash",
+            "opencode-go/kimi-k3.1-pro",
+        ]
+        changes = optimize._heal_opencode_agents(
+            opencode_data,
+            meta,
+            profiles,
+            ["opencode/hy4-flash-free"],
+            dry_run=False,
+            go_models=go_models,
+        )
+        self.assertEqual(changes, [])
+        self.assertEqual(opencode_data["model"], "opencode-go/beam-contributor")
+        self.assertEqual(opencode_data["agents"]["reviewer"]["model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(opencode_data["agents"]["architect"]["model"], "opencode-go/kimi-k3.2-flash")
+        self.assertEqual(opencode_data["agents"]["boss"]["model"], "opencode-go/kimi-k3.1-pro")
+        self.assertEqual(opencode_data["agents"]["mega"]["model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(opencode_data["agents"]["worker"]["model"], "opencode-go/beam-contributor")
+
 
 class DraftRealWorldCodingWeightTests(unittest.TestCase):
     def _profile(self, **kwargs):

@@ -62,6 +62,12 @@ export const PRIMARY_ROUTES = [
   "opencode-go/muse-ember-1.1",
 ]
 
+// Hidden `boss` orchestrator: Go Pro default plus the shared primary failover set.
+export const BOSS_ROUTES = [
+  "opencode-go/kimi-k3.1-pro",
+  ...PRIMARY_ROUTES,
+]
+
 export const ZEN_FREE_ROUTES = [
   "opencode/muse-ember-1.1-free",
   "opencode/deepseek-v4.1-flash-free",
@@ -113,16 +119,16 @@ export const SECONDARY_FREE_ROUTES = [
 ]
 
 export const ARCHITECT_ROUTES = [
+  "opencode-go/kimi-k3.2-flash",
+  "opencode-go/kimi-k3.1-pro",
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
   "inferaft/deepseek-v4.1-flash",
   "opencode-go/glm-5.3",
-  "opencode-go/kimi-k3.1-pro",
   "opencode-go/muse-ember-1.1",
   "opencode-go/mimo-v2.6-pro",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/deepseek-v4-pro",
-  "opencode-go/kimi-k3.2-flash",
   "opencode-go/deepseek-v4.1-flash-fast",
   "opencode-go/minimax-m4",
   "opencode-go/hy4",
@@ -167,12 +173,12 @@ export const VISION_ROUTES = [
 ]
 
 export const MEGA_ROUTES = [
+  "opencode-go/deepseek-v4.1-flash",
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
   "opencode/muse-ember-1.1-free",
   "tokenlab/DeepSeek-V4.1-Flash",
   "inferaft/deepseek-v4.1-flash",
-  "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/hy4-flash",
   "opencode/hy4-flash-free",
@@ -223,6 +229,7 @@ export const SUMMARIZER_ROUTES = [
 
 export const FREE_UNION_ROUTES = [
   ...PRIMARY_ROUTES,
+  ...BOSS_ROUTES,
   ...CODING_WORKER_ROUTES,
   ...GO_OFF_QUOTA_ROUTES,
   ...GO_ECO_ROUTES,
@@ -264,15 +271,15 @@ export const PAID_P2_ROUTES = [
 ]
 
 export const REVIEWER_FREE_ROUTES = [
-  "opencode-go/beam-contributor",
-  "opencode-go/iceman-contributor-free",
-  "opencode-go/mimo-v2.6-pro",
+  "opencode-go/deepseek-v4.1-flash",
   "opencode-go/kimi-k3.1-pro",
   "opencode-go/glm-5.3",
   "opencode-go/deepseek-v4-pro",
+  "opencode-go/mimo-v2.6-pro",
   "opencode-go/minimax-m4",
   "opencode-go/kimi-k3.2-flash",
-  "opencode-go/deepseek-v4.1-flash",
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
   "opencode-go/muse-ember-1.1",
   "opencode-go/hy4",
   "opencode-go/step-5",
@@ -307,7 +314,7 @@ export const AGENT_FREE_ROUTES: Record<string, string[]> = {
   uncensored: UNCENSORED_ROUTES,
   summarizer: SUMMARIZER_ROUTES,
   reviewer: [...REVIEWER_FREE_ROUTES, ...PAID_P1_ROUTES],
-  boss: PRIMARY_ROUTES,
+  boss: BOSS_ROUTES,
   build: PRIMARY_ROUTES,
   plan: PRIMARY_ROUTES,
 }
@@ -346,15 +353,15 @@ export const CAPPED_PROVIDERS = new Set(["apinex", "routeway"])
 // resolve the agent (kept in sync with the local opencode.json).
 export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   worker: "opencode-go/beam-contributor",
-  architect: "opencode-go/beam-contributor",
+  architect: "opencode-go/kimi-k3.2-flash",
   general: "opencode-go/beam-contributor",
   explore: "opencode-go/iceman-contributor-free",
   vision: "opencode/hy4-flash-free",
-  mega: "opencode-go/beam-contributor",
-  boss: "opencode-go/beam-contributor",
+  mega: "opencode-go/deepseek-v4.1-flash",
+  boss: "opencode-go/kimi-k3.1-pro",
   fast: "opencode-go/iceman-contributor-free",
   summarizer: "opencode-go/beam-contributor",
-  reviewer: "opencode-go/mimo-v2.6-pro",
+  reviewer: "opencode-go/deepseek-v4.1-flash",
   uncensored: "routeway/gemma-4-26b-a4b-it-chimerax:free",
   compaction: "opencode-go/beam-contributor",
 }
