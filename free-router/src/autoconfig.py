@@ -1959,6 +1959,8 @@ def run_autoconfig(
                     add_missing=True,
                     profiles=bench_profiles,
                 )
+                go_active = "opencode-go" in providers or _is_env_key_configured(env_kv.get("OPENCODE_GO_API_KEY", ""))
+                merged = go_sync.prefer_go_head_when_go_active(key, merged, go_active=go_active)
                 if (merged or (key == "OPENCODE_FALLBACK_MODELS" and not rec_items)) and merged != cur_items:
                     new_lines.append(f"{key}={','.join(merged)}")
                     env_changed = True

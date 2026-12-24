@@ -13,6 +13,10 @@ export interface TokenWindowPacing {
   reason: string
   rolling5hPct: number
   dailyPct: number
+  deferUntil: number
+  rolling5hResetAt: number
+  dailyResetAt: number
+  blockedUntil: number
 }
 
 export interface QuotaPacing {
@@ -27,6 +31,10 @@ export interface QuotaPacing {
   tokenWindows: Record<string, TokenWindowPacing>
   reason: string
   stale: boolean
+  goActive: boolean
+  goResets: { rolling: number; weekly: number; monthly: number }
+  headers: Record<string, Record<string, unknown>>
+  openrouterDailyResetAt: number
 }
 
 export const DEFAULT_QUOTA_STATE_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/quota-state.json`
@@ -48,7 +56,66 @@ export const NORMAL_PACING: QuotaPacing = Object.freeze({
   tokenWindows: Object.freeze({}),
   reason: "",
   stale: true,
+  goActive: false,
+  goResets: Object.freeze({ rolling: 0, weekly: 0, monthly: 0 }),
+  headers: Object.freeze({}),
+  openrouterDailyResetAt: 0,
 })
+
+function nextUtcMidnightSec(nowSec: number): number {
+  const d = new Date(nowSec * 1000)
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) / 1000
+}
+
+function parseIsoTs(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw > 1e12 ? raw / 1000 : raw
+  if (typeof raw !== "string" || !raw.trim()) return 0
+  const ms = Date.parse(raw)
+  return Number.isFinite(ms) ? ms / 1000 : 0
+}
+
+function windowResetTs(win: any): number {
+  if (!win || typeof win !== "object") return 0
+  const direct = Number(win.reset_ts || 0)
+  if (direct > 0) return direct
+  return parseIsoTs(win.resets_at || win.resetsAt)
+}
+
+function tokenWindowHardBlocked(used: number, limit: number): boolean {
+  if (!(limit > 0)) return false
+  const remaining = Math.max(0, limit - used)
+  const pct = (used * 100) / limit
+  return pct >= TOKEN_WINDOW_HARD_BLOCK_PCT || remaining < TOKEN_WINDOW_MIN_REMAINING
+}
+
+function rolling5hFreeUpSec(buckets: any, nowSec: number, lim5h: number): number {
+  const cutoff5h = nowSec - TOKEN_WINDOW_ROLLING_SEC
+  const active: Array<{ minute: number; tok: number }> = []
+  let used = 0
+  if (buckets && typeof buckets === "object") {
+    for (const [k, v] of Object.entries<any>(buckets)) {
+      const minute = Number(k)
+      const tok = Math.max(0, Number(v || 0))
+      if (!Number.isFinite(minute) || tok <= 0) continue
+      const bSec = minute * 60
+      if (bSec > cutoff5h && bSec <= nowSec + 120) {
+        active.push({ minute, tok })
+        used += tok
+      }
+    }
+  }
+  active.sort((a, b) => a.minute - b.minute)
+  if (active.length === 0) return 0
+  const oldestExpiry = active[0].minute * 60 + TOKEN_WINDOW_ROLLING_SEC
+  if (!(lim5h > 0) || !tokenWindowHardBlocked(used, lim5h)) return oldestExpiry
+  let remainingUsed = used
+  for (const bucket of active) {
+    remainingUsed -= bucket.tok
+    const expireAt = bucket.minute * 60 + TOKEN_WINDOW_ROLLING_SEC
+    if (!tokenWindowHardBlocked(remainingUsed, lim5h)) return expireAt
+  }
+  return active[active.length - 1].minute * 60 + TOKEN_WINDOW_ROLLING_SEC
+}
 
 function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, TokenWindowPacing> {
   const out: Record<string, TokenWindowPacing> = {}
@@ -81,8 +148,15 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
     const pct5h = lim5h > 0 ? Math.round((used5h * 10000) / lim5h) / 100 : 0
     const pctDay = limDay > 0 ? Math.round((usedDay * 10000) / limDay) / 100 : 0
     const blockedUntil = Number(entry.blocked_until || 0)
+    const persistedRolling = Number(entry.rolling_5h_reset_at || 0)
+    const rolling5hResetAt =
+      persistedRolling > nowSec ? persistedRolling : rolling5hFreeUpSec(entry.buckets, nowSec, lim5h)
+    const persistedDaily = Number(entry.daily_reset_at || 0)
+    const dailyResetAt = persistedDaily > nowSec ? persistedDaily : nextUtcMidnightSec(nowSec)
+    let deferUntil = Number(entry.defer_until || 0)
 
     if (blockedUntil > nowSec) {
+      deferUntil = Math.max(deferUntil, blockedUntil)
       out[prov] = {
         mode: "blocked",
         hardBlock: true,
@@ -90,8 +164,13 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
         reason: typeof entry.blocked_reason === "string" && entry.blocked_reason ? entry.blocked_reason : "upstream 429 cooldown",
         rolling5hPct: pct5h,
         dailyPct: pctDay,
+        deferUntil,
+        rolling5hResetAt,
+        dailyResetAt,
+        blockedUntil,
       }
     } else if (lim5h > 0 && (pct5h >= TOKEN_WINDOW_HARD_BLOCK_PCT || rem5h < TOKEN_WINDOW_MIN_REMAINING)) {
+      deferUntil = rolling5hResetAt > nowSec ? rolling5hResetAt : nowSec + 300
       out[prov] = {
         mode: "blocked",
         hardBlock: true,
@@ -99,8 +178,13 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
         reason: `5h token cap (${pct5h.toFixed(1)}%)`,
         rolling5hPct: pct5h,
         dailyPct: pctDay,
+        deferUntil,
+        rolling5hResetAt,
+        dailyResetAt,
+        blockedUntil,
       }
     } else if (limDay > 0 && (pctDay >= TOKEN_WINDOW_HARD_BLOCK_PCT || remDay < TOKEN_WINDOW_MIN_REMAINING)) {
+      deferUntil = dailyResetAt
       out[prov] = {
         mode: "blocked",
         hardBlock: true,
@@ -108,6 +192,10 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
         reason: `daily token cap (${pctDay.toFixed(1)}%)`,
         rolling5hPct: pct5h,
         dailyPct: pctDay,
+        deferUntil,
+        rolling5hResetAt,
+        dailyResetAt,
+        blockedUntil,
       }
     } else if ((lim5h > 0 && pct5h >= TOKEN_WINDOW_CONSERVE_PCT) || (limDay > 0 && pctDay >= TOKEN_WINDOW_CONSERVE_PCT)) {
       out[prov] = {
@@ -117,6 +205,10 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
         reason: `token budget high (5h ${pct5h.toFixed(0)}%, day ${pctDay.toFixed(0)}%)`,
         rolling5hPct: pct5h,
         dailyPct: pctDay,
+        deferUntil: 0,
+        rolling5hResetAt,
+        dailyResetAt,
+        blockedUntil,
       }
     } else {
       out[prov] = {
@@ -126,6 +218,10 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
         reason: "ok",
         rolling5hPct: pct5h,
         dailyPct: pctDay,
+        deferUntil: 0,
+        rolling5hResetAt,
+        dailyResetAt,
+        blockedUntil,
       }
     }
   }
@@ -152,6 +248,81 @@ function loadQuotaJson(filePath: string): any {
   }
 }
 
+export function knownResetMsForProvider(
+  pacing: QuotaPacing,
+  provider: string,
+  nowMs: number = Date.now(),
+  hint = "",
+): number {
+  const nowSec = nowMs / 1000
+  const low = `${provider} ${hint}`.toLowerCase()
+  const candidates: number[] = []
+  const dailyLike =
+    low.includes("daily") ||
+    low.includes("per day") ||
+    low.includes("rpd") ||
+    low.includes("tpd") ||
+    low.includes("tokens per day") ||
+    low.includes("requests per day")
+  const shortLike =
+    !dailyLike &&
+    (low.includes("tpm") ||
+      low.includes("rpm") ||
+      low.includes("per minute") ||
+      low.includes("tokens per min") ||
+      low.includes("requests per min"))
+  const rollingLike = low.includes("5h") || low.includes("5-hour") || low.includes("5 hour") || low.includes("rolling")
+  const tw = pacing.tokenWindows?.[provider]
+  if (tw) {
+    if (tw.deferUntil > nowSec) candidates.push(tw.deferUntil)
+    if (tw.blockedUntil > nowSec) candidates.push(tw.blockedUntil)
+    if (tw.rolling5hResetAt > nowSec && (rollingLike || (tw.hardBlock && tw.reason.includes("5h")))) {
+      candidates.push(tw.rolling5hResetAt)
+    }
+    if (tw.dailyResetAt > nowSec && (dailyLike || (tw.hardBlock && tw.reason.includes("daily")))) {
+      candidates.push(tw.dailyResetAt)
+    }
+  }
+  const hdr = pacing.headers?.[provider]
+  if (hdr && typeof hdr === "object") {
+    const headerKeys = shortLike
+      ? ["retry_after_at", "reset_requests_at", "reset_tokens_at"]
+      : dailyLike
+        ? ["retry_after_at", "reset_day_at"]
+        : ["retry_after_at", "reset_day_at", "reset_requests_at", "reset_tokens_at", "budget_reset_at"]
+    for (const key of headerKeys) {
+      const ts = Number((hdr as any)[key] || 0)
+      if (ts > nowSec) candidates.push(ts)
+    }
+    const budgetReset = Number((hdr as any).budget_reset_at || 0)
+    const budgetRem = Number((hdr as any).budget_remaining_usd)
+    if (provider === "tokenlab" && budgetReset > nowSec && Number.isFinite(budgetRem) && budgetRem <= 0.15) {
+      candidates.push(budgetReset)
+    }
+  }
+  if (provider === "opencode-go") {
+    const resets = pacing.goResets || { rolling: 0, weekly: 0, monthly: 0 }
+    if (low.includes("week") && resets.weekly > nowSec) candidates.push(resets.weekly)
+    else if (low.includes("month") && resets.monthly > nowSec) candidates.push(resets.monthly)
+    else if ((low.includes("5h") || low.includes("rolling") || low.includes("5-hour")) && resets.rolling > nowSec) {
+      candidates.push(resets.rolling)
+    } else {
+      for (const ts of [resets.rolling, resets.weekly, resets.monthly]) {
+        if (ts > nowSec) candidates.push(ts)
+      }
+    }
+  }
+  if ((provider === "openrouter" || provider === "infron" || provider === "routeway") && pacing.openrouterDailyResetAt > nowSec) {
+    if (provider !== "openrouter" || pacing.openrouterPaidBlocked || dailyLike) {
+      candidates.push(pacing.openrouterDailyResetAt)
+    }
+  }
+  if (candidates.length === 0) return 0
+  const hard = dailyLike || rollingLike || low.includes("budget") || low.includes("gousagelimit") || low.includes("go usage")
+  const chosen = hard ? Math.max(...candidates) : Math.min(...candidates)
+  return Math.max(0, Math.round((chosen - nowSec) * 1000))
+}
+
 export function readQuotaPacing(quotaPath?: string, nowMs: number = Date.now()): QuotaPacing {
   const target = quotaPath || DEFAULT_QUOTA_STATE_PATH
   const raw = loadQuotaJson(target)
@@ -161,21 +332,49 @@ export function readQuotaPacing(quotaPath?: string, nowMs: number = Date.now()):
   const go = raw.opencode_go && typeof raw.opencode_go === "object" ? raw.opencode_go : null
   const orr = raw.openrouter && typeof raw.openrouter === "object" ? raw.openrouter : null
   const tokenWindows = computeTokenWindows(raw.token_windows, nowMs)
+  const headers = raw.headers && typeof raw.headers === "object" ? raw.headers : {}
 
   let openrouterPaidBlocked = false
+  let openrouterDailyResetAt = 0
   if (orr) {
     const orrFetched = Number(orr.fetched_at || 0)
     if (orrFetched > 0 && nowSec - orrFetched <= MAX_STATE_AGE_SEC) {
       openrouterPaidBlocked = orr.paid_blocked === true
+      const remaining = Number(orr.free_daily_remaining)
+      if (Number.isFinite(remaining) && remaining <= 0) openrouterDailyResetAt = nextUtcMidnightSec(nowSec)
     }
   }
 
+  const goResets = {
+    rolling: windowResetTs(go?.rolling),
+    weekly: windowResetTs(go?.weekly),
+    monthly: windowResetTs(go?.monthly),
+  }
+  const goFetched = Number(go?.fetched_at || 0)
+  const goActive = Boolean(go && goFetched > 0 && nowSec - goFetched <= MAX_STATE_AGE_SEC)
+
   if (!go) {
-    return { ...NORMAL_PACING, openrouterPaidBlocked, tokenWindows }
+    return {
+      ...NORMAL_PACING,
+      openrouterPaidBlocked,
+      tokenWindows,
+      headers,
+      goActive,
+      goResets,
+      openrouterDailyResetAt,
+    }
   }
   const fetchedAt = Number(go.fetched_at || 0)
   if (!(fetchedAt > 0) || nowSec - fetchedAt > MAX_STATE_AGE_SEC) {
-    return { ...NORMAL_PACING, openrouterPaidBlocked, tokenWindows }
+    return {
+      ...NORMAL_PACING,
+      openrouterPaidBlocked,
+      tokenWindows,
+      headers,
+      goActive: false,
+      goResets,
+      openrouterDailyResetAt,
+    }
   }
 
   const paceLimited = go.pace_limited === true
@@ -205,5 +404,9 @@ export function readQuotaPacing(quotaPath?: string, nowMs: number = Date.now()):
     tokenWindows,
     reason: typeof go.reason === "string" ? go.reason : "",
     stale: false,
+    goActive,
+    goResets,
+    headers,
+    openrouterDailyResetAt,
   }
 }

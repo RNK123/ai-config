@@ -968,6 +968,8 @@ def optimize_configs(
             profiles=profiles,
             metadata=supersede_meta,
         )
+        go_active = bool(live_go_set) or bool(str(env_cfg.get("OPENCODE_GO_API_KEY") or "").strip())
+        new_items = go_sync.prefer_go_head_when_go_active(key, new_items, go_active=go_active)
 
         if new_items and new_items != orig_items:
             env_changed = True
