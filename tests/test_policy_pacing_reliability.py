@@ -778,6 +778,24 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         model_cd = state["model_cooldowns"]["opencode/deepseek-v4.1-flash-free"]
         self.assertEqual(model_cd["reason"], "http_429_daily")
 
+    def test_groq_caps_stay_under_published_free_limits(self) -> None:
+        import common
+
+        self.assertEqual(common.DEFAULT_PROVIDER_RPM_CAPS["groq"], 9)
+        self.assertEqual(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["groq"], 90)
+
+        template = Path(__file__).resolve().parents[1] / "free-router" / "free-router.env.template"
+        values = {}
+        for raw in template.read_text(encoding="utf-8").splitlines():
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#") or "=" not in stripped:
+                continue
+            key, val = stripped.split("=", 1)
+            values[key.strip()] = val.strip()
+        self.assertEqual(values.get("DEEPSEEK_GROQ_RPM"), "9")
+        self.assertEqual(values.get("DEEPSEEK_GROQ_PRIMARY_RPD"), "90")
+        self.assertEqual(values.get("DEEPSEEK_GROQ_MAX_TPM"), "7500")
+
 
 if __name__ == "__main__":
     unittest.main()

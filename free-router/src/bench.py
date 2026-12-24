@@ -37,7 +37,7 @@ FREE_TAG_PROVIDERS = common.FREE_TAG_PROVIDERS
 PROVIDER_PACING_S: dict[str, float] = {
     "apinex": 13.5,    # 5 RPM shared
     "routeway": 13.5,  # 5 RPM shared
-    "groq": 6.5,       # 7.5K TPM / 12 RPM
+    "groq": 6.5,       # 7.5K TPM / 9 RPM
     "openrouter": 4.2, # 15-20 RPM shared
     "infron": 4.2,     # 15 RPM
     "inferaft": 3.0,   # 5M tok/day, 2M tok/5h
