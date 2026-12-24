@@ -29,13 +29,22 @@
 //     180 s window fallback), never two new spawns on the same provider/model.
 //     A missing `model` on a duplicate spawn is rejected with "model
 //     OBLIGATOIRE" + format + agent-compatible alternatives.
-//  4. OpenCode Go overload fallback: HTTP 429 / `provider.rate-limit` /
-//     "overloaded" on `opencode-go/*` records a model-only cooldown (never the
-//     whole provider) and, from retry attempt >= 2 (or when already cooling),
-//     switches the session to the next healthy allowed alternative. Quota
-//     exhaustion (`GoUsageLimitError`) is left untouched. Pre-spawn reroutes
-//     the same cooling models using local state and router-state.json
-//     `model_cooldowns`.
+//  4. Provider retry fallback (main sessions AND subagents): classify hard
+//     limits vs transient errors across every provider (`inferaft`,
+//     `openrouter`, `infron`, `groq`, `apinex`, `routeway`, `tokenlab`,
+//     `cheapllm`, `opencode`, `opencode-go`). Hard limits (daily/5h/RPD/
+//     token-window quota, HTTP 402/404, Zen `free-limit`/`go-active`, Go
+//     quota exhaustion) record cooldown immediately and switch on
+//     `attempt >= 1`. Transient errors (plain 429/overload, 5xx, transport)
+//     record an escalating model cooldown and switch on `attempt >= 2`
+//     (or `attempt >= 1` when already cooling). Shared-quota failures cool
+//     the whole provider; `opencode-go` overload stays model-only, while Go
+//     quota exhaustion cools metered Go models and still allows off-quota
+//     routes. Pre-spawn reroutes cooling models/providers using local state,
+//     `opencode-cooldowns.json`, and every `router-state.json`
+//     `provider_cooldowns` / `model_cooldowns` entry. Inferaft token-window
+//     `hardBlock` reroutes instead of throwing when a healthy alternative
+//     exists.
 //  5. Provider spread & concurrency caps (active registry, survives prompts,
 //     entries expire after options.activeTtlMs, default 600 s):
 //       - same turn: two new spawns on the same provider are denied (two
@@ -74,7 +83,8 @@
 // maxOpenRouterPerMinute, openRouterWindowMs, allowPaidP2, allowPaidP1ForAll,
 // allowUnknownRoutes.
 
-import { readFileSync, statSync } from "node:fs"
+import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
 import { CAPPED_PROVIDERS, INFERAFT_FREE_MODELS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
 import { getGoPeakMultiplier, readDynamicRoutes, STATIC_ROUTE_OVERLAY, type DynamicRouteOverlay } from "./dynamic-routes.ts"
 import { NORMAL_PACING, readQuotaPacing } from "./quota.ts"
@@ -82,6 +92,7 @@ import { NORMAL_PACING, readQuotaPacing } from "./quota.ts"
 const LOG_PREFIX = "[subagent-model-guard]"
 const DEFAULT_CONFIG_PATH = `${process.env.HOME ?? ""}/.config/opencode/opencode.json`
 const DEFAULT_ROUTER_STATE_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/router-state.json`
+const DEFAULT_OPENCODE_COOLDOWNS_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/opencode-cooldowns.json`
 const DEFAULT_WINDOW_MS = 180_000
 const DEFAULT_ACTIVE_TTL_MS = 600_000
 const DEFAULT_MAX_PER_PROVIDER = 2
@@ -96,6 +107,9 @@ const FALLBACK_ROUTE = "opencode-go/beam-contributor"
 const OVERLOAD_COOLDOWN_STEPS_MS = [60_000, 120_000, 300_000, 600_000] as const
 const MAX_OVERLOAD_COOLDOWN_MS = 600_000
 const OVERLOAD_RETRY_DELAY_MS = 250
+const HARD_LIMIT_DEFAULT_MS = 3_600_000
+const APINEX_402_COOLDOWN_MS = 3_600_000
+const MODEL_UNAVAILABLE_COOLDOWN_MS = 21_600_000
 const MAX_TRACKED_SESSIONS = 500
 const MAX_ACTIVE_ENTRIES = 500
 const RECENT_ENDED_TTL_MS = 30_000
@@ -114,6 +128,7 @@ type SharedRegistryState = {
   zenCooldownUntil: number
   zenCooldownReason: string
   modelCooldowns: Map<string, { until: number; reason: string; streak: number }>
+  providerCooldowns: Map<string, { until: number; reason: string }>
 }
 
 function createRegistryState(): SharedRegistryState {
@@ -130,6 +145,7 @@ function createRegistryState(): SharedRegistryState {
     zenCooldownUntil: 0,
     zenCooldownReason: "",
     modelCooldowns: new Map(),
+    providerCooldowns: new Map(),
   }
 }
 
@@ -151,6 +167,7 @@ function getRegistryState(shared: boolean): SharedRegistryState {
   if (typeof state.zenCooldownUntil !== "number" || !Number.isFinite(state.zenCooldownUntil)) state.zenCooldownUntil = 0
   if (typeof state.zenCooldownReason !== "string") state.zenCooldownReason = ""
   if (!(state.modelCooldowns instanceof Map)) state.modelCooldowns = new Map()
+  if (!(state.providerCooldowns instanceof Map)) state.providerCooldowns = new Map()
   return state
 }
 
@@ -216,7 +233,7 @@ function collectErrorSignals(err: any): { combined: string; status?: number; ret
       break
     }
     if (typeof cur !== "object") break
-    for (const k of ["type", "name", "code", "reason", "message"]) {
+    for (const k of ["type", "name", "code", "errno", "reason", "message"]) {
       if (typeof cur[k] === "string" && cur[k]) chunks.push(cur[k])
     }
     if (typeof cur.status === "number") status = status ?? cur.status
@@ -271,6 +288,148 @@ function overloadCooldownMs(streak: number, retryAfterMs: number): number {
   const stepped = OVERLOAD_COOLDOWN_STEPS_MS[idx]
   const retry = Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 0
   return Math.min(MAX_OVERLOAD_COOLDOWN_MS, Math.max(retry, stepped))
+}
+
+type RetryErrorClass = {
+  kind: "hard" | "transient"
+  providerWide: boolean
+  coolMeteredGo: boolean
+  reason: string
+  retryAfterMs: number
+}
+
+function cooldownUntilMs(rawUntil: unknown): number {
+  const n = typeof rawUntil === "number" && Number.isFinite(rawUntil) ? rawUntil : 0
+  if (n <= 0) return 0
+  // router-state.json and opencode-cooldowns.json store unix seconds; in-memory
+  // maps use milliseconds. Values below 1e12 are treated as seconds.
+  return n < 1e12 ? Math.round(n * 1000) : Math.round(n)
+}
+
+function classifyRetryError(err: any, route: ParsedRoute): RetryErrorClass | null {
+  if (!err || !route) return null
+  const { combined, status, retryAfterMs } = collectErrorSignals(err)
+  const low = combined.toLowerCase()
+  const retry = retryAfterMs && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 0
+  const is429 =
+    status === 429 ||
+    /\bhttp\s*429\b/.test(low) ||
+    low.includes("provider.rate-limit") ||
+    low.includes("rate limit") ||
+    low.includes("too many requests")
+  const is402 =
+    status === 402 ||
+    /\bhttp\s*402\b/.test(low) ||
+    low.includes("payment required") ||
+    low.includes("top up") ||
+    low.includes("top-up")
+  const is404 =
+    status === 404 ||
+    /\bhttp\s*404\b/.test(low) ||
+    low.includes("model not found") ||
+    low.includes("model_not_found") ||
+    low.includes("no endpoints found") ||
+    low.includes("not a valid model") ||
+    low.includes("model unavailable")
+  const goQuota =
+    isGoQuotaExhaustionError(err) ||
+    (route.provider === "opencode-go" &&
+      (low.includes("weekly limit") ||
+        low.includes("weekly usage") ||
+        ((low.includes("5h") || low.includes("5-hour") || low.includes("5 hour") || low.includes("per 5 hours")) &&
+          (low.includes("limit") || low.includes("quota") || low.includes("usage")))))
+  if (goQuota) {
+    return { kind: "hard", providerWide: false, coolMeteredGo: true, reason: "opencode-go-quota", retryAfterMs: retry || HARD_LIMIT_DEFAULT_MS }
+  }
+  const zen = detectZenFreeLimitError(err, route.provider)
+  if (zen) {
+    return { kind: "hard", providerWide: true, coolMeteredGo: false, reason: zen.reason, retryAfterMs: zen.retryAfterMs }
+  }
+  if (is402) {
+    const accountLevel =
+      route.provider === "apinex" ||
+      low.includes("top up") ||
+      low.includes("top-up") ||
+      low.includes("insufficient credits") ||
+      low.includes("out of credits") ||
+      low.includes("account balance")
+    return {
+      kind: "hard",
+      providerWide: accountLevel,
+      coolMeteredGo: false,
+      reason: "http_402",
+      retryAfterMs: retry || (route.provider === "apinex" ? APINEX_402_COOLDOWN_MS : HARD_LIMIT_DEFAULT_MS),
+    }
+  }
+  if (is404) {
+    return {
+      kind: "hard",
+      providerWide: false,
+      coolMeteredGo: false,
+      reason: "http_404",
+      retryAfterMs: retry || MODEL_UNAVAILABLE_COOLDOWN_MS,
+    }
+  }
+  const hardQuota =
+    low.includes("daily") ||
+    low.includes("requests per day") ||
+    /\brpd\b/.test(low) ||
+    low.includes("tokens per day") ||
+    low.includes("token-window") ||
+    low.includes("token window") ||
+    low.includes("token limit") ||
+    low.includes("5h") ||
+    low.includes("5-hour") ||
+    low.includes("5 hour") ||
+    low.includes("quota exceeded") ||
+    low.includes("quotaexceeded") ||
+    low.includes("free-limit") ||
+    low.includes("free limit") ||
+    (is429 && (low.includes("quota") || low.includes("limit reached")))
+  if (hardQuota) {
+    const providerWide =
+      route.provider === "inferaft" ||
+      route.provider === "groq" ||
+      route.provider === "opencode" ||
+      route.provider === "apinex" ||
+      ((route.provider === "openrouter" || route.provider === "infron") &&
+        (route.key.endsWith(":free") || low.includes("daily") || low.includes("rpd") || low.includes("per day")))
+    return {
+      kind: "hard",
+      providerWide,
+      coolMeteredGo: route.provider === "opencode-go",
+      reason: "hard-quota",
+      retryAfterMs: retry || HARD_LIMIT_DEFAULT_MS,
+    }
+  }
+  if (route.provider === "inferaft" && is429) {
+    return { kind: "hard", providerWide: true, coolMeteredGo: false, reason: "inferaft-rate-limit", retryAfterMs: retry || HARD_LIMIT_DEFAULT_MS }
+  }
+  if (route.provider === "groq" && is429) {
+    return { kind: "hard", providerWide: true, coolMeteredGo: false, reason: "groq-shared-limit", retryAfterMs: retry || HARD_LIMIT_DEFAULT_MS }
+  }
+  const is5xx = (typeof status === "number" && status >= 500 && status <= 599) || /\bhttp\s*5\d\d\b/.test(low)
+  const isTransport =
+    low.includes("econnreset") ||
+    low.includes("etimedout") ||
+    low.includes("econnrefused") ||
+    low.includes("enotfound") ||
+    low.includes("provider.transport") ||
+    low.includes("upstream_unavailable") ||
+    low.includes("socket hang up") ||
+    low.includes("fetch failed") ||
+    low.includes("network")
+  const overloaded = low.includes("overloaded")
+  if (is429 || overloaded || is5xx || isTransport) {
+    return {
+      kind: "transient",
+      providerWide: false,
+      coolMeteredGo: false,
+      reason: isTransport ? "transport" : is5xx ? "http_5xx" : "transient-429",
+      retryAfterMs: retry,
+    }
+  }
+  return null
 }
 
 function modelRefFromRoute(route: ParsedRoute): { providerID: string; id: string } {
@@ -445,6 +604,14 @@ export default {
         : dynamicQuota
           ? DEFAULT_ROUTER_STATE_PATH
           : undefined
+    const opencodeCooldownsPath =
+      typeof options.opencodeCooldownsPath === "string"
+        ? options.opencodeCooldownsPath || undefined
+        : routerStatePath
+          ? join(dirname(routerStatePath), "opencode-cooldowns.json")
+          : dynamicQuota
+            ? DEFAULT_OPENCODE_COOLDOWNS_PATH
+            : undefined
     const dynamicRoutes = options.dynamicRoutes !== false
     const dynamicRoutesPath = typeof options.dynamicRoutesPath === "string" && options.dynamicRoutesPath ? options.dynamicRoutesPath : undefined
     const configPath = typeof options.configPath === "string" && options.configPath ? options.configPath : DEFAULT_CONFIG_PATH
@@ -457,70 +624,169 @@ export default {
       return dynamicRoutes ? readDynamicRoutes(dynamicRoutesPath) : STATIC_ROUTE_OVERLAY
     }
 
-    type RouterModelCooldown = { until: number; reason: string }
-    let routerStateCache:
-      | {
-          checkedAt: number
-          mtimeMs: number
-          zenUntil: number
-          zenReason: string
-          modelCooldowns: Record<string, RouterModelCooldown>
-        }
-      | undefined
+    type DiskCooldown = { until: number; reason: string; streak?: number }
+    type SharedCooldownSnapshot = {
+      checkedAt: number
+      mtimeMs: number
+      zenUntil: number
+      zenReason: string
+      modelCooldowns: Record<string, DiskCooldown>
+      providerCooldowns: Record<string, DiskCooldown>
+    }
+    let routerStateCache: SharedCooldownSnapshot | undefined
+    let opencodeCooldownsCache: SharedCooldownSnapshot | undefined
 
-    function parseRouterModelCooldowns(raw: any): Record<string, RouterModelCooldown> {
-      const out: Record<string, RouterModelCooldown> = {}
+    function parseDiskCooldowns(raw: any, fallbackReason: string): Record<string, DiskCooldown> {
+      const out: Record<string, DiskCooldown> = {}
       if (!raw || typeof raw !== "object") return out
       for (const [label, entry] of Object.entries(raw)) {
         if (!entry || typeof entry !== "object") continue
-        const untilSec = typeof (entry as any).until === "number" && Number.isFinite((entry as any).until) ? (entry as any).until : 0
-        if (untilSec <= 0) continue
+        const until = cooldownUntilMs((entry as any).until)
+        if (until <= 0) continue
         const key = String(label || "").trim().toLowerCase()
         if (!key) continue
-        const reason = typeof (entry as any).reason === "string" && (entry as any).reason ? (entry as any).reason : "router-state-model-cooldown"
-        out[key] = { until: Math.round(untilSec * 1000), reason }
+        const reason = typeof (entry as any).reason === "string" && (entry as any).reason ? (entry as any).reason : fallbackReason
+        const streak = typeof (entry as any).streak === "number" && Number.isFinite((entry as any).streak) ? (entry as any).streak : 1
+        out[key] = { until, reason, streak }
       }
       return out
     }
 
-    function readRouterState(now: number): {
-      zenUntil: number
-      zenReason: string
-      modelCooldowns: Record<string, RouterModelCooldown>
-    } {
-      const empty = { zenUntil: 0, zenReason: "", modelCooldowns: {} as Record<string, RouterModelCooldown> }
-      if (!routerStatePath) return empty
-      if (routerStateCache && now - routerStateCache.checkedAt < ROUTER_STATE_CACHE_TTL_MS) {
-        return routerStateCache
+    function emptyCooldownSnapshot(now: number): SharedCooldownSnapshot {
+      return { checkedAt: now, mtimeMs: -1, zenUntil: 0, zenReason: "", modelCooldowns: {}, providerCooldowns: {} }
+    }
+
+    function snapshotFromParsed(parsed: any, now: number, mtimeMs: number): SharedCooldownSnapshot {
+      const providerCooldowns = parseDiskCooldowns(parsed?.provider_cooldowns, "router-state-cooldown")
+      const oc = providerCooldowns.opencode
+      return {
+        checkedAt: now,
+        mtimeMs,
+        zenUntil: oc?.until ?? 0,
+        zenReason: oc?.reason || "router-state-cooldown",
+        modelCooldowns: parseDiskCooldowns(parsed?.model_cooldowns, "router-state-model-cooldown"),
+        providerCooldowns,
+      }
+    }
+
+    function readJsonCooldownFile(
+      filePath: string | undefined,
+      cache: SharedCooldownSnapshot | undefined,
+      now: number,
+    ): { snapshot: SharedCooldownSnapshot; cache: SharedCooldownSnapshot } {
+      if (!filePath) {
+        const empty = emptyCooldownSnapshot(now)
+        return { snapshot: empty, cache: empty }
+      }
+      if (cache && now - cache.checkedAt < ROUTER_STATE_CACHE_TTL_MS) {
+        return { snapshot: cache, cache }
       }
       try {
-        const mtimeMs = statSync(routerStatePath).mtimeMs
-        if (routerStateCache && routerStateCache.mtimeMs === mtimeMs) {
-          routerStateCache.checkedAt = now
-          return routerStateCache
+        const mtimeMs = statSync(filePath).mtimeMs
+        if (cache && cache.mtimeMs === mtimeMs) {
+          cache.checkedAt = now
+          return { snapshot: cache, cache }
         }
-        const parsed = JSON.parse(readFileSync(routerStatePath, "utf8"))
-        const pc = parsed?.provider_cooldowns?.opencode
-        const untilSec = typeof pc?.until === "number" && Number.isFinite(pc.until) ? pc.until : 0
-        const untilMs = untilSec > 0 ? Math.round(untilSec * 1000) : 0
-        const reason = typeof pc?.reason === "string" && pc.reason ? pc.reason : "router-state-cooldown"
-        routerStateCache = {
-          checkedAt: now,
-          mtimeMs,
-          zenUntil: untilMs,
-          zenReason: reason,
-          modelCooldowns: parseRouterModelCooldowns(parsed?.model_cooldowns),
-        }
-        return routerStateCache
+        const parsed = JSON.parse(readFileSync(filePath, "utf8"))
+        const snapshot = snapshotFromParsed(parsed, now, mtimeMs)
+        return { snapshot, cache: snapshot }
       } catch {
-        routerStateCache = { checkedAt: now, mtimeMs: -1, zenUntil: 0, zenReason: "", modelCooldowns: {} }
-        return routerStateCache
+        const empty = emptyCooldownSnapshot(now)
+        return { snapshot: empty, cache: empty }
+      }
+    }
+
+    function readRouterState(now: number): SharedCooldownSnapshot {
+      const loaded = readJsonCooldownFile(routerStatePath, routerStateCache, now)
+      routerStateCache = loaded.cache
+      return loaded.snapshot
+    }
+
+    function readOpenCodeCooldowns(now: number): SharedCooldownSnapshot {
+      const loaded = readJsonCooldownFile(opencodeCooldownsPath, opencodeCooldownsCache, now)
+      opencodeCooldownsCache = loaded.cache
+      return loaded.snapshot
+    }
+
+    function mergeDiskCooldown(
+      a: DiskCooldown | undefined,
+      b: DiskCooldown | undefined,
+    ): DiskCooldown | undefined {
+      if (a && b) return a.until >= b.until ? a : b
+      return a ?? b
+    }
+
+    function persistOpenCodeCooldowns(now = Date.now()) {
+      if (!opencodeCooldownsPath) return
+      const provider_cooldowns: Record<string, { until: number; reason: string }> = {}
+      const model_cooldowns: Record<string, { until: number; reason: string; streak: number }> = {}
+      if (reg.zenCooldownUntil > now) {
+        provider_cooldowns.opencode = {
+          until: Math.round(reg.zenCooldownUntil / 1000),
+          reason: reg.zenCooldownReason || "opencode-zen-429",
+        }
+      }
+      for (const [provider, entry] of reg.providerCooldowns) {
+        if (!entry || entry.until <= now) continue
+        const prev = provider_cooldowns[provider]
+        if (!prev || entry.until / 1000 >= prev.until) {
+          provider_cooldowns[provider] = { until: Math.round(entry.until / 1000), reason: entry.reason }
+        }
+      }
+      for (const [routeKey, entry] of reg.modelCooldowns) {
+        if (!entry || entry.until <= now) continue
+        model_cooldowns[routeKey] = {
+          until: Math.round(entry.until / 1000),
+          reason: entry.reason,
+          streak: entry.streak,
+        }
+      }
+      try {
+        mkdirSync(dirname(opencodeCooldownsPath), { recursive: true })
+        const tmpPath = `${opencodeCooldownsPath}.${process.pid}.${now}.tmp`
+        writeFileSync(tmpPath, `${JSON.stringify({ provider_cooldowns, model_cooldowns }, null, 2)}\n`, "utf8")
+        renameSync(tmpPath, opencodeCooldownsPath)
+        opencodeCooldownsCache = undefined
+      } catch (error) {
+        logWarn("cannot persist opencode-cooldowns.json", errorMessage(error))
+      }
+    }
+
+    function hydratePersistedCooldowns(now = Date.now()) {
+      const disk = readOpenCodeCooldowns(now)
+      for (const [provider, entry] of Object.entries(disk.providerCooldowns)) {
+        if (!entry || entry.until <= now) continue
+        const prev = reg.providerCooldowns.get(provider)
+        if (!prev || entry.until >= prev.until) reg.providerCooldowns.set(provider, { until: entry.until, reason: entry.reason })
+        if (provider === "opencode" && entry.until > reg.zenCooldownUntil) {
+          reg.zenCooldownUntil = entry.until
+          reg.zenCooldownReason = entry.reason
+        }
+      }
+      for (const [routeKey, entry] of Object.entries(disk.modelCooldowns)) {
+        if (!entry || entry.until <= now) continue
+        const prev = reg.modelCooldowns.get(routeKey)
+        if (!prev || entry.until >= prev.until) {
+          reg.modelCooldowns.set(routeKey, { until: entry.until, reason: entry.reason, streak: entry.streak ?? 1 })
+        }
       }
     }
 
     function readRouterZenCooldown(now: number): { until: number; reason: string } | null {
-      const disk = readRouterState(now)
-      return disk.zenUntil > now ? { until: disk.zenUntil, reason: disk.zenReason } : null
+      const disk = mergeDiskCooldown(readRouterState(now).providerCooldowns.opencode, readOpenCodeCooldowns(now).providerCooldowns.opencode)
+      return disk && disk.until > now ? { until: disk.until, reason: disk.reason } : null
+    }
+
+    function activeProviderCooldown(provider: string, now: number): { until: number; reason: string } | null {
+      if (!provider) return null
+      const mem = reg.providerCooldowns.get(provider)
+      const memActive = mem && mem.until > now ? mem : null
+      const disk = mergeDiskCooldown(readRouterState(now).providerCooldowns[provider], readOpenCodeCooldowns(now).providerCooldowns[provider])
+      const diskActive = disk && disk.until > now ? { until: disk.until, reason: disk.reason } : null
+      const zen = provider === "opencode" ? activeZenCooldown(now) : null
+      let best = memActive && diskActive ? (memActive.until >= diskActive.until ? memActive : diskActive) : memActive ?? diskActive
+      if (zen && (!best || zen.until >= best.until)) best = zen
+      return best
     }
 
     function activeZenCooldown(now: number): { until: number; reason: string } | null {
@@ -530,12 +796,21 @@ export default {
       return mem ?? disk
     }
 
-    function recordZenCooldown(retryAfterMs: number, reason: string, now = Date.now()) {
-      const targetUntil = now + retryAfterMs
-      if (targetUntil > reg.zenCooldownUntil) {
-        reg.zenCooldownUntil = targetUntil
+    function recordProviderCooldown(provider: string, cooldownMs: number, reason: string, now = Date.now()) {
+      if (!provider || !(cooldownMs > 0)) return
+      const until = now + cooldownMs
+      const prev = reg.providerCooldowns.get(provider)
+      if (!prev || until >= prev.until) reg.providerCooldowns.set(provider, { until, reason })
+      if (provider === "opencode" && until > reg.zenCooldownUntil) {
+        reg.zenCooldownUntil = until
         reg.zenCooldownReason = reason
       }
+      persistOpenCodeCooldowns(now)
+      logWarn("provider-cooldown", `provider=${provider}`, `reason=${reason}`, `seconds=${Math.ceil(cooldownMs / 1000)}`)
+    }
+
+    function recordZenCooldown(retryAfterMs: number, reason: string, now = Date.now()) {
+      recordProviderCooldown("opencode", retryAfterMs, reason, now)
       logWarn("zen-cooldown-activated", `reason=${reason}`, `minutes=${Math.ceil(retryAfterMs / 60_000)}`)
     }
 
@@ -543,10 +818,24 @@ export default {
       if (!routeKey) return null
       const mem = reg.modelCooldowns.get(routeKey)
       const memActive = mem && mem.until > now ? mem : null
-      const diskEntry = readRouterState(now).modelCooldowns[routeKey]
-      const diskActive = diskEntry && diskEntry.until > now ? { until: diskEntry.until, reason: diskEntry.reason, streak: 1 } : null
+      const diskEntry = mergeDiskCooldown(readRouterState(now).modelCooldowns[routeKey], readOpenCodeCooldowns(now).modelCooldowns[routeKey])
+      const diskActive = diskEntry && diskEntry.until > now ? { until: diskEntry.until, reason: diskEntry.reason, streak: diskEntry.streak ?? 1 } : null
       if (memActive && diskActive) return memActive.until >= diskActive.until ? memActive : diskActive
       return memActive ?? diskActive
+    }
+
+    function recordModelCooldown(routeKey: string, cooldownMs: number, reason: string, now = Date.now(), escalate = false) {
+      if (!routeKey || !(cooldownMs > 0)) return
+      const prev = reg.modelCooldowns.get(routeKey)
+      const streak = escalate ? (prev && prev.until > now ? prev.streak + 1 : 1) : prev && prev.until > now ? prev.streak : 1
+      const until = now + cooldownMs
+      if (!prev || until >= prev.until) {
+        reg.modelCooldowns.set(routeKey, { until, reason, streak })
+      } else {
+        reg.modelCooldowns.set(routeKey, { ...prev, streak })
+      }
+      persistOpenCodeCooldowns(now)
+      logWarn("model-cooldown", `route=${routeKey}`, `reason=${reason}`, `streak=${streak}`, `seconds=${Math.ceil(cooldownMs / 1000)}`)
     }
 
     function recordModelOverloadCooldown(routeKey: string, retryAfterMs: number, now = Date.now()) {
@@ -554,18 +843,17 @@ export default {
       const prev = reg.modelCooldowns.get(routeKey)
       const streak = prev && prev.until > now ? prev.streak + 1 : 1
       const cooldownMs = overloadCooldownMs(streak, retryAfterMs)
-      const until = now + cooldownMs
-      if (!prev || until >= prev.until) {
-        reg.modelCooldowns.set(routeKey, { until, reason: "opencode-go-overloaded", streak })
-      } else {
-        reg.modelCooldowns.set(routeKey, { ...prev, streak })
+      recordModelCooldown(routeKey, cooldownMs, "opencode-go-overloaded", now, true)
+    }
+
+    function coolMeteredGoModels(cooldownMs: number, reason: string, now = Date.now()) {
+      const overlay = currentOverlay()
+      const keys = new Set<string>([...overlay.freeKeys, ...overlay.goProKeys, ...overlay.paidP1Keys, ...overlay.paidP2Keys])
+      for (const key of keys) {
+        if (!key.startsWith("opencode-go/")) continue
+        if (overlay.goOffQuotaKeys.has(key)) continue
+        recordModelCooldown(key, cooldownMs, reason, now, false)
       }
-      logWarn(
-        "model-overload-cooldown",
-        `route=${routeKey}`,
-        `streak=${streak}`,
-        `seconds=${Math.ceil(cooldownMs / 1000)}`,
-      )
     }
 
     const providerCaps: Record<string, number> = { ...PROVIDER_CAPS_DEFAULT }
@@ -615,6 +903,7 @@ export default {
     // isolated per instance in unit tests or when options.sharedState=false.
     const useSharedState = options.sharedState !== false && Boolean(ctx?.location?.directory)
     const reg = getRegistryState(useSharedState)
+    hydratePersistedCooldowns()
     const active = reg.active
     const childToActive = reg.childToActive
     const callToActive = reg.callToActive
@@ -925,12 +1214,11 @@ export default {
             : [...rawPool].sort((a, b) => peakPenalty(a) - peakPenalty(b))
       const seen = new Set<string>()
       const out: string[] = []
-      const zenCooled = Boolean(activeZenCooldown(Date.now()))
       const nowAlts = Date.now()
       for (const candidate of pool) {
         const parsed = parseRoute(candidate)
         if (!parsed) continue
-        if (zenCooled && parsed.provider === "opencode") continue
+        if (activeProviderCooldown(parsed.provider, nowAlts)) continue
         if (activeModelCooldown(parsed.key, nowAlts)) continue
         if (excludeKeys.has(parsed.key)) continue
         if (excludeProviders.has(parsed.provider)) continue
@@ -1007,7 +1295,6 @@ export default {
       const overlay = currentOverlay()
       const rawPool = overlay.suggestionPools[agent] ?? overlay.freeUnionRoutes
       const pacing = currentPacing()
-      const zenCooled = Boolean(activeZenCooldown(now))
       const ranked = [...rawPool].sort((a, b) => {
         const pa = parseRoute(a)
         const pb = parseRoute(b)
@@ -1024,7 +1311,7 @@ export default {
         const parsed = parseRoute(candidate)
         if (!parsed) continue
         if (excludeKeys.has(parsed.key)) continue
-        if (zenCooled && parsed.provider === "opencode") continue
+        if (activeProviderCooldown(parsed.provider, now)) continue
         if (activeModelCooldown(parsed.key, now)) continue
         if (pacing.tokenWindows?.[parsed.provider]?.hardBlock) continue
         if (!routeAllowedForAgent(agent, parsed)) continue
@@ -1375,13 +1662,21 @@ export default {
         }
       }
 
-      // (a.6) Model cooldown auto-reroute: if the target route is cooling
-      // (local overload state or router-state.json model_cooldowns), rewrite
-      // the spawn to the first healthy allowed alternative. Other healthy
-      // models of the same provider stay untouched.
+      // (a.6) Cooldown / token-window auto-reroute: if the target model OR
+      // provider is cooling (local state, opencode-cooldowns.json, or
+      // router-state.json), or Inferaft/other token windows are hard-blocked,
+      // rewrite the spawn to the first healthy allowed alternative.
       const modelCd = activeModelCooldown(route.key, now)
-      if (modelCd && routeAllowedForAgent(agent, route)) {
+      const providerCd = activeProviderCooldown(route.provider, now)
+      const tokenWindow = currentPacing().tokenWindows?.[route.provider]
+      const hardBlocked = Boolean(tokenWindow?.hardBlock)
+      if ((modelCd || providerCd || hardBlocked) && routeAllowedForAgent(agent, route)) {
         const replacement = pickHealthyAlternative(agent, new Set([route.key, ...bucket.routes.keys()]), now)
+        const reason = hardBlocked
+          ? `token-window(${tokenWindow?.reason || "hardBlock"})`
+          : providerCd
+            ? `provider-cooldown(${providerCd.reason})`
+            : `model-cooldown(${modelCd?.reason || "cooldown"})`
         if (replacement) {
           rewriteSpawnModel(event, input, replacement)
           logInfo(
@@ -1390,16 +1685,17 @@ export default {
             `agent=${agent}`,
             `from=${route.display}`,
             `to=${replacement.display}`,
-            `reason=model-cooldown(${modelCd.reason})`,
+            `reason=${reason}`,
           )
           route = replacement
-          source = "model-cooldown-reroute"
+          source = hardBlocked ? "token-window-reroute" : providerCd ? "provider-cooldown-reroute" : "model-cooldown-reroute"
           modelProvided = true
         } else {
-          const minsLeft = Math.max(1, Math.ceil((modelCd.until - now) / 60_000))
-          logInfo("blocked", `session=${sessionKey}`, `agent=${agent}`, `route=${route.display}`, `model-cooldown(${modelCd.reason})`)
+          const until = providerCd?.until ?? modelCd?.until ?? now + 60_000
+          const minsLeft = Math.max(1, Math.ceil((until - now) / 60_000))
+          logInfo("blocked", `session=${sessionKey}`, `agent=${agent}`, `route=${route.display}`, reason)
           throw new Error(
-            `[subagent-model-guard] Route "${route.display}" en cooldown (~${minsLeft} min, ${modelCd.reason}) ` +
+            `[subagent-model-guard] Route "${route.display}" indisponible (~${minsLeft} min, ${reason}) ` +
               `et aucune alternative saine autorisée n'est libre pour ${agent} actuellement. ` +
               `Attends la fin du cooldown ou choisis explicitement un autre modèle autorisé (ex. "opencode-go/beam-contributor").`,
           )
@@ -1591,16 +1887,32 @@ export default {
       try {
         if (!event || typeof event !== "object") return
         const err = event.error
-        if (isGoQuotaExhaustionError(err)) return
         const route = parseRoute(event.model)
-        if (!route || route.provider !== "opencode-go") return
+        if (!route) return
         const now = Date.now()
-        const alreadyCooling = Boolean(activeModelCooldown(route.key, now))
-        const overload = detectGoOverloadError(err)
-        if (!overload && !alreadyCooling) return
-        if (overload) recordModelOverloadCooldown(route.key, overload.retryAfterMs, now)
+        const classified = classifyRetryError(err, route)
+        const alreadyCooling = Boolean(activeModelCooldown(route.key, now) || activeProviderCooldown(route.provider, now))
+        if (!classified && !alreadyCooling) return
+        if (classified) {
+          if (classified.kind === "transient") {
+            const prev = reg.modelCooldowns.get(route.key)
+            const streak = prev && prev.until > now ? prev.streak + 1 : 1
+            recordModelCooldown(route.key, overloadCooldownMs(streak, classified.retryAfterMs), classified.reason, now, true)
+            const stored = reg.modelCooldowns.get(route.key)
+            if (stored) stored.streak = streak
+          } else {
+            const cooldownMs = classified.retryAfterMs > 0 ? classified.retryAfterMs : HARD_LIMIT_DEFAULT_MS
+            const overlay = currentOverlay()
+            const skipOffQuotaGo = classified.coolMeteredGo && overlay.goOffQuotaKeys.has(route.key)
+            if (!skipOffQuotaGo) recordModelCooldown(route.key, cooldownMs, classified.reason, now, false)
+            if (classified.providerWide) recordProviderCooldown(route.provider, cooldownMs, classified.reason, now)
+            if (classified.coolMeteredGo) coolMeteredGoModels(cooldownMs, classified.reason, now)
+          }
+        }
         const attempt = typeof event.attempt === "number" && Number.isFinite(event.attempt) ? event.attempt : 1
-        if (attempt < 2 && !alreadyCooling) return
+        const hard = classified?.kind === "hard"
+        const switchNow = hard || alreadyCooling || attempt >= 2
+        if (!switchNow) return
         const sessionID = sessionIDOf(event)
         let agent = stringOrEmpty(event.agent).toLowerCase()
         if (!agent && sessionID && typeof ctx?.session?.get === "function") {
@@ -1613,8 +1925,10 @@ export default {
         }
         const replacement = pickHealthyAlternative(agent, new Set([route.key]), now)
         if (!replacement) {
-          event.decision = { retry: false }
-          logWarn("overload-fallback-exhausted", `session=${sessionID}`, `route=${route.display}`, `attempt=${attempt}`)
+          if (hard || attempt >= 2) {
+            event.decision = { retry: false }
+            logWarn("retry-fallback-exhausted", `session=${sessionID}`, `route=${route.display}`, `attempt=${attempt}`)
+          }
           return
         }
         if (typeof ctx?.session?.switchModel === "function" && sessionID) {
@@ -1622,12 +1936,13 @@ export default {
         }
         event.decision = { retry: true, delay: OVERLOAD_RETRY_DELAY_MS }
         logInfo(
-          "overload-fallback",
+          "retry-fallback",
           `session=${sessionID}`,
           `agent=${agent || "?"}`,
           `from=${route.display}`,
           `to=${replacement.display}`,
           `attempt=${attempt}`,
+          `kind=${classified?.kind || "cooling"}`,
         )
       } catch (error) {
         logWarn("retry hook error (ignored)", errorMessage(error))
@@ -1661,9 +1976,16 @@ export default {
             recordZenCooldown(zenErr.retryAfterMs, zenErr.reason)
           }
           const failedRoute = parseRoute(actEntry?.route) ?? parseRoute(data?.model ?? event?.model)
-          const overloadErr = failedRoute?.provider === "opencode-go" ? detectGoOverloadError(failErr) : null
-          if (failedRoute && overloadErr) {
-            recordModelOverloadCooldown(failedRoute.key, overloadErr.retryAfterMs)
+          if (failedRoute) {
+            const classified = classifyRetryError(failErr, failedRoute)
+            if (classified?.kind === "transient") {
+              recordModelOverloadCooldown(failedRoute.key, classified.retryAfterMs)
+            } else if (classified?.kind === "hard") {
+              const cooldownMs = classified.retryAfterMs > 0 ? classified.retryAfterMs : HARD_LIMIT_DEFAULT_MS
+              recordModelCooldown(failedRoute.key, cooldownMs, classified.reason)
+              if (classified.providerWide) recordProviderCooldown(failedRoute.provider, cooldownMs, classified.reason)
+              if (classified.coolMeteredGo) coolMeteredGoModels(cooldownMs, classified.reason)
+            }
           }
         }
         if (TERMINAL_SESSION_EVENTS.has(type)) {
@@ -1681,6 +2003,13 @@ export default {
       for (const provider of Object.keys(spawnHistory)) pruneHistory(now, provider)
       for (const [key, entry] of reg.modelCooldowns) {
         if (!entry || entry.until <= now) reg.modelCooldowns.delete(key)
+      }
+      for (const [provider, entry] of reg.providerCooldowns) {
+        if (!entry || entry.until <= now) reg.providerCooldowns.delete(provider)
+      }
+      if (reg.zenCooldownUntil > 0 && reg.zenCooldownUntil <= now) {
+        reg.zenCooldownUntil = 0
+        reg.zenCooldownReason = ""
       }
     }, Math.max(1000, Math.min(windowMs, activeTtlMs)))
     ;(timer as any)?.unref?.()
@@ -1756,6 +2085,7 @@ export default {
           reg.zenCooldownUntil = 0
           reg.zenCooldownReason = ""
           reg.modelCooldowns.clear()
+          reg.providerCooldowns.clear()
         }
         for (const r of registrations) {
           try {

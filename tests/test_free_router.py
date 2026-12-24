@@ -1728,5 +1728,112 @@ class OverloadCooldownTests(unittest.TestCase):
         self.assertNotIn(self.label, labels)
 
 
+class OpenCodeSharedCooldownTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.st = self.tmp / "router-state.json"
+        self.lk = self.tmp / "router-state.lock"
+        self.oc = self.tmp / "opencode-cooldowns.json"
+        self.now = 1_800_000_000.0
+        self.st.write_text(json.dumps(router._empty_state()))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_plan_respects_active_opencode_model_and_provider_cooldowns(self) -> None:
+        self.oc.write_text(
+            json.dumps(
+                {
+                    "model_cooldowns": {
+                        "opencode-go/beam-contributor": {
+                            "until": self.now + 180,
+                            "reason": "transient-429",
+                        }
+                    },
+                    "provider_cooldowns": {
+                        "inferaft": {"until": self.now + 180, "reason": "inferaft-rate-limit"}
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        plan, claimed = router.plan_and_claim_first(
+            [
+                "opencode-go/beam-contributor",
+                "inferaft/deepseek-v4.1-flash",
+                "tokenlab/DeepSeek-V4.1-Flash",
+            ],
+            [],
+            {},
+            state_path=self.st,
+            lock_path=self.lk,
+            now=self.now,
+            quota_snapshot={},
+        )
+        labels = [lbl for lbl, _, _ in plan]
+        self.assertEqual(claimed, "tokenlab/DeepSeek-V4.1-Flash")
+        self.assertEqual(labels[0], "tokenlab/DeepSeek-V4.1-Flash")
+        self.assertNotEqual(labels[0], "opencode-go/beam-contributor")
+        self.assertNotIn("inferaft/deepseek-v4.1-flash", labels[:1])
+
+    def test_expired_missing_and_malformed_opencode_cooldowns_are_ignored(self) -> None:
+        plan_missing, claimed_missing = router.plan_and_claim_first(
+            ["opencode-go/beam-contributor", "tokenlab/DeepSeek-V4.1-Flash"],
+            [],
+            {},
+            state_path=self.st,
+            lock_path=self.lk,
+            now=self.now,
+            quota_snapshot={},
+        )
+        self.assertEqual(claimed_missing, "opencode-go/beam-contributor")
+        self.assertEqual(plan_missing[0][0], "opencode-go/beam-contributor")
+
+        self.st.write_text(json.dumps(router._empty_state()))
+        self.oc.write_text("{not-json", encoding="utf-8")
+        _, claimed_bad = router.plan_and_claim_first(
+            ["opencode-go/beam-contributor", "tokenlab/DeepSeek-V4.1-Flash"],
+            [],
+            {},
+            state_path=self.st,
+            lock_path=self.lk,
+            now=self.now + 1,
+            quota_snapshot={},
+        )
+        self.assertEqual(claimed_bad, "opencode-go/beam-contributor")
+
+        self.st.write_text(json.dumps(router._empty_state()))
+        self.oc.write_text(
+            json.dumps(
+                {
+                    "model_cooldowns": {
+                        "opencode-go/beam-contributor": {
+                            "until": self.now - 10,
+                            "reason": "transient-429",
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        _, claimed_expired = router.plan_and_claim_first(
+            ["opencode-go/beam-contributor", "tokenlab/DeepSeek-V4.1-Flash"],
+            [],
+            {},
+            state_path=self.st,
+            lock_path=self.lk,
+            now=self.now + 2,
+            quota_snapshot={},
+        )
+        self.assertEqual(claimed_expired, "opencode-go/beam-contributor")
+
+    def test_cheapllm_is_a_capped_rpm_provider(self) -> None:
+        import policy
+
+        self.assertIn("cheapllm", policy.CAPPED_RPM_PROVIDERS)
+        self.assertIn("cheapllm", common.CAPPED_RPM_PROVIDERS)
+        self.assertIn("cheapllm", router.CAPPED_RPM_PROVIDERS)
+
+
 if __name__ == "__main__":
     unittest.main()

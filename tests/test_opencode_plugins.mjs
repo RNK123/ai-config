@@ -725,10 +725,15 @@ describe("plugin behavior smoke tests", () => {
         () => beforeHook({ tool: "task", sessionID: "s_inf1", messageID: "m1", input: { agent: "worker", model: "inferaft/kimi-k3.1-pro" } }),
         /seul `inferaft\/deepseek-v4\.1-flash` est gratuit/,
       )
-      await assert.rejects(
-        () => beforeHook({ tool: "task", sessionID: "s_inf2", messageID: "m2", input: { agent: "worker", model: "inferaft/deepseek-v4.1-flash" } }),
-        /Quota tokens inferaft saturé/,
-      )
+      const saturated = {
+        tool: "task",
+        sessionID: "s_inf2",
+        messageID: "m2",
+        input: { agent: "worker", model: "inferaft/deepseek-v4.1-flash" },
+      }
+      await assert.doesNotReject(() => beforeHook(saturated))
+      assert.notEqual(saturated.input.model, "inferaft/deepseek-v4.1-flash")
+      assert.ok(saturated.input.model.includes("/"), `expected a healthy reroute, got "${saturated.input.model}"`)
     } finally {
       dispose()
       rmSync(tmpDir, { recursive: true, force: true })
@@ -1518,7 +1523,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
     assert.equal(flash.input.model, "opencode-go/deepseek-v4.1-flash")
   })
 
-  test("GoUsageLimitError is not classified as a transient overload", async (t) => {
+  test("GoUsageLimitError switches immediately and cools metered Go models only", async (t) => {
     const { beforeHook, retryHook, switches } = await setupGuard(t)
     const event = {
       sessionID: "sess_quota",
@@ -1535,16 +1540,277 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
       decision: { retry: true, delay: 8000 },
     }
     await retryHook(event)
-    assert.equal(switches.length, 0)
-    assert.deepEqual(event.decision, { retry: true, delay: 8000 })
+    assert.equal(switches.length, 1)
+    assert.notEqual(`${switches[0].model.providerID}/${switches[0].model.id}`, "opencode-go/iceman-contributor-free")
+    assert.deepEqual(event.decision, { retry: true, delay: 250 })
+
+    const metered = {
+      tool: "subagent",
+      sessionID: "sess_quota_metered",
+      messageID: "m_quota_metered",
+      input: { agent: "mega", model: "opencode-go/deepseek-v4.1-flash" },
+    }
+    await assert.doesNotReject(() => beforeHook(metered))
+    assert.notEqual(metered.input.model, "opencode-go/deepseek-v4.1-flash")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// All-provider retry fallback, shared cooldowns, Inferaft reroute
+// ---------------------------------------------------------------------------
+
+describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
+  function makeTempDir(t) {
+    const dir = mkdtempSync(join(tmpdir(), "oc-all-provider-retry-"))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+
+  async function setupGuard(t, options = {}, sessionInfo = { parentID: null, agent: "worker" }) {
+    let beforeHook = null
+    let retryHook = null
+    const switches = []
+    const dispose = await subagentModelGuard.setup({
+      options: {
+        enabled: true,
+        configPath: TEMPLATE_PATH,
+        dynamicRoutes: false,
+        dynamicQuota: false,
+        useSharedState: false,
+        routerStatePath: "",
+        opencodeCooldownsPath: "",
+        ...options,
+      },
+      session: {
+        get: async () => sessionInfo,
+        hook: async (name, fn) => {
+          if (name === "retry") retryHook = fn
+          return { dispose() {} }
+        },
+        switchModel: async ({ sessionID, model }) => {
+          switches.push({ sessionID, model })
+        },
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook = fn
+          return { dispose() {} }
+        },
+      },
+    })
+    t.after(() => dispose())
+    return { beforeHook, retryHook, switches, dispose }
+  }
+
+  test("inferaft hard limit / 429 switches on attempt 1 for main sessions and subagents and cools the provider", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    const inferaft429 = {
+      type: "provider.rate-limit",
+      status: 429,
+      message: "Inferaft 5h token limit reached",
+    }
+
+    for (const [label, sessionInfo] of [
+      ["main", { parentID: null, agent: "build" }],
+      ["subagent", { parentID: "parent_sess", agent: "worker" }],
+    ]) {
+      const { retryHook, switches } = await setupGuard(
+        t,
+        { routerStatePath: join(tmpDir, `${label}-router-state.json`), opencodeCooldownsPath: cooldownPath },
+        sessionInfo,
+      )
+      const event = {
+        sessionID: `sess_inferaft_${label}`,
+        agent: sessionInfo.agent,
+        model: { providerID: "inferaft", id: "deepseek-v4.1-flash" },
+        error: inferaft429,
+        attempt: 1,
+        decision: { retry: true, delay: 8000 },
+      }
+      await retryHook(event)
+      assert.equal(switches.length, 1, `${label} session must switch on attempt 1`)
+      assert.notEqual(switches[0].model.providerID, "inferaft")
+      assert.deepEqual(event.decision, { retry: true, delay: 250 })
+    }
+
+    const persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
+    assert.ok(persisted.provider_cooldowns?.inferaft?.until > Math.floor(Date.now() / 1000))
+  })
+
+  test("apinex 402 switches on attempt 1 and cools provider apinex", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    const { retryHook, switches, beforeHook } = await setupGuard(t, {
+      routerStatePath: join(tmpDir, "router-state.json"),
+      opencodeCooldownsPath: cooldownPath,
+    })
+    const event = {
+      sessionID: "sess_apinex_402",
+      agent: "architect",
+      model: "apinex/free/qwen-3.8-max",
+      error: { status: 402, message: "Payment Required: Top up your APInex balance" },
+      attempt: 1,
+      decision: { retry: true, delay: 5000 },
+    }
+    await retryHook(event)
+    assert.equal(switches.length, 1)
+    assert.notEqual(switches[0].model.providerID, "apinex")
+    assert.deepEqual(event.decision, { retry: true, delay: 250 })
+
+    const persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
+    const until = persisted.provider_cooldowns?.apinex?.until
+    assert.ok(until > Math.floor(Date.now() / 1000) + 1800, "apinex provider cooldown should last about 1h")
 
     const spawn = {
       tool: "subagent",
-      sessionID: "sess_quota_spawn",
-      messageID: "m_quota_spawn",
-      input: { agent: "explore", model: "opencode-go/iceman-contributor-free" },
+      sessionID: "sess_apinex_spawn",
+      messageID: "m_apinex_spawn",
+      input: { agent: "architect", model: "apinex/free/kimi-k3" },
     }
     await assert.doesNotReject(() => beforeHook(spawn))
-    assert.equal(spawn.input.model, "opencode-go/iceman-contributor-free")
+    assert.notEqual(spawn.input.model, "apinex/free/kimi-k3")
+    assert.ok(!String(spawn.input.model).startsWith("apinex/"))
+  })
+
+  test("tokenlab ECONNRESET / provider.transport switches instead of looping", async (t) => {
+    const { retryHook, switches } = await setupGuard(t)
+    const event = {
+      sessionID: "sess_tokenlab_reset",
+      agent: "worker",
+      model: { providerID: "tokenlab", id: "DeepSeek-V4.1-Flash" },
+      error: { code: "ECONNRESET", type: "provider.transport", message: "upstream_unavailable" },
+      attempt: 2,
+      decision: { retry: true, delay: 8000 },
+    }
+    await retryHook(event)
+    assert.equal(switches.length, 1)
+    assert.notEqual(switches[0].model.providerID, "tokenlab")
+    assert.deepEqual(event.decision, { retry: true, delay: 250 })
+  })
+
+  test("opencode-go quota exhaustion switches on attempt 1", async (t) => {
+    const { retryHook, switches } = await setupGuard(t, {}, { parentID: null, agent: "explore" })
+    const event = {
+      sessionID: "sess_go_quota_attempt1",
+      agent: "explore",
+      model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+      error: {
+        name: "GoUsageLimitError",
+        status: 429,
+        message: "GoUsageLimitError: 5h usage limit reached",
+      },
+      attempt: 1,
+      decision: { retry: true, delay: 8000 },
+    }
+    await retryHook(event)
+    assert.equal(switches.length, 1)
+    assert.notEqual(switches[0].model.id, "deepseek-v4.1-flash")
+    assert.deepEqual(event.decision, { retry: true, delay: 250 })
+  })
+
+  test("execute.before reroutes when provider_cooldowns are active in router-state or opencode-cooldowns", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const nowSec = Math.floor(Date.now() / 1000)
+    const routerPath = join(tmpDir, "router-state.json")
+    writeFileSync(
+      routerPath,
+      JSON.stringify({ provider_cooldowns: { inferaft: { until: nowSec + 1800, reason: "http_429_5h" } } }),
+    )
+    const fromRouter = await setupGuard(t, { routerStatePath: routerPath, opencodeCooldownsPath: "" })
+    const inferaftSpawn = {
+      tool: "subagent",
+      sessionID: "s_provider_cd_router",
+      messageID: "m_provider_cd_router",
+      input: { agent: "worker", model: "inferaft/deepseek-v4.1-flash" },
+    }
+    await assert.doesNotReject(() => fromRouter.beforeHook(inferaftSpawn))
+    assert.notEqual(inferaftSpawn.input.model, "inferaft/deepseek-v4.1-flash")
+
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    writeFileSync(
+      cooldownPath,
+      JSON.stringify({ provider_cooldowns: { apinex: { until: nowSec + 1800, reason: "http_402" } } }),
+    )
+    const fromShared = await setupGuard(t, {
+      routerStatePath: join(tmpDir, "empty-router-state.json"),
+      opencodeCooldownsPath: cooldownPath,
+    })
+    const apinexSpawn = {
+      tool: "subagent",
+      sessionID: "s_provider_cd_shared",
+      messageID: "m_provider_cd_shared",
+      input: { agent: "architect", model: "apinex/free/qwen-3.8-max" },
+    }
+    await assert.doesNotReject(() => fromShared.beforeHook(apinexSpawn))
+    assert.ok(!String(apinexSpawn.input.model).startsWith("apinex/"))
+  })
+
+  test("execute.before reroutes instead of throwing when Inferaft token budget is saturated", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const quotaPath = join(tmpDir, "quota-state.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    const minBucket = String(Math.floor(nowSec / 60))
+    writeFileSync(
+      quotaPath,
+      JSON.stringify({
+        version: 1,
+        updated_at: nowSec,
+        token_windows: {
+          inferaft: {
+            rolling_5h_limit: 2000000,
+            daily_limit: 5000000,
+            buckets: { [minBucket]: 1980000 },
+          },
+        },
+      }),
+    )
+    const { beforeHook } = await setupGuard(t, {
+      dynamicQuota: true,
+      quotaStatePath: quotaPath,
+      routerStatePath: "",
+      opencodeCooldownsPath: "",
+    })
+    const event = {
+      tool: "subagent",
+      sessionID: "s_inferaft_hardblock",
+      messageID: "m_inferaft_hardblock",
+      input: { agent: "worker", model: "inferaft/deepseek-v4.1-flash" },
+    }
+    await assert.doesNotReject(() => beforeHook(event))
+    assert.notEqual(event.input.model, "inferaft/deepseek-v4.1-flash")
+  })
+
+  test("cooldown persistence round-trip via opencode-cooldowns.json", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const cooldownPath = join(tmpDir, "nested", "opencode-cooldowns.json")
+    const first = await setupGuard(t, {
+      routerStatePath: join(tmpDir, "router-state.json"),
+      opencodeCooldownsPath: cooldownPath,
+    })
+    await first.retryHook({
+      sessionID: "sess_persist_1",
+      agent: "worker",
+      model: { providerID: "tokenlab", id: "DeepSeek-V4.1-Flash" },
+      error: { status: 429, type: "provider.rate-limit", message: "overloaded" },
+      attempt: 2,
+      decision: { retry: true, delay: 8000 },
+    })
+    first.dispose()
+    const persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
+    assert.ok(persisted.model_cooldowns?.["tokenlab/deepseek-v4.1-flash"]?.until > Math.floor(Date.now() / 1000))
+
+    const second = await setupGuard(t, {
+      routerStatePath: join(tmpDir, "router-state.json"),
+      opencodeCooldownsPath: cooldownPath,
+    })
+    const spawn = {
+      tool: "subagent",
+      sessionID: "s_persist_reroute",
+      messageID: "m_persist_reroute",
+      input: { agent: "worker", model: "tokenlab/DeepSeek-V4.1-Flash" },
+    }
+    await assert.doesNotReject(() => second.beforeHook(spawn))
+    assert.notEqual(String(spawn.input.model).toLowerCase(), "tokenlab/deepseek-v4.1-flash")
   })
 })
