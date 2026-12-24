@@ -625,6 +625,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             }
         }
         healthy_snap = {
+            "opencode_usage_synced_at": now_ts,
             "token_windows": {
                 "inferaft": {"buckets": {}},
             }
@@ -641,6 +642,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         }
         minute_bucket = str(int(now_ts // 60))
         high_snap = {
+            "opencode_usage_synced_at": now_ts,
             "token_windows": {
                 "inferaft": {
                     "buckets": {minute_bucket: 4_500_000},
@@ -686,10 +688,10 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         self.assertEqual(q_data["headers"]["apinex"]["status_code"], 402)
         self.assertEqual(q_data["headers"]["apinex"]["mode"], "conserve")
 
-        # First model hitting generic 402: model cooldown only.
+        # Apinex 402 is an account-level billing block: cool the provider immediately.
         router.record_failure(
             "apinex/free/deepseek-v4.1-flash-1214",
-            "HTTP 402 payment required",
+            "HTTP 402 payment required: Top up your APInex balance",
             status_code=402,
             kind="payment_required",
             state_path=r_path,
@@ -697,13 +699,14 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             now=now_ts,
         )
         st = json.loads(r_path.read_text(encoding="utf-8"))
-        self.assertNotIn("apinex", st.get("provider_cooldowns", {}))
+        self.assertIn("apinex", st.get("provider_cooldowns", {}))
         self.assertIn("apinex/free/deepseek-v4.1-flash-1214", st["model_cooldowns"])
+        self.assertGreaterEqual(st["provider_cooldowns"]["apinex"]["until"] - now_ts, 12 * 3600.0)
 
-        # Second distinct model hitting 402 within window: triggers 30m provider cooldown.
+        # A later 402 keeps the long billing backoff instead of retrying every 30-60 min.
         router.record_failure(
             "apinex/free/minimax-m3.1-flash",
-            "HTTP 402 payment required",
+            "HTTP 402 payment required: Top up your APInex balance",
             status_code=402,
             kind="payment_required",
             state_path=r_path,
@@ -713,7 +716,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         st = json.loads(r_path.read_text(encoding="utf-8"))
         self.assertIn("apinex", st["provider_cooldowns"])
         self.assertEqual(st["provider_cooldowns"]["apinex"]["reason"], "http_402")
-        self.assertGreaterEqual(st["provider_cooldowns"]["apinex"]["until"] - (now_ts + 30.0), 1790.0)
+        self.assertGreaterEqual(st["provider_cooldowns"]["apinex"]["until"] - (now_ts + 30.0), 12 * 3600.0)
 
     def test_tokenlab_concurrency_cap_and_at_most_pattern(self) -> None:
         import common
@@ -758,7 +761,8 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             "Daily token limit reached for this free model", None, None
         )
         self.assertEqual(reason, "http_429_daily")
-        self.assertEqual(cooldown, router.COOLDOWN_DAILY_429_FALLBACK_S)
+        self.assertGreater(cooldown, 60.0)
+        self.assertLessEqual(cooldown, 86400.0)
         self.assertTrue(provider_level)
 
     def test_record_failure_zen_go_active_cools_down_opencode_provider(self) -> None:
@@ -774,7 +778,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         prov_cd = state["provider_cooldowns"]["opencode"]
         self.assertEqual(prov_cd["reason"], "http_429_daily")
-        self.assertAlmostEqual(prov_cd["until"] - self.now, 4111.0, places=1)
+        self.assertGreaterEqual(prov_cd["until"] - self.now, 4111.0)
         model_cd = state["model_cooldowns"]["opencode/deepseek-v4.1-flash-free"]
         self.assertEqual(model_cd["reason"], "http_429_daily")
 

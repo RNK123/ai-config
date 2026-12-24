@@ -250,7 +250,49 @@ def sanitize_free_router_env(src: Path) -> str:
             out_lines.append(f"{key_clean}={normalize_home(v)}")
         else:
             out_lines.append(normalize_home(raw))
-    return "\n".join(out_lines) + "\n"
+    return _guard_opencode_head_while_go_active("\n".join(out_lines) + "\n", src)
+
+
+def _env_has_go_subscription(src: Path, sanitized_text: str) -> bool:
+    raw = ""
+    try:
+        raw = src.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        raw = sanitized_text
+    for line in raw.splitlines():
+        s = line.strip()
+        if s.startswith("OPENCODE_GO_API_KEY="):
+            val = s.split("=", 1)[1].strip().strip('"').strip("'")
+            if val and not val.startswith("__YOUR_") and val not in ("YOUR_API_KEY", "COLLE_TA_CLE_ICI"):
+                return True
+    return "opencode-go/" in sanitized_text
+
+
+def _guard_opencode_head_while_go_active(text: str, src: Path) -> str:
+    """Never export a Zen *-free model at the OpenCode agent head while Go is configured."""
+    if not _env_has_go_subscription(src, text):
+        return text
+    preferred = "opencode-go/beam-contributor"
+    out: list[str] = []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped.startswith("OPENCODE_MODEL="):
+            val = stripped.split("=", 1)[1].strip()
+            if val.startswith("opencode/") and val.endswith("-free"):
+                out.append(f"OPENCODE_MODEL={preferred}")
+                continue
+        if stripped.startswith("OPENCODE_PRIMARY_MODELS="):
+            items = [x.strip() for x in stripped.split("=", 1)[1].split(",") if x.strip()]
+            zen = [x for x in items if x.startswith("opencode/") and x.endswith("-free")]
+            rest = [x for x in items if x not in zen]
+            if preferred not in rest:
+                rest = [preferred, *rest]
+            else:
+                rest = [preferred, *[x for x in rest if x != preferred]]
+            out.append("OPENCODE_PRIMARY_MODELS=" + ",".join([*rest, *zen]))
+            continue
+        out.append(raw)
+    return "\n".join(out) + "\n"
 
 
 def _scrub_json(obj: Any, parent_key: str = "", *, preserve_env_refs: bool = False) -> Any:

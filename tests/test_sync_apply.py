@@ -392,6 +392,29 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertIn("was_rebasing = _rebase_in_progress()", es_src)
         self.assertIn("if not was_rebasing and _rebase_in_progress():", es_src)
 
+    def test_export_keeps_go_head_when_live_env_puts_zen_free_first(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "free-router.env"
+            fake_key = "test-go-key-" + ("x" * 24)
+            env_path.write_text(
+                "\n".join(
+                    [
+                        f"OPENCODE_GO_API_KEY={fake_key}",
+                        "OPENCODE_MODEL=opencode/nemotron-3.5-super-vl-free",
+                        "OPENCODE_PRIMARY_MODELS=opencode/nemotron-3.5-super-vl-free,opencode-go/beam-contributor,tokenlab/DeepSeek-V4-Flash",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            sanitized = export_sync.sanitize_free_router_env(env_path)
+            self.assertIn("OPENCODE_MODEL=opencode-go/beam-contributor", sanitized)
+            self.assertIn(
+                "OPENCODE_PRIMARY_MODELS=opencode-go/beam-contributor,tokenlab/DeepSeek-V4-Flash,opencode/nemotron-3.5-super-vl-free",
+                sanitized,
+            )
+            self.assertNotIn(fake_key, sanitized)
+
     def test_dashboard_app_html_nan_guards_and_server_traceback(self):
         repo_root = Path(__file__).resolve().parent.parent
         srv_src = (repo_root / "antigravity/plugins/free-router-dashboard/bin/dashboard-server").read_text(encoding="utf-8")
