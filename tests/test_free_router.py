@@ -986,6 +986,9 @@ class CatalogParityTests(unittest.TestCase):
                 mock.patch.object(catalog, "ENV_FILE", env_path),
                 mock.patch.object(catalog, "OPENCODE_JSON", oc_path),
                 mock.patch.object(catalog, "CORDIS_YML", cp_path),
+                mock.patch.object(catalog, "ROUTES_TS", tmp_path / "routes.ts"),
+                mock.patch.object(catalog, "DYNAMIC_ROUTES_JSON", tmp_path / "dynamic-routes.json"),
+                mock.patch.object(catalog, "_load_go_models_for_sync", return_value={}),
                 mock.patch.object(optimize, "load_history", return_value={"runs": []}),
             ):
                 changes = catalog._sync_free_configs(
@@ -1121,7 +1124,7 @@ class SymbiosisTests(unittest.TestCase):
         http_go = symbiosis.select_dynamic_go_primaries(cat, {}, ["opencode-go/hy4-flash"], role="analyze", http_only=True)
         self.assertIn("opencode-go/beam-contributor", http_go)
         self.assertIn("opencode-go/glm-5.3", http_go)
-        self.assertIn("opencode-go/claude-haiku-5-5", http_go)
+        self.assertNotIn("opencode-go/claude-haiku-5-5", http_go)
         self.assertNotIn("opencode-go/hy4-flash", http_go)
         self.assertNotIn("opencode-go/gemini-eco", http_go)
 

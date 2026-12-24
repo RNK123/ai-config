@@ -28,6 +28,8 @@ from typing import Any
 
 import autoconfig
 import common
+import go_sync
+import routes_sync
 import versions
 
 try:
@@ -38,6 +40,13 @@ except ImportError:  # pragma: no cover
 OPENCODE_JSON = Path.home() / ".config" / "opencode" / "opencode.json"
 CORDIS_YML = Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
 ENV_FILE = Path.home() / ".gemini" / "config" / "free-router.env"
+ROUTES_TS = Path.home() / ".config" / "opencode" / "plugins" / "subagent-model-guard" / "routes.ts"
+DYNAMIC_ROUTES_JSON = Path.home() / ".gemini" / "config" / "free-router" / "dynamic-routes.json"
+
+
+def _load_go_models_for_sync() -> dict[str, dict[str, Any]]:
+    """Load live Go catalog metadata. Tests patch this to avoid host state."""
+    return go_sync.load_go_models(refresh=False)
 
 FREE_TAG_PROVIDERS = common.FREE_TAG_PROVIDERS
 ALL_FREE_PROVIDERS = common.ALL_FREE_PROVIDERS
@@ -752,6 +761,28 @@ def _sync_free_configs(
                 retired_labels.add(lbl)
                 changes.append(f"REMOVE retired OpenCode Zen model {lbl}")
 
+    # 2b) OpenCode Go add/retire from live opencode-catalog.json go_models
+    go_models = _load_go_models_for_sync()
+    added_go_oc_labels: list[str] = []
+    if go_sync.catalog_is_trustworthy(go_models):
+        referenced_go = go_sync.collect_referenced_go_labels(
+            env_models=env_models,
+            opencode_data=opencode_data,
+        )
+        retired_go = go_sync.retired_go_labels(referenced_go, go_models)
+        for lbl in sorted(retired_go):
+            retired_labels.add(lbl)
+            changes.append(f"REMOVE retired OpenCode Go model {lbl}")
+        configured_go = go_sync.collect_referenced_go_labels(
+            env_models=env_models,
+            opencode_data=opencode_data,
+        )
+        for lbl in go_sync.eligible_live_go(go_models, http_only=False):
+            if lbl in retired_labels or lbl in configured_go:
+                continue
+            added_go_oc_labels.append(lbl)
+            changes.append(f"ADD eligible OpenCode Go model {lbl}")
+
     # 3) Live-qualify new free candidates across ALL 8 pools (when enabled)
     added_http: list[tuple[str, str, dict[str, Any], dict[str, Any]]] = []
     added_zen: list[tuple[str, dict[str, Any]]] = []
@@ -864,7 +895,7 @@ def _sync_free_configs(
             items = versions.drop_superseded_versions(
                 items,
                 profiles=profiles,
-                metadata=versions.load_go_supersede_metadata(),
+                metadata=versions.load_go_supersede_metadata(go_models),
             )
             if key == "OPENCODE_MODEL" and not items:
                 items = [rep_lbl]
@@ -878,10 +909,17 @@ def _sync_free_configs(
                         _insert_before_paid_tail(items, lbl)
                 for lbl in added_zen_labels:
                     _insert_before_paid_tail(items, lbl)
+            items = go_sync.apply_go_chain_policy(
+                key,
+                items,
+                go_models,
+                retired=retired_labels,
+                add_missing=True,
+            )
             items = versions.drop_superseded_versions(
                 items,
                 profiles=profiles,
-                metadata=versions.load_go_supersede_metadata(),
+                metadata=versions.load_go_supersede_metadata(go_models),
             )
             if items != orig:
                 env_changed = True
@@ -889,6 +927,31 @@ def _sync_free_configs(
                 new_env_lines.append(f"{key}={','.join(items)}")
             else:
                 new_env_lines.append(raw_line)
+
+    route_changes = routes_sync.align_routes_with_opencode(
+        opencode_data,
+        routes_paths=[ROUTES_TS],
+        retired=retired_labels,
+        dry_run=True,
+    )
+    changes.extend(route_changes)
+
+    dyn_changed = False
+    dyn_payload: dict[str, Any] | None = None
+    if DYNAMIC_ROUTES_JSON.is_file() and (retired_labels or added_go_oc_labels):
+        try:
+            raw_dyn = json.loads(DYNAMIC_ROUTES_JSON.read_text(encoding="utf-8"))
+        except Exception:
+            raw_dyn = None
+        if isinstance(raw_dyn, dict):
+            dyn_payload = go_sync.prune_dynamic_routes_payload(
+                raw_dyn,
+                retired=retired_labels,
+                opencode_data=opencode_data,
+            )
+            if dyn_payload != raw_dyn:
+                dyn_changed = True
+                changes.append("UPDATE dynamic-routes.json Go catalog sync")
 
     if not changes or dry_run:
         return changes
@@ -911,6 +974,20 @@ def _sync_free_configs(
 
     if env_changed:
         _atomic_write_text(ENV_FILE, "\n".join(new_env_lines) + "\n", mode=0o600)
+
+    if route_changes:
+        routes_sync.align_routes_with_opencode(
+            opencode_data,
+            routes_paths=[ROUTES_TS],
+            retired=retired_labels,
+            dry_run=False,
+        )
+    if dyn_changed and dyn_payload is not None:
+        _atomic_write_text(
+            DYNAMIC_ROUTES_JSON,
+            json.dumps(dyn_payload, indent=2, ensure_ascii=False) + "\n",
+            mode=0o600,
+        )
 
     return changes
 

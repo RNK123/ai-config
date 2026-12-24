@@ -1253,6 +1253,28 @@ def apply_opencode(tr: Tracker, *, force_templates: bool = False) -> None:
             rel = src_file.relative_to(plugins_src)
             tr.copy(src_file, plugins_dst / rel)
 
+    # Keep live routes.ts aligned with the merged opencode.json agent defaults.
+    dst_json = dst_dir / "opencode.json"
+    routes_dst = plugins_dst / "subagent-model-guard" / "routes.ts"
+    if dst_json.is_file() and routes_dst.is_file():
+        try:
+            fr_src = str(REPO_DIR / "free-router" / "src")
+            if fr_src not in sys.path:
+                sys.path.insert(0, fr_src)
+            import routes_sync  # noqa: E402
+
+            parsed = json.loads(read_text_safe(dst_json) or "{}")
+            original = read_text_safe(routes_dst) or ""
+            if isinstance(parsed, dict) and original:
+                updated, notes = routes_sync.align_routes_text(
+                    original,
+                    routes_sync.agent_defaults_from_opencode(parsed),
+                )
+                if notes and updated != original:
+                    tr.write(routes_dst, updated)
+        except Exception as exc:
+            print(f"{tr.prefix}[WARN] routes.ts default alignment skipped: {exc}", file=sys.stderr)
+
 
 # ---------------------------------------------------------------------------
 # Component: dsh
