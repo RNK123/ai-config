@@ -80,7 +80,7 @@
       ]
     },
     "vision": {
-      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Zen free hy4-flash (fallback: opencode/muse-ember-1.1-free, opencode/nemotron-3.5-super-vl-free).",
+      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Zen free hy4-flash (fallback: opencode-go/subq-savant-1.5, opencode-go/subq-savant-1.4, opencode/muse-ember-1.1-free, opencode/nemotron-3.5-super-vl-free).",
       "mode": "subagent",
       "model": "opencode/hy4-flash-free",
       "steps": 15,

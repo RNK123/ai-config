@@ -86,6 +86,7 @@ OPENCODE_GO_DEFAULT_ALLOWLIST: frozenset[str] = frozenset(
     {
         "beam-contributor", "iceman-contributor-free",
         "hy4-flash", "muse-ember-1.1", "deepseek-v4.1-flash",
+        "subq-savant-1.5", "subq-savant-1.4",
         "mimo-v2.6-flash", "glm-5.3-flash", "longcat-2.5",
         "qwen3.8-flash", "minimax-m3", "qwen3.7-plus",
         "claude-haiku-5-5", "gpt-6-luna", "minimax-m3.1-flash",
