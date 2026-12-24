@@ -193,12 +193,6 @@
         compat:
           maxTokensField: max_tokens
         models:
-        - id: nvidia/nemotron-3-ultra-550b-a55b:free
-          name: Nemotron 3 Ultra 550B (Free 1M)
-          contextWindow: 1000000
-          maxTokens: 32768
-          input:
-          - text
         - id: prime-intellect/intellect-4:free
           name: INTELLECT-4 284B (Free 1M Agentic)
           contextWindow: 1048576
@@ -397,8 +391,6 @@
       model: gemma-4-26b-a4b-it-darksoul:free
     - provider: routeway
       model: gemma-4-26b-a4b-it-chimerax:free
-    - provider: openrouter
-      model: nvidia/nemotron-3-ultra-550b-a55b:free
     - provider: openrouter
       model: prime-intellect/intellect-4:free
     - provider: openrouter

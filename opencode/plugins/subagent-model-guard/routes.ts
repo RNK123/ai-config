@@ -109,7 +109,6 @@ export const SECONDARY_FREE_ROUTES = [
   "apinex/free/deepseek-v4.1-flash",
   "apinex/free/glm-5.3",
   "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-  "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
   "openrouter/prime-intellect/intellect-4:free",
   "openrouter/z-ai/glm-5.3:free",
   "openrouter/recursive/flint-v1.1:free",
@@ -143,7 +142,6 @@ export const ARCHITECT_ROUTES = [
   "apinex/free/kimi-k3",
   "apinex/free/glm-5.3-flashx",
   "apinex/free/muse-spark-1.3",
-  "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
 ]
 
 export const VISION_ROUTES = [
