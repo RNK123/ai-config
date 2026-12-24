@@ -12,6 +12,7 @@ import * as routes from "../opencode/plugins/subagent-model-guard/routes.ts"
 import { readQuotaPacing, NORMAL_PACING } from "../opencode/plugins/subagent-model-guard/quota.ts"
 import {
   LatencyTracker,
+  PRIMARY_MODEL_DIVERSITY_PENALTY,
   rankAdaptiveRoutes,
 } from "../opencode/plugins/subagent-model-guard/adaptive-routes.ts"
 import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
@@ -578,15 +579,16 @@ describe("plugin behavior smoke tests", () => {
       messageID: "m1",
       input: { agent: "architect", model: "apinex/free/qwen-3.8-max" },
     })
-    await assert.rejects(
-      () =>
-        beforeHook2({
-          tool: "subagent",
-          sessionID: "sess_cap_2",
-          messageID: "m2",
-          input: { agent: "architect", model: "apinex/free/kimi-k3" },
-        }),
-      /max 1 worker concurrent.*non fenêtrée localement/,
+    const capped = {
+      tool: "subagent",
+      sessionID: "sess_cap_2",
+      messageID: "m2",
+      input: { agent: "architect", model: "apinex/free/kimi-k3" },
+    }
+    await assert.doesNotReject(() => beforeHook2(capped))
+    assert.ok(
+      !String(capped.input.model).startsWith("apinex/"),
+      `apinex cap must silently reroute to another provider, got "${capped.input.model}"`,
     )
     dispose2()
   })
@@ -727,10 +729,15 @@ describe("plugin behavior smoke tests", () => {
       event: { subscribe: async () => ({ dispose() {} }) },
     })
     try {
-      await assert.rejects(
-        () => beforeHook({ tool: "task", sessionID: "s_inf1", messageID: "m1", input: { agent: "worker", model: "inferaft/kimi-k3.1-pro" } }),
-        /seul `inferaft\/deepseek-v4\.1-flash` est gratuit/,
-      )
+      const paidInferaft = {
+        tool: "task",
+        sessionID: "s_inf1",
+        messageID: "m1",
+        input: { agent: "worker", model: "inferaft/kimi-k3.1-pro" },
+      }
+      await assert.doesNotReject(() => beforeHook(paidInferaft))
+      assert.notEqual(paidInferaft.input.model, "inferaft/kimi-k3.1-pro")
+      assert.ok(paidInferaft.input.model.includes("/"), `expected a healthy reroute, got "${paidInferaft.input.model}"`)
       const saturated = {
         tool: "task",
         sessionID: "s_inf2",
@@ -800,9 +807,21 @@ describe("plugin behavior smoke tests", () => {
       event: { subscribe: async () => ({ dispose() {} }) },
     })
     try {
-      await assert.rejects(
-        () => beforeHook({ tool: "task", sessionID: "s_pace1", messageID: "m1", input: { agent: "worker", model: "opencode-go/deepseek-v4.1-flash" } }),
-        /Budget linéaire OpenCode Go/,
+      const paced = {
+        tool: "task",
+        sessionID: "s_pace1",
+        messageID: "m1",
+        input: { agent: "worker", model: "opencode-go/deepseek-v4.1-flash" },
+      }
+      await assert.doesNotReject(() => beforeHook(paced))
+      assert.notEqual(paced.input.model, "opencode-go/deepseek-v4.1-flash")
+      assert.ok(
+        paced.input.model === "inferaft/deepseek-v4.1-flash" ||
+          paced.input.model.startsWith("opencode/") ||
+          paced.input.model === "opencode-go/beam-contributor" ||
+          paced.input.model === "opencode-go/iceman-contributor-free" ||
+          paced.input.model.startsWith("tokenlab/"),
+        `pace-limited metered Go must reroute to a $0/off-quota route, got "${paced.input.model}"`,
       )
       await assert.doesNotReject(
         () => beforeHook({ tool: "task", sessionID: "s_pace2", messageID: "m2", input: { agent: "architect", model: "opencode-go/beam-contributor" } }),
@@ -890,16 +909,19 @@ describe("plugin behavior smoke tests", () => {
         event: { subscribe: async () => ({ dispose() {} }) },
       })
       try {
-        await assert.rejects(
-          () => beforeHook({ tool: "task", sessionID: "s_ret", messageID: "m_ret", input: { agent: "worker", model: retiredStatic } }),
-          (err) => {
-            const msg = String(err?.message || err)
-            assert.match(msg, /hors matrice/i)
-            assert.match(msg, /inferaft\/deepseek-v4\.1-flash/)
-            assert.doesNotMatch(msg, /apinex\/free\/qwen-3\.8-max/)
-            return true
-          },
+        const retired = {
+          tool: "task",
+          sessionID: "s_ret",
+          messageID: "m_ret",
+          input: { agent: "worker", model: retiredStatic },
+        }
+        await assert.doesNotReject(() => beforeHook(retired))
+        assert.notEqual(retired.input.model, retiredStatic)
+        assert.ok(
+          overlay.freeKeys.has(String(retired.input.model).toLowerCase()),
+          `retired static route must silently reroute onto a live free route, got "${retired.input.model}"`,
         )
+        assert.notEqual(retired.input.model, "apinex/free/qwen-3.8-max")
       } finally {
         dispose()
       }
@@ -989,15 +1011,17 @@ describe("plugin behavior smoke tests", () => {
           messageID: "m_rev_ok",
           input: { agent: "reviewer", model: "opencode-go/qwen4-max" },
         })
-        await assert.rejects(
-          () =>
-            beforeHook({
-              tool: "subagent",
-              sessionID: "sess_worker_block",
-              messageID: "m_worker_block",
-              input: { agent: "worker", model: "opencode-go/qwen4-max" },
-            }),
-          /paid-p1|réservée à l'agent `reviewer`/,
+        const workerP1 = {
+          tool: "subagent",
+          sessionID: "sess_worker_block",
+          messageID: "m_worker_block",
+          input: { agent: "worker", model: "opencode-go/qwen4-max" },
+        }
+        await assert.doesNotReject(() => beforeHook(workerP1))
+        assert.notEqual(workerP1.input.model, "opencode-go/qwen4-max")
+        assert.ok(
+          workerP1.input.model === "inferaft/deepseek-v4.1-flash" || workerP1.input.model === "opencode-go/beam-contributor",
+          `worker P1 request must silently reroute onto the live worker pool, got "${workerP1.input.model}"`,
         )
       } finally {
         dispose()
@@ -1258,23 +1282,17 @@ describe("subagent-model-guard Zen free cooldown", () => {
       quotaStatePath: quotaPath,
       routerStatePath: routerPath,
     })
-    await assert.rejects(
-      () =>
-        beforeHook({
-          tool: "subagent",
-          sessionID: "s_conserve_zen",
-          messageID: "m_conserve_zen",
-          input: { agent: "worker", model: "opencode-go/hy4-flash" },
-        }),
-      (err) => {
-        const msg = String(err?.message || err)
-        assert.match(msg, /CONSERVE|Budget linéaire OpenCode Go/)
-        const quoted = [...msg.matchAll(/"([^"]+)"/g)].map((m) => m[1])
-        for (const route of quoted) {
-          assert.ok(!route.startsWith("opencode/"), `Zen free route suggested during cooldown: ${route}`)
-        }
-        return true
-      },
+    const conserve = {
+      tool: "subagent",
+      sessionID: "s_conserve_zen",
+      messageID: "m_conserve_zen",
+      input: { agent: "worker", model: "opencode-go/hy4-flash" },
+    }
+    await assert.doesNotReject(() => beforeHook(conserve))
+    assert.notEqual(conserve.input.model, "opencode-go/hy4-flash")
+    assert.ok(
+      !String(conserve.input.model).startsWith("opencode/"),
+      `conserve reroute must not land on cooling Zen free, got "${conserve.input.model}"`,
     )
   })
 
@@ -1347,15 +1365,17 @@ describe("subagent-model-guard Zen free cooldown", () => {
       JSON.stringify({ provider_cooldowns: { opencode: { until: nowSec + 3600, reason: "http_429_daily" } } }),
     )
     const { beforeHook } = await setupGuard(t, { routerStatePath: routerPath })
-    await assert.rejects(
-      () =>
-        beforeHook({
-          tool: "subagent",
-          sessionID: "s_unc_zen",
-          messageID: "m_unc_zen",
-          input: { agent: "uncensored", model: "opencode/muse-ember-1.1-free" },
-        }),
-      /hors de la ligne de l'agent uncensored/,
+    const uncensoredZen = {
+      tool: "subagent",
+      sessionID: "s_unc_zen",
+      messageID: "m_unc_zen",
+      input: { agent: "uncensored", model: "opencode/muse-ember-1.1-free" },
+    }
+    await assert.doesNotReject(() => beforeHook(uncensoredZen))
+    assert.notEqual(uncensoredZen.input.model, "opencode/muse-ember-1.1-free")
+    assert.ok(
+      routes.UNCENSORED_ROUTES.map((r) => r.toLowerCase()).includes(String(uncensoredZen.input.model).toLowerCase()),
+      `uncensored Zen request must silently reroute onto the uncensored line, got "${uncensoredZen.input.model}"`,
     )
   })
 })
@@ -2134,5 +2154,228 @@ describe("subagent-model-guard adaptive routing", () => {
     assert.equal(routes.PRIMARY_ROUTES.includes("tokenlab/DeepSeek-V4-Flash"), false)
     assert.ok(routes.PRIMARY_ROUTES.includes("opencode-go/hy4-flash"))
     assert.ok(routes.MEGA_ROUTES.includes("opencode-go/subq-savant-1.5"))
+  })
+
+  test("primary-model diversity penalty is a moderate tie-breaker, not a hard ban", () => {
+    assert.ok(PRIMARY_MODEL_DIVERSITY_PENALTY > 0)
+    assert.ok(PRIMARY_MODEL_DIVERSITY_PENALTY < 20)
+    const ranked = rankAdaptiveRoutes(pool, {
+      agent: "worker",
+      mode: "normal",
+      goActive: true,
+      zenBlocked: true,
+      primaryModelKey: "opencode-go/deepseek-v4.1-flash",
+    })
+    assert.notEqual(ranked[0], "opencode-go/deepseek-v4.1-flash")
+    assert.ok(ranked.indexOf("opencode-go/hy4-flash") < ranked.indexOf("opencode-go/deepseek-v4.1-flash"))
+    const fallback = rankAdaptiveRoutes(["opencode-go/deepseek-v4.1-flash", "opencode-go/qwen3.8-flash"], {
+      agent: "worker",
+      mode: "normal",
+      primaryModelKey: "opencode-go/deepseek-v4.1-flash",
+    })
+    assert.equal(fallback[0], "opencode-go/deepseek-v4.1-flash")
+  })
+})
+
+describe("subagent-model-guard silent reroute and worker diversity", () => {
+  function makeTempDir(t) {
+    const dir = mkdtempSync(join(tmpdir(), "oc-silent-reroute-"))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+
+  async function setupGuard(t, options = {}, sessionInfo = { parentID: null }) {
+    let beforeHook = null
+    const dispose = await subagentModelGuard.setup({
+      options: {
+        enabled: true,
+        configPath: TEMPLATE_PATH,
+        dynamicRoutes: false,
+        dynamicQuota: false,
+        useSharedState: false,
+        routerStatePath: "",
+        opencodeCooldownsPath: "",
+        latencyStatsPath: "",
+        opencodeDbPath: "",
+        ...options,
+      },
+      session: {
+        get: async () => sessionInfo,
+        hook: async () => ({ dispose() {} }),
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook = fn
+          return { dispose() {} }
+        },
+      },
+    })
+    t.after(() => dispose())
+    return { beforeHook }
+  }
+
+  test("silently reroutes a disallowed, tier-mismatched, or cooling model instead of throwing", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const routerPath = join(tmpDir, "router-state.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    writeFileSync(
+      routerPath,
+      JSON.stringify({
+        model_cooldowns: {
+          "opencode-go/hy4-flash": { until: nowSec + 1800, reason: "http_429_overloaded", streak: 1 },
+        },
+      }),
+    )
+    const { beforeHook } = await setupGuard(t, { routerStatePath: routerPath })
+
+    const forbidden = {
+      tool: "subagent",
+      sessionID: "s_silent_forbidden",
+      messageID: "m_silent_forbidden",
+      input: { agent: "worker", model: "groq/openai/gpt-oss-120b" },
+    }
+    await assert.doesNotReject(() => beforeHook(forbidden))
+    assert.notEqual(forbidden.input.model, "groq/openai/gpt-oss-120b")
+    assert.ok(String(forbidden.input.model).includes("/"))
+
+    const tier = {
+      tool: "subagent",
+      sessionID: "s_silent_tier",
+      messageID: "m_silent_tier",
+      input: { agent: "worker", model: "opencode-go/qwen4-max" },
+    }
+    await assert.doesNotReject(() => beforeHook(tier))
+    assert.notEqual(tier.input.model, "opencode-go/qwen4-max")
+
+    const cooling = {
+      tool: "subagent",
+      sessionID: "s_silent_cool",
+      messageID: "m_silent_cool",
+      input: { agent: "worker", model: "opencode-go/hy4-flash" },
+    }
+    await assert.doesNotReject(() => beforeHook(cooling))
+    assert.notEqual(cooling.input.model, "opencode-go/hy4-flash")
+  })
+
+  test("hard throw remains when no healthy alternative exists or on maxFollowUpsPerChild", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const routerPath = join(tmpDir, "router-state.json")
+    const dynPath = join(tmpDir, "dynamic-routes.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    writeFileSync(
+      routerPath,
+      JSON.stringify({ provider_cooldowns: { opencode: { until: nowSec + 3600, reason: "http_429_daily" } } }),
+    )
+    writeFileSync(
+      dynPath,
+      JSON.stringify({
+        version: 1,
+        generated_at: nowSec,
+        go_off_quota: [],
+        go_eco: [],
+        go_pro: [],
+        free_routes: ["opencode/hy4-flash-free"],
+        suggestion_pools: { fast: ["opencode/hy4-flash-free"] },
+      }),
+    )
+    const isolated = await setupGuard(t, {
+      dynamicRoutes: true,
+      dynamicRoutesPath: dynPath,
+      routerStatePath: routerPath,
+    })
+    await assert.rejects(
+      () =>
+        isolated.beforeHook({
+          tool: "subagent",
+          sessionID: "s_no_alt",
+          messageID: "m_no_alt",
+          input: { agent: "fast", model: "opencode/hy4-flash-free" },
+        }),
+      /\[subagent-model-guard\].*cooldown/i,
+    )
+
+    const { beforeHook } = await setupGuard(t, { maxFollowUpsPerChild: 1 })
+    await beforeHook({
+      tool: "subagent",
+      sessionID: "s_follow_cap",
+      messageID: "m_follow_spawn",
+      input: { agent: "worker", model: "opencode-go/beam-contributor" },
+    })
+    await assert.doesNotReject(() =>
+      beforeHook({
+        tool: "subagent",
+        sessionID: "s_follow_cap",
+        messageID: "m_follow_1",
+        input: { agent: "worker", sessionID: "child_follow_cap", model: "opencode-go/beam-contributor" },
+      }),
+    )
+    await assert.rejects(
+      () =>
+        beforeHook({
+          tool: "subagent",
+          sessionID: "s_follow_cap",
+          messageID: "m_follow_2",
+          input: { agent: "worker", sessionID: "child_follow_cap", model: "opencode-go/beam-contributor" },
+        }),
+      /Limite de reprises atteinte/,
+    )
+  })
+
+  test("worker prefers a distinct healthy model over cloning the primary session model", async (t) => {
+    const { beforeHook } = await setupGuard(
+      t,
+      {},
+      { parentID: null, model: "opencode-go/deepseek-v4.1-flash#max" },
+    )
+    const clone = {
+      tool: "subagent",
+      sessionID: "s_div_clone",
+      messageID: "m_div_clone",
+      input: { agent: "worker", model: "opencode-go/deepseek-v4.1-flash#max" },
+    }
+    await assert.doesNotReject(() => beforeHook(clone))
+    assert.notEqual(clone.input.model, "opencode-go/deepseek-v4.1-flash")
+    assert.ok(
+      clone.input.model === "inferaft/deepseek-v4.1-flash" ||
+        clone.input.model === "opencode-go/hy4-flash" ||
+        clone.input.model === "opencode/hy4-flash-free" ||
+        clone.input.model === "opencode/muse-ember-1.1-free" ||
+        clone.input.model === "opencode-go/muse-ember-1.1" ||
+        clone.input.model === "opencode-go/subq-savant-1.5",
+      `worker should pick a distinct healthy free/eco model, got "${clone.input.model}"`,
+    )
+  })
+
+  test("worker falls back to the primary model when every other healthy candidate is blocked or slow", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const routerPath = join(tmpDir, "router-state.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    const blocked = {}
+    for (const route of [
+      ...routes.CODING_WORKER_ROUTES,
+      ...routes.PRIMARY_ROUTES,
+      ...routes.GO_ECO_ROUTES,
+      ...routes.ZEN_FREE_ROUTES,
+      ...routes.SECONDARY_FREE_ROUTES,
+      ...routes.GO_OFF_QUOTA_ROUTES,
+    ]) {
+      const key = route.toLowerCase()
+      if (key === "opencode-go/deepseek-v4.1-flash") continue
+      blocked[key] = { until: nowSec + 3600, reason: "test-block", streak: 1 }
+    }
+    writeFileSync(routerPath, JSON.stringify({ model_cooldowns: blocked }))
+    const { beforeHook } = await setupGuard(
+      t,
+      { routerStatePath: routerPath },
+      { parentID: null, model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "max" } },
+    )
+    const fallback = {
+      tool: "subagent",
+      sessionID: "s_div_fallback",
+      messageID: "m_div_fallback",
+      input: { agent: "worker", model: "opencode-go/deepseek-v4.1-flash" },
+    }
+    await assert.doesNotReject(() => beforeHook(fallback))
+    assert.equal(fallback.input.model, "opencode-go/deepseek-v4.1-flash")
   })
 })

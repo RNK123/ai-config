@@ -64,6 +64,12 @@ export const WEAK_TOP_PRIORITY = new Set([
   "tokenlab/deepseek-v4-flash",
 ])
 
+// Soft tie-breaker: prefer a distinct healthy worker route over cloning the
+// primary session's exact provider/model. Smaller than slow/weak penalties so
+// the primary model still wins when every other good candidate is worse.
+export const PRIMARY_MODEL_DIVERSITY_PENALTY = 5
+export const DIVERSITY_AGENTS = new Set(["worker", "explore", "fast", "general"])
+
 export interface LatencySample {
   turnMs: number
   ttftMs?: number
@@ -80,6 +86,7 @@ export interface AdaptiveRankContext {
   nowMs?: number
   peakMultiplier?: (routeKey: string) => number
   slowDemoted?: (routeKey: string) => boolean
+  primaryModelKey?: string
 }
 
 function median(values: number[]): number {
@@ -297,6 +304,10 @@ export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}):
   if (slow) score += 30
   if (ctx.inferaftBlocked && isInferaft(key)) score += 25
   if ((ctx.zenBlocked || ctx.goActive) && isZenFree(key)) score += 25
+  const primaryKey = ctx.primaryModelKey ? routeKey(ctx.primaryModelKey) : ""
+  if (primaryKey && key === primaryKey && DIVERSITY_AGENTS.has(String(ctx.agent || "").toLowerCase())) {
+    score += PRIMARY_MODEL_DIVERSITY_PENALTY
+  }
   void nowMs
   return score
 }

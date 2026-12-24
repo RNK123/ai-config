@@ -25,10 +25,13 @@
 //                                                      unknown agents: all free/GoEco)
 //       - anything outside the matrix               -> denied unless
 //                                                      options.allowUnknownRoutes=true
+//     Disallowed, quota-blocked, cooling, or tier-mismatched model choices are
+//     silently rewritten to the best ranked healthy allowed route for that
+//     agent. Throws remain only when no healthy allowed alternative exists.
 //  3. Turn duplicate (existing rule): in a single turn (assistant messageID;
 //     180 s window fallback), never two new spawns on the same provider/model.
-//     A missing `model` on a duplicate spawn is rejected with "model
-//     OBLIGATOIRE" + format + agent-compatible alternatives.
+//     Duplicate / same-provider / capacity conflicts rewrite to another healthy
+//     allowed route when one exists; otherwise they throw.
 //  4. Provider retry fallback (main sessions AND subagents): classify hard
 //     limits vs transient errors across every provider (`inferaft`,
 //     `openrouter`, `infron`, `groq`, `apinex`, `routeway`, `tokenlab`,
@@ -45,6 +48,11 @@
 //     `provider_cooldowns` / `model_cooldowns` entry. Inferaft token-window
 //     `hardBlock` reroutes instead of throwing when a healthy alternative
 //     exists.
+//  4b. Worker diversity: `worker` / `explore` / `fast` / `general` apply a
+//     soft ranking penalty when a candidate matches the primary session's
+//     exact `provider/model` (variant stripped). A healthy distinct free/eco
+//     route wins; the primary model is kept only when it is still the best
+//     remaining option.
 //  5. Provider spread & concurrency caps (active registry, survives prompts,
 //     entries expire after options.activeTtlMs, default 600 s):
 //       - same turn: two new spawns on the same provider are denied (two
@@ -91,9 +99,11 @@ import { NORMAL_PACING, knownResetMsForProvider, readQuotaPacing } from "./quota
 import {
   DEFAULT_LATENCY_STATS_PATH,
   DEFAULT_OPENCODE_DB_PATH,
+  DIVERSITY_AGENTS,
   HIGH_VOLUME_AGENTS,
   LAST_RESORT_GO,
   LatencyTracker,
+  adaptiveRankScore,
   rankAdaptiveRoutes,
 } from "./adaptive-routes.ts"
 
@@ -812,7 +822,13 @@ export default {
       if (opencodeDbPath) latencyTracker.ingestOpenCodeDb(opencodeDbPath, now)
     }
 
-    function adaptiveContext(agent: string, overlay: DynamicRouteOverlay, pacing: ReturnType<typeof currentPacing>, now: number) {
+    function adaptiveContext(
+      agent: string,
+      overlay: DynamicRouteOverlay,
+      pacing: ReturnType<typeof currentPacing>,
+      now: number,
+      primaryModelKey?: string,
+    ) {
       refreshLatencySources(now)
       const inferaft = pacing.tokenWindows?.inferaft
       return {
@@ -825,14 +841,23 @@ export default {
         nowMs: now,
         peakMultiplier: (routeKey: string) => getGoPeakMultiplier(routeKey, overlay, now),
         slowDemoted: (routeKey: string) => latencyTracker.isSlowDemoted(routeKey, now),
+        primaryModelKey: DIVERSITY_AGENTS.has(agent) ? primaryModelKey : undefined,
       }
     }
 
-    function rankPoolForAgent(agent: string, pool: readonly string[], overlay: DynamicRouteOverlay, pacing: ReturnType<typeof currentPacing>, now: number): string[] {
+    function rankPoolForAgent(
+      agent: string,
+      pool: readonly string[],
+      overlay: DynamicRouteOverlay,
+      pacing: ReturnType<typeof currentPacing>,
+      now: number,
+      primaryModelKey?: string,
+    ): string[] {
+      const ctx = adaptiveContext(agent, overlay, pacing, now, primaryModelKey)
       if (!HIGH_VOLUME_AGENTS.has(agent) && agent !== "vision") {
-        return rankAdaptiveRoutes(pool, { ...adaptiveContext(agent, overlay, pacing, now), agent })
+        return rankAdaptiveRoutes(pool, { ...ctx, agent })
       }
-      return rankAdaptiveRoutes(pool, adaptiveContext(agent, overlay, pacing, now))
+      return rankAdaptiveRoutes(pool, ctx)
     }
 
     type DiskCooldown = { until: number; reason: string; streak?: number }
@@ -1109,6 +1134,8 @@ export default {
     const agentDefaultCache = new Map<string, ParsedRoute>()
     // sessionID -> boolean (true = primary / no parentID). parentID is immutable.
     const primaryCache = new Map<string, boolean>()
+    // sessionID -> primary provider/model key without variant.
+    const primaryModelCache = new Map<string, string>()
     // Active spawn registry & rate-limit history: shared across locations via
     // globalThis when running inside OpenCode (ctx.location.directory set),
     // isolated per instance in unit tests or when options.sharedState=false.
@@ -1163,14 +1190,34 @@ export default {
       }
     }
 
+    function parseSessionModel(session: any): ParsedRoute | undefined {
+      if (!session || typeof session !== "object") return undefined
+      const direct = parseRoute(session.model)
+      if (direct) return direct
+      const providerID = stringOrEmpty(session.providerID ?? session.providerId ?? session.model?.providerID)
+      const modelID = stringOrEmpty(session.modelID ?? session.modelId ?? session.model?.id)
+      if (providerID && modelID) return parseRoute(`${providerID}/${modelID}`)
+      return undefined
+    }
+
     async function sessionModelRoute(sessionID: string): Promise<ParsedRoute | undefined> {
       if (!sessionID || typeof ctx?.session?.get !== "function") return undefined
       try {
         const res = await ctx.session.get({ sessionID })
-        return parseRoute(unwrapData(res)?.model)
+        return parseSessionModel(unwrapData(res))
       } catch {
         return undefined
       }
+    }
+
+    async function primarySessionModelKey(sessionID: string): Promise<string | undefined> {
+      if (!sessionID) return undefined
+      const cached = primaryModelCache.get(sessionID)
+      if (cached !== undefined) return cached || undefined
+      const route = await sessionModelRoute(sessionID)
+      const key = route?.key ?? ""
+      setBounded(primaryModelCache, sessionID, key)
+      return key || undefined
     }
 
     async function resolveEffectiveRoute(agent: string, sessionID: string, providedRaw: any): Promise<{ route: ParsedRoute; source: string }> {
@@ -1391,7 +1438,14 @@ export default {
     // --- suggestions -------------------------------------------------------
     function freeAlternatives(
       agent: string,
-      opts: { excludeKeys?: Set<string>; excludeProviders?: Set<string>; fresh?: boolean; limit?: number; skipGoQuota?: boolean } = {},
+      opts: {
+        excludeKeys?: Set<string>
+        excludeProviders?: Set<string>
+        fresh?: boolean
+        limit?: number
+        skipGoQuota?: boolean
+        primaryModelKey?: string
+      } = {},
     ): string[] {
       const excludeKeys = opts.excludeKeys ?? new Set<string>()
       const excludeProviders = opts.excludeProviders ?? new Set<string>()
@@ -1406,7 +1460,7 @@ export default {
         return getGoPeakMultiplier(p.key, overlay) > 1 ? 1 : 0
       }
       const nowRank = Date.now()
-      const adaptive = rankPoolForAgent(agent, rawPool, overlay, pacing, nowRank)
+      const adaptive = rankPoolForAgent(agent, rawPool, overlay, pacing, nowRank, opts.primaryModelKey)
       const pool =
         pacing.mode === "burn" || pacing.mode === "burn_heavy"
           ? [...adaptive].sort((a, b) => {
@@ -1499,21 +1553,36 @@ export default {
       return true
     }
 
-    function pickHealthyAlternative(agent: string, excludeKeys: Set<string>, now: number): ParsedRoute | undefined {
+    function routeHealthyNow(route: ParsedRoute, now: number): boolean {
+      if (activeProviderCooldown(route.provider, now)) return false
+      if (activeModelCooldown(route.key, now)) return false
+      if (currentPacing().tokenWindows?.[route.provider]?.hardBlock) return false
+      if (route.provider === "opencode" && activeZenCooldown(now)) return false
+      return true
+    }
+
+    function pickHealthyAlternative(
+      agent: string,
+      excludeKeys: Set<string>,
+      now: number,
+      opts: { excludeProviders?: Set<string>; bucket?: any; primaryModelKey?: string; requireSpawnCapacity?: boolean } = {},
+    ): ParsedRoute | undefined {
       const overlay = currentOverlay()
       const rawPool = overlay.suggestionPools[agent] ?? overlay.freeUnionRoutes
       const pacing = currentPacing()
-      const ranked = rankPoolForAgent(agent, rawPool, overlay, pacing, now)
+      const ranked = rankPoolForAgent(agent, rawPool, overlay, pacing, now, opts.primaryModelKey)
+      const excludeProviders = opts.excludeProviders ?? new Set<string>()
+      const bucket = opts.bucket
       for (const candidate of ranked) {
         const parsed = parseRoute(candidate)
         if (!parsed) continue
         if (excludeKeys.has(parsed.key)) continue
-        if (activeProviderCooldown(parsed.provider, now)) continue
-        if (activeModelCooldown(parsed.key, now)) continue
-        if (pacing.tokenWindows?.[parsed.provider]?.hardBlock) continue
-        if (parsed.provider === "opencode" && activeZenCooldown(now)) continue
+        if (excludeProviders.has(parsed.provider)) continue
+        if (!routeHealthyNow(parsed, now)) continue
         if (!routeAllowedForAgent(agent, parsed)) continue
-        if (classifyRoute(parsed, overlay).kind !== "free-known" && classifyRoute(parsed, overlay).kind !== "paid-p1") continue
+        const kind = classifyRoute(parsed, overlay).kind
+        if (kind !== "free-known" && kind !== "paid-p1") continue
+        if (kind === "paid-p1" && agent !== "reviewer" && !allowPaidP1ForAll) continue
         const isGoQuota = parsed.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(parsed.key)
         const lastResortGo = parsed.key === LAST_RESORT_GO
         if (
@@ -1523,7 +1592,30 @@ export default {
           (pacing.rateLimited || pacing.paceLimited || overlay.goProKeys.has(parsed.key) || getGoPeakMultiplier(parsed.key, overlay) > 1)
         )
           continue
+        if (opts.requireSpawnCapacity) {
+          if (activeForProvider(parsed.provider).length >= capFor(parsed.provider)) continue
+          if (parsed.provider === "openrouter" && pruneHistory(now, "openrouter").length >= maxOpenRouterPerMinute) continue
+          if (bucket?.providers?.has(parsed.provider)) continue
+          if (bucket?.routes?.has(parsed.key)) continue
+        }
         return parsed
+      }
+      if (opts.requireSpawnCapacity && bucket) {
+        for (const candidate of ranked) {
+          const parsed = parseRoute(candidate)
+          if (!parsed) continue
+          if (excludeKeys.has(parsed.key)) continue
+          if (excludeProviders.has(parsed.provider)) continue
+          if (!routeHealthyNow(parsed, now)) continue
+          if (!routeAllowedForAgent(agent, parsed)) continue
+          const kind = classifyRoute(parsed, overlay).kind
+          if (kind !== "free-known" && kind !== "paid-p1") continue
+          if (kind === "paid-p1" && agent !== "reviewer" && !allowPaidP1ForAll) continue
+          if (activeForProvider(parsed.provider).length >= capFor(parsed.provider)) continue
+          if (parsed.provider === "openrouter" && pruneHistory(now, "openrouter").length >= maxOpenRouterPerMinute) continue
+          if (bucket.routes?.has(parsed.key)) continue
+          return parsed
+        }
       }
       return undefined
     }
@@ -1538,137 +1630,174 @@ export default {
       }
     }
 
+    type RoutePolicyResult =
+      | { ok: true; className: string }
+      | { ok: false; reason: string; message: string; structural?: boolean }
+
     // --- route policy check --------------------------------------------------
-    // Throws on violation, returns a short classification string otherwise.
-    function enforceRoutePolicy(agent: string, route: ParsedRoute): string {
+    // Returns a classification, or a rewriteable failure when the model choice
+    // is disallowed. Unknown agents stay structural: a model rewrite cannot
+    // make the agent known.
+    function checkRoutePolicy(agent: string, route: ParsedRoute, primaryModelKey?: string): RoutePolicyResult {
       const overlay = currentOverlay()
       const cls = classifyRoute(route, overlay)
       const pacing = currentPacing()
+      const alts = (extra: { skipGoQuota?: boolean; excludeProviders?: Set<string> } = {}) =>
+        altText(
+          freeAlternatives(agent, {
+            excludeKeys: new Set([route.key]),
+            primaryModelKey,
+            skipGoQuota: extra.skipGoQuota,
+            excludeProviders: extra.excludeProviders,
+          }),
+        )
       if (cls.kind === "forbidden") {
-        logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "forbidden-provider-or-paid-infron")
-        throw new Error(`[subagent-model-guard] Route "${route.display}" INTERDITE pour l'agent ${agent} : ${cls.reason}`)
+        return {
+          ok: false,
+          reason: "forbidden-provider-or-paid-infron",
+          message: `[subagent-model-guard] Route "${route.display}" INTERDITE pour l'agent ${agent} : ${cls.reason}`,
+        }
       }
       if (cls.kind === "paid-p2") {
         if (!allowPaidP2) {
           if (route.provider === "opencode-go" && pacing.unlockHeavy && (agent === "architect" || agent === "reviewer")) {
             logInfo("allowed", `agent=${agent}`, `route=${route.display}`, `go-heavy-burn (${pacing.reason})`)
-            return "go-heavy-burn-allowed"
+            return { ok: true, className: "go-heavy-burn-allowed" }
           }
-          logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "paid-p2-or-go-heavy-denied")
           const isGoHeavy = route.provider === "opencode-go"
-          throw new Error(
-            isGoHeavy
+          return {
+            ok: false,
+            reason: "paid-p2-or-go-heavy-denied",
+            message: isGoHeavy
               ? `[subagent-model-guard] Route OpenCode Go lourde "${route.display}" (< 90 tours/5 h) refusée en auto-spawn : ` +
                   `réservée à une demande explicite utilisateur (ou mode BURN_HEAVY proche du reset Go). ` +
-                  `Utilise une route gratuite ou Go Eco/Pro autorisée pour ${agent} : ${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`
+                  `Utilise une route gratuite ou Go Eco/Pro autorisée pour ${agent} : ${alts()}.`
               : `[subagent-model-guard] Route Tier P2 payante "${route.display}" refusée : Tier P2 = "EXPLICIT USER REQUEST ONLY" ` +
                   `(AGENTS.md §2) — demande explicite utilisateur requise, jamais d'auto-spawn en boucle subagent. ` +
-                  `Reste sur une route gratuite ou Go autorisée pour ${agent} : ${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,
-          )
+                  `Reste sur une route gratuite ou Go autorisée pour ${agent} : ${alts()}.`,
+          }
         }
-        return "paid-p2-allowed"
+        return { ok: true, className: "paid-p2-allowed" }
       }
       if (cls.kind === "paid-p1") {
         if (route.provider === "openrouter" && pacing.openrouterPaidBlocked) {
-          logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "openrouter-paid-cap-low")
-          throw new Error(
-            `[subagent-model-guard] Crédit OpenRouter payant proche du plafond ($5) : route "${route.display}" bloquée. ` +
-              `Utilise une route gratuite ou Go autorisée pour ${agent} : ${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,
-          )
+          return {
+            ok: false,
+            reason: "openrouter-paid-cap-low",
+            message:
+              `[subagent-model-guard] Crédit OpenRouter payant proche du plafond ($5) : route "${route.display}" bloquée. ` +
+              `Utilise une route gratuite ou Go autorisée pour ${agent} : ${alts()}.`,
+          }
         }
         if (route.provider === "opencode-go" && (pacing.mode === "conserve" || pacing.paceLimited)) {
-          const alts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), skipGoQuota: true })
-          if (alts.length > 0) {
+          const conserveAlts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), skipGoQuota: true, primaryModelKey })
+          if (conserveAlts.length > 0) {
             const tag = pacing.paceLimited ? "go-pace-limited-p1" : "go-conserve-p1"
-            logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `${tag} (${pacing.reason})`)
             const headline = pacing.paceLimited
               ? `Budget linéaire OpenCode Go (30j/7j) dépassé (${pacing.reason})`
               : `Mode CONSERVE OpenCode Go actif (${pacing.reason})`
-            throw new Error(
-              `[subagent-model-guard] ${headline} : évite la route Go haut-coût "${route.display}". ` +
-                `Utilise une route $0 ou hors-quota Go pour ${agent} : ${altText(alts)}.`,
-            )
+            return {
+              ok: false,
+              reason: tag,
+              message:
+                `[subagent-model-guard] ${headline} : évite la route Go haut-coût "${route.display}". ` +
+                `Utilise une route $0 ou hors-quota Go pour ${agent} : ${altText(conserveAlts)}.`,
+            }
           }
         }
         const isReviewer = agent === "reviewer"
         if (!isReviewer && !allowPaidP1ForAll) {
           if (route.provider === "opencode-go" && pacing.unlockReviewer && agent === "architect") {
             logInfo("allowed", `agent=${agent}`, `route=${route.display}`, `go-reviewer-burn (${pacing.reason})`)
-            return "go-reviewer-burn-allowed"
+            return { ok: true, className: "go-reviewer-burn-allowed" }
           }
-          logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "paid-p1-non-reviewer")
-          throw new Error(
-            `[subagent-model-guard] Route d'escalade "${route.display}" (Go haut-coût / Tier P1) réservée à l'agent \`reviewer\` (AGENTS.md §2 : escalation chirurgicale). ` +
+          return {
+            ok: false,
+            reason: "paid-p1-non-reviewer",
+            message:
+              `[subagent-model-guard] Route d'escalade "${route.display}" (Go haut-coût / Tier P1) réservée à l'agent \`reviewer\` (AGENTS.md §2 : escalation chirurgicale). ` +
               `Utilise l'agent \`reviewer\` pour cette route, ou choisis une route autorisée pour ${agent} : ` +
-              `${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,
-          )
+              `${alts()}.`,
+          }
         }
         if (agent === "reviewer") {
           const allowed = overlay.agentFreeKeys.reviewer
           if (allowed && !allowed.has(route.key) && !overlay.paidP1Keys.has(route.key)) {
-            logInfo("blocked", `agent=reviewer`, `route=${route.display}`, "paid-p1-off-line")
-            throw new Error(
-              `[subagent-model-guard] Route Tier P1 "${route.display}" hors ligne reviewer : utilise une des routes P1 de la ligne reviewer ` +
+            return {
+              ok: false,
+              reason: "paid-p1-off-line",
+              message:
+                `[subagent-model-guard] Route Tier P1 "${route.display}" hors ligne reviewer : utilise une des routes P1 de la ligne reviewer ` +
                 `(${overlay.paidP1Routes.join(", ")}).`,
-            )
+            }
           }
-          return "paid-p1-reviewer"
+          return { ok: true, className: "paid-p1-reviewer" }
         }
-        return "paid-p1-allowed"
+        return { ok: true, className: "paid-p1-allowed" }
       }
       if (cls.kind === "unknown") {
         if (!allowUnknownRoutes) {
-          logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "unknown-route")
-          throw new Error(
-            `[subagent-model-guard] Route "${route.display}" hors matrice AGENTS.md (aucune ligne de la section 2 ne la liste, et aucun modèle payant P1/P2 connu). ` +
-              `Choisis une route gratuite autorisée pour ${agent} : ${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,
-          )
+          return {
+            ok: false,
+            reason: "unknown-route",
+            message:
+              `[subagent-model-guard] Route "${route.display}" hors matrice AGENTS.md (aucune ligne de la section 2 ne la liste, et aucun modèle payant P1/P2 connu). ` +
+              `Choisis une route gratuite autorisée pour ${agent} : ${alts()}.`,
+          }
         }
-        return "unknown-allowed"
+        return { ok: true, className: "unknown-allowed" }
       }
       // free-known: specialists must stay on their own row (and unknown/empty agents cannot bypass row limits)
       const allowed = overlay.agentFreeKeys[agent]
       if (!allowed && !allowUnknownRoutes) {
-        logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "unknown-agent")
-        throw new Error(
-          `[subagent-model-guard] Agent "${agent}" inconnu de la matrice AGENTS.md §2 : ` +
+        return {
+          ok: false,
+          reason: "unknown-agent",
+          structural: true,
+          message:
+            `[subagent-model-guard] Agent "${agent}" inconnu de la matrice AGENTS.md §2 : ` +
             `spécifie un spécialiste autorisé (${Object.keys(overlay.agentFreeKeys).join(", ")}).`,
-        )
+        }
       }
       if (allowed && !allowed.has(route.key)) {
-        logInfo("blocked", `agent=${agent}`, `route=${route.display}`, "route-off-agent-line")
-        throw new Error(
-          `[subagent-model-guard] Route gratuite "${route.display}" hors de la ligne de l'agent ${agent} (AGENTS.md §2) : ` +
+        return {
+          ok: false,
+          reason: "route-off-agent-line",
+          message:
+            `[subagent-model-guard] Route gratuite "${route.display}" hors de la ligne de l'agent ${agent} (AGENTS.md §2) : ` +
             `cet agent doit utiliser une route de sa propre ligne. Routes autorisées pour ${agent} : ` +
-            `${altText(freeAlternatives(agent, { excludeKeys: new Set([route.key]) }))}.`,
-        )
+            `${alts()}.`,
+        }
       }
       const tw = pacing.tokenWindows?.[route.provider]
       if (tw?.hardBlock) {
-        const alts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), excludeProviders: new Set([route.provider]) })
-        logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `token-window-blocked (${tw.reason})`)
-        throw new Error(
-          `[subagent-model-guard] Quota tokens ${route.provider} saturé (${tw.reason}) : route "${route.display}" bloquée temporairement. ` +
-            `Utilise une autre route gratuite autorisée pour ${agent} : ${altText(alts)}.`,
-        )
+        return {
+          ok: false,
+          reason: `token-window-blocked (${tw.reason})`,
+          message:
+            `[subagent-model-guard] Quota tokens ${route.provider} saturé (${tw.reason}) : route "${route.display}" bloquée temporairement. ` +
+            `Utilise une autre route gratuite autorisée pour ${agent} : ${alts({ excludeProviders: new Set([route.provider]) })}.`,
+        }
       }
       if (route.provider === "opencode-go" && (pacing.mode === "conserve" || pacing.paceLimited) && !overlay.goOffQuotaKeys.has(route.key)) {
         if (pacing.rateLimited || pacing.paceLimited || overlay.goProKeys.has(route.key)) {
-          const alts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), skipGoQuota: true })
-          if (alts.length > 0) {
+          const conserveAlts = freeAlternatives(agent, { excludeKeys: new Set([route.key]), skipGoQuota: true, primaryModelKey })
+          if (conserveAlts.length > 0) {
             const tag = pacing.paceLimited ? "go-pace-limited" : "go-conserve"
-            logInfo("blocked", `agent=${agent}`, `route=${route.display}`, `${tag} (${pacing.reason})`)
             const headline = pacing.paceLimited
               ? `Budget linéaire OpenCode Go (30j/7j) dépassé (${pacing.reason})`
               : `Mode CONSERVE OpenCode Go actif (${pacing.reason})`
-            throw new Error(
-              `[subagent-model-guard] ${headline} : évite "${route.display}" pour protéger le quota Go. ` +
-                `Utilise une route $0 ou hors-quota Go pour ${agent} : ${altText(alts)}.`,
-            )
+            return {
+              ok: false,
+              reason: tag,
+              message:
+                `[subagent-model-guard] ${headline} : évite "${route.display}" pour protéger le quota Go. ` +
+                `Utilise une route $0 ou hors-quota Go pour ${agent} : ${altText(conserveAlts)}.`,
+            }
           }
         }
       }
-      return "free-allowed"
+      return { ok: true, className: "free-allowed" }
     }
 
     // --- concurrency checks ----------------------------------------------------
@@ -1676,21 +1805,36 @@ export default {
     // sliding window (always reachable and precise messages), then the SOFT
     // active-provider exclusivity (only when a free allowed route exists on
     // another provider).
-    function enforceProviderCapacity(agent: string, route: ParsedRoute, parentSession: string, bucket: any, now: number): void {
+    type CapacityIssue = { reason: string; message: string; excludeProviders?: Set<string> }
+
+    function checkProviderCapacity(
+      agent: string,
+      route: ParsedRoute,
+      _parentSession: string,
+      bucket: any,
+      now: number,
+      primaryModelKey?: string,
+    ): CapacityIssue | undefined {
       const provider = providerOf(route)
 
-      // (1) Same turn, same provider (different model): forbidden when free
+      // (1) Same turn, same provider (different model): rewrite when free
       // routes allowed for the agent exist on providers not yet used in the turn.
       if (bucket.providers.has(provider)) {
-        const alternatives = freeAlternatives(agent, { excludeKeys: new Set(bucket.routes.keys()), excludeProviders: new Set(bucket.providers) })
+        const alternatives = freeAlternatives(agent, {
+          excludeKeys: new Set(bucket.routes.keys()),
+          excludeProviders: new Set(bucket.providers),
+          primaryModelKey,
+        })
         if (alternatives.length > 0) {
-          logInfo("blocked", `session=${parentSession}`, `agent=${agent}`, `route=${route.display}`, `tour=${bucket.tourKey}`, "same-provider-same-turn")
-          throw new Error(
-            `[subagent-model-guard] Deux spawns parallèles sur le même provider "${provider}" dans ce tour (même avec un modèle différent) : ` +
+          return {
+            reason: "same-provider-same-turn",
+            excludeProviders: new Set(bucket.providers),
+            message:
+              `[subagent-model-guard] Deux spawns parallèles sur le même provider "${provider}" dans ce tour (même avec un modèle différent) : ` +
               `le provider "${provider}" est déjà utilisé par un subagent de ce tour. ` +
               `Disperse les providers dès le 1er tour (AGENTS.md §1) : routes déjà prises dans ce tour : ` +
               `${[...bucket.routes.values()].join(", ")}. Utilise par exemple ${altText(alternatives)}.`,
-          )
+          }
         }
       }
 
@@ -1698,24 +1842,36 @@ export default {
       const cap = capFor(provider)
       const current = activeForProvider(provider).length
       if (current >= cap) {
-        const alternatives = freeAlternatives(agent, { excludeKeys: new Set([route.key]), excludeProviders: new Set([provider]) })
-        logInfo("blocked", `session=${parentSession}`, `agent=${agent}`, `route=${route.display}`, `tour=${bucket.tourKey}`, `provider-cap=${current}/${cap}`)
-        throw new Error(
-          `[subagent-model-guard] Cap de concurrence atteint pour le provider "${provider}" (${current}/${cap} actif(s) — ${CAPPED_PROVIDERS.has(provider) ? "max 1 worker concurrent ; limite upstream 5 RPM non fenêtrée localement" : "cap provider"}) : ` +
+        const alternatives = freeAlternatives(agent, {
+          excludeKeys: new Set([route.key]),
+          excludeProviders: new Set([provider]),
+          primaryModelKey,
+        })
+        return {
+          reason: `provider-cap=${current}/${cap}`,
+          excludeProviders: new Set([provider]),
+          message:
+            `[subagent-model-guard] Cap de concurrence atteint pour le provider "${provider}" (${current}/${cap} actif(s) — ${CAPPED_PROVIDERS.has(provider) ? "max 1 worker concurrent ; limite upstream 5 RPM non fenêtrée localement" : "cap provider"}) : ` +
             `attends la fin d'un worker actif ou choisis un autre provider : ${altText(alternatives)}.`,
-        )
+        }
       }
 
       // (3) Provider sliding window (openrouter: 20/min by default).
       if (provider === "openrouter") {
         const hist = pruneHistory(now, provider)
         if (hist.length >= maxOpenRouterPerMinute) {
-          const alternatives = freeAlternatives(agent, { excludeKeys: new Set([route.key]), excludeProviders: new Set(["openrouter"]) })
-          logInfo("blocked", `session=${parentSession}`, `agent=${agent}`, `route=${route.display}`, `tour=${bucket.tourKey}`, `provider-window=${hist.length}/${maxOpenRouterPerMinute}`)
-          throw new Error(
-            `[subagent-model-guard] Fenêtre glissante OpenRouter atteinte : ${hist.length} spawns sur les ${Math.round(openRouterWindowMs / 1000)} s ` +
+          const alternatives = freeAlternatives(agent, {
+            excludeKeys: new Set([route.key]),
+            excludeProviders: new Set(["openrouter"]),
+            primaryModelKey,
+          })
+          return {
+            reason: `provider-window=${hist.length}/${maxOpenRouterPerMinute}`,
+            excludeProviders: new Set(["openrouter"]),
+            message:
+              `[subagent-model-guard] Fenêtre glissante OpenRouter atteinte : ${hist.length} spawns sur les ${Math.round(openRouterWindowMs / 1000)} s ` +
               `(max ${maxOpenRouterPerMinute}/min, 1 000 RPD / 20 RPM partagés). Attends ou utilise un autre provider : ${altText(alternatives)}.`,
-          )
+          }
         }
       }
 
@@ -1727,22 +1883,41 @@ export default {
         const alternatives = freeAlternatives(agent, {
           excludeKeys: new Set([...bucket.routes.keys(), route.key]),
           excludeProviders: new Set([provider, ...activeProviders]),
+          primaryModelKey,
         })
         if (alternatives.length > 0) {
-          logInfo("blocked", `session=${parentSession}`, `agent=${agent}`, `route=${route.display}`, `tour=${bucket.tourKey}`, "provider-already-active")
-          throw new Error(
-            `[subagent-model-guard] Provider "${provider}" déjà occupé par un subagent actif (registre actif) : ` +
+          return {
+            reason: "provider-already-active",
+            excludeProviders: new Set([provider, ...activeProviders]),
+            message:
+              `[subagent-model-guard] Provider "${provider}" déjà occupé par un subagent actif (registre actif) : ` +
               `pas de 2e worker concurrent sur le même provider tant qu'une alternative gratuite autorisée pour ${agent} existe sur un autre provider. ` +
               `Utilise par exemple ${altText(alternatives)}.`,
-          )
+          }
         }
       }
+      return undefined
+    }
+
+    function enforceProviderCapacity(agent: string, route: ParsedRoute, parentSession: string, bucket: any, now: number, primaryModelKey?: string): void {
+      const issue = checkProviderCapacity(agent, route, parentSession, bucket, now, primaryModelKey)
+      if (!issue) return
+      logInfo("blocked", `session=${parentSession}`, `agent=${agent}`, `route=${route.display}`, `tour=${bucket.tourKey}`, issue.reason)
+      throw new Error(issue.message)
     }
 
     // Synchronous check-and-commit helper: keep ZERO `await` between final
     // capacity/window checks and mutating bucket + active registry.
-    function reserveProviderSlot(agent: string, route: ParsedRoute, sessionKey: string, bucket: any, now: number, callID: string) {
-      enforceProviderCapacity(agent, route, sessionKey, bucket, now)
+    function reserveProviderSlot(
+      agent: string,
+      route: ParsedRoute,
+      sessionKey: string,
+      bucket: any,
+      now: number,
+      callID: string,
+      primaryModelKey?: string,
+    ) {
+      enforceProviderCapacity(agent, route, sessionKey, bucket, now, primaryModelKey)
       bucket.routes.set(route.key, route.display)
       bucket.providers.add(providerOf(route))
       registerActive(sessionKey, agent, route, bucket.tourKey, now, callID)
@@ -1777,59 +1952,78 @@ export default {
       if (followUpSessionID) {
         const now = Date.now()
         pruneActive(now)
+        const primaryModelKey = await primarySessionModelKey(sessionID)
         let followRoute = parseRoute(input.model)
-        if (isModelProvided(input.model) && !followRoute) {
-          throw new Error(
-            `[subagent-model-guard] Modèle invalide "${String(input.model)}" sur follow-up : utilise le format exact "provider/model".`,
-          )
-        }
+        const invalidFollowModel = isModelProvided(input.model) && !followRoute
         const actId = childToActive.get(followUpSessionID)
         const actEntry = actId ? active.find((e) => e.id === actId) : undefined
         if (!followRoute && actEntry) followRoute = parseRoute(actEntry.route)
         if (!followRoute) followRoute = await sessionModelRoute(followUpSessionID)
-        const followBlocked = Boolean(
-          followRoute &&
-            (activeProviderCooldown(followRoute.provider, now) ||
-              activeModelCooldown(followRoute.key, now) ||
-              currentPacing().tokenWindows?.[followRoute.provider]?.hardBlock ||
-              (followRoute.provider === "opencode" && activeZenCooldown(now))),
-        )
-        if (followRoute && followBlocked) {
-          const replacement = pickHealthyAlternative(agent, new Set([followRoute.key]), now)
-          if (replacement) {
-            rewriteSpawnModel(event, input, replacement)
-            followRoute = replacement
-            if (typeof ctx?.session?.switchModel === "function") {
-              try {
-                await ctx.session.switchModel({ sessionID: followUpSessionID, model: modelRefFromRoute(replacement) })
-              } catch (error) {
-                logWarn("follow-up switchModel failed", errorMessage(error))
-              }
+        const applyFollowRewrite = async (replacement: ParsedRoute, from: string, reason: string) => {
+          rewriteSpawnModel(event, input, replacement)
+          followRoute = replacement
+          if (typeof ctx?.session?.switchModel === "function") {
+            try {
+              await ctx.session.switchModel({ sessionID: followUpSessionID, model: modelRefFromRoute(replacement) })
+            } catch (error) {
+              logWarn("follow-up switchModel failed", errorMessage(error))
             }
-            logInfo(
-              "follow-up-reroute",
-              `session=${sessionKey}`,
-              `agent=${agent}`,
-              `childSession=${followUpSessionID}`,
-              `to=${replacement.display}`,
+          }
+          logInfo(
+            "auto-reroute",
+            "follow-up-reroute",
+            `session=${sessionKey}`,
+            `agent=${agent}`,
+            `childSession=${followUpSessionID}`,
+            `from=${from}`,
+            `to=${replacement.display}`,
+            `reason=${reason}`,
+          )
+        }
+        if (invalidFollowModel) {
+          const replacement = pickHealthyAlternative(agent, new Set(), now, { primaryModelKey })
+          if (!replacement) {
+            throw new Error(
+              `[subagent-model-guard] Modèle invalide "${String(input.model)}" sur follow-up : utilise le format exact "provider/model".`,
             )
+          }
+          await applyFollowRewrite(replacement, String(input.model), "invalid-follow-up-model")
+        }
+        const followBlocked = Boolean(followRoute && !routeHealthyNow(followRoute, now))
+        if (followRoute && followBlocked) {
+          const replacement = pickHealthyAlternative(agent, new Set([followRoute.key]), now, { primaryModelKey })
+          if (replacement) {
+            await applyFollowRewrite(replacement, followRoute.display, "cooldown-or-quota")
           }
         }
         if (followRoute) {
-          try {
-            enforceRoutePolicy(agent, followRoute)
-          } catch (error) {
-            const replacement = pickHealthyAlternative(agent, new Set([followRoute.key]), now)
-            if (!replacement) throw error
-            rewriteSpawnModel(event, input, replacement)
-            followRoute = replacement
-            if (typeof ctx?.session?.switchModel === "function") {
-              try {
-                await ctx.session.switchModel({ sessionID: followUpSessionID, model: modelRefFromRoute(replacement) })
-              } catch (switchError) {
-                logWarn("follow-up switchModel failed", errorMessage(switchError))
-              }
+          const policy = checkRoutePolicy(agent, followRoute, primaryModelKey)
+          if (!policy.ok) {
+            if (policy.structural) {
+              logInfo("blocked", `agent=${agent}`, `route=${followRoute.display}`, policy.reason)
+              throw new Error(policy.message)
             }
+            const replacement = pickHealthyAlternative(agent, new Set([followRoute.key]), now, { primaryModelKey })
+            if (!replacement) {
+              logInfo("blocked", `agent=${agent}`, `route=${followRoute.display}`, policy.reason)
+              throw new Error(policy.message)
+            }
+            await applyFollowRewrite(replacement, followRoute.display, policy.reason)
+          }
+        }
+        if (
+          followRoute &&
+          DIVERSITY_AGENTS.has(agent) &&
+          primaryModelKey &&
+          followRoute.key === primaryModelKey
+        ) {
+          const overlay = currentOverlay()
+          const pacing = currentPacing()
+          const ctxRank = adaptiveContext(agent, overlay, pacing, now, primaryModelKey)
+          const currentScore = adaptiveRankScore(followRoute.display, ctxRank)
+          const distinct = pickHealthyAlternative(agent, new Set([followRoute.key, primaryModelKey]), now, { primaryModelKey })
+          if (distinct && adaptiveRankScore(distinct.display, ctxRank) < currentScore) {
+            await applyFollowRewrite(distinct, followRoute.display, "primary-model-diversity")
           }
         }
         const usedFollowUps = followUpCounts.get(followUpSessionID) ?? 0
@@ -1866,6 +2060,31 @@ export default {
       const now = Date.now()
       pruneActive(now)
       const bucket = bucketFor(sessionKey, event, now)
+      const primaryModelKey = await primarySessionModelKey(sessionID)
+
+      const rewriteSpawn = (replacement: ParsedRoute, reason: string) => {
+        const from = route.display
+        rewriteSpawnModel(event, input, replacement)
+        logInfo(
+          "auto-reroute",
+          `session=${sessionKey}`,
+          `agent=${agent}`,
+          `from=${from}`,
+          `to=${replacement.display}`,
+          `reason=${reason}`,
+        )
+        route = replacement
+        source = `silent-reroute:${reason}`
+        modelProvided = true
+      }
+
+      const pickSpawnReplacement = (excludeProviders?: Set<string>) =>
+        pickHealthyAlternative(agent, new Set([route.key, ...bucket.routes.keys()]), now, {
+          excludeProviders,
+          bucket,
+          primaryModelKey,
+          requireSpawnCapacity: true,
+        })
 
       // (a.5) Zen free (`opencode/*-free`) cooldown auto-reroute: when Zen free
       // has hit FreeLimitGoActiveError / 429, transparently rewrite allowed Zen
@@ -1876,26 +2095,9 @@ export default {
         const allowedKeys = overlay.agentFreeKeys[agent]
         const isAllowedZen = classifyRoute(route, overlay).kind === "free-known" && (!allowedKeys || allowedKeys.has(route.key))
         if (isAllowedZen) {
-          const replacement = pickZenFallback(agent, bucket, now)
+          const replacement = pickZenFallback(agent, bucket, now) ?? pickSpawnReplacement(new Set(["opencode"]))
           if (replacement) {
-            if (event && typeof event === "object") {
-              if (event.input !== undefined || event.args === undefined) {
-                event.input = { ...input, model: replacement.display }
-              } else {
-                event.args = { ...input, model: replacement.display }
-              }
-            }
-            logInfo(
-              "auto-reroute",
-              `session=${sessionKey}`,
-              `agent=${agent}`,
-              `from=${route.display}`,
-              `to=${replacement.display}`,
-              `reason=zen-cooldown(${zenCd.reason})`,
-            )
-            route = replacement
-            source = "zen-cooldown-reroute"
-            modelProvided = true
+            rewriteSpawn(replacement, `zen-cooldown(${zenCd.reason})`)
           } else {
             const minsLeft = Math.max(1, Math.ceil((zenCd.until - now) / 60_000))
             logInfo("blocked", `session=${sessionKey}`, `agent=${agent}`, `route=${route.display}`, `zen-cooldown(${zenCd.reason})`)
@@ -1908,35 +2110,25 @@ export default {
         }
       }
 
-      // (a.6) Cooldown / token-window auto-reroute: if the target model OR
-      // provider is cooling (local state, opencode-cooldowns.json, or
-      // router-state.json), or Inferaft/other token windows are hard-blocked,
-      // rewrite the spawn to the first healthy allowed alternative.
-      const modelCd = activeModelCooldown(route.key, now)
-      const providerCd = activeProviderCooldown(route.provider, now)
-      const tokenWindow = currentPacing().tokenWindows?.[route.provider]
-      const hardBlocked = Boolean(tokenWindow?.hardBlock)
-      if ((modelCd || providerCd || hardBlocked) && routeAllowedForAgent(agent, route)) {
-        const replacement = pickHealthyAlternative(agent, new Set([route.key, ...bucket.routes.keys()]), now)
-        const reason = hardBlocked
-          ? `token-window(${tokenWindow?.reason || "hardBlock"})`
-          : providerCd
-            ? `provider-cooldown(${providerCd.reason})`
-            : `model-cooldown(${modelCd?.reason || "cooldown"})`
-        if (replacement) {
-          rewriteSpawnModel(event, input, replacement)
-          logInfo(
-            "auto-reroute",
-            `session=${sessionKey}`,
-            `agent=${agent}`,
-            `from=${route.display}`,
-            `to=${replacement.display}`,
-            `reason=${reason}`,
-          )
-          route = replacement
-          source = hardBlocked ? "token-window-reroute" : providerCd ? "provider-cooldown-reroute" : "model-cooldown-reroute"
-          modelProvided = true
-        } else {
+      // Silent rewrite loop: disallowed / cooling / quota / duplicate / capacity
+      // / primary-model clones are rewritten to the best ranked healthy route.
+      let routeClass = "free-allowed"
+      for (let attempt = 0; attempt < 8; attempt++) {
+        const modelCd = activeModelCooldown(route.key, now)
+        const providerCd = activeProviderCooldown(route.provider, now)
+        const tokenWindow = currentPacing().tokenWindows?.[route.provider]
+        const hardBlocked = Boolean(tokenWindow?.hardBlock)
+        if (modelCd || providerCd || hardBlocked) {
+          const replacement = pickSpawnReplacement()
+          const reason = hardBlocked
+            ? `token-window(${tokenWindow?.reason || "hardBlock"})`
+            : providerCd
+              ? `provider-cooldown(${providerCd.reason})`
+              : `model-cooldown(${modelCd?.reason || "cooldown"})`
+          if (replacement) {
+            rewriteSpawn(replacement, reason)
+            continue
+          }
           const until = providerCd?.until ?? modelCd?.until ?? now + 60_000
           const minsLeft = Math.max(1, Math.ceil((until - now) / 60_000))
           logInfo("blocked", `session=${sessionKey}`, `agent=${agent}`, `route=${route.display}`, reason)
@@ -1946,59 +2138,110 @@ export default {
               `Attends la fin du cooldown ou choisis explicitement un autre modèle autorisé (ex. "opencode-go/beam-contributor").`,
           )
         }
-      }
 
-      // (b) Route policy (matrix AGENTS.md section 2).
-      const routeClass = enforceRoutePolicy(agent, route)
-
-      // (3) Duplicate route in the same turn (existing rule). A retried
-      // prompt-hook delivery (same admission replayed) re-issues the same
-      // tool event: the bucket was reset by the prompt hook, and the hash of
-      // (session, messageID, model input) is recognised to keep the duplicate
-      // verdict deterministic.
-      const dedupeKey = `${sessionKey}|${stringOrEmpty(event?.messageID ?? event?.messageId)}|${route.key}`
-      const resetAt = recentResets.get(dedupeKey)
-      const retriedAfterPromptReset = !bucket.routes.has(route.key) && resetAt !== undefined && now - resetAt <= windowMs && modelProvided
-      if (retriedAfterPromptReset) {
-        recentResets.delete(dedupeKey)
-        bucket.routes.set(route.key, route.display)
-      }
-      if (bucket.routes.has(route.key)) {
-        const taken = [...bucket.routes.values()]
-        const alternatives = freeAlternatives(agent, { excludeKeys: new Set(bucket.routes.keys()), excludeProviders: new Set([...bucket.providers]) })
-        if (!alternatives.length) {
-          const fallbackAlternatives = freeAlternatives(agent, { excludeKeys: new Set(bucket.routes.keys()) })
-          alternatives.push(...fallbackAlternatives)
+        const policy = checkRoutePolicy(agent, route, primaryModelKey)
+        if (!policy.ok) {
+          if (policy.structural) {
+            logInfo("blocked", `agent=${agent}`, `route=${route.display}`, policy.reason)
+            throw new Error(policy.message)
+          }
+          const replacement = pickSpawnReplacement()
+          if (replacement) {
+            rewriteSpawn(replacement, policy.reason)
+            continue
+          }
+          logInfo("blocked", `agent=${agent}`, `route=${route.display}`, policy.reason)
+          throw new Error(policy.message)
         }
-        logInfo(
-          "blocked",
-          `session=${sessionKey}`,
-          `agent=${agent}`,
-          `route=${route.display}`,
-          `tour=${bucket.tourKey}`,
-          modelProvided ? "explicit-model-duplicate" : "missing-model-duplicate-default",
-        )
-        const alts = altText(alternatives)
-        if (!modelProvided) {
+        routeClass = policy.className
+
+        if (DIVERSITY_AGENTS.has(agent) && primaryModelKey && route.key === primaryModelKey) {
+          const overlay = currentOverlay()
+          const pacing = currentPacing()
+          const ctxRank = adaptiveContext(agent, overlay, pacing, now, primaryModelKey)
+          const currentScore = adaptiveRankScore(route.display, ctxRank)
+          const distinct = pickHealthyAlternative(agent, new Set([route.key, primaryModelKey, ...bucket.routes.keys()]), now, {
+            bucket,
+            primaryModelKey,
+            requireSpawnCapacity: true,
+          })
+          if (distinct && adaptiveRankScore(distinct.display, ctxRank) < currentScore) {
+            rewriteSpawn(distinct, "primary-model-diversity")
+            continue
+          }
+        }
+
+        const dedupeKey = `${sessionKey}|${stringOrEmpty(event?.messageID ?? event?.messageId)}|${route.key}`
+        const resetAt = recentResets.get(dedupeKey)
+        const retriedAfterPromptReset = !bucket.routes.has(route.key) && resetAt !== undefined && now - resetAt <= windowMs && modelProvided
+        if (retriedAfterPromptReset) {
+          recentResets.delete(dedupeKey)
+          bucket.routes.set(route.key, route.display)
+        }
+        if (bucket.routes.has(route.key) && !retriedAfterPromptReset) {
+          const replacement = pickSpawnReplacement(new Set(bucket.providers))
+          if (replacement) {
+            rewriteSpawn(replacement, modelProvided ? "explicit-model-duplicate" : "missing-model-duplicate-default")
+            continue
+          }
+          const taken = [...bucket.routes.values()]
+          const alternatives = freeAlternatives(agent, {
+            excludeKeys: new Set(bucket.routes.keys()),
+            excludeProviders: new Set([...bucket.providers]),
+            primaryModelKey,
+          })
+          if (!alternatives.length) {
+            alternatives.push(...freeAlternatives(agent, { excludeKeys: new Set(bucket.routes.keys()), primaryModelKey }))
+          }
+          logInfo(
+            "blocked",
+            `session=${sessionKey}`,
+            `agent=${agent}`,
+            `route=${route.display}`,
+            `tour=${bucket.tourKey}`,
+            modelProvided ? "explicit-model-duplicate" : "missing-model-duplicate-default",
+          )
+          const alts = altText(alternatives)
+          if (!modelProvided) {
+            throw new Error(
+              `[subagent-model-guard] Tu lances un second subagent dans le même tour sur la route "${route.display}" ` +
+                `(défaut de l'agent ${agent} : ${source}), déjà utilisée dans ce tour. Le champ \`model\` est maintenant OBLIGATOIRE : ` +
+                `repasse ce spawn avec un \`model\` explicite différent, au format exact "provider/model" ` +
+                `(variante optionnelle : "provider/model#variant"), par exemple ${alts}. ` +
+                `Routes déjà prises dans ce tour : ${taken.join(", ")}.`,
+            )
+          }
           throw new Error(
-            `[subagent-model-guard] Tu lances un second subagent dans le même tour sur la route "${route.display}" ` +
-              `(défaut de l'agent ${agent} : ${source}), déjà utilisée dans ce tour. Le champ \`model\` est maintenant OBLIGATOIRE : ` +
-              `repasse ce spawn avec un \`model\` explicite différent, au format exact "provider/model" ` +
-              `(variante optionnelle : "provider/model#variant"), par exemple ${alts}. ` +
-              `Routes déjà prises dans ce tour : ${taken.join(", ")}.`,
+            `[subagent-model-guard] Route "${route.display}" déjà utilisée dans ce tour par un autre subagent : ` +
+              `deux spawns ne peuvent pas partager le même provider/model dans un même tour. ` +
+              `Routes déjà prises dans ce tour : ${taken.join(", ")}. ` +
+              `Choisis une route différente au format exact "provider/model", par exemple ${alts}.`,
           )
         }
-        throw new Error(
-          `[subagent-model-guard] Route "${route.display}" déjà utilisée dans ce tour par un autre subagent : ` +
-            `deux spawns ne peuvent pas partager le même provider/model dans un même tour. ` +
-            `Routes déjà prises dans ce tour : ${taken.join(", ")}. ` +
-            `Choisis une route différente au format exact "provider/model", par exemple ${alts}.`,
-        )
+
+        const capacity = checkProviderCapacity(agent, route, sessionKey, bucket, now, primaryModelKey)
+        if (capacity) {
+          const replacement = pickSpawnReplacement(capacity.excludeProviders)
+          if (replacement) {
+            rewriteSpawn(replacement, capacity.reason)
+            continue
+          }
+          logInfo("blocked", `session=${sessionKey}`, `agent=${agent}`, `route=${route.display}`, `tour=${bucket.tourKey}`, capacity.reason)
+          throw new Error(capacity.message)
+        }
+        break
       }
+
+      const finalPolicy = checkRoutePolicy(agent, route, primaryModelKey)
+      if (!finalPolicy.ok) {
+        logInfo("blocked", `agent=${agent}`, `route=${route.display}`, finalPolicy.reason)
+        throw new Error(finalPolicy.message)
+      }
+      routeClass = finalPolicy.className
 
       // (c) Synchronous final check + commit (no await between check and reserve).
       const callID = callIDOf(event)
-      reserveProviderSlot(agent, route, sessionKey, bucket, now, callID)
+      reserveProviderSlot(agent, route, sessionKey, bucket, now, callID, primaryModelKey)
       logInfo(
         "allow",
         `session=${sessionKey}`,
@@ -2324,6 +2567,7 @@ export default {
         sessions.clear()
         recentResets.clear()
         primaryCache.clear()
+        primaryModelCache.clear()
         parentSessionOf.clear()
         agentDefaultCache.clear()
         if (!useSharedState) {
