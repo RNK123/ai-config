@@ -1599,5 +1599,134 @@ class OpenCodeGoAllowlistGuardTests(unittest.TestCase):
                 self.assertFalse(server._is_zero_cost_allowed("opencode-go", "glm-5.3", cfg=cfg))
 
 
+class OverloadCooldownTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.st = self.tmp / "router-state.json"
+        self.lk = self.tmp / "router-state.lock"
+        self.now = 1_700_000_000.0
+        self.label = "opencode-go/iceman-contributor-free"
+        self.overload_body = (
+            'Rate limit atteint (HTTP 429) sur iceman-contributor-free: '
+            '{"error":{"type":"server_error","message":"The inference service is overloaded. Please try again later."}}'
+        )
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _state(self) -> dict:
+        return json.loads(self.st.read_text(encoding="utf-8"))
+
+    def test_classify_overload_429_as_model_only(self) -> None:
+        reason, cooldown, provider_level = router._classify_failure(
+            self.overload_body, 429, "rate_limit"
+        )
+        self.assertEqual(reason, "http_429_overloaded")
+        self.assertEqual(cooldown, 60.0)
+        self.assertFalse(provider_level)
+
+        reason, _, provider_level = router._classify_failure(
+            'HTTP 429 {"type":"server_error","message":"busy"}',
+            429,
+            "rate_limit",
+        )
+        self.assertEqual(reason, "http_429_overloaded")
+        self.assertFalse(provider_level)
+
+        reason, _, _ = router._classify_failure(
+            'HTTP 429 GoUsageLimitError: monthly usage limit reached',
+            429,
+            "rate_limit",
+        )
+        self.assertNotEqual(reason, "http_429_overloaded")
+
+    def test_overload_cooldown_escalates_respects_retry_after_and_resets_on_success(self) -> None:
+        expected = [60.0, 120.0, 300.0, 600.0, 600.0]
+        for i, exp_cd in enumerate(expected):
+            t = self.now + i
+            router.record_failure(
+                self.label,
+                self.overload_body + " retryAfterMs: 8000",
+                status_code=429,
+                kind="rate_limit",
+                state_path=self.st,
+                lock_path=self.lk,
+                now=t,
+            )
+            state = self._state()
+            cd = state["model_cooldowns"][self.label]
+            self.assertEqual(cd["reason"], "http_429_overloaded")
+            self.assertAlmostEqual(cd["until"] - t, exp_cd, delta=0.2)
+            self.assertNotIn("opencode-go", state.get("provider_cooldowns") or {})
+
+        router.record_failure(
+            self.label,
+            self.overload_body + " retryAfterMs: 90000",
+            status_code=429,
+            kind="rate_limit",
+            state_path=self.st,
+            lock_path=self.lk,
+            now=self.now + 10,
+        )
+        cd = self._state()["model_cooldowns"][self.label]
+        self.assertAlmostEqual(cd["until"] - (self.now + 10), 600.0, delta=0.2)
+
+        router.record_success(self.label, 1.2, state_path=self.st, lock_path=self.lk, now=self.now + 20)
+        state = self._state()
+        self.assertNotIn(self.label, state.get("model_cooldowns") or {})
+        self.assertNotIn(self.label, state.get("model_failures") or {})
+
+        router.record_failure(
+            self.label,
+            self.overload_body + " retryAfterMs: 90000",
+            status_code=429,
+            kind="rate_limit",
+            state_path=self.st,
+            lock_path=self.lk,
+            now=self.now + 30,
+        )
+        cd = self._state()["model_cooldowns"][self.label]
+        self.assertAlmostEqual(cd["until"] - (self.now + 30), 90.0, delta=0.2)
+        self.assertEqual(self._state().get("provider_cooldowns") or {}, {})
+
+    def test_plain_http_429_respects_retry_after_when_larger_than_base(self) -> None:
+        router.record_failure(
+            "tokenlab/DeepSeek-V4.1-Flash",
+            "HTTP 429 Too Many Requests retry-after: 120",
+            status_code=429,
+            kind="rate_limit",
+            state_path=self.st,
+            lock_path=self.lk,
+            now=self.now,
+        )
+        cd = self._state()["model_cooldowns"]["tokenlab/DeepSeek-V4.1-Flash"]
+        self.assertEqual(cd["reason"], "http_429")
+        self.assertAlmostEqual(cd["until"] - self.now, 120.0, delta=0.2)
+
+    def test_plan_skips_cooling_overloaded_model_when_healthy_candidate_exists(self) -> None:
+        router.record_failure(
+            self.label,
+            self.overload_body,
+            status_code=429,
+            kind="rate_limit",
+            state_path=self.st,
+            lock_path=self.lk,
+            now=self.now,
+        )
+        plan, claimed = router.plan_and_claim_first(
+            [self.label, "opencode-go/beam-contributor"],
+            [],
+            {},
+            state_path=self.st,
+            lock_path=self.lk,
+            now=self.now + 1,
+            quota_snapshot={},
+        )
+        labels = [lbl for lbl, _, _ in plan]
+        self.assertEqual(claimed, "opencode-go/beam-contributor")
+        self.assertEqual(labels[0], "opencode-go/beam-contributor")
+        self.assertNotIn(self.label, labels)
+
+
 if __name__ == "__main__":
     unittest.main()

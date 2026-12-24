@@ -1084,7 +1084,7 @@ describe("plugin behavior smoke tests", () => {
         }),
       /boom idle hook/,
     )
-    assert.equal(disposed, 3)
+    assert.equal(disposed, 4)
   })
 
   test("desktop-notify includes -- separator before title and body", async () => {
@@ -1342,5 +1342,209 @@ describe("subagent-model-guard Zen free cooldown", () => {
         }),
       /hors de la ligne de l'agent uncensored/,
     )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// subagent-model-guard OpenCode Go overload retry & pre-spawn fallback
+// ---------------------------------------------------------------------------
+
+describe("subagent-model-guard OpenCode Go overload fallback", () => {
+  function makeTempDir(t) {
+    const dir = mkdtempSync(join(tmpdir(), "oc-go-overload-"))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+
+  const overloadError = {
+    type: "provider.rate-limit",
+    status: 429,
+    retryAfterMs: 8000,
+    message: "The inference service is overloaded. Please try again later.",
+    response: {
+      status: 429,
+      body: '{"error":{"type":"server_error","message":"The inference service is overloaded. Please try again later."}}',
+    },
+  }
+
+  async function setupGuard(t, options = {}) {
+    let beforeHook = null
+    let retryHook = null
+    const switches = []
+    const dispose = await subagentModelGuard.setup({
+      options: {
+        enabled: true,
+        configPath: TEMPLATE_PATH,
+        dynamicRoutes: false,
+        dynamicQuota: false,
+        useSharedState: false,
+        routerStatePath: "",
+        ...options,
+      },
+      session: {
+        get: async () => ({ parentID: null, agent: "explore" }),
+        hook: async (name, fn) => {
+          if (name === "retry") retryHook = fn
+          return { dispose() {} }
+        },
+        switchModel: async ({ sessionID, model }) => {
+          switches.push({ sessionID, model })
+        },
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook = fn
+          return { dispose() {} }
+        },
+      },
+    })
+    t.after(() => dispose())
+    return { beforeHook, retryHook, switches }
+  }
+
+  test("retry hook switches iceman-contributor-free to beam-contributor on attempt >= 2 and cools only that model", async (t) => {
+    const { beforeHook, retryHook, switches } = await setupGuard(t)
+    const event = {
+      sessionID: "sess_overload_retry",
+      agent: "explore",
+      model: { providerID: "opencode-go", id: "iceman-contributor-free" },
+      error: overloadError,
+      attempt: 2,
+      decision: { retry: true, delay: 8000 },
+    }
+    await retryHook(event)
+    assert.equal(switches.length, 1)
+    assert.equal(switches[0].sessionID, "sess_overload_retry")
+    assert.equal(switches[0].model.providerID, "opencode-go")
+    assert.equal(switches[0].model.id, "beam-contributor")
+    assert.deepEqual(event.decision, { retry: true, delay: 250 })
+
+    const beamSpawn = {
+      tool: "subagent",
+      sessionID: "sess_overload_beam",
+      messageID: "m_overload_beam",
+      input: { agent: "worker", model: "opencode-go/beam-contributor" },
+    }
+    await assert.doesNotReject(() => beforeHook(beamSpawn))
+    assert.equal(beamSpawn.input.model, "opencode-go/beam-contributor")
+
+    const cooled = await setupGuard(t)
+    await cooled.retryHook({
+      sessionID: "sess_overload_retry_2",
+      agent: "explore",
+      model: { providerID: "opencode-go", id: "iceman-contributor-free" },
+      error: overloadError,
+      attempt: 2,
+      decision: { retry: true, delay: 8000 },
+    })
+    const spawn = {
+      tool: "subagent",
+      sessionID: "sess_overload_spawn",
+      messageID: "m_overload_spawn",
+      input: { agent: "explore", model: "opencode-go/iceman-contributor-free" },
+    }
+    await cooled.beforeHook(spawn)
+    assert.equal(spawn.input.model, "opencode-go/beam-contributor")
+
+    const flashGuard = await setupGuard(t)
+    await flashGuard.retryHook({
+      sessionID: "sess_overload_retry_3",
+      agent: "explore",
+      model: { providerID: "opencode-go", id: "iceman-contributor-free" },
+      error: overloadError,
+      attempt: 1,
+      decision: { retry: true, delay: 8000 },
+    })
+    const flashSpawn = {
+      tool: "subagent",
+      sessionID: "sess_overload_flash",
+      messageID: "m_overload_flash",
+      input: { agent: "mega", model: "opencode-go/deepseek-v4.1-flash" },
+    }
+    await assert.doesNotReject(() => flashGuard.beforeHook(flashSpawn))
+    assert.equal(flashSpawn.input.model, "opencode-go/deepseek-v4.1-flash")
+  })
+
+  test("execute.before reroutes explore/fast away from cooling iceman using router-state model_cooldowns", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const routerPath = join(tmpDir, "router-state.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    writeFileSync(
+      routerPath,
+      JSON.stringify({
+        model_cooldowns: {
+          "opencode-go/iceman-contributor-free": {
+            until: nowSec + 180,
+            reason: "http_429_overloaded",
+            streak: 1,
+          },
+        },
+      }),
+    )
+    for (const agent of ["explore", "fast"]) {
+      const { beforeHook } = await setupGuard(t, { routerStatePath: routerPath })
+      const event = {
+        tool: "subagent",
+        sessionID: `s_router_${agent}`,
+        messageID: `m_router_${agent}`,
+        input: { agent },
+      }
+      await beforeHook(event)
+      assert.equal(
+        event.input.model,
+        "opencode-go/beam-contributor",
+        `${agent} default iceman must reroute while cooling`,
+      )
+    }
+
+    const { beforeHook } = await setupGuard(t, { routerStatePath: routerPath })
+    const beam = {
+      tool: "subagent",
+      sessionID: "s_router_beam_ok",
+      messageID: "m_router_beam_ok",
+      input: { agent: "worker", model: "opencode-go/beam-contributor" },
+    }
+    await assert.doesNotReject(() => beforeHook(beam))
+    assert.equal(beam.input.model, "opencode-go/beam-contributor")
+
+    const flashGuard = await setupGuard(t, { routerStatePath: routerPath })
+    const flash = {
+      tool: "subagent",
+      sessionID: "s_router_flash_ok",
+      messageID: "m_router_flash_ok",
+      input: { agent: "mega", model: "opencode-go/deepseek-v4.1-flash" },
+    }
+    await assert.doesNotReject(() => flashGuard.beforeHook(flash))
+    assert.equal(flash.input.model, "opencode-go/deepseek-v4.1-flash")
+  })
+
+  test("GoUsageLimitError is not classified as a transient overload", async (t) => {
+    const { beforeHook, retryHook, switches } = await setupGuard(t)
+    const event = {
+      sessionID: "sess_quota",
+      agent: "explore",
+      model: { providerID: "opencode-go", id: "iceman-contributor-free" },
+      error: {
+        type: "provider.rate-limit",
+        status: 429,
+        name: "GoUsageLimitError",
+        message: "GoUsageLimitError: monthly usage limit reached",
+        response: { body: '{"error":{"type":"GoUsageLimitError","message":"usage limit reached"}}' },
+      },
+      attempt: 2,
+      decision: { retry: true, delay: 8000 },
+    }
+    await retryHook(event)
+    assert.equal(switches.length, 0)
+    assert.deepEqual(event.decision, { retry: true, delay: 8000 })
+
+    const spawn = {
+      tool: "subagent",
+      sessionID: "sess_quota_spawn",
+      messageID: "m_quota_spawn",
+      input: { agent: "explore", model: "opencode-go/iceman-contributor-free" },
+    }
+    await assert.doesNotReject(() => beforeHook(spawn))
+    assert.equal(spawn.input.model, "opencode-go/iceman-contributor-free")
   })
 })
