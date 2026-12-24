@@ -921,6 +921,7 @@ def _sync_free_configs(
                 go_models,
                 retired=retired_labels,
                 add_missing=True,
+                profiles=profiles,
             )
             before_supersede = list(items)
             items = versions.drop_superseded_versions(

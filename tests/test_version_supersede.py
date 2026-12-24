@@ -11,6 +11,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "free-router" / "src"))
 
 import autoconfig  # noqa: E402
+import go_sync  # noqa: E402
 import versions  # noqa: E402
 
 
@@ -176,6 +177,125 @@ class VersionSupersedeTests(unittest.TestCase):
             metadata=same_bucket_meta,
         )
         self.assertEqual(kept_same, ["opencode-go/minimax-m4"])
+
+    def test_go_sync_keeps_healthy_older_http_when_newer_degraded(self) -> None:
+        chain = [
+            "infron/demo-savant-1.4:free",
+            "infron/demo-savant-1.5:free",
+        ]
+        profiles = {
+            "infron/demo-savant-1.5:free": {
+                "status": "degraded_temp",
+                "consecutive_failures": 1,
+                "latest_ok": False,
+                "runtime_degraded": True,
+            },
+            "infron/demo-savant-1.4:free": {
+                "status": "healthy",
+                "consecutive_failures": 0,
+                "latest_ok": True,
+            },
+        }
+        without = go_sync.apply_go_chain_policy("DEEPSEEK_ASK_MODELS", list(chain), {})
+        self.assertEqual(without, ["infron/demo-savant-1.5:free"])
+        with_profiles = go_sync.apply_go_chain_policy(
+            "DEEPSEEK_ASK_MODELS", list(chain), {}, profiles=profiles
+        )
+        self.assertEqual(with_profiles, chain)
+
+    def test_go_sync_keeps_healthy_older_go_when_newer_degraded(self) -> None:
+        go_models = {
+            "subq-savant-1.4": {"tier": "eco", "apis": ["chat-completions"], "featured": True},
+            "subq-savant-1.5": {"tier": "eco", "apis": ["chat-completions"], "featured": True},
+            "hy4-flash": {"tier": "eco", "apis": ["chat-completions"], "featured": True},
+            "glm-5.3": {"tier": "eco", "apis": ["chat-completions"], "featured": True},
+        }
+        chain = [
+            "opencode-go/subq-savant-1.4",
+            "opencode-go/subq-savant-1.5",
+        ]
+        profiles = {
+            "opencode-go/subq-savant-1.5": {
+                "status": "degraded_temp",
+                "runtime_degraded": True,
+                "latest_ok": False,
+            },
+        }
+        with mock.patch.object(versions, "metadata_from_go_catalog", return_value=SAVANT_META):
+            without = go_sync.apply_go_chain_policy(
+                "DEEPSEEK_DRAFT_MODELS",
+                list(chain),
+                go_models,
+                add_missing=False,
+            )
+            self.assertNotIn("opencode-go/subq-savant-1.4", without)
+            self.assertIn("opencode-go/subq-savant-1.5", without)
+            with_profiles = go_sync.apply_go_chain_policy(
+                "DEEPSEEK_DRAFT_MODELS",
+                list(chain),
+                go_models,
+                add_missing=False,
+                profiles=profiles,
+            )
+        self.assertEqual(
+            with_profiles,
+            ["opencode-go/subq-savant-1.4", "opencode-go/subq-savant-1.5"],
+        )
+
+    def test_merge_then_go_policy_preserves_healthy_older_when_newer_degraded(self) -> None:
+        profiles = {
+            "infron/demo-savant-1.5:free": {
+                "status": "degraded_temp",
+                "runtime_degraded": True,
+                "latest_ok": False,
+            },
+        }
+        existing = [
+            "infron/demo-savant-1.4:free",
+            "infron/demo-savant-1.5:free",
+        ]
+        with mock.patch.object(versions, "load_go_supersede_metadata", return_value={}):
+            merged = autoconfig._merge_chain(
+                existing,
+                [],
+                {"infron"},
+                profiles=profiles,
+            )
+        self.assertEqual(merged, existing)
+        after_go = go_sync.apply_go_chain_policy(
+            "DEEPSEEK_ASK_MODELS",
+            merged,
+            {},
+            profiles=profiles,
+        )
+        self.assertEqual(after_go, existing)
+
+    def test_load_bench_profiles_respects_custom_home(self) -> None:
+        import json
+        import tempfile
+
+        history = {
+            "runs": [
+                {
+                    "timestamp": "2025-01-01T00:00:00Z",
+                    "models": {
+                        "infron/demo-savant-1.5:free": {
+                            "overall": 0.5,
+                            "coding": 0.5,
+                            "ok_tasks": 0,
+                            "errors": ["timeout"],
+                        }
+                    },
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            hist_path = home / ".gemini" / "config" / "free-router" / "bench-history.json"
+            hist_path.parent.mkdir(parents=True, exist_ok=True)
+            hist_path.write_text(json.dumps(history), encoding="utf-8")
+            profiles = autoconfig._load_bench_profiles(home)
+        self.assertIn("infron/demo-savant-1.5:free", profiles)
 
     def test_merge_chain_keeps_healthy_older_when_newer_degraded(self) -> None:
         profiles = {
