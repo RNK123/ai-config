@@ -8,6 +8,10 @@ Exposes:
 
 Reads live state directly from `~/.gemini/config/free-router` without ever
 exposing API keys, credentials, or secret values.
+
+Also merges read-only usage from the standalone OpenCode desktop/CLI SQLite
+database (`~/.local/share/opencode/opencode.db`, override with
+`OPENCODE_DB_PATH`) so direct provider calls remain visible in live stats.
 """
 
 from __future__ import annotations
@@ -17,12 +21,14 @@ import datetime as _dt
 import json
 import os
 import re
+import sqlite3
 import statistics
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 # Dedicated stream for MCP JSON-RPC framing (bound inside main() before
 # redirecting sys.stdout to sys.stderr).
@@ -34,6 +40,8 @@ APP_URI = "ui://free-router/dashboard.html"
 APP_MIME = "text/html;profile=mcp-app"
 
 _SDK_CACHE: tuple[tuple[int, int], str] | None = None
+_OPENCODE_USAGE_CACHE: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+_OPENCODE_MSG_TYPES = ("assistant", "compaction")
 
 if str(FREE_ROUTER_DIR) not in sys.path:
     sys.path.insert(0, str(FREE_ROUTER_DIR))
@@ -102,6 +110,409 @@ def _read_json_safe(path: Path) -> dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
+
+
+def _utc_day_str(ts: float) -> str:
+    """UTC calendar day, matching free-router `_today_str` / dashboard history."""
+    return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).strftime("%Y-%m-%d")
+
+
+def _opencode_db_path() -> Path:
+    override = os.environ.get("OPENCODE_DB_PATH", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".local" / "share" / "opencode" / "opencode.db"
+
+
+def _stat_mtime_size(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return 0, 0
+
+
+def _opencode_cache_key(db_path: Path) -> tuple[Any, ...]:
+    db_mtime_ns, db_size = _stat_mtime_size(db_path)
+    wal_mtime_ns, wal_size = _stat_mtime_size(Path(str(db_path) + "-wal"))
+    return (str(db_path), db_mtime_ns, db_size, wal_mtime_ns, wal_size)
+
+
+def _empty_opencode_usage() -> dict[str, Any]:
+    return {"models": {}, "history": {}, "model_history": {}}
+
+
+def _sqlite_ro_uri(path: Path) -> str:
+    posix = path.expanduser().resolve().as_posix()
+    return f"file:{quote(posix, safe='/')}?mode=ro"
+
+
+def _connect_opencode_db_ro(path: Path) -> sqlite3.Connection:
+    """Open OpenCode SQLite strictly read-only. Never creates or writes files."""
+    last_exc: Exception | None = None
+    for uri in (f"file:{Path(path)}?mode=ro", _sqlite_ro_uri(Path(path))):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=0.5)
+            conn.execute("PRAGMA query_only = ON")
+            return conn
+        except Exception as exc:
+            last_exc = exc
+            if conn is not None:
+                with contextlib.suppress(Exception):
+                    conn.close()
+    if last_exc is not None:
+        raise last_exc
+    raise sqlite3.OperationalError("unable to open OpenCode database read-only")
+
+
+def _as_epoch_seconds(raw: Any) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if val <= 0:
+        return 0.0
+    # OpenCode stores epoch milliseconds in `time_created` / JSON `time.*`.
+    if val > 1e12:
+        return val / 1000.0
+    return val
+
+
+def _dashboard_provider_from_label(label: str) -> str:
+    """Match free-router `provider_from_label` so OpenCode rows land on the same cards."""
+    if "/" in label:
+        prov, rest = label.split("/", 1)
+        prov = prov.strip().lower()
+        if prov == "openrouter":
+            mid = rest.strip().lower()
+            if not (mid.endswith(":free") or mid == "openrouter/free"):
+                return "openrouter_paid"
+        return prov
+    return "tokenlab"
+
+
+def _opencode_error_reason(payload: dict[str, Any]) -> str:
+    err = payload.get("error")
+    raw = ""
+    if isinstance(err, dict):
+        raw = str(err.get("type") or err.get("message") or "").strip()
+    elif isinstance(err, str):
+        raw = err.strip()
+    if not raw:
+        raw = str(payload.get("finish") or "error").strip() or "error"
+    low = raw.lower()
+    if "rate-limit" in low or "rate_limit" in low or "429" in low:
+        return "rate_limit"
+    return raw
+
+
+def _parse_opencode_message(msg_type: str, time_created: Any, data_raw: Any) -> dict[str, Any] | None:
+    if msg_type not in _OPENCODE_MSG_TYPES:
+        return None
+    if isinstance(data_raw, bytes):
+        try:
+            data_raw = data_raw.decode("utf-8", errors="replace")
+        except Exception:
+            return None
+    if not isinstance(data_raw, str) or not data_raw.strip():
+        return None
+    try:
+        payload = json.loads(data_raw)
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    model = payload.get("model")
+    if not isinstance(model, dict):
+        return None
+    provider_id = str(model.get("providerID") or "").strip().lower()
+    model_id = str(model.get("id") or "").strip()
+    if not provider_id or not model_id:
+        return None
+    label = f"{provider_id}/{model_id}"
+
+    time_obj = payload.get("time") if isinstance(payload.get("time"), dict) else {}
+    ts = _as_epoch_seconds(time_created)
+    if ts <= 0:
+        ts = _as_epoch_seconds(time_obj.get("created") or time_obj.get("completed"))
+    if ts <= 0:
+        return None
+
+    finish = str(payload.get("finish") or "").strip().lower()
+    is_error = finish == "error" or isinstance(payload.get("error"), (dict, str))
+    tokens = payload.get("tokens") if isinstance(payload.get("tokens"), dict) else {}
+    try:
+        in_tok = max(0, int(tokens.get("input", 0) or 0))
+    except (TypeError, ValueError):
+        in_tok = 0
+    try:
+        out_tok = max(0, int(tokens.get("output", 0) or 0))
+    except (TypeError, ValueError):
+        out_tok = 0
+
+    latency_s = 0.0
+    created = _as_epoch_seconds(time_obj.get("created"))
+    completed = _as_epoch_seconds(time_obj.get("completed"))
+    if created > 0 and completed >= created:
+        latency_s = round(completed - created, 3)
+
+    return {
+        "label": label,
+        "provider": _dashboard_provider_from_label(label),
+        "ts": ts,
+        "day": _utc_day_str(ts),
+        "ok": 0 if is_error else 1,
+        "err": 1 if is_error else 0,
+        "in_tok": in_tok,
+        "out_tok": out_tok,
+        "latency_s": latency_s if not is_error else 0.0,
+        "error_reason": _opencode_error_reason(payload) if is_error else "",
+    }
+
+
+def _accumulate_opencode_event(usage: dict[str, Any], event: dict[str, Any]) -> None:
+    label = str(event["label"])
+    prov = str(event["provider"])
+    day = str(event["day"])
+    ok = int(event["ok"])
+    err = int(event["err"])
+    in_tok = int(event["in_tok"])
+    out_tok = int(event["out_tok"])
+    ts = float(event["ts"])
+    latency_s = float(event["latency_s"] or 0.0)
+
+    models = usage.setdefault("models", {})
+    row = models.setdefault(
+        label,
+        {
+            "ok": 0,
+            "err": 0,
+            "avg_s": 0.0,
+            "lat_sum": 0.0,
+            "lat_n": 0,
+            "in_tok": 0,
+            "out_tok": 0,
+            "last_ok": 0.0,
+            "last_err": 0.0,
+            "last_err_reason": "",
+        },
+    )
+    row["ok"] = int(row.get("ok", 0)) + ok
+    row["err"] = int(row.get("err", 0)) + err
+    row["in_tok"] = int(row.get("in_tok", 0)) + in_tok
+    row["out_tok"] = int(row.get("out_tok", 0)) + out_tok
+    if ok and latency_s > 0:
+        row["lat_sum"] = float(row.get("lat_sum", 0.0)) + latency_s
+        row["lat_n"] = int(row.get("lat_n", 0)) + 1
+        row["avg_s"] = round(float(row["lat_sum"]) / int(row["lat_n"]), 2)
+    if ok:
+        row["last_ok"] = max(float(row.get("last_ok", 0.0) or 0.0), round(ts, 1))
+    if err:
+        prev_err = float(row.get("last_err", 0.0) or 0.0)
+        if ts >= prev_err:
+            row["last_err"] = round(ts, 1)
+            row["last_err_reason"] = str(event.get("error_reason") or "error")
+
+    hist = usage.setdefault("history", {})
+    day_bucket = hist.setdefault(day, {})
+    prow = day_bucket.setdefault(prov, {"req": 0, "ok": 0, "err": 0, "in_tok": 0, "out_tok": 0})
+    prow["req"] = int(prow.get("req", 0)) + 1
+    prow["ok"] = int(prow.get("ok", 0)) + ok
+    prow["err"] = int(prow.get("err", 0)) + err
+    prow["in_tok"] = int(prow.get("in_tok", 0)) + in_tok
+    prow["out_tok"] = int(prow.get("out_tok", 0)) + out_tok
+
+    mhist = usage.setdefault("model_history", {})
+    mday = mhist.setdefault(day, {})
+    mrow = mday.setdefault(label, {"ok": 0, "err": 0, "sum_s": 0.0})
+    mrow["ok"] = int(mrow.get("ok", 0)) + ok
+    mrow["err"] = int(mrow.get("err", 0)) + err
+    if latency_s > 0:
+        mrow["sum_s"] = round(float(mrow.get("sum_s", 0.0)) + latency_s, 3)
+
+
+def _parse_opencode_db(path: Path) -> tuple[dict[str, Any], bool]:
+    usage = _empty_opencode_usage()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _connect_opencode_db_ro(path)
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT type, time_created, data FROM session_message WHERE type IN (?, ?)",
+            _OPENCODE_MSG_TYPES,
+        )
+        for msg_type, time_created, data_raw in cur:
+            try:
+                event = _parse_opencode_message(str(msg_type or ""), time_created, data_raw)
+            except Exception:
+                event = None
+            if event:
+                _accumulate_opencode_event(usage, event)
+        return usage, True
+    except Exception:
+        return _empty_opencode_usage(), False
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+
+
+def load_opencode_usage(*, db_path: Path | None = None) -> dict[str, Any]:
+    """Return cached OpenCode usage aggregates. Never raises; never writes the DB."""
+    global _OPENCODE_USAGE_CACHE
+    path = Path(db_path) if db_path is not None else _opencode_db_path()
+    try:
+        key = _opencode_cache_key(path)
+        if _OPENCODE_USAGE_CACHE is not None and _OPENCODE_USAGE_CACHE[0] == key:
+            return _OPENCODE_USAGE_CACHE[1]
+        if not path.is_file():
+            usage = _empty_opencode_usage()
+            _OPENCODE_USAGE_CACHE = (key, usage)
+            return usage
+        usage, parsed_ok = _parse_opencode_db(path)
+        if parsed_ok:
+            _OPENCODE_USAGE_CACHE = (key, usage)
+        return usage
+    except Exception:
+        return _empty_opencode_usage()
+
+
+def _merge_avg_latency(dst_ok: int, dst_avg: float, src_ok: int, src_avg: float) -> float:
+    total_ok = dst_ok + src_ok
+    if total_ok <= 0:
+        return 0.0
+    if dst_ok > 0 and src_ok > 0 and dst_avg > 0 and src_avg > 0:
+        return round(((dst_avg * dst_ok) + (src_avg * src_ok)) / total_ok, 2)
+    if src_ok > 0 and src_avg > 0 and dst_ok <= 0:
+        return round(src_avg, 2)
+    if dst_ok > 0 and dst_avg > 0:
+        return round(dst_avg, 2)
+    return round(src_avg or dst_avg or 0.0, 2)
+
+
+def merge_opencode_model_stats(
+    raw_stats: dict[str, dict[str, Any]],
+    oc_models: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Return a new stats map with OpenCode per-model counters added."""
+    merged: dict[str, dict[str, Any]] = {
+        lbl: dict(st) if isinstance(st, dict) else {}
+        for lbl, st in (raw_stats or {}).items()
+    }
+    for label, src in (oc_models or {}).items():
+        if not isinstance(src, dict):
+            continue
+        dst = dict(merged.get(label) or {})
+        dst_ok = int(dst.get("ok", 0) or 0)
+        dst_err = int(dst.get("err", 0) or 0)
+        src_ok = int(src.get("ok", 0) or 0)
+        src_err = int(src.get("err", 0) or 0)
+        dst["ok"] = dst_ok + src_ok
+        dst["err"] = dst_err + src_err
+        dst["in_tok"] = int(dst.get("in_tok", 0) or 0) + int(src.get("in_tok", 0) or 0)
+        dst["out_tok"] = int(dst.get("out_tok", 0) or 0) + int(src.get("out_tok", 0) or 0)
+        dst["avg_s"] = _merge_avg_latency(
+            dst_ok,
+            float(dst.get("avg_s", 0.0) or 0.0),
+            src_ok,
+            float(src.get("avg_s", 0.0) or 0.0),
+        )
+        dst_last_ok = float(dst.get("last_ok", 0.0) or 0.0)
+        src_last_ok = float(src.get("last_ok", 0.0) or 0.0)
+        dst["last_ok"] = max(dst_last_ok, src_last_ok)
+        dst_last_err = float(dst.get("last_err", 0.0) or 0.0)
+        src_last_err = float(src.get("last_err", 0.0) or 0.0)
+        if src_last_err > dst_last_err:
+            dst["last_err"] = src_last_err
+            dst["last_err_reason"] = str(src.get("last_err_reason") or dst.get("last_err_reason") or "")
+        else:
+            dst["last_err"] = dst_last_err
+            if not dst.get("last_err_reason") and src.get("last_err_reason"):
+                dst["last_err_reason"] = str(src.get("last_err_reason") or "")
+        merged[label] = dst
+    return merged
+
+
+def merge_opencode_history(
+    raw_history: dict[str, dict[str, dict[str, Any]]],
+    oc_history: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, dict[str, dict[str, Any]]]:
+    merged: dict[str, dict[str, dict[str, Any]]] = {}
+    for day, bucket in (raw_history or {}).items():
+        if not isinstance(bucket, dict):
+            continue
+        merged[str(day)] = {
+            str(prov): dict(row) if isinstance(row, dict) else {}
+            for prov, row in bucket.items()
+        }
+    for day, bucket in (oc_history or {}).items():
+        if not isinstance(bucket, dict):
+            continue
+        day_out = merged.setdefault(str(day), {})
+        for prov, row in bucket.items():
+            if not isinstance(row, dict):
+                continue
+            dst = day_out.setdefault(str(prov), {"req": 0, "ok": 0, "err": 0, "in_tok": 0, "out_tok": 0})
+            dst["req"] = int(dst.get("req", 0) or 0) + int(row.get("req", 0) or 0)
+            dst["ok"] = int(dst.get("ok", 0) or 0) + int(row.get("ok", 0) or 0)
+            dst["err"] = int(dst.get("err", 0) or 0) + int(row.get("err", 0) or 0)
+            dst["in_tok"] = int(dst.get("in_tok", 0) or 0) + int(row.get("in_tok", 0) or 0)
+            dst["out_tok"] = int(dst.get("out_tok", 0) or 0) + int(row.get("out_tok", 0) or 0)
+    return merged
+
+
+def opencode_recent_model_health(
+    oc_model_history: dict[str, dict[str, dict[str, Any]]],
+    *,
+    now: float,
+    window_days: int = 3,
+) -> dict[str, dict[str, Any]]:
+    days = max(1, int(window_days))
+    cutoff_day = _utc_day_str(now - ((days - 1) * 86400.0))
+    agg: dict[str, dict[str, float]] = {}
+    for day_key, bucket in (oc_model_history or {}).items():
+        if not isinstance(day_key, str) or day_key < cutoff_day or not isinstance(bucket, dict):
+            continue
+        for label, row in bucket.items():
+            if not isinstance(row, dict):
+                continue
+            cur = agg.setdefault(str(label), {"ok": 0.0, "err": 0.0, "sum_s": 0.0})
+            cur["ok"] += float(row.get("ok", 0) or 0)
+            cur["err"] += float(row.get("err", 0) or 0)
+            cur["sum_s"] += float(row.get("sum_s", 0.0) or 0.0)
+    out: dict[str, dict[str, Any]] = {}
+    for label, cur in agg.items():
+        ok = int(cur["ok"])
+        err = int(cur["err"])
+        out[label] = {
+            "ok": ok,
+            "err": err,
+            "total": ok + err,
+            "avg_s": round(cur["sum_s"] / ok, 2) if ok > 0 else 0.0,
+        }
+    return out
+
+
+def merge_runtime_health(
+    runtime_health: dict[str, dict[str, Any]],
+    oc_recent: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {
+        lbl: dict(row) if isinstance(row, dict) else {}
+        for lbl, row in (runtime_health or {}).items()
+    }
+    for label, src in (oc_recent or {}).items():
+        if not isinstance(src, dict):
+            continue
+        dst = dict(merged.get(label) or {})
+        ok = int(dst.get("ok", 0) or 0) + int(src.get("ok", 0) or 0)
+        err = int(dst.get("err", 0) or 0) + int(src.get("err", 0) or 0)
+        dst["ok"] = ok
+        dst["err"] = err
+        dst["total"] = ok + err
+        merged[label] = dst
+    return merged
 
 
 def _provider_meta(prov: str) -> dict[str, str]:
@@ -214,6 +625,15 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     raw_stats: dict[str, dict[str, Any]] = status_snap.get("stats") or {}
     raw_history: dict[str, dict[str, dict[str, Any]]] = status_snap.get("history") or {}
 
+    try:
+        oc_usage = load_opencode_usage()
+    except Exception:
+        oc_usage = _empty_opencode_usage()
+    raw_stats = merge_opencode_model_stats(raw_stats, oc_usage.get("models") or {})
+    raw_history = merge_opencode_history(raw_history, oc_usage.get("history") or {})
+    oc_labels = set((oc_usage.get("models") or {}).keys())
+    oc_db_providers = {_dashboard_provider_from_label(str(lbl)) for lbl in oc_labels}
+
     # Load rolling benchmark profiles + maintenance metadata
     try:
         bench_history = ds_optimize.load_history()
@@ -234,6 +654,13 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
             runtime_health = ds_router.get_runtime_health(window_days=3, now=now) or {}
     except Exception:
         runtime_health = {}
+    try:
+        runtime_health = merge_runtime_health(
+            runtime_health,
+            opencode_recent_model_health(oc_usage.get("model_history") or {}, now=now, window_days=3),
+        )
+    except Exception:
+        pass
 
     go_catalog_models: dict[str, dict[str, Any]] = {}
     try:
@@ -280,6 +707,9 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
         if p not in NON_LLM_PROVIDERS:
             configured_provs.add(str(p).strip().lower())
     configured_provs.update(chain_providers)
+    for p in oc_db_providers:
+        if p and p not in NON_LLM_PROVIDERS:
+            configured_provs.add(p)
     # Include openrouter_paid whenever openrouter is configured and has budget/limit info
     orr = (q_snap or {}).get("openrouter") or {}
     if "openrouter" in configured_provs and (orr.get("limit") is not None or orr.get("limit_remaining") is not None):
@@ -290,6 +720,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
         set(raw_stats.keys())
         | set(raw_cooldowns.keys())
         | all_chain_models
+        | oc_labels
         | {lbl for lbl in rolling_profiles.keys() if ds_router.provider_from_label(lbl) in configured_provs}
     )
 
@@ -420,6 +851,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     tw_snap = (q_snap or {}).get("token_windows") or {}
     today_str = str(status_snap.get("today") or _dt.datetime.fromtimestamp(now, tz=_dt.timezone.utc).strftime("%Y-%m-%d"))
     today_hist = raw_history.get(today_str) or {}
+    oc_today_hist = (oc_usage.get("history") or {}).get(today_str) or {}
 
     providers_out: list[dict[str, Any]] = []
     for prov in sorted(all_prov_ids):
@@ -537,7 +969,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
                 "has_key": has_key,
                 "rpm_60s": int(p_info.get("rpm_60s", 0) or 0),
                 "rpm_cap": p_info.get("rpm_cap"),
-                "today": int(p_info.get("today", 0) or 0),
+                "today": int(p_info.get("today", 0) or 0) + int((oc_today_hist.get(prov) or {}).get("req", 0) or 0),
                 "today_in_tok": int(t_hist.get("in_tok", 0) or 0),
                 "today_out_tok": int(t_hist.get("out_tok", 0) or 0),
                 "primary_rpd_cap": p_info.get("primary_rpd_cap"),
