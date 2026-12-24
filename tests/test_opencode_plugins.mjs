@@ -10,6 +10,10 @@ import refusalFallback from "../opencode/plugins/refusal-fallback/index.ts"
 import delegationGuard from "../opencode/plugins/delegation-guard/index.ts"
 import * as routes from "../opencode/plugins/subagent-model-guard/routes.ts"
 import { readQuotaPacing, NORMAL_PACING } from "../opencode/plugins/subagent-model-guard/quota.ts"
+import {
+  LatencyTracker,
+  rankAdaptiveRoutes,
+} from "../opencode/plugins/subagent-model-guard/adaptive-routes.ts"
 import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
 import * as rtk from "../opencode/plugins/rtk/index.ts"
 
@@ -707,6 +711,8 @@ describe("plugin behavior smoke tests", () => {
         quotaStatePath: quotaPath,
         routerStatePath: "",
         useSharedState: false,
+        latencyStatsPath: "",
+        opencodeDbPath: "",
       },
       session: {
         get: async () => ({ parentID: null }),
@@ -778,6 +784,8 @@ describe("plugin behavior smoke tests", () => {
         routerStatePath: "",
         useSharedState: false,
         allowPaidP2: false,
+        latencyStatsPath: "",
+        opencodeDbPath: "",
       },
       session: {
         get: async () => ({ parentID: null }),
@@ -1157,6 +1165,8 @@ describe("subagent-model-guard Zen free cooldown", () => {
         dynamicRoutes: false,
         dynamicQuota: false,
         useSharedState: false,
+        latencyStatsPath: "",
+        opencodeDbPath: "",
         ...options,
       },
       session: {
@@ -1384,6 +1394,8 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
         dynamicQuota: false,
         useSharedState: false,
         routerStatePath: "",
+        latencyStatsPath: "",
+        opencodeDbPath: "",
         ...options,
       },
       session: {
@@ -1407,7 +1419,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
     return { beforeHook, retryHook, switches }
   }
 
-  test("retry hook switches iceman-contributor-free to beam-contributor on attempt >= 2 and cools only that model", async (t) => {
+  test("retry hook switches iceman-contributor-free to Inferaft on attempt >= 2 and cools only that model", async (t) => {
     const { beforeHook, retryHook, switches } = await setupGuard(t)
     const event = {
       sessionID: "sess_overload_retry",
@@ -1420,8 +1432,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
     await retryHook(event)
     assert.equal(switches.length, 1)
     assert.equal(switches[0].sessionID, "sess_overload_retry")
-    assert.equal(switches[0].model.providerID, "opencode-go")
-    assert.equal(switches[0].model.id, "beam-contributor")
+    assert.equal(`${switches[0].model.providerID}/${switches[0].model.id}`, "inferaft/deepseek-v4.1-flash")
     assert.deepEqual(event.decision, { retry: true, delay: 250 })
 
     const beamSpawn = {
@@ -1449,7 +1460,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
       input: { agent: "explore", model: "opencode-go/iceman-contributor-free" },
     }
     await cooled.beforeHook(spawn)
-    assert.equal(spawn.input.model, "opencode-go/beam-contributor")
+    assert.equal(spawn.input.model, "inferaft/deepseek-v4.1-flash")
 
     const flashGuard = await setupGuard(t)
     await flashGuard.retryHook({
@@ -1497,7 +1508,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
       await beforeHook(event)
       assert.equal(
         event.input.model,
-        "opencode-go/beam-contributor",
+        "inferaft/deepseek-v4.1-flash",
         `${agent} default iceman must reroute while cooling`,
       )
     }
@@ -1579,6 +1590,8 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
         useSharedState: false,
         routerStatePath: "",
         opencodeCooldownsPath: "",
+        latencyStatsPath: "",
+        opencodeDbPath: "",
         ...options,
       },
       session: {
@@ -1705,7 +1718,10 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
     }
     await retryHook(event)
     assert.equal(switches.length, 1)
-    assert.notEqual(switches[0].model.id, "deepseek-v4.1-flash")
+    assert.notEqual(
+      `${switches[0].model.providerID}/${switches[0].model.id}`,
+      "opencode-go/deepseek-v4.1-flash",
+    )
     assert.deepEqual(event.decision, { retry: true, delay: 250 })
   })
 
@@ -1835,6 +1851,8 @@ describe("subagent-model-guard known reset cooldowns", () => {
         useSharedState: false,
         routerStatePath: "",
         opencodeCooldownsPath: "",
+        latencyStatsPath: "",
+        opencodeDbPath: "",
         ...options,
       },
       session: {
@@ -2066,5 +2084,55 @@ describe("subagent-model-guard known reset cooldowns", () => {
     await assert.doesNotReject(() => beforeHook(follow))
     assert.notEqual(follow.input.model, "inferaft/deepseek-v4.1-flash")
     assert.ok(switches.length >= 1, "follow-up must switch the child model instead of throwing")
+  })
+})
+
+describe("subagent-model-guard adaptive routing", () => {
+  const pool = [
+    "opencode-go/beam-contributor",
+    "opencode-go/hy4-flash",
+    "opencode/hy4-flash-free",
+    "inferaft/deepseek-v4.1-flash",
+    "tokenlab/DeepSeek-V4.1-Flash",
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/qwen3.8-flash",
+  ]
+
+  test("normal pace prefers Inferaft, fast Zen, then cheap Go Eco", () => {
+    const ranked = rankAdaptiveRoutes(pool, { agent: "worker", mode: "normal" })
+    assert.equal(ranked[0], "inferaft/deepseek-v4.1-flash")
+    assert.ok(ranked.indexOf("opencode/hy4-flash-free") < ranked.indexOf("opencode-go/hy4-flash"))
+    assert.ok(ranked.indexOf("opencode-go/hy4-flash") < ranked.indexOf("opencode-go/beam-contributor"))
+    assert.ok(ranked.indexOf("opencode-go/hy4-flash") < ranked.indexOf("opencode-go/qwen3.8-flash"))
+  })
+
+  test("conserve and pace-limited prefer Inferaft, Zen, then off-quota Go", () => {
+    const ranked = rankAdaptiveRoutes(pool, { agent: "worker", mode: "conserve", paceLimited: true })
+    assert.equal(ranked[0], "inferaft/deepseek-v4.1-flash")
+    assert.ok(ranked.indexOf("opencode/hy4-flash-free") < ranked.indexOf("opencode-go/beam-contributor"))
+    assert.ok(ranked.indexOf("opencode-go/beam-contributor") < ranked.indexOf("tokenlab/DeepSeek-V4.1-Flash"))
+    assert.ok(ranked.indexOf("tokenlab/DeepSeek-V4.1-Flash") < ranked.indexOf("opencode-go/hy4-flash"))
+  })
+
+  test("slow models are temporarily demoted and recover after the cooldown", () => {
+    const tracker = new LatencyTracker()
+    const now = 1_800_000_000_000
+    for (let i = 0; i < 5; i++) tracker.record("opencode-go/hy4-flash", 20_000, 9_000, now + i)
+    assert.equal(tracker.isSlowDemoted("opencode-go/hy4-flash", now + 10), true)
+    const demoted = rankAdaptiveRoutes(pool, {
+      agent: "worker",
+      mode: "normal",
+      slowDemoted: (key) => tracker.isSlowDemoted(key, now + 10),
+    })
+    assert.ok(demoted.indexOf("opencode-go/hy4-flash") > demoted.indexOf("opencode-go/beam-contributor"))
+    assert.equal(tracker.isSlowDemoted("opencode-go/hy4-flash", now + 46 * 60_000), false)
+  })
+
+  test("PRIMARY_ROUTES no longer lists superseded or weak models", () => {
+    assert.equal(routes.PRIMARY_ROUTES.includes("opencode/nemotron-3.5-super-vl-free"), false)
+    assert.equal(routes.PRIMARY_ROUTES.includes("opencode/subq-savant-1.4-free"), false)
+    assert.equal(routes.PRIMARY_ROUTES.includes("tokenlab/DeepSeek-V4-Flash"), false)
+    assert.ok(routes.PRIMARY_ROUTES.includes("opencode-go/hy4-flash"))
+    assert.ok(routes.MEGA_ROUTES.includes("opencode-go/subq-savant-1.5"))
   })
 })

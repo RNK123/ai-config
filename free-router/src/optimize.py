@@ -876,7 +876,11 @@ def optimize_configs(
         if s and not s.startswith("#") and "=" in s:
             ek, ev = s.split("=", 1)
             env_cfg[ek.strip()] = ev.strip()
-    demoted_models = ds_symbiosis.parse_demoted_models(env_cfg) if ds_symbiosis is not None else set()
+    demoted_models = (
+        ds_symbiosis.parse_demoted_models(env_cfg, catalog=oc_cat, profiles=profiles, pub_scores=pub_scores)
+        if ds_symbiosis is not None
+        else set()
+    )
 
     changes: list[str] = []
     new_env_lines: list[str] = []
