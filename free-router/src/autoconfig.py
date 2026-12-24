@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import common
+import versions
 
 # Cost tiers (lower = preferred first for automatic routing)
 TIER_FREE = 0          # $0 free API pools (tokenlab, infron:free, apinex/free, groq, openrouter:free, routeway:free, cheapllm, opencode zen)
@@ -1351,6 +1352,17 @@ def discover_all_models(
     if probe_live and (opencode_bin or shutil.which("opencode")):
         candidates.extend(_discover_zen_models(opencode_bin))
 
+    cand_meta = versions.metadata_from_candidates(candidates)
+    cand_meta.update(versions.load_go_supersede_metadata())
+    kept_labels = set(
+        versions.drop_superseded_versions(
+            [c.label for c in candidates],
+            profiles=bench_profiles,
+            metadata=cand_meta,
+        )
+    )
+    candidates = [c for c in candidates if c.label in kept_labels]
+
     return candidates, probe_errors
 
 
@@ -1456,8 +1468,9 @@ def _merge_chain(
     """Preserve already-working configured entries in order, drop unconfigured ones, and integrate newly discovered providers."""
     if not recommended and not existing:
         return []
+    chain_meta = versions.load_go_supersede_metadata()
     if force_rewire:
-        return recommended[:limit]
+        return versions.drop_superseded_versions(recommended[:limit], metadata=chain_meta)
 
     kept: list[str] = []
     seen: set[str] = set()
@@ -1470,7 +1483,7 @@ def _merge_chain(
             kept_providers.add(prov)
 
     if not kept:
-        return recommended[:limit]
+        return versions.drop_superseded_versions(recommended[:limit], metadata=chain_meta)
 
     # Only integrate recommendations from NEWLY configured providers not already represented
     # across the user's existing chains (or this chain if known_providers is unset),
@@ -1481,7 +1494,7 @@ def _merge_chain(
         if prov and prov not in already_known and lbl not in seen and len(kept) < limit:
             kept.append(lbl)
             seen.add(lbl)
-    return kept
+    return versions.drop_superseded_versions(kept, metadata=chain_meta)
 
 
 def run_autoconfig(

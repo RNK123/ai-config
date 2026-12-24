@@ -28,6 +28,7 @@ from typing import Any
 
 import autoconfig
 import common
+import versions
 
 try:
     import yaml  # type: ignore
@@ -500,6 +501,41 @@ def _qualify_new_candidates(
 
     zen_queue = zen_unbenched + zen_new
 
+    live_http_labels = [
+        f"{pname}/{mid}"
+        for pname, models in catalogs.items()
+        for mid in models
+    ]
+    live_go_labels: list[str] = []
+    go_meta: dict[str, dict[str, Any]] = {}
+    try:
+        import opencode_catalog as _oc_cat_live
+        go_models_live = _oc_cat_live.get_go_models()
+        live_go_labels = [f"opencode-go/{mid}" for mid in go_models_live]
+        go_meta = versions.metadata_from_go_catalog(go_models_live)
+    except Exception:
+        live_go_labels = []
+        go_meta = {}
+    live_peers = live_http_labels + list(zen_live) + live_go_labels
+    http_queue = [
+        item for item in http_queue
+        if not versions.is_superseded_version(
+            f"{item[0]}/{item[1]}",
+            live_peers,
+            profiles=bench_profiles,
+            metadata=go_meta,
+        )
+    ]
+    zen_queue = [
+        lbl for lbl in zen_queue
+        if not versions.is_superseded_version(
+            lbl,
+            live_peers,
+            profiles=bench_profiles,
+            metadata=go_meta,
+        )
+    ]
+
     total_due = len(http_queue) + len(zen_queue)
     if total_due == 0:
         return [], [], []
@@ -811,7 +847,7 @@ def _sync_free_configs(
     # 6) Update free-router.env in-place (preserving comments, paid tails, and guardrails)
     env_changed = False
     new_env_lines: list[str] = []
-    if ENV_FILE.exists() and (retired_labels or added_http_labels or added_zen_labels):
+    if ENV_FILE.exists():
         for raw_line in ENV_FILE.read_text(encoding="utf-8").splitlines():
             stripped = raw_line.strip()
             if not stripped or stripped.startswith("#") or "=" not in stripped:
@@ -825,6 +861,11 @@ def _sync_free_configs(
             items = [x.strip() for x in v.strip().split(",") if x.strip()]
             orig = list(items)
             items = [x for x in items if x not in retired_labels]
+            items = versions.drop_superseded_versions(
+                items,
+                profiles=profiles,
+                metadata=versions.load_go_supersede_metadata(),
+            )
             if key == "OPENCODE_MODEL" and not items:
                 items = [rep_lbl]
                 changes.append(f"SWITCH free-router.env OPENCODE_MODEL -> {rep_lbl}")
@@ -837,6 +878,11 @@ def _sync_free_configs(
                         _insert_before_paid_tail(items, lbl)
                 for lbl in added_zen_labels:
                     _insert_before_paid_tail(items, lbl)
+            items = versions.drop_superseded_versions(
+                items,
+                profiles=profiles,
+                metadata=versions.load_go_supersede_metadata(),
+            )
             if items != orig:
                 env_changed = True
                 changes.append(f"UPDATE free-router.env {key}")

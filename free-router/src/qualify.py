@@ -20,6 +20,7 @@ from typing import Any
 
 import bench as ds_bench
 import common
+import versions
 
 STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
 CACHE_PATH = STATE_DIR / "candidate-cache.json"
@@ -92,6 +93,11 @@ def should_skip_candidate(
         return f"non_free_{provider}"
     if model_id == "openrouter/free" or model_id.startswith("~"):
         return "meta_router"
+    if configured_provider_models:
+        label = f"{provider}/{model_id}"
+        peers = [f"{provider}/{mid}" for mid in configured_provider_models]
+        if versions.is_superseded_version(label, peers, metadata=versions.load_go_supersede_metadata()):
+            return "superseded_older_version"
     # Routeway hosts many identical 62K uncensored Gemma-4-26B RP clones; avoid clutter once >=2 exist.
     if (
         provider == "routeway"

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 import common
+import versions
 
 try:
     import yaml  # type: ignore
@@ -747,12 +748,22 @@ def optimize_configs(
         prof["pub_agent"] = float(ps.get("pub_agent", 0.50))
         prof["pub_matched"] = bool(ps.get("matched", False))
 
-    http_free = [lbl for lbl, m in meta.items() if not m["paid"] and m["provider"] != "opencode"]
+    go_models_meta = oc_cat.get("go_models") if isinstance(oc_cat, dict) else None
+    supersede_meta = versions.metadata_from_go_catalog(go_models_meta if isinstance(go_models_meta, dict) else None)
+    http_free = versions.drop_superseded_versions(
+        [lbl for lbl, m in meta.items() if not m["paid"] and m["provider"] != "opencode"],
+        profiles=profiles,
+        metadata=supersede_meta,
+    )
     mega_free = [lbl for lbl in http_free if meta[lbl]["ctx"] >= 900_000]
-    oc_agent_pool = [
-        lbl for lbl, m in meta.items()
-        if not m["paid"] and m["provider"] not in ("groq", "routeway")
-    ]
+    oc_agent_pool = versions.drop_superseded_versions(
+        [
+            lbl for lbl, m in meta.items()
+            if not m["paid"] and m["provider"] not in ("groq", "routeway")
+        ],
+        profiles=profiles,
+        metadata=supersede_meta,
+    )
 
     # Live quality gates (ensure ONLY proven reliable live endpoints enter *_PRIMARY)
     ask_live = lambda p: 0.45 * p["reasoning"] + 0.35 * p["overall"] + 0.20 * p["coding"]
@@ -878,6 +889,12 @@ def optimize_configs(
             for p_lbl in paid_tail:
                 if p_lbl not in new_items:
                     new_items.append(p_lbl)
+
+        new_items = versions.drop_superseded_versions(
+            new_items,
+            profiles=profiles,
+            metadata=supersede_meta,
+        )
 
         if new_items and new_items != orig_items:
             env_changed = True
