@@ -37,6 +37,7 @@ import quota as quota_tracker
 STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
 STATE_PATH = STATE_DIR / "router-state.json"
 LOCK_PATH = STATE_DIR / ".router-state.lock"
+OPENCODE_COOLDOWNS_NAME = "opencode-cooldowns.json"
 
 DEFAULT_PROVIDER_RPM_CAPS = common.DEFAULT_PROVIDER_RPM_CAPS
 DEFAULT_PROVIDER_PRIMARY_RPD_CAPS = common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS
@@ -469,9 +470,78 @@ def _hard_rpd_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
     return caps
 
 
-def _cooldown_until(state: dict[str, Any], label: str, prov: str, now: float) -> float:
-    m_until = float((state.get("model_cooldowns") or {}).get(label, {}).get("until", 0.0))
-    p_until = float((state.get("provider_cooldowns") or {}).get(prov, {}).get("until", 0.0))
+def _opencode_cooldowns_path(state_path: Path) -> Path:
+    return Path(state_path).parent / OPENCODE_COOLDOWNS_NAME
+
+
+def _cooldown_until_value(entry: Any) -> float:
+    if not isinstance(entry, dict):
+        return 0.0
+    try:
+        until = float(entry.get("until", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    if until > 1e12:
+        until = until / 1000.0
+    return until
+
+
+def _lookup_cooldown_entry(bucket: Any, name: str) -> Any:
+    if not isinstance(bucket, dict) or not name:
+        return None
+    if name in bucket:
+        return bucket.get(name)
+    lowered = str(name).strip().lower()
+    if lowered in bucket:
+        return bucket.get(lowered)
+    for key, entry in bucket.items():
+        if str(key).strip().lower() == lowered:
+            return entry
+    return None
+
+
+def _read_opencode_cooldowns(state_path: Path, now: float) -> dict[str, Any]:
+    """Best-effort read of OpenCode-observed cooldowns. Missing/malformed files are ignored."""
+    empty: dict[str, Any] = {"provider_cooldowns": {}, "model_cooldowns": {}}
+    path = _opencode_cooldowns_path(state_path)
+    try:
+        if not path.is_file():
+            return empty
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        if not isinstance(data, dict):
+            return empty
+    except Exception:
+        return empty
+    out: dict[str, Any] = {"provider_cooldowns": {}, "model_cooldowns": {}}
+    for key in ("provider_cooldowns", "model_cooldowns"):
+        raw = data.get(key)
+        if not isinstance(raw, dict):
+            continue
+        kept: dict[str, Any] = {}
+        for name, entry in raw.items():
+            until = _cooldown_until_value(entry)
+            if until <= now:
+                continue
+            kept[str(name)] = {
+                "until": until,
+                "reason": str(entry.get("reason") or "opencode-cooldown") if isinstance(entry, dict) else "opencode-cooldown",
+            }
+        out[key] = kept
+    return out
+
+
+def _cooldown_until(
+    state: dict[str, Any],
+    label: str,
+    prov: str,
+    now: float,
+    oc_cooldowns: dict[str, Any] | None = None,
+) -> float:
+    m_until = _cooldown_until_value(_lookup_cooldown_entry(state.get("model_cooldowns"), label))
+    p_until = _cooldown_until_value(_lookup_cooldown_entry(state.get("provider_cooldowns"), prov))
+    if oc_cooldowns:
+        m_until = max(m_until, _cooldown_until_value(_lookup_cooldown_entry(oc_cooldowns.get("model_cooldowns"), label)))
+        p_until = max(p_until, _cooldown_until_value(_lookup_cooldown_entry(oc_cooldowns.get("provider_cooldowns"), prov)))
     until = max(m_until, p_until)
     return until if until > now else 0.0
 
@@ -498,6 +568,7 @@ def _check_eligibility(
     is_primary: bool,
     hard_rpd_caps: dict[str, int] | None = None,
     pacing: dict[str, Any] | None = None,
+    oc_cooldowns: dict[str, Any] | None = None,
 ) -> tuple[str, float]:
     """Return (status, retry_at_ts): 'eligible', 'rpd_demoted', 'hard_rpd_exceeded', or 'deferred'."""
     if pacing and pacing.get("hard_block"):
@@ -508,7 +579,7 @@ def _check_eligibility(
         if hard_cap is not None and hard_cap > 0 and _provider_daily_count(state, prov, today) >= hard_cap:
             return "hard_rpd_exceeded", 0.0
 
-    cd = _cooldown_until(state, label, prov, now)
+    cd = _cooldown_until(state, label, prov, now, oc_cooldowns=oc_cooldowns)
     if cd > now:
         return "deferred", cd
 
@@ -600,6 +671,7 @@ def plan_and_claim_first(
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         today = _today_str(ts)
         last_used = state.get("last_used") or {}
+        oc_cooldowns = _read_opencode_cooldowns(state_path, ts)
 
         eligible_primary: list[tuple[tuple[int, tuple[float, int], int, int, float, int], str]] = []
         rpd_demoted_primary: list[str] = []
@@ -618,6 +690,7 @@ def plan_and_claim_first(
                 is_primary=True,
                 hard_rpd_caps=hard_rpd_caps,
                 pacing=pacing,
+                oc_cooldowns=oc_cooldowns,
             )
             if status == "hard_rpd_exceeded":
                 continue
@@ -658,6 +731,7 @@ def plan_and_claim_first(
                 is_primary=False,
                 hard_rpd_caps=hard_rpd_caps,
                 pacing=pacing,
+                oc_cooldowns=oc_cooldowns,
             )
             if status == "hard_rpd_exceeded":
                 continue
@@ -736,6 +810,7 @@ def try_claim_candidate(
             is_primary=is_primary,
             hard_rpd_caps=hard_rpd_caps,
             pacing=pacing,
+            oc_cooldowns=_read_opencode_cooldowns(state_path, ts),
         )
         if status == "hard_rpd_exceeded":
             return False

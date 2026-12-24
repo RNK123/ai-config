@@ -10,7 +10,7 @@ FINITE_OR_CAPPED_FREE_PROVIDERS: frozenset[str] = frozenset(
 )
 ALL_FREE_PROVIDERS: set[str] = {"apinex", "groq", "tokenlab", "cheapllm"}
 FREE_TAG_PROVIDERS: set[str] = {"infron", "openrouter", "routeway"}
-CAPPED_RPM_PROVIDERS: frozenset[str] = frozenset({"apinex", "routeway"})
+CAPPED_RPM_PROVIDERS: frozenset[str] = frozenset({"apinex", "routeway", "cheapllm"})
 
 # Lower values are cheaper and preferred first.
 BUCKET_RENEWING_FREE = 0
