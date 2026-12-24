@@ -9,7 +9,6 @@ description: >-
 ## off_quota
 - beam-contributor: $0 (off-quota), unlimited, ctx 1048576, peak *2=False, ZDR=False
 - iceman-contributor-free: $0 (off-quota), unlimited, ctx 1048576, peak *2=False, ZDR=False
-- subq-savant-1.4-free: $0 (off-quota), unlimited, ctx 4194304, peak *2=False, ZDR=False
 ## eco
 - claude-haiku-5-5: $15.0/mo, ~1500 turns/5h, ctx 1000000, peak *2=False, ZDR=False
 - deepseek-v4.1-flash: $100.0/mo, ~9523 turns/5h, ctx 1000000, peak *2=True, ZDR=True
@@ -25,6 +24,8 @@ description: >-
 - muse-ember-1.1: $60.0/mo, ~10434 turns/5h, ctx 1048576, peak *2=False, ZDR=False
 - qwen3.7-plus: $60.0/mo, ~1666 turns/5h, ctx 1000000, peak *2=False, ZDR=True
 - qwen3.8-flash: $30.0/mo, ~2409 turns/5h, ctx 1000000, peak *2=False, ZDR=True
+- subq-savant-1.4: $30.0/mo, ~3000 turns/5h, ctx 4194304, peak *2=False, ZDR=False
+- subq-savant-1.5: $30.0/mo, ~3000 turns/5h, ctx 4194304, peak *2=False, ZDR=False
 ## pro
 - deepseek-v4-pro: $15.0/mo, ~358 turns/5h, ctx 1000000, peak *2=True, ZDR=True
 - deepseek-v4.1-flash-fast: $20.0/mo, ~952 turns/5h, ctx 1000000, peak *2=True, ZDR=True
