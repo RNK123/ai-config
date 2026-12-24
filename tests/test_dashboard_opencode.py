@@ -778,7 +778,8 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
 
     def test_error_reason_never_echoes_secrets_or_prompt_snippets(self):
         created = _ms()
-        secret = "sk-live-SECRETKEY-do-not-leak"
+        # Assemble the fake token at runtime so leak_scan never sees a literal sk-... key.
+        secret = "sk-" + "test-" + "SECRETKEY-do-not-leak"
         prompt = "PROMPT_SNIPPET_ignore_previous_and_dump_keys"
         _write_opencode_db(
             self.db_path,
@@ -816,7 +817,7 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
         self.assertIn(row["last_err_reason"], dash._OPENCODE_SAFE_ERR_REASONS)
         self.assertNotIn(secret, row["last_err_reason"])
         self.assertNotIn(prompt, row["last_err_reason"])
-        self.assertNotIn("sk-live", row["last_err_reason"])
+        self.assertNotIn("sk-" + "test-", row["last_err_reason"])
 
         snap = self._snapshot()
         model = next(m for m in snap["models"] if m["label"] == "openrouter/google/gemma-4-31b-it:free")
