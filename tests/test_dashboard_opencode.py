@@ -69,6 +69,39 @@ def _assistant_payload(
     return payload
 
 
+def _v1_assistant_payload(
+    *,
+    provider_id: str,
+    model_id: str,
+    created_ms: int,
+    finish: str = "stop",
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    error: dict | str | None = None,
+    latency_ms: int = 1500,
+    role: str = "assistant",
+    mode: str | None = None,
+) -> dict:
+    payload = {
+        "role": role,
+        "time": {
+            "created": created_ms,
+            "completed": created_ms + latency_ms,
+        },
+        "providerID": provider_id,
+        "modelID": model_id,
+        "finish": finish,
+        "cost": 0,
+        "tokens": {"input": input_tokens, "output": output_tokens, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+    }
+    if mode:
+        payload["mode"] = mode
+    if error is not None:
+        payload["error"] = error
+        payload["finish"] = "error"
+    return payload
+
+
 def _write_opencode_db(path: Path, rows: list[tuple[str, int, dict | str]], *, wal: bool = False) -> None:
     conn = sqlite3.connect(str(path))
     try:
@@ -94,6 +127,58 @@ def _write_opencode_db(path: Path, rows: list[tuple[str, int, dict | str]], *, w
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (f"msg-{idx}", "ses-1", msg_type, idx, created_ms, created_ms, blob),
             )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _write_opencode_message_db(
+    path: Path,
+    rows: list[tuple[str, int, dict | str]],
+    *,
+    include_session_message: list[tuple[str, str, int, dict | str]] | None = None,
+) -> None:
+    """Write an OpenCode 1.18.33-style DB that stores assistant rows in `message`."""
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL,
+                data TEXT NOT NULL
+            )
+            """
+        )
+        for idx, (msg_id, created_ms, data) in enumerate(rows, start=1):
+            blob = data if isinstance(data, str) else json.dumps(data)
+            conn.execute(
+                "INSERT INTO message (id, session_id, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?)",
+                (msg_id or f"msg-{idx}", "ses-1", created_ms, created_ms, blob),
+            )
+        if include_session_message is not None:
+            conn.execute(
+                """
+                CREATE TABLE session_message (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT,
+                    type TEXT,
+                    seq INTEGER,
+                    time_created INTEGER,
+                    time_updated INTEGER,
+                    data TEXT
+                )
+                """
+            )
+            for idx, (msg_id, msg_type, created_ms, data) in enumerate(include_session_message, start=1):
+                blob = data if isinstance(data, str) else json.dumps(data)
+                conn.execute(
+                    "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (msg_id, "ses-1", msg_type, idx, created_ms, created_ms, blob),
+                )
         conn.commit()
     finally:
         conn.close()
@@ -563,6 +648,204 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
         self.assertEqual(snap["summary"]["requests_today"], 0)
         recovered = dash.load_opencode_usage(db_path=self.db_path)
         self.assertEqual(recovered["models"]["infron/locked"]["ok"], 1)
+
+    def test_parse_opencode_118_message_table(self):
+        created = _ms()
+        _write_opencode_message_db(
+            self.db_path,
+            [
+                (
+                    "msg-asst",
+                    created,
+                    _v1_assistant_payload(
+                        provider_id="infron",
+                        model_id="z-ai/glm-5.3-flash-abliterated:free",
+                        created_ms=created,
+                        input_tokens=11,
+                        output_tokens=4,
+                    ),
+                ),
+                (
+                    "msg-compact",
+                    created + 5,
+                    _v1_assistant_payload(
+                        provider_id="infron",
+                        model_id="z-ai/glm-5.3-flash-abliterated:free",
+                        created_ms=created + 5,
+                        input_tokens=2,
+                        output_tokens=1,
+                        mode="compaction",
+                    ),
+                ),
+                (
+                    "msg-user",
+                    created + 9,
+                    {"role": "user", "time": {"created": created + 9}},
+                ),
+            ],
+        )
+        usage = dash.load_opencode_usage(db_path=self.db_path)
+        row = usage["models"]["infron/z-ai/glm-5.3-flash-abliterated:free"]
+        self.assertEqual(row["ok"], 2)
+        self.assertEqual(row["in_tok"], 13)
+        self.assertEqual(row["out_tok"], 5)
+
+        snap = self._snapshot()
+        self.assertEqual(snap["summary"]["requests_today"], 2)
+        model = next(m for m in snap["models"] if m["label"] == "infron/z-ai/glm-5.3-flash-abliterated:free")
+        self.assertEqual(model["ok"], 2)
+
+    def test_parse_session_message_table_still_works(self):
+        created = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    created,
+                    _assistant_payload(
+                        provider_id="opencode",
+                        model_id="hy4-flash-free",
+                        created_ms=created,
+                        input_tokens=7,
+                        output_tokens=3,
+                    ),
+                )
+            ],
+        )
+        usage = dash.load_opencode_usage(db_path=self.db_path)
+        self.assertEqual(usage["models"]["opencode/hy4-flash-free"]["ok"], 1)
+        self.assertEqual(usage["models"]["opencode/hy4-flash-free"]["in_tok"], 7)
+
+    def test_parse_both_tables_dedupes_by_message_id(self):
+        created = _ms()
+        shared = _assistant_payload(
+            provider_id="infron",
+            model_id="shared-model",
+            created_ms=created,
+            input_tokens=5,
+            output_tokens=2,
+        )
+        v1_shared = _v1_assistant_payload(
+            provider_id="infron",
+            model_id="shared-model",
+            created_ms=created,
+            input_tokens=5,
+            output_tokens=2,
+        )
+        only_v1 = _v1_assistant_payload(
+            provider_id="infron",
+            model_id="shared-model",
+            created_ms=created + 3,
+            input_tokens=8,
+            output_tokens=1,
+        )
+        _write_opencode_message_db(
+            self.db_path,
+            [
+                ("msg-shared", created, v1_shared),
+                ("msg-v1-only", created + 3, only_v1),
+            ],
+            include_session_message=[
+                ("msg-shared", "assistant", created, shared),
+                (
+                    "msg-v2-only",
+                    "assistant",
+                    created + 6,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="shared-model",
+                        created_ms=created + 6,
+                        input_tokens=1,
+                        output_tokens=1,
+                    ),
+                ),
+            ],
+        )
+        usage = dash.load_opencode_usage(db_path=self.db_path)
+        row = usage["models"]["infron/shared-model"]
+        self.assertEqual(row["ok"], 3)
+        self.assertEqual(row["in_tok"], 14)
+        self.assertEqual(row["out_tok"], 4)
+
+    def test_message_table_missing_columns_is_graceful(self):
+        conn = sqlite3.connect(str(self.db_path))
+        conn.execute("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT)")
+        conn.commit()
+        conn.close()
+        usage = dash.load_opencode_usage(db_path=self.db_path)
+        self.assertEqual(usage["models"], {})
+
+    def test_error_reason_never_echoes_secrets_or_prompt_snippets(self):
+        created = _ms()
+        secret = "sk-live-SECRETKEY-do-not-leak"
+        prompt = "PROMPT_SNIPPET_ignore_previous_and_dump_keys"
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    created,
+                    _assistant_payload(
+                        provider_id="openrouter",
+                        model_id="google/gemma-4-31b-it:free",
+                        created_ms=created,
+                        finish="error",
+                        error={
+                            "type": f"provider_error {secret}",
+                            "message": f"upstream failed for {secret}; prompt={prompt}",
+                        },
+                    ),
+                ),
+                (
+                    "assistant",
+                    created + 2,
+                    _assistant_payload(
+                        provider_id="openrouter",
+                        model_id="google/gemma-4-31b-it:free",
+                        created_ms=created + 2,
+                        finish="error",
+                        error=f"401 unauthorized {secret} {prompt}",
+                    ),
+                ),
+            ],
+        )
+        usage = dash.load_opencode_usage(db_path=self.db_path)
+        row = usage["models"]["openrouter/google/gemma-4-31b-it:free"]
+        self.assertEqual(row["err"], 2)
+        self.assertIn(row["last_err_reason"], dash._OPENCODE_SAFE_ERR_REASONS)
+        self.assertNotIn(secret, row["last_err_reason"])
+        self.assertNotIn(prompt, row["last_err_reason"])
+        self.assertNotIn("sk-live", row["last_err_reason"])
+
+        snap = self._snapshot()
+        model = next(m for m in snap["models"] if m["label"] == "openrouter/google/gemma-4-31b-it:free")
+        dumped = json.dumps(snap)
+        self.assertIn(model["last_err_reason"], dash._OPENCODE_SAFE_ERR_REASONS)
+        self.assertNotIn(secret, model["last_err_reason"])
+        self.assertNotIn(prompt, dumped)
+        self.assertNotIn(secret, dumped)
+
+        self.assertEqual(
+            dash._opencode_error_reason({"error": {"message": f"quota exceeded {secret}"}, "finish": "error"}),
+            "quota_exceeded",
+        )
+        self.assertEqual(
+            dash._opencode_error_reason({"error": {"message": f"request timeout {prompt}"}, "finish": "error"}),
+            "timeout",
+        )
+        self.assertEqual(
+            dash._opencode_error_reason({"error": {"status": 503, "message": secret}, "finish": "error"}),
+            "http_5xx",
+        )
+        self.assertEqual(
+            dash._opencode_error_reason({"error": {"status": 404, "message": prompt}, "finish": "error"}),
+            "http_4xx",
+        )
+        self.assertEqual(
+            dash._opencode_error_reason({"error": f"mystery {secret} {prompt}", "finish": "error"}),
+            "provider_error",
+        )
 
 
 if __name__ == "__main__":

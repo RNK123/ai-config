@@ -16,8 +16,11 @@ if str(_REPO_SRC) not in sys.path:
 
 import catalog  # noqa: E402
 import go_sync  # noqa: E402
+import opencode_catalog  # noqa: E402
 import optimize  # noqa: E402
+import qualify  # noqa: E402
 import routes_sync  # noqa: E402
+import versions  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 ROUTES_TS = REPO_ROOT / "opencode" / "plugins" / "subagent-model-guard" / "routes.ts"
@@ -453,6 +456,176 @@ class DraftRealWorldCodingWeightTests(unittest.TestCase):
             optimize.draft_rank_score(profiles["tokenlab/DeepSeek-V4.1-Flash"]),
             optimize.draft_rank_score(profiles["groq/qwen/qwen3.8-27b"]),
         )
+
+
+class VersionSupersedeSyncGuardTests(unittest.TestCase):
+    def _savant_go_catalog(self) -> dict[str, dict]:
+        catalog_map = _go_catalog()
+        catalog_map["subq-savant-1.4"] = {
+            "tier": "eco",
+            "apis": ["responses"],
+            "featured": True,
+            "vision": True,
+            "tools": True,
+            "cost_in": 0.4,
+            "cost_out": 1.2,
+            "monthly_go_usd": 180,
+            "turns_5h": 3000,
+        }
+        catalog_map["subq-savant-1.5"]["turns_5h"] = 3000
+        catalog_map["subq-savant-1.5"]["monthly_go_usd"] = 180
+        return catalog_map
+
+    def test_qualify_queues_healthy_older_when_newer_peer_is_degraded(self) -> None:
+        profiles = {
+            "infron/demo-savant-1.5:free": {
+                "status": "degraded_temp",
+                "consecutive_failures": 1,
+                "latest_ok": False,
+                "runtime_degraded": True,
+            }
+        }
+        catalogs = {
+            "infron": {
+                "demo-savant-1.4:free": {"id": "demo-savant-1.4:free", "pricing": {"prompt": 0, "completion": 0}},
+                "demo-savant-1.5:free": {"id": "demo-savant-1.5:free", "pricing": {"prompt": 0, "completion": 0}},
+            }
+        }
+        opencode_data = {
+            "provider": {
+                "infron": {
+                    "models": {
+                        "demo-savant-1.5:free": {"name": "savant 1.5"},
+                    }
+                }
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "candidate-cache.json"
+            with (
+                mock.patch.object(qualify, "CACHE_PATH", cache_path),
+                mock.patch.object(qualify, "load_candidate_cache", return_value={}),
+                mock.patch.object(versions, "load_go_supersede_metadata", return_value={}),
+                mock.patch.object(opencode_catalog, "load_opencode_catalog", return_value={}),
+                mock.patch.object(opencode_catalog, "get_go_models", return_value={}),
+            ):
+                _http, _zen, notes = catalog._qualify_new_candidates(
+                    opencode_data=opencode_data,
+                    catalogs=catalogs,
+                    errors={},
+                    zen_live=[],
+                    env_models={},
+                    bench_profiles=profiles,
+                    dry_run=True,
+                    max_qualify=6,
+                )
+        joined = "\n".join(notes)
+        self.assertIn("infron/demo-savant-1.4:free", joined)
+
+        healthy_newer = {
+            "infron/demo-savant-1.5:free": {
+                "status": "healthy",
+                "consecutive_failures": 0,
+                "latest_ok": True,
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "candidate-cache.json"
+            with (
+                mock.patch.object(qualify, "CACHE_PATH", cache_path),
+                mock.patch.object(qualify, "load_candidate_cache", return_value={}),
+                mock.patch.object(versions, "load_go_supersede_metadata", return_value={}),
+                mock.patch.object(opencode_catalog, "load_opencode_catalog", return_value={}),
+                mock.patch.object(opencode_catalog, "get_go_models", return_value={}),
+            ):
+                _http, _zen, notes_healthy = catalog._qualify_new_candidates(
+                    opencode_data=opencode_data,
+                    catalogs=catalogs,
+                    errors={},
+                    zen_live=[],
+                    env_models={},
+                    bench_profiles=healthy_newer,
+                    dry_run=True,
+                    max_qualify=6,
+                )
+        self.assertNotIn("infron/demo-savant-1.4:free", "\n".join(notes_healthy))
+
+    def test_sync_free_dry_run_names_dropped_superseded_models(self) -> None:
+        go_models = self._savant_go_catalog()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_path = tmp_path / "free-router.env"
+            oc_path = tmp_path / "opencode.json"
+            cp_path = tmp_path / "cordis.patch.yml"
+            env_path.write_text(
+                "OPENCODE_FALLBACK_MODELS=opencode-go/subq-savant-1.4,opencode-go/subq-savant-1.5,opencode-go/beam-contributor\n",
+                encoding="utf-8",
+            )
+            oc_before = json.dumps({"model": "opencode-go/beam-contributor", "provider": {}})
+            oc_path.write_text(oc_before, encoding="utf-8")
+            cp_path.write_text("[]\n", encoding="utf-8")
+            env_models = catalog._parse_env_models(env_path)
+            with (
+                mock.patch.object(catalog, "ENV_FILE", env_path),
+                mock.patch.object(catalog, "OPENCODE_JSON", oc_path),
+                mock.patch.object(catalog, "CORDIS_YML", cp_path),
+                mock.patch.object(catalog, "ROUTES_TS", tmp_path / "routes.ts"),
+                mock.patch.object(catalog, "DYNAMIC_ROUTES_JSON", tmp_path / "dynamic-routes.json"),
+                mock.patch.object(catalog, "_load_go_models_for_sync", return_value=go_models),
+                mock.patch.object(optimize, "load_history", return_value={"runs": []}),
+            ):
+                changes = catalog._sync_free_configs(
+                    opencode_data=json.loads(oc_before),
+                    cordis_docs=[],
+                    cordis_header="",
+                    catalogs={},
+                    errors={},
+                    zen_live=[],
+                    env_models=env_models,
+                    dry_run=True,
+                )
+            self.assertTrue(any("DROP superseded opencode-go/subq-savant-1.4" in c for c in changes))
+            self.assertEqual(oc_path.read_text(encoding="utf-8"), oc_before)
+            self.assertIn("opencode-go/subq-savant-1.4", env_path.read_text(encoding="utf-8"))
+
+    def test_check_sync_free_dry_run_never_mutates_opencode_json(self) -> None:
+        go_models = self._savant_go_catalog()
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_path = tmp_path / "free-router.env"
+            oc_path = tmp_path / "opencode.json"
+            cp_path = tmp_path / "cordis.patch.yml"
+            env_path.write_text(
+                "OPENCODE_FALLBACK_MODELS=opencode-go/beam-contributor\n",
+                encoding="utf-8",
+            )
+            original = {"model": "opencode-go/beam-contributor", "provider": {}}
+            oc_path.write_text(json.dumps(original), encoding="utf-8")
+            before = oc_path.read_bytes()
+            cp_path.write_text("[]\n", encoding="utf-8")
+
+            def fake_models(timeout=15, force=False):
+                data = json.loads(oc_path.read_text(encoding="utf-8"))
+                if "$schema" not in data:
+                    rewritten = {"$schema": "https://opencode.ai/config.json", **data}
+                    oc_path.write_text(json.dumps(rewritten, indent=2) + "\n", encoding="utf-8")
+                return [], []
+
+            with (
+                mock.patch.object(catalog, "ENV_FILE", env_path),
+                mock.patch.object(catalog, "OPENCODE_JSON", oc_path),
+                mock.patch.object(catalog, "CORDIS_YML", cp_path),
+                mock.patch.object(catalog, "ROUTES_TS", tmp_path / "routes.ts"),
+                mock.patch.object(catalog, "DYNAMIC_ROUTES_JSON", tmp_path / "dynamic-routes.json"),
+                mock.patch.object(catalog, "_load_go_models_for_sync", return_value=go_models),
+                mock.patch.object(catalog, "fetch_all_catalogs", return_value=({}, {}, None)),
+                mock.patch.object(optimize, "load_history", return_value={"runs": []}),
+                mock.patch.object(qualify, "list_opencode_models", side_effect=fake_models),
+            ):
+                catalog.run_check(sync_free=True, dry_run=True, return_changes=True)
+
+            self.assertEqual(oc_path.read_bytes(), before)
+            self.assertNotIn("$schema", json.loads(oc_path.read_text(encoding="utf-8")))
 
 
 if __name__ == "__main__":

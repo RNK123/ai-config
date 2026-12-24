@@ -397,11 +397,10 @@ def _qualify_new_candidates(
     if bench_profiles is None:
         try:
             import optimize as _ds_opt
-            known_bench: set[str] = set(_ds_opt.compute_rolling_profiles(_ds_opt.load_history()).keys())
+            bench_profiles = _ds_opt.compute_rolling_profiles(_ds_opt.load_history())
         except Exception:
-            known_bench = set()
-    else:
-        known_bench = set(bench_profiles.keys())
+            bench_profiles = {}
+    known_bench = set((bench_profiles or {}).keys())
 
     http_unbenched: list[tuple[str, str, dict[str, Any]]] = []
     http_new: list[tuple[str, str, dict[str, Any]]] = []
@@ -428,7 +427,9 @@ def _qualify_new_candidates(
                 if lbl in known_bench:
                     continue
             else:
-                if ds_qualify.should_skip_candidate(pname, mid, active_configured):
+                if ds_qualify.should_skip_candidate(
+                    pname, mid, active_configured, profiles=bench_profiles
+                ):
                     continue
             if not recheck_rejected and ds_qualify.is_cache_fresh(cache.get(lbl), now):
                 continue
@@ -444,7 +445,9 @@ def _qualify_new_candidates(
     for lbl in zen_live:
         if lbl in configured_zen and lbl in known_bench:
             continue
-        if lbl not in configured_zen and ds_qualify.should_skip_candidate("opencode", lbl.split("/", 1)[1]):
+        if lbl not in configured_zen and ds_qualify.should_skip_candidate(
+            "opencode", lbl.split("/", 1)[1], profiles=bench_profiles
+        ):
             continue
         if not recheck_rejected and ds_qualify.is_cache_fresh(cache.get(lbl), now):
             continue
@@ -892,11 +895,14 @@ def _sync_free_configs(
             items = [x.strip() for x in v.strip().split(",") if x.strip()]
             orig = list(items)
             items = [x for x in items if x not in retired_labels]
+            go_meta = versions.load_go_supersede_metadata(go_models)
+            before_supersede = list(items)
             items = versions.drop_superseded_versions(
                 items,
                 profiles=profiles,
-                metadata=versions.load_go_supersede_metadata(go_models),
+                metadata=go_meta,
             )
+            dropped_superseded = [lbl for lbl in before_supersede if lbl not in items]
             if key == "OPENCODE_MODEL" and not items:
                 items = [rep_lbl]
                 changes.append(f"SWITCH free-router.env OPENCODE_MODEL -> {rep_lbl}")
@@ -916,13 +922,19 @@ def _sync_free_configs(
                 retired=retired_labels,
                 add_missing=True,
             )
+            before_supersede = list(items)
             items = versions.drop_superseded_versions(
                 items,
                 profiles=profiles,
-                metadata=versions.load_go_supersede_metadata(go_models),
+                metadata=go_meta,
             )
+            for lbl in before_supersede:
+                if lbl not in items and lbl not in dropped_superseded:
+                    dropped_superseded.append(lbl)
             if items != orig:
                 env_changed = True
+                for lbl in dropped_superseded:
+                    changes.append(f"DROP superseded {lbl} from free-router.env {key}")
                 changes.append(f"UPDATE free-router.env {key}")
                 new_env_lines.append(f"{key}={','.join(items)}")
             else:
@@ -992,7 +1004,64 @@ def _sync_free_configs(
     return changes
 
 
+def _snapshot_opencode_json() -> tuple[bytes, int] | None:
+    try:
+        if not OPENCODE_JSON.is_file():
+            return None
+        st = OPENCODE_JSON.stat()
+        return OPENCODE_JSON.read_bytes(), int(st.st_mode)
+    except OSError:
+        return None
+
+
+def _restore_opencode_json(snapshot: tuple[bytes, int] | None) -> None:
+    if snapshot is None:
+        return
+    data, mode = snapshot
+    try:
+        current = OPENCODE_JSON.read_bytes() if OPENCODE_JSON.is_file() else None
+        if current == data:
+            return
+        OPENCODE_JSON.write_bytes(data)
+        try:
+            OPENCODE_JSON.chmod(mode)
+        except OSError:
+            pass
+    except OSError:
+        pass
+
+
 def run_check(
+    *,
+    days: int = 14,
+    max_in: float = 2.0,
+    max_out: float = 10.0,
+    sync_free: bool = False,
+    dry_run: bool = False,
+    qualify_new: bool = False,
+    recheck_rejected: bool = False,
+    max_qualify: int = 6,
+    return_changes: bool = False,
+) -> int | list[str]:
+    snapshot = _snapshot_opencode_json() if dry_run else None
+    try:
+        return _run_check_impl(
+            days=days,
+            max_in=max_in,
+            max_out=max_out,
+            sync_free=sync_free,
+            dry_run=dry_run,
+            qualify_new=qualify_new,
+            recheck_rejected=recheck_rejected,
+            max_qualify=max_qualify,
+            return_changes=return_changes,
+        )
+    finally:
+        if dry_run:
+            _restore_opencode_json(snapshot)
+
+
+def _run_check_impl(
     *,
     days: int = 14,
     max_in: float = 2.0,

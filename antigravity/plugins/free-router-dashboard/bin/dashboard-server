@@ -192,19 +192,119 @@ def _dashboard_provider_from_label(label: str) -> str:
     return "tokenlab"
 
 
-def _opencode_error_reason(payload: dict[str, Any]) -> str:
+_OPENCODE_SAFE_ERR_REASONS = frozenset(
+    {
+        "rate_limit",
+        "auth_error",
+        "quota_exceeded",
+        "timeout",
+        "http_5xx",
+        "http_4xx",
+        "provider_error",
+        "error",
+    }
+)
+
+
+def _opencode_error_blob(payload: dict[str, Any]) -> str:
+    """Collect classifier text only. Never returned to MCP callers."""
+    parts: list[str] = []
+
+    def _add(val: Any) -> None:
+        if val is None or isinstance(val, (dict, list, tuple)):
+            return
+        text = str(val).strip()
+        if text:
+            parts.append(text)
+
     err = payload.get("error")
-    raw = ""
     if isinstance(err, dict):
-        raw = str(err.get("type") or err.get("message") or "").strip()
-    elif isinstance(err, str):
-        raw = err.strip()
-    if not raw:
-        raw = str(payload.get("finish") or "error").strip() or "error"
-    low = raw.lower()
-    if "rate-limit" in low or "rate_limit" in low or "429" in low:
+        for key in ("type", "code", "name", "message", "status", "statusCode", "status_code"):
+            _add(err.get(key))
+        nested = err.get("error")
+        if isinstance(nested, dict):
+            for key in ("type", "code", "name", "message", "status", "statusCode"):
+                _add(nested.get(key))
+        else:
+            _add(nested)
+    else:
+        _add(err)
+    _add(payload.get("finish"))
+    return " ".join(parts)
+
+
+def _opencode_http_status(payload: dict[str, Any], blob: str) -> int | None:
+    err = payload.get("error")
+    candidates: list[Any] = []
+    if isinstance(err, dict):
+        candidates.extend(err.get(key) for key in ("status", "statusCode", "status_code", "code"))
+        nested = err.get("error")
+        if isinstance(nested, dict):
+            candidates.extend(nested.get(key) for key in ("status", "statusCode", "status_code", "code"))
+    for raw in candidates:
+        try:
+            val = int(str(raw).strip())
+        except (TypeError, ValueError):
+            continue
+        if 400 <= val <= 599:
+            return val
+    match = re.search(r"\b([45]\d\d)\b", blob)
+    if match:
+        return int(match.group(1))
+    return None
+
+
+def _opencode_error_reason(payload: dict[str, Any]) -> str:
+    """Map provider failures onto a bounded category token. Never echo raw error text."""
+    blob = _opencode_error_blob(payload)
+    low = blob.lower()
+    status = _opencode_http_status(payload, blob)
+
+    if (
+        status == 429
+        or "rate-limit" in low
+        or "rate_limit" in low
+        or "ratelimit" in low
+        or "too many requests" in low
+    ):
         return "rate_limit"
-    return raw
+    if any(
+        tok in low
+        for tok in (
+            "quota_exceeded",
+            "quota exceeded",
+            "insufficient_quota",
+            "insufficient quota",
+            "exceeded your current quota",
+            "billing",
+        )
+    ) or ("quota" in low and "rate" not in low):
+        return "quota_exceeded"
+    if status in (401, 403) or any(
+        tok in low
+        for tok in (
+            "unauthorized",
+            "unauthenticated",
+            "invalid api key",
+            "invalid_api_key",
+            "authentication",
+            "auth_error",
+            "forbidden",
+            "api key",
+            "apikey",
+        )
+    ):
+        return "auth_error"
+    if status in (408, 504) or "timeout" in low or "timed out" in low or "deadline" in low:
+        return "timeout"
+    if status is not None and 500 <= status <= 599:
+        return "http_5xx"
+    if status is not None and 400 <= status <= 499:
+        return "http_4xx"
+    err = payload.get("error")
+    if isinstance(err, dict) or (isinstance(err, str) and err.strip()):
+        return "provider_error"
+    return "error"
 
 
 def _parse_opencode_message(msg_type: str, time_created: Any, data_raw: Any) -> dict[str, Any] | None:
@@ -224,10 +324,15 @@ def _parse_opencode_message(msg_type: str, time_created: Any, data_raw: Any) -> 
     if not isinstance(payload, dict):
         return None
     model = payload.get("model")
-    if not isinstance(model, dict):
-        return None
-    provider_id = str(model.get("providerID") or "").strip().lower()
-    model_id = str(model.get("id") or "").strip()
+    if isinstance(model, dict):
+        provider_id = str(model.get("providerID") or model.get("providerId") or "").strip().lower()
+        model_id = str(model.get("id") or model.get("modelID") or "").strip()
+    else:
+        # OpenCode 1.18 native `message.data` stores providerID/modelID at the top level.
+        provider_id = str(payload.get("providerID") or payload.get("providerId") or "").strip().lower()
+        model_id = str(payload.get("modelID") or payload.get("modelId") or "").strip()
+        if not model_id and isinstance(model, str):
+            model_id = model.strip()
     if not provider_id or not model_id:
         return None
     label = f"{provider_id}/{model_id}"
@@ -332,17 +437,123 @@ def _accumulate_opencode_event(usage: dict[str, Any], event: dict[str, Any]) -> 
         mrow["sum_s"] = round(float(mrow.get("sum_s", 0.0)) + latency_s, 3)
 
 
+_OPENCODE_USAGE_TABLES = frozenset({"session_message", "message"})
+
+
+def _sqlite_table_names(conn: sqlite3.Connection) -> set[str]:
+    try:
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    except Exception:
+        return set()
+    names: set[str] = set()
+    for row in rows:
+        name = row[0] if not isinstance(row, sqlite3.Row) else row["name"]
+        if name:
+            names.add(str(name))
+    return names
+
+
+def _sqlite_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    if table not in _OPENCODE_USAGE_TABLES:
+        return set()
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except Exception:
+        return set()
+    cols: set[str] = set()
+    for row in rows:
+        name = row[1] if not isinstance(row, sqlite3.Row) else row["name"]
+        if name:
+            cols.add(str(name))
+    return cols
+
+
+def _decode_opencode_payload(data_raw: Any) -> dict[str, Any] | None:
+    if isinstance(data_raw, bytes):
+        try:
+            data_raw = data_raw.decode("utf-8", errors="replace")
+        except Exception:
+            return None
+    if not isinstance(data_raw, str) or not data_raw.strip():
+        return None
+    try:
+        payload = json.loads(data_raw)
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _opencode_row_type(msg_type: str, data_raw: Any) -> str:
+    typed = str(msg_type or "").strip().lower()
+    if typed in _OPENCODE_MSG_TYPES:
+        return typed
+    payload = _decode_opencode_payload(data_raw)
+    if not payload:
+        return typed
+    role = str(payload.get("role") or payload.get("type") or typed).strip().lower()
+    mode = str(payload.get("mode") or "").strip().lower()
+    if role == "compaction" or mode == "compaction" or payload.get("summary") is True:
+        return "compaction"
+    return role
+
+
+def _iter_opencode_usage_rows(conn: sqlite3.Connection) -> list[tuple[str, str, Any, Any]]:
+    """Return (msg_id, type, time_created, data) from whichever OpenCode tables exist."""
+    tables = _sqlite_table_names(conn)
+    rows: list[tuple[str, str, Any, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _remember(msg_id: str) -> bool:
+        if not msg_id:
+            return True
+        if msg_id in seen_ids:
+            return False
+        seen_ids.add(msg_id)
+        return True
+
+    if "session_message" in tables:
+        cols = _sqlite_table_columns(conn, "session_message")
+        if {"type", "time_created", "data"} <= cols:
+            id_expr = "id" if "id" in cols else "NULL"
+            try:
+                cur = conn.execute(
+                    f"SELECT {id_expr}, type, time_created, data FROM session_message WHERE type IN (?, ?)",
+                    _OPENCODE_MSG_TYPES,
+                )
+                for msg_id, msg_type, time_created, data_raw in cur:
+                    mid = str(msg_id or "").strip()
+                    if not _remember(mid):
+                        continue
+                    rows.append((mid, str(msg_type or ""), time_created, data_raw))
+            except Exception:
+                pass
+
+    if "message" in tables:
+        cols = _sqlite_table_columns(conn, "message")
+        if {"time_created", "data"} <= cols:
+            id_expr = "id" if "id" in cols else "NULL"
+            type_expr = "type" if "type" in cols else "NULL"
+            try:
+                cur = conn.execute(f"SELECT {id_expr}, {type_expr}, time_created, data FROM message")
+                for msg_id, msg_type, time_created, data_raw in cur:
+                    derived = _opencode_row_type(str(msg_type or ""), data_raw)
+                    if derived not in _OPENCODE_MSG_TYPES:
+                        continue
+                    mid = str(msg_id or "").strip()
+                    if not _remember(mid):
+                        continue
+                    rows.append((mid, derived, time_created, data_raw))
+            except Exception:
+                pass
+    return rows
+
+
 def _parse_opencode_db(path: Path) -> tuple[dict[str, Any], bool]:
     usage = _empty_opencode_usage()
     conn: sqlite3.Connection | None = None
     try:
         conn = _connect_opencode_db_ro(path)
-        cur = conn.cursor()
-        cur.execute(
-            "SELECT type, time_created, data FROM session_message WHERE type IN (?, ?)",
-            _OPENCODE_MSG_TYPES,
-        )
-        for msg_type, time_created, data_raw in cur:
+        for _msg_id, msg_type, time_created, data_raw in _iter_opencode_usage_rows(conn):
             try:
                 event = _parse_opencode_message(str(msg_type or ""), time_created, data_raw)
             except Exception:

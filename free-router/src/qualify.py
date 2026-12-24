@@ -80,6 +80,8 @@ def should_skip_candidate(
     provider: str,
     model_id: str,
     configured_provider_models: set[str] | None = None,
+    *,
+    profiles: dict[str, Any] | None = None,
 ) -> str | None:
     """Return a skip reason if candidate is obvious noise/redundant, else None."""
     mid_leaf = model_id.split("/")[-1]
@@ -96,7 +98,12 @@ def should_skip_candidate(
     if configured_provider_models:
         label = f"{provider}/{model_id}"
         peers = [f"{provider}/{mid}" for mid in configured_provider_models]
-        if versions.is_superseded_version(label, peers, metadata=versions.load_go_supersede_metadata()):
+        if versions.is_superseded_version(
+            label,
+            peers,
+            metadata=versions.load_go_supersede_metadata(),
+            profiles=profiles,
+        ):
             return "superseded_older_version"
     # Routeway hosts many identical 62K uncensored Gemma-4-26B RP clones; avoid clutter once >=2 exist.
     if (

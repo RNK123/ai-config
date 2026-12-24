@@ -131,10 +131,9 @@ def load_config() -> dict:
             str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["opencode-go"]),
         ),
         "DEEPSEEK_OPENCODE_GO_RPD": os.environ.get("DEEPSEEK_OPENCODE_GO_RPD", str(common.DEFAULT_PROVIDER_HARD_RPD_CAPS.get("opencode-go", 0))),
-        "DEEPSEEK_OPENCODE_GO_ALLOWLIST": os.environ.get(
-            "DEEPSEEK_OPENCODE_GO_ALLOWLIST",
-            ",".join(sorted(OPENCODE_GO_DEFAULT_ALLOWLIST)),
-        ),
+        # Leave unset (None) so `_opencode_go_allowlist` can consult the live catalog.
+        # An explicit env/file value remains a hard override.
+        "DEEPSEEK_OPENCODE_GO_ALLOWLIST": os.environ.get("DEEPSEEK_OPENCODE_GO_ALLOWLIST"),
         "DEEPSEEK_OPENROUTER_RPM": os.environ.get("DEEPSEEK_OPENROUTER_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["openrouter"])),
         "DEEPSEEK_OPENROUTER_PRIMARY_RPD": os.environ.get("DEEPSEEK_OPENROUTER_PRIMARY_RPD", str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["openrouter"])),
         "DEEPSEEK_OPENROUTER_PAID_RPM": os.environ.get("DEEPSEEK_OPENROUTER_PAID_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["openrouter_paid"])),
