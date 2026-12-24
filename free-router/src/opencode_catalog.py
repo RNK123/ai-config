@@ -36,6 +36,11 @@ NON_CHAT_APIS = frozenset({"embeddings", "systemone"})
 _MTIME_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
+def _resolve_catalog_path(cache_path: Path | None = None) -> Path:
+    """Resolve the catalog cache path at call time so tests can patch OPENCODE_CATALOG_PATH."""
+    return OPENCODE_CATALOG_PATH if cache_path is None else cache_path
+
+
 def _fetch_default(url: str, timeout: int) -> dict[str, Any]:
     import urllib.request
 
@@ -222,7 +227,8 @@ def classify_zen_free_model(raw: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def load_opencode_catalog(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str, Any]:
+def load_opencode_catalog(cache_path: Path | None = None) -> dict[str, Any]:
+    cache_path = _resolve_catalog_path(cache_path)
     key = str(cache_path)
     try:
         mtime = cache_path.stat().st_mtime
@@ -241,7 +247,8 @@ def load_opencode_catalog(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str,
     return data
 
 
-def refresh_opencode_catalog(*, force: bool = False, timeout: int = 12, cache_path: Path = OPENCODE_CATALOG_PATH, fetcher: Callable[[str, int], dict[str, Any]] | None = None) -> dict[str, Any]:
+def refresh_opencode_catalog(*, force: bool = False, timeout: int = 12, cache_path: Path | None = None, fetcher: Callable[[str, int], dict[str, Any]] | None = None) -> dict[str, Any]:
+    cache_path = _resolve_catalog_path(cache_path)
     fetch = fetcher or _fetch_default
     existing = load_opencode_catalog(cache_path)
     if not force and existing:
@@ -295,13 +302,13 @@ def refresh_opencode_catalog(*, force: bool = False, timeout: int = 12, cache_pa
     return payload
 
 
-def get_go_models(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str, dict[str, Any]]:
+def get_go_models(cache_path: Path | None = None) -> dict[str, dict[str, Any]]:
     cat = load_opencode_catalog(cache_path)
     gm = cat.get("go_models") if isinstance(cat, dict) else None
     return gm if isinstance(gm, dict) else {}
 
 
-def get_go_models_by_tier(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str, list[dict[str, Any]]]:
+def get_go_models_by_tier(cache_path: Path | None = None) -> dict[str, list[dict[str, Any]]]:
     tiers = {"off_quota": [], "eco": [], "pro": [], "reviewer": [], "heavy": []}
     for m in get_go_models(cache_path).values():
         t = m.get("tier", "heavy")
@@ -313,7 +320,7 @@ def get_go_models_by_tier(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str,
     return tiers
 
 
-def get_go_allowlist(cache_path: Path = OPENCODE_CATALOG_PATH) -> frozenset[str]:
+def get_go_allowlist(cache_path: Path | None = None) -> frozenset[str]:
     gm = get_go_models(cache_path)
     if gm:
         ids = {mid for mid, m in gm.items() if m.get("tier") in ("off_quota", "eco", "pro")}
@@ -321,14 +328,14 @@ def get_go_allowlist(cache_path: Path = OPENCODE_CATALOG_PATH) -> frozenset[str]
     return OPENCODE_GO_DEFAULT_ALLOWLIST
 
 
-def get_go_off_quota_ids(cache_path: Path = OPENCODE_CATALOG_PATH) -> frozenset[str]:
+def get_go_off_quota_ids(cache_path: Path | None = None) -> frozenset[str]:
     gm = get_go_models(cache_path)
     if gm:
         return frozenset(mid for mid, m in gm.items() if m.get("tier") == "off_quota")
     return OPENCODE_GO_OFF_QUOTA_DEFAULT
 
 
-def get_zen_free_metadata(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str, dict[str, Any]]:
+def get_zen_free_metadata(cache_path: Path | None = None) -> dict[str, dict[str, Any]]:
     cat = load_opencode_catalog(cache_path)
     zen = cat.get("zen_free_models") if isinstance(cat, dict) else None
     out = {}
@@ -338,7 +345,7 @@ def get_zen_free_metadata(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str,
     return out
 
 
-def get_canonical_id_map(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str, str]:
+def get_canonical_id_map(cache_path: Path | None = None) -> dict[str, str]:
     out: dict[str, str] = {}
     for mid, m in get_go_models(cache_path).items():
         if m.get("canonical_id"):
@@ -352,7 +359,7 @@ def get_canonical_id_map(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str, 
     return out
 
 
-def get_go_model_info(label_or_id: str, cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str, Any] | None:
+def get_go_model_info(label_or_id: str, cache_path: Path | None = None) -> dict[str, Any] | None:
     gm = get_go_models(cache_path)
     key = label_or_id
     if key.startswith("opencode-go/"):
@@ -458,7 +465,7 @@ def get_go_peak_multiplier(
     label_or_id: str,
     *,
     now: float | None = None,
-    cache_path: Path = OPENCODE_CATALOG_PATH,
+    cache_path: Path | None = None,
 ) -> float:
     """Return active cost multiplier (>1.0 during peak hours) for an OpenCode Go model."""
     info = get_go_model_info(label_or_id, cache_path=cache_path)
@@ -472,7 +479,7 @@ def get_go_peak_multiplier(
     return 1.0
 
 
-def get_go_peak_multipliers_map(cache_path: Path = OPENCODE_CATALOG_PATH) -> dict[str, list[dict[str, Any]]]:
+def get_go_peak_multipliers_map(cache_path: Path | None = None) -> dict[str, list[dict[str, Any]]]:
     """Return {opencode-go/<id>: [multiplier rules]} for models with peak schedules."""
     out: dict[str, list[dict[str, Any]]] = {}
     for mid, info in get_go_models(cache_path).items():
