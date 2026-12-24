@@ -87,7 +87,15 @@ import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "no
 import { dirname, join } from "node:path"
 import { CAPPED_PROVIDERS, INFERAFT_FREE_MODELS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
 import { getGoPeakMultiplier, readDynamicRoutes, STATIC_ROUTE_OVERLAY, type DynamicRouteOverlay } from "./dynamic-routes.ts"
-import { NORMAL_PACING, readQuotaPacing } from "./quota.ts"
+import { NORMAL_PACING, knownResetMsForProvider, readQuotaPacing } from "./quota.ts"
+import {
+  DEFAULT_LATENCY_STATS_PATH,
+  DEFAULT_OPENCODE_DB_PATH,
+  HIGH_VOLUME_AGENTS,
+  LAST_RESORT_GO,
+  LatencyTracker,
+  rankAdaptiveRoutes,
+} from "./adaptive-routes.ts"
 
 const LOG_PREFIX = "[subagent-model-guard]"
 const DEFAULT_CONFIG_PATH = `${process.env.HOME ?? ""}/.config/opencode/opencode.json`
@@ -108,8 +116,10 @@ const OVERLOAD_COOLDOWN_STEPS_MS = [60_000, 120_000, 300_000, 600_000] as const
 const MAX_OVERLOAD_COOLDOWN_MS = 600_000
 const OVERLOAD_RETRY_DELAY_MS = 250
 const HARD_LIMIT_DEFAULT_MS = 3_600_000
-const APINEX_402_COOLDOWN_MS = 3_600_000
+const APINEX_402_COOLDOWN_MS = 18 * 3_600_000
+const ZEN_GO_ACTIVE_RECHECK_MS = 12 * 3_600_000
 const MODEL_UNAVAILABLE_COOLDOWN_MS = 21_600_000
+const GROQ_SHORT_LIMIT_DEFAULT_MS = 60_000
 const MAX_TRACKED_SESSIONS = 500
 const MAX_ACTIVE_ENTRIES = 500
 const RECENT_ENDED_TTL_MS = 30_000
@@ -214,12 +224,68 @@ function detectZenFreeLimitError(err: any, childProvider?: string): { retryAfter
     const m = combined.match(/retryafterms["']?\s*[:=]\s*(\d+)/)
     if (m) retryAfterMs = Number(m[1])
   }
-  const clampedMs =
-    retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0
-      ? Math.max(MIN_ZEN_COOLDOWN_MS, Math.min(MAX_ZEN_COOLDOWN_MS, Math.round(retryAfterMs)))
+  const serverMs =
+    retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? Math.round(retryAfterMs) : 0
+  const clampedMs = isGoActiveZenLimit
+    ? Math.max(serverMs, ZEN_GO_ACTIVE_RECHECK_MS)
+    : serverMs > 0
+      ? Math.max(MIN_ZEN_COOLDOWN_MS, serverMs)
       : DEFAULT_ZEN_COOLDOWN_MS
   const reason = isGoActiveZenLimit ? "provider.go-active / FreeLimitGoActiveError" : "opencode-zen-429"
   return { retryAfterMs: clampedMs, reason }
+}
+
+function parseDurationToMs(raw: string): number | undefined {
+  const s = String(raw || "").trim().toLowerCase()
+  if (!s) return undefined
+  const unitMs: Record<string, number> = {
+    ms: 1,
+    millisecond: 1,
+    milliseconds: 1,
+    s: 1000,
+    sec: 1000,
+    secs: 1000,
+    second: 1000,
+    seconds: 1000,
+    m: 60_000,
+    min: 60_000,
+    mins: 60_000,
+    minute: 60_000,
+    minutes: 60_000,
+    h: 3_600_000,
+    hr: 3_600_000,
+    hrs: 3_600_000,
+    hour: 3_600_000,
+    hours: 3_600_000,
+    d: 86_400_000,
+    day: 86_400_000,
+    days: 86_400_000,
+  }
+  const parts = [...s.matchAll(/(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)/g)]
+  if (parts.length > 0) {
+    let total = 0
+    for (const part of parts) total += Number(part[1]) * (unitMs[part[2]] ?? 1000)
+    return total > 0 ? total : undefined
+  }
+  const num = Number(s)
+  if (!Number.isFinite(num) || num <= 0) return undefined
+  if (num > 1e12) return Math.max(0, num - Date.now())
+  if (num > 1e9) return Math.max(0, num * 1000 - Date.now())
+  return num * 1000
+}
+
+function headerValue(headers: any, name: string): string | undefined {
+  if (!headers) return undefined
+  if (typeof headers.get === "function") {
+    const got = headers.get(name) ?? headers.get(name.toLowerCase())
+    return got == null ? undefined : String(got)
+  }
+  if (typeof headers === "object") {
+    for (const [k, v] of Object.entries(headers)) {
+      if (String(k).toLowerCase() === name.toLowerCase() && v != null) return String(v)
+    }
+  }
+  return undefined
 }
 
 function collectErrorSignals(err: any): { combined: string; status?: number; retryAfterMs?: number } {
@@ -241,6 +307,26 @@ function collectErrorSignals(err: any): { combined: string; status?: number; ret
     if (typeof cur.retryAfterMs === "number" && Number.isFinite(cur.retryAfterMs) && cur.retryAfterMs > 0) {
       retryAfterMs = retryAfterMs ?? cur.retryAfterMs
     }
+    const headers = cur.headers ?? cur.response?.headers
+    const retryAfterHdr = headerValue(headers, "retry-after")
+    if (retryAfterHdr && retryAfterMs === undefined) {
+      const parsed = parseDurationToMs(retryAfterHdr)
+      if (parsed && parsed > 0) retryAfterMs = parsed
+    }
+    for (const resetHdr of [
+      "x-ratelimit-reset-requests",
+      "x-ratelimit-reset-tokens",
+      "x-ratelimit-reset-day",
+      "x-ratelimit-reset",
+      "x-ratelimit-reset-requests-day",
+    ]) {
+      const raw = headerValue(headers, resetHdr)
+      if (raw) chunks.push(`${resetHdr}: ${raw}`)
+      if (raw && retryAfterMs === undefined) {
+        const parsed = parseDurationToMs(raw)
+        if (parsed && parsed > 0) retryAfterMs = parsed
+      }
+    }
     if (cur.response && typeof cur.response === "object") {
       if (typeof cur.response.body === "string" && cur.response.body) chunks.push(cur.response.body)
       else if (cur.response.body && typeof cur.response.body === "object") {
@@ -255,9 +341,18 @@ function collectErrorSignals(err: any): { combined: string; status?: number; ret
     cur = cur.cause ?? cur.error
   }
   const combined = chunks.join(" | ")
+  const low = combined.toLowerCase()
   if (retryAfterMs === undefined) {
-    const m = combined.toLowerCase().match(/retryafterms["']?\s*[:=]\s*(\d+)/)
+    const m = low.match(/retryafterms["']?\s*[:=]\s*(\d+)/)
     if (m) retryAfterMs = Number(m[1])
+  }
+  if (retryAfterMs === undefined) {
+    const m = low.match(/retry-after["']?\s*[:=]\s*([^\s,;]+)/)
+    if (m) retryAfterMs = parseDurationToMs(m[1])
+  }
+  if (retryAfterMs === undefined) {
+    const m = low.match(/(?:try\s+again|retry)\s+(?:after|in)\s+(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)?/)
+    if (m) retryAfterMs = parseDurationToMs(`${m[1]}${m[2] || "s"}`)
   }
   return { combined, status, retryAfterMs }
 }
@@ -339,7 +434,7 @@ function classifyRetryError(err: any, route: ParsedRoute): RetryErrorClass | nul
         ((low.includes("5h") || low.includes("5-hour") || low.includes("5 hour") || low.includes("per 5 hours")) &&
           (low.includes("limit") || low.includes("quota") || low.includes("usage")))))
   if (goQuota) {
-    return { kind: "hard", providerWide: false, coolMeteredGo: true, reason: "opencode-go-quota", retryAfterMs: retry || HARD_LIMIT_DEFAULT_MS }
+    return { kind: "hard", providerWide: false, coolMeteredGo: true, reason: "opencode-go-quota", retryAfterMs: retry }
   }
   const zen = detectZenFreeLimitError(err, route.provider)
   if (zen) {
@@ -358,7 +453,7 @@ function classifyRetryError(err: any, route: ParsedRoute): RetryErrorClass | nul
       providerWide: accountLevel,
       coolMeteredGo: false,
       reason: "http_402",
-      retryAfterMs: retry || (route.provider === "apinex" ? APINEX_402_COOLDOWN_MS : HARD_LIMIT_DEFAULT_MS),
+      retryAfterMs: retry || (route.provider === "apinex" || low.includes("top up") || low.includes("top-up") ? APINEX_402_COOLDOWN_MS : HARD_LIMIT_DEFAULT_MS),
     }
   }
   if (is404) {
@@ -374,6 +469,8 @@ function classifyRetryError(err: any, route: ParsedRoute): RetryErrorClass | nul
     low.includes("daily") ||
     low.includes("requests per day") ||
     /\brpd\b/.test(low) ||
+    /\btpd\b/.test(low) ||
+    /\btpm\b/.test(low) ||
     low.includes("tokens per day") ||
     low.includes("token-window") ||
     low.includes("token window") ||
@@ -386,27 +483,56 @@ function classifyRetryError(err: any, route: ParsedRoute): RetryErrorClass | nul
     low.includes("free-limit") ||
     low.includes("free limit") ||
     (is429 && (low.includes("quota") || low.includes("limit reached")))
+  const groqDaily =
+    route.provider === "groq" &&
+    (low.includes("per day") ||
+      low.includes("rpd") ||
+      low.includes("tpd") ||
+      low.includes("tokens per day") ||
+      low.includes("requests per day") ||
+      low.includes("daily"))
+  const groqShort =
+    route.provider === "groq" &&
+    is429 &&
+    !groqDaily &&
+    (low.includes("tpm") ||
+      low.includes("rpm") ||
+      low.includes("per minute") ||
+      low.includes("tokens per min") ||
+      low.includes("rate limit") ||
+      true)
+  if (route.provider === "groq" && is429) {
+    return {
+      kind: "hard",
+      providerWide: true,
+      coolMeteredGo: false,
+      reason: groqDaily ? "groq-daily-limit" : "groq-short-limit",
+      retryAfterMs: retry,
+    }
+  }
   if (hardQuota) {
     const providerWide =
       route.provider === "inferaft" ||
       route.provider === "groq" ||
       route.provider === "opencode" ||
       route.provider === "apinex" ||
+      route.provider === "routeway" ||
+      route.provider === "tokenlab" ||
       ((route.provider === "openrouter" || route.provider === "infron") &&
         (route.key.endsWith(":free") || low.includes("daily") || low.includes("rpd") || low.includes("per day")))
     return {
       kind: "hard",
       providerWide,
       coolMeteredGo: route.provider === "opencode-go",
-      reason: "hard-quota",
-      retryAfterMs: retry || HARD_LIMIT_DEFAULT_MS,
+      reason: groqDaily ? "groq-daily-limit" : "hard-quota",
+      retryAfterMs: retry,
     }
   }
   if (route.provider === "inferaft" && is429) {
-    return { kind: "hard", providerWide: true, coolMeteredGo: false, reason: "inferaft-rate-limit", retryAfterMs: retry || HARD_LIMIT_DEFAULT_MS }
+    return { kind: "hard", providerWide: true, coolMeteredGo: false, reason: "inferaft-rate-limit", retryAfterMs: retry }
   }
-  if (route.provider === "groq" && is429) {
-    return { kind: "hard", providerWide: true, coolMeteredGo: false, reason: "groq-shared-limit", retryAfterMs: retry || HARD_LIMIT_DEFAULT_MS }
+  if (groqShort && is429) {
+    return { kind: "hard", providerWide: true, coolMeteredGo: false, reason: "groq-short-limit", retryAfterMs: retry }
   }
   const is5xx = (typeof status === "number" && status >= 500 && status <= 599) || /\bhttp\s*5\d\d\b/.test(low)
   const isTransport =
@@ -615,13 +741,98 @@ export default {
     const dynamicRoutes = options.dynamicRoutes !== false
     const dynamicRoutesPath = typeof options.dynamicRoutesPath === "string" && options.dynamicRoutesPath ? options.dynamicRoutesPath : undefined
     const configPath = typeof options.configPath === "string" && options.configPath ? options.configPath : DEFAULT_CONFIG_PATH
+    const latencyStatsPath =
+      typeof options.latencyStatsPath === "string"
+        ? options.latencyStatsPath || undefined
+        : dynamicQuota
+          ? DEFAULT_LATENCY_STATS_PATH
+          : undefined
+    const opencodeDbPath =
+      typeof options.opencodeDbPath === "string"
+        ? options.opencodeDbPath || undefined
+        : dynamicQuota
+          ? DEFAULT_OPENCODE_DB_PATH
+          : undefined
+    const latencyTracker = options.latencyTracker instanceof LatencyTracker ? options.latencyTracker : new LatencyTracker()
+    if (options.latencySamples && typeof options.latencySamples === "object") {
+      latencyTracker.ingestPersisted({ models: options.latencySamples })
+    }
 
     function currentPacing() {
       return dynamicQuota ? readQuotaPacing(quotaStatePath) : NORMAL_PACING
     }
 
+    function resolveHardCooldownMs(classified: RetryErrorClass, route: ParsedRoute, err: any, now = Date.now()): number {
+      const serverMs = classified.retryAfterMs > 0 ? classified.retryAfterMs : 0
+      if (serverMs > 0 && classified.reason !== "provider.go-active / FreeLimitGoActiveError") return serverMs
+      const pacing = currentPacing()
+      const hint = `${classified.reason} ${collectErrorSignals(err).combined}`
+      const knownMs = knownResetMsForProvider(pacing, route.provider, now, hint)
+      if (classified.reason === "provider.go-active / FreeLimitGoActiveError") {
+        return Math.max(serverMs, knownMs, pacing.goActive ? ZEN_GO_ACTIVE_RECHECK_MS : DEFAULT_ZEN_COOLDOWN_MS)
+      }
+      if (knownMs > 0) return knownMs
+      if (classified.reason === "groq-short-limit") return serverMs || GROQ_SHORT_LIMIT_DEFAULT_MS
+      if (classified.reason === "http_402" && route.provider === "apinex") return APINEX_402_COOLDOWN_MS
+      if (classified.reason === "http_404") return MODEL_UNAVAILABLE_COOLDOWN_MS
+      if (
+        classified.reason === "hard-quota" ||
+        classified.reason === "groq-daily-limit" ||
+        classified.reason === "opencode-go-quota" ||
+        classified.reason === "inferaft-rate-limit"
+      ) {
+        if (classified.reason === "hard-quota" || classified.reason === "groq-daily-limit") {
+          const midnight = Date.UTC(
+            new Date(now).getUTCFullYear(),
+            new Date(now).getUTCMonth(),
+            new Date(now).getUTCDate() + 1,
+          )
+          if (
+            route.provider === "openrouter" ||
+            route.provider === "infron" ||
+            route.provider === "routeway" ||
+            classified.reason === "groq-daily-limit" ||
+            hint.toLowerCase().includes("daily")
+          ) {
+            return Math.max(60_000, midnight - now)
+          }
+        }
+        const tw = pacing.tokenWindows?.[route.provider]
+        if (tw?.deferUntil && tw.deferUntil * 1000 > now) return Math.round(tw.deferUntil * 1000 - now)
+      }
+      return HARD_LIMIT_DEFAULT_MS
+    }
+
     function currentOverlay(): DynamicRouteOverlay {
       return dynamicRoutes ? readDynamicRoutes(dynamicRoutesPath) : STATIC_ROUTE_OVERLAY
+    }
+
+    function refreshLatencySources(now = Date.now()) {
+      if (latencyStatsPath) latencyTracker.loadFile(latencyStatsPath, now)
+      if (opencodeDbPath) latencyTracker.ingestOpenCodeDb(opencodeDbPath, now)
+    }
+
+    function adaptiveContext(agent: string, overlay: DynamicRouteOverlay, pacing: ReturnType<typeof currentPacing>, now: number) {
+      refreshLatencySources(now)
+      const inferaft = pacing.tokenWindows?.inferaft
+      return {
+        agent,
+        mode: pacing.mode,
+        paceLimited: pacing.paceLimited,
+        goActive: pacing.goActive === true,
+        zenBlocked: Boolean(activeZenCooldown(now)),
+        inferaftBlocked: Boolean(inferaft?.hardBlock || inferaft?.demotePrimary),
+        nowMs: now,
+        peakMultiplier: (routeKey: string) => getGoPeakMultiplier(routeKey, overlay, now),
+        slowDemoted: (routeKey: string) => latencyTracker.isSlowDemoted(routeKey, now),
+      }
+    }
+
+    function rankPoolForAgent(agent: string, pool: readonly string[], overlay: DynamicRouteOverlay, pacing: ReturnType<typeof currentPacing>, now: number): string[] {
+      if (!HIGH_VOLUME_AGENTS.has(agent) && agent !== "vision") {
+        return rankAdaptiveRoutes(pool, { ...adaptiveContext(agent, overlay, pacing, now), agent })
+      }
+      return rankAdaptiveRoutes(pool, adaptiveContext(agent, overlay, pacing, now))
     }
 
     type DiskCooldown = { until: number; reason: string; streak?: number }
@@ -1194,24 +1405,18 @@ export default {
         if (p.provider !== "opencode-go" || overlay.goOffQuotaKeys.has(p.key)) return 0
         return getGoPeakMultiplier(p.key, overlay) > 1 ? 1 : 0
       }
+      const nowRank = Date.now()
+      const adaptive = rankPoolForAgent(agent, rawPool, overlay, pacing, nowRank)
       const pool =
         pacing.mode === "burn" || pacing.mode === "burn_heavy"
-          ? [...rawPool].sort((a, b) => {
+          ? [...adaptive].sort((a, b) => {
               const pa = parseRoute(a)
               const pb = parseRoute(b)
               const ra = pa && pa.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pa.key) ? peakPenalty(a) : 2
               const rb = pb && pb.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pb.key) ? peakPenalty(b) : 2
               return ra - rb
             })
-          : pacing.mode === "conserve"
-            ? [...rawPool].sort((a, b) => {
-                const pa = parseRoute(a)
-                const pb = parseRoute(b)
-                const ra = pa && pa.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pa.key) ? 1 + peakPenalty(a) : 0
-                const rb = pb && pb.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pb.key) ? 1 + peakPenalty(b) : 0
-                return ra - rb
-              })
-            : [...rawPool].sort((a, b) => peakPenalty(a) - peakPenalty(b))
+          : [...adaptive].sort((a, b) => peakPenalty(a) - peakPenalty(b))
       const seen = new Set<string>()
       const out: string[] = []
       const nowAlts = Date.now()
@@ -1224,13 +1429,16 @@ export default {
         if (excludeProviders.has(parsed.provider)) continue
         if (pacing.tokenWindows?.[parsed.provider]?.hardBlock) continue
         const isGoQuota = parsed.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(parsed.key)
-        if (opts.skipGoQuota && isGoQuota) continue
+        const lastResortGo = parsed.key === LAST_RESORT_GO
+        if (opts.skipGoQuota && isGoQuota && !lastResortGo) continue
         if (
           (pacing.mode === "conserve" || pacing.paceLimited) &&
           isGoQuota &&
+          !lastResortGo &&
           (pacing.rateLimited || pacing.paceLimited || overlay.goProKeys.has(parsed.key) || getGoPeakMultiplier(parsed.key, overlay) > 1)
         )
           continue
+        if ((pacing.mode === "conserve" || pacing.paceLimited) && lastResortGo && out.length > 0) continue
         const dedupKey = parsed.provider === "opencode-go" && overlay.goOffQuotaKeys.has(parsed.key) ? "opencode-go-free" : parsed.provider
         if (seen.has(dedupKey)) continue
         const allowedKeys = overlay.agentFreeKeys[agent]
@@ -1295,18 +1503,7 @@ export default {
       const overlay = currentOverlay()
       const rawPool = overlay.suggestionPools[agent] ?? overlay.freeUnionRoutes
       const pacing = currentPacing()
-      const ranked = [...rawPool].sort((a, b) => {
-        const pa = parseRoute(a)
-        const pb = parseRoute(b)
-        const score = (p: ParsedRoute | undefined) => {
-          if (!p) return 9
-          if (p.provider === "opencode-go" && overlay.goOffQuotaKeys.has(p.key)) return 0
-          if (p.provider !== "opencode-go" && overlay.freeKeys.has(p.key) && p.provider !== "opencode") return 1
-          if (p.provider === "opencode-go") return 2
-          return 3
-        }
-        return score(pa) - score(pb)
-      })
+      const ranked = rankPoolForAgent(agent, rawPool, overlay, pacing, now)
       for (const candidate of ranked) {
         const parsed = parseRoute(candidate)
         if (!parsed) continue
@@ -1314,12 +1511,15 @@ export default {
         if (activeProviderCooldown(parsed.provider, now)) continue
         if (activeModelCooldown(parsed.key, now)) continue
         if (pacing.tokenWindows?.[parsed.provider]?.hardBlock) continue
+        if (parsed.provider === "opencode" && activeZenCooldown(now)) continue
         if (!routeAllowedForAgent(agent, parsed)) continue
         if (classifyRoute(parsed, overlay).kind !== "free-known" && classifyRoute(parsed, overlay).kind !== "paid-p1") continue
         const isGoQuota = parsed.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(parsed.key)
+        const lastResortGo = parsed.key === LAST_RESORT_GO
         if (
           (pacing.mode === "conserve" || pacing.paceLimited) &&
           isGoQuota &&
+          !lastResortGo &&
           (pacing.rateLimited || pacing.paceLimited || overlay.goProKeys.has(parsed.key) || getGoPeakMultiplier(parsed.key, overlay) > 1)
         )
           continue
@@ -1577,14 +1777,60 @@ export default {
       if (followUpSessionID) {
         const now = Date.now()
         pruneActive(now)
-        const followRoute = parseRoute(input.model)
-        if (isModelProvided(input.model)) {
-          if (!followRoute) {
-            throw new Error(
-              `[subagent-model-guard] Modèle invalide "${String(input.model)}" sur follow-up : utilise le format exact "provider/model".`,
+        let followRoute = parseRoute(input.model)
+        if (isModelProvided(input.model) && !followRoute) {
+          throw new Error(
+            `[subagent-model-guard] Modèle invalide "${String(input.model)}" sur follow-up : utilise le format exact "provider/model".`,
+          )
+        }
+        const actId = childToActive.get(followUpSessionID)
+        const actEntry = actId ? active.find((e) => e.id === actId) : undefined
+        if (!followRoute && actEntry) followRoute = parseRoute(actEntry.route)
+        if (!followRoute) followRoute = await sessionModelRoute(followUpSessionID)
+        const followBlocked = Boolean(
+          followRoute &&
+            (activeProviderCooldown(followRoute.provider, now) ||
+              activeModelCooldown(followRoute.key, now) ||
+              currentPacing().tokenWindows?.[followRoute.provider]?.hardBlock ||
+              (followRoute.provider === "opencode" && activeZenCooldown(now))),
+        )
+        if (followRoute && followBlocked) {
+          const replacement = pickHealthyAlternative(agent, new Set([followRoute.key]), now)
+          if (replacement) {
+            rewriteSpawnModel(event, input, replacement)
+            followRoute = replacement
+            if (typeof ctx?.session?.switchModel === "function") {
+              try {
+                await ctx.session.switchModel({ sessionID: followUpSessionID, model: modelRefFromRoute(replacement) })
+              } catch (error) {
+                logWarn("follow-up switchModel failed", errorMessage(error))
+              }
+            }
+            logInfo(
+              "follow-up-reroute",
+              `session=${sessionKey}`,
+              `agent=${agent}`,
+              `childSession=${followUpSessionID}`,
+              `to=${replacement.display}`,
             )
           }
-          enforceRoutePolicy(agent, followRoute)
+        }
+        if (followRoute) {
+          try {
+            enforceRoutePolicy(agent, followRoute)
+          } catch (error) {
+            const replacement = pickHealthyAlternative(agent, new Set([followRoute.key]), now)
+            if (!replacement) throw error
+            rewriteSpawnModel(event, input, replacement)
+            followRoute = replacement
+            if (typeof ctx?.session?.switchModel === "function") {
+              try {
+                await ctx.session.switchModel({ sessionID: followUpSessionID, model: modelRefFromRoute(replacement) })
+              } catch (switchError) {
+                logWarn("follow-up switchModel failed", errorMessage(switchError))
+              }
+            }
+          }
         }
         const usedFollowUps = followUpCounts.get(followUpSessionID) ?? 0
         if (usedFollowUps >= maxFollowUpsPerChild) {
@@ -1901,7 +2147,7 @@ export default {
             const stored = reg.modelCooldowns.get(route.key)
             if (stored) stored.streak = streak
           } else {
-            const cooldownMs = classified.retryAfterMs > 0 ? classified.retryAfterMs : HARD_LIMIT_DEFAULT_MS
+            const cooldownMs = resolveHardCooldownMs(classified, route, err, now)
             const overlay = currentOverlay()
             const skipOffQuotaGo = classified.coolMeteredGo && overlay.goOffQuotaKeys.has(route.key)
             if (!skipOffQuotaGo) recordModelCooldown(route.key, cooldownMs, classified.reason, now, false)
@@ -1981,7 +2227,7 @@ export default {
             if (classified?.kind === "transient") {
               recordModelOverloadCooldown(failedRoute.key, classified.retryAfterMs)
             } else if (classified?.kind === "hard") {
-              const cooldownMs = classified.retryAfterMs > 0 ? classified.retryAfterMs : HARD_LIMIT_DEFAULT_MS
+              const cooldownMs = resolveHardCooldownMs(classified, failedRoute, failErr, Date.now())
               recordModelCooldown(failedRoute.key, cooldownMs, classified.reason)
               if (classified.providerWide) recordProviderCooldown(failedRoute.provider, cooldownMs, classified.reason)
               if (classified.coolMeteredGo) coolMeteredGoModels(cooldownMs, classified.reason)
@@ -1989,6 +2235,12 @@ export default {
           }
         }
         if (TERMINAL_SESSION_EVENTS.has(type)) {
+          const actId = childToActive.get(sessionID)
+          const actEntry = actId ? active.find((e) => e.id === actId) : undefined
+          if (actEntry?.routeKey && actEntry.startedAt) {
+            const turnMs = Date.now() - Number(actEntry.startedAt)
+            if (turnMs > 0) latencyTracker.record(actEntry.routeKey, turnMs)
+          }
           releaseByChildSession(sessionID, type)
         }
       } catch (error) {

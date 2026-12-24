@@ -10,6 +10,10 @@ import refusalFallback from "../opencode/plugins/refusal-fallback/index.ts"
 import delegationGuard from "../opencode/plugins/delegation-guard/index.ts"
 import * as routes from "../opencode/plugins/subagent-model-guard/routes.ts"
 import { readQuotaPacing, NORMAL_PACING } from "../opencode/plugins/subagent-model-guard/quota.ts"
+import {
+  LatencyTracker,
+  rankAdaptiveRoutes,
+} from "../opencode/plugins/subagent-model-guard/adaptive-routes.ts"
 import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
 import * as rtk from "../opencode/plugins/rtk/index.ts"
 
@@ -707,6 +711,8 @@ describe("plugin behavior smoke tests", () => {
         quotaStatePath: quotaPath,
         routerStatePath: "",
         useSharedState: false,
+        latencyStatsPath: "",
+        opencodeDbPath: "",
       },
       session: {
         get: async () => ({ parentID: null }),
@@ -778,6 +784,8 @@ describe("plugin behavior smoke tests", () => {
         routerStatePath: "",
         useSharedState: false,
         allowPaidP2: false,
+        latencyStatsPath: "",
+        opencodeDbPath: "",
       },
       session: {
         get: async () => ({ parentID: null }),
@@ -1157,6 +1165,8 @@ describe("subagent-model-guard Zen free cooldown", () => {
         dynamicRoutes: false,
         dynamicQuota: false,
         useSharedState: false,
+        latencyStatsPath: "",
+        opencodeDbPath: "",
         ...options,
       },
       session: {
@@ -1384,6 +1394,8 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
         dynamicQuota: false,
         useSharedState: false,
         routerStatePath: "",
+        latencyStatsPath: "",
+        opencodeDbPath: "",
         ...options,
       },
       session: {
@@ -1407,7 +1419,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
     return { beforeHook, retryHook, switches }
   }
 
-  test("retry hook switches iceman-contributor-free to beam-contributor on attempt >= 2 and cools only that model", async (t) => {
+  test("retry hook switches iceman-contributor-free to Inferaft on attempt >= 2 and cools only that model", async (t) => {
     const { beforeHook, retryHook, switches } = await setupGuard(t)
     const event = {
       sessionID: "sess_overload_retry",
@@ -1420,8 +1432,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
     await retryHook(event)
     assert.equal(switches.length, 1)
     assert.equal(switches[0].sessionID, "sess_overload_retry")
-    assert.equal(switches[0].model.providerID, "opencode-go")
-    assert.equal(switches[0].model.id, "beam-contributor")
+    assert.equal(`${switches[0].model.providerID}/${switches[0].model.id}`, "inferaft/deepseek-v4.1-flash")
     assert.deepEqual(event.decision, { retry: true, delay: 250 })
 
     const beamSpawn = {
@@ -1449,7 +1460,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
       input: { agent: "explore", model: "opencode-go/iceman-contributor-free" },
     }
     await cooled.beforeHook(spawn)
-    assert.equal(spawn.input.model, "opencode-go/beam-contributor")
+    assert.equal(spawn.input.model, "inferaft/deepseek-v4.1-flash")
 
     const flashGuard = await setupGuard(t)
     await flashGuard.retryHook({
@@ -1497,7 +1508,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
       await beforeHook(event)
       assert.equal(
         event.input.model,
-        "opencode-go/beam-contributor",
+        "inferaft/deepseek-v4.1-flash",
         `${agent} default iceman must reroute while cooling`,
       )
     }
@@ -1579,6 +1590,8 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
         useSharedState: false,
         routerStatePath: "",
         opencodeCooldownsPath: "",
+        latencyStatsPath: "",
+        opencodeDbPath: "",
         ...options,
       },
       session: {
@@ -1660,7 +1673,7 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
 
     const persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
     const until = persisted.provider_cooldowns?.apinex?.until
-    assert.ok(until > Math.floor(Date.now() / 1000) + 1800, "apinex provider cooldown should last about 1h")
+    assert.ok(until > Math.floor(Date.now() / 1000) + 12 * 3600, "apinex provider cooldown should last a long billing backoff")
 
     const spawn = {
       tool: "subagent",
@@ -1705,7 +1718,10 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
     }
     await retryHook(event)
     assert.equal(switches.length, 1)
-    assert.notEqual(switches[0].model.id, "deepseek-v4.1-flash")
+    assert.notEqual(
+      `${switches[0].model.providerID}/${switches[0].model.id}`,
+      "opencode-go/deepseek-v4.1-flash",
+    )
     assert.deepEqual(event.decision, { retry: true, delay: 250 })
   })
 
@@ -1812,5 +1828,311 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
     }
     await assert.doesNotReject(() => second.beforeHook(spawn))
     assert.notEqual(String(spawn.input.model).toLowerCase(), "tokenlab/deepseek-v4.1-flash")
+  })
+})
+
+describe("subagent-model-guard known reset cooldowns", () => {
+  function makeTempDir(t) {
+    const dir = mkdtempSync(join(tmpdir(), "oc-known-reset-"))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    return dir
+  }
+
+  async function setupGuard(t, options = {}, sessionInfo = { parentID: null, agent: "worker" }) {
+    let beforeHook = null
+    let retryHook = null
+    const switches = []
+    const dispose = await subagentModelGuard.setup({
+      options: {
+        enabled: true,
+        configPath: TEMPLATE_PATH,
+        dynamicRoutes: false,
+        dynamicQuota: true,
+        useSharedState: false,
+        routerStatePath: "",
+        opencodeCooldownsPath: "",
+        latencyStatsPath: "",
+        opencodeDbPath: "",
+        ...options,
+      },
+      session: {
+        get: async () => sessionInfo,
+        hook: async (name, fn) => {
+          if (name === "retry") retryHook = fn
+          return { dispose() {} }
+        },
+        switchModel: async ({ sessionID, model }) => {
+          switches.push({ sessionID, model })
+        },
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook = fn
+          return { dispose() {} }
+        },
+      },
+    })
+    t.after(() => dispose())
+    return { beforeHook, retryHook, switches }
+  }
+
+  test("inferaft 5h hard limit cools until quota free-up, not a blind 1h", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const quotaPath = join(tmpDir, "quota-state.json")
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    const startMin = Math.floor(nowSec / 60) - 4
+    const freeUp = (startMin * 60) + 5 * 3600
+    writeFileSync(
+      quotaPath,
+      JSON.stringify({
+        version: 1,
+        updated_at: nowSec,
+        token_windows: {
+          inferaft: {
+            rolling_5h_limit: 2000000,
+            daily_limit: 5000000,
+            buckets: {
+              [String(startMin)]: 700000,
+              [String(startMin + 2)]: 700000,
+              [String(startMin + 4)]: 636187,
+            },
+            rolling_5h_reset_at: freeUp,
+            defer_until: freeUp,
+          },
+        },
+      }),
+    )
+    const { retryHook } = await setupGuard(t, {
+      quotaStatePath: quotaPath,
+      opencodeCooldownsPath: cooldownPath,
+      routerStatePath: join(tmpDir, "router-state.json"),
+    })
+    await retryHook({
+      sessionID: "sess_inferaft_reset",
+      agent: "worker",
+      model: { providerID: "inferaft", id: "deepseek-v4.1-flash" },
+      error: { status: 429, message: "Inferaft 5h token limit reached" },
+      attempt: 1,
+      decision: { retry: true, delay: 8000 },
+    })
+    const persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
+    const until = persisted.provider_cooldowns?.inferaft?.until
+    assert.ok(until >= freeUp - 5, `expected cooldown until ~${freeUp}, got ${until}`)
+    assert.ok(until <= freeUp + 120, `inferaft cooldown must follow the 5h free-up, not UTC midnight; got ${until}`)
+    assert.ok(until > nowSec + 4 * 3600, "inferaft cooldown must outlast a blind 1h retry")
+  })
+
+  test("openrouter daily 429 cools until next UTC midnight", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    const { retryHook } = await setupGuard(t, {
+      quotaStatePath: join(tmpDir, "missing-quota.json"),
+      opencodeCooldownsPath: cooldownPath,
+      routerStatePath: join(tmpDir, "router-state.json"),
+    })
+    await retryHook({
+      sessionID: "sess_or_daily",
+      agent: "worker",
+      model: "openrouter/google/gemma-4-31b-it:free",
+      error: { status: 429, message: "Rate limit exceeded: free-models-per-day daily RPD" },
+      attempt: 1,
+      decision: { retry: true, delay: 8000 },
+    })
+    const persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
+    const until = persisted.provider_cooldowns?.openrouter?.until
+    const now = new Date()
+    const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1) / 1000
+    assert.ok(until >= midnight - 5, `expected daily cooldown until UTC midnight, got ${until}`)
+  })
+
+  test("opencode-go quota uses quota-state reset_ts", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const quotaPath = join(tmpDir, "quota-state.json")
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    const rollingReset = nowSec + 3.5 * 3600
+    writeFileSync(
+      quotaPath,
+      JSON.stringify({
+        opencode_go: {
+          fetched_at: nowSec,
+          mode: "conserve",
+          rate_limited: true,
+          rolling: { status: "rate-limited", percent: 100, reset_ts: rollingReset },
+          weekly: { status: "ok", percent: 20, reset_ts: nowSec + 86400 },
+          monthly: { status: "ok", percent: 10, reset_ts: nowSec + 10 * 86400 },
+        },
+      }),
+    )
+    const { retryHook } = await setupGuard(
+      t,
+      {
+        quotaStatePath: quotaPath,
+        opencodeCooldownsPath: cooldownPath,
+        routerStatePath: join(tmpDir, "router-state.json"),
+      },
+      { parentID: null, agent: "explore" },
+    )
+    await retryHook({
+      sessionID: "sess_go_reset",
+      agent: "explore",
+      model: { providerID: "opencode-go", id: "deepseek-v4.1-flash" },
+      error: { name: "GoUsageLimitError", status: 429, message: "GoUsageLimitError: 5h usage limit reached" },
+      attempt: 1,
+      decision: { retry: true, delay: 8000 },
+    })
+    const persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
+    const until = persisted.model_cooldowns?.["opencode-go/deepseek-v4.1-flash"]?.until
+    assert.ok(until >= rollingReset - 5, `expected Go cooldown until reset_ts ${rollingReset}, got ${until}`)
+    assert.ok(until > nowSec + 3600, "Go 5h quota must not collapse to a 1h cooldown")
+  })
+
+  test("groq TPM 429 uses short header reset while daily 429 lasts until daily reset", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const quotaPath = join(tmpDir, "quota-state.json")
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    writeFileSync(
+      quotaPath,
+      JSON.stringify({
+        headers: {
+          groq: {
+            reset_tokens_at: nowSec + 40,
+            reset_requests_at: nowSec + 40,
+            reset_day_at: nowSec + 6 * 3600,
+          },
+        },
+      }),
+    )
+    const shortGuard = await setupGuard(t, {
+      quotaStatePath: quotaPath,
+      opencodeCooldownsPath: cooldownPath,
+      routerStatePath: join(tmpDir, "router-short.json"),
+      allowUnknownRoutes: true,
+    })
+    await shortGuard.retryHook({
+      sessionID: "sess_groq_tpm",
+      agent: "worker",
+      model: "groq/openai/gpt-oss-120b",
+      error: {
+        status: 429,
+        message: "Rate limit reached for TPM",
+        headers: { "retry-after": "40", "x-ratelimit-reset-tokens": "40s" },
+      },
+      attempt: 1,
+      decision: { retry: true, delay: 8000 },
+    })
+    let persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
+    const shortUntil = persisted.provider_cooldowns?.groq?.until
+    assert.ok(shortUntil <= nowSec + 90, `TPM cooldown should stay short, got ${shortUntil}`)
+
+    const dailyPath = join(tmpDir, "opencode-cooldowns-daily.json")
+    const dailyGuard = await setupGuard(t, {
+      quotaStatePath: quotaPath,
+      opencodeCooldownsPath: dailyPath,
+      routerStatePath: join(tmpDir, "router-daily.json"),
+      allowUnknownRoutes: true,
+    })
+    await dailyGuard.retryHook({
+      sessionID: "sess_groq_tpd",
+      agent: "worker",
+      model: "groq/openai/gpt-oss-120b",
+      error: { status: 429, message: "Rate limit reached for TPD tokens per day" },
+      attempt: 1,
+      decision: { retry: true, delay: 8000 },
+    })
+    persisted = JSON.parse(readFileSync(dailyPath, "utf8"))
+    const dailyUntil = persisted.provider_cooldowns?.groq?.until
+    assert.ok(dailyUntil >= nowSec + 5 * 3600, `daily Groq cooldown should last until daily reset, got ${dailyUntil}`)
+  })
+
+  test("follow-up switches model when the child provider is blocked", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const quotaPath = join(tmpDir, "quota-state.json")
+    const nowSec = Math.floor(Date.now() / 1000)
+    writeFileSync(
+      quotaPath,
+      JSON.stringify({
+        token_windows: {
+          inferaft: {
+            rolling_5h_limit: 2000000,
+            daily_limit: 5000000,
+            buckets: { [String(Math.floor(nowSec / 60))]: 1980000 },
+          },
+        },
+      }),
+    )
+    const { beforeHook, switches } = await setupGuard(t, {
+      quotaStatePath: quotaPath,
+      routerStatePath: join(tmpDir, "router-state.json"),
+      opencodeCooldownsPath: join(tmpDir, "opencode-cooldowns.json"),
+    })
+    const spawn = {
+      tool: "subagent",
+      sessionID: "parent_follow",
+      messageID: "m_follow_spawn",
+      input: { agent: "worker", model: "opencode-go/beam-contributor" },
+    }
+    await beforeHook(spawn)
+    const follow = {
+      tool: "subagent",
+      sessionID: "parent_follow",
+      messageID: "m_follow_up",
+      input: { agent: "worker", sessionID: "child_follow_1", model: "inferaft/deepseek-v4.1-flash" },
+    }
+    await assert.doesNotReject(() => beforeHook(follow))
+    assert.notEqual(follow.input.model, "inferaft/deepseek-v4.1-flash")
+    assert.ok(switches.length >= 1, "follow-up must switch the child model instead of throwing")
+  })
+})
+
+describe("subagent-model-guard adaptive routing", () => {
+  const pool = [
+    "opencode-go/beam-contributor",
+    "opencode-go/hy4-flash",
+    "opencode/hy4-flash-free",
+    "inferaft/deepseek-v4.1-flash",
+    "tokenlab/DeepSeek-V4.1-Flash",
+    "opencode-go/deepseek-v4.1-flash",
+    "opencode-go/qwen3.8-flash",
+  ]
+
+  test("normal pace prefers Inferaft, fast Zen, then cheap Go Eco", () => {
+    const ranked = rankAdaptiveRoutes(pool, { agent: "worker", mode: "normal" })
+    assert.equal(ranked[0], "inferaft/deepseek-v4.1-flash")
+    assert.ok(ranked.indexOf("opencode/hy4-flash-free") < ranked.indexOf("opencode-go/hy4-flash"))
+    assert.ok(ranked.indexOf("opencode-go/hy4-flash") < ranked.indexOf("opencode-go/beam-contributor"))
+    assert.ok(ranked.indexOf("opencode-go/hy4-flash") < ranked.indexOf("opencode-go/qwen3.8-flash"))
+  })
+
+  test("conserve and pace-limited prefer Inferaft, Zen, then off-quota Go", () => {
+    const ranked = rankAdaptiveRoutes(pool, { agent: "worker", mode: "conserve", paceLimited: true })
+    assert.equal(ranked[0], "inferaft/deepseek-v4.1-flash")
+    assert.ok(ranked.indexOf("opencode/hy4-flash-free") < ranked.indexOf("opencode-go/beam-contributor"))
+    assert.ok(ranked.indexOf("opencode-go/beam-contributor") < ranked.indexOf("tokenlab/DeepSeek-V4.1-Flash"))
+    assert.ok(ranked.indexOf("tokenlab/DeepSeek-V4.1-Flash") < ranked.indexOf("opencode-go/hy4-flash"))
+  })
+
+  test("slow models are temporarily demoted and recover after the cooldown", () => {
+    const tracker = new LatencyTracker()
+    const now = 1_800_000_000_000
+    for (let i = 0; i < 5; i++) tracker.record("opencode-go/hy4-flash", 20_000, 9_000, now + i)
+    assert.equal(tracker.isSlowDemoted("opencode-go/hy4-flash", now + 10), true)
+    const demoted = rankAdaptiveRoutes(pool, {
+      agent: "worker",
+      mode: "normal",
+      slowDemoted: (key) => tracker.isSlowDemoted(key, now + 10),
+    })
+    assert.ok(demoted.indexOf("opencode-go/hy4-flash") > demoted.indexOf("opencode-go/beam-contributor"))
+    assert.equal(tracker.isSlowDemoted("opencode-go/hy4-flash", now + 46 * 60_000), false)
+  })
+
+  test("PRIMARY_ROUTES no longer lists superseded or weak models", () => {
+    assert.equal(routes.PRIMARY_ROUTES.includes("opencode/nemotron-3.5-super-vl-free"), false)
+    assert.equal(routes.PRIMARY_ROUTES.includes("opencode/subq-savant-1.4-free"), false)
+    assert.equal(routes.PRIMARY_ROUTES.includes("tokenlab/DeepSeek-V4-Flash"), false)
+    assert.ok(routes.PRIMARY_ROUTES.includes("opencode-go/hy4-flash"))
+    assert.ok(routes.MEGA_ROUTES.includes("opencode-go/subq-savant-1.5"))
   })
 })

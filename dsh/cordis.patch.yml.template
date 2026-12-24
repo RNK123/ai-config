@@ -50,12 +50,6 @@
             low: low
             medium: medium
             high: high
-        - id: DeepSeek-V4-Flash
-          name: DeepSeek V4 Flash (1M)
-          contextWindow: 1048576
-          maxTokens: 65536
-          input:
-          - text
         - id: Gemma-4-31B-IT
           name: Gemma 4 31B IT (Free 262K Vision)
           contextWindow: 262144
@@ -357,8 +351,6 @@
     allowedModels:
     - provider: tokenlab
       model: DeepSeek-V4.1-Flash
-    - provider: tokenlab
-      model: DeepSeek-V4-Flash
     - provider: tokenlab
       model: Gemma-4-31B-IT
     - provider: tokenlab

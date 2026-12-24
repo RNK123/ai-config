@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""Regression tests for known quota reset / cooldown timestamps."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "free-router/src"))
+
+import go_sync  # noqa: E402
+import quota  # noqa: E402
+import router  # noqa: E402
+
+
+def _write_opencode_db(path: Path, rows: list[tuple[str, int, dict]]) -> None:
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE session_message (
+                id TEXT PRIMARY KEY,
+                session_id TEXT,
+                type TEXT,
+                seq INTEGER,
+                time_created INTEGER,
+                time_updated INTEGER,
+                data TEXT
+            )
+            """
+        )
+        for idx, (provider_id, created_ms, tokens) in enumerate(rows, start=1):
+            payload = {
+                "model": {"providerID": provider_id, "id": "deepseek-v4.1-flash"},
+                "tokens": tokens,
+                "time": {"created": created_ms, "completed": created_ms + 1000},
+            }
+            conn.execute(
+                "INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (f"msg-{idx}", "ses-1", "assistant", idx, created_ms, created_ms, json.dumps(payload)),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class QuotaResetCooldownTests(unittest.TestCase):
+    def test_inferaft_opencode_burst_cools_until_rolling_window_frees(self) -> None:
+        # 2026-12-24 17:22:51 Europe/Paris == 16:22:51 UTC
+        start = datetime(2026, 12, 24, 16, 22, 51, tzinfo=timezone.utc).timestamp()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            db_path = root / "opencode.db"
+            state_path = root / "quota-state.json"
+            lock_path = root / ".quota-state.lock"
+            per_msg = 2_036_187 // 3
+            rows = []
+            offsets = (0, 120, 272)
+            tokens = (
+                {"input": 400_000, "output": 80_000, "reasoning": 20_000, "cache": {"read": per_msg - 500_000}},
+                {"input": 410_000, "output": 70_000, "reasoning": 15_000, "cache": {"read": per_msg - 495_000}},
+                {"input": 420_000, "output": 90_000, "reasoning": 25_000, "cache": {"read": 2_036_187 - 2 * per_msg - 535_000}},
+            )
+            for offset, tok in zip(offsets, tokens):
+                rows.append(("inferaft", int((start + offset) * 1000), tok))
+            _write_opencode_db(db_path, rows)
+
+            snap = quota.sync_opencode_token_windows(
+                state_path=state_path,
+                lock_path=lock_path,
+                db_path=db_path,
+                now=start + 300,
+                force=True,
+            )
+            entry = snap["token_windows"]["inferaft"]
+            used = sum(int(v) for v in (entry.get("opencode_buckets") or {}).values())
+            self.assertEqual(used, 2_036_187)
+            pacing = quota.compute_token_window_pacing("inferaft", entry, start + 300)
+            self.assertTrue(pacing["hard_block"])
+            free_up = float(pacing["defer_until"] or pacing["rolling_5h_reset_at"])
+            expected = start + 5 * 3600
+            self.assertGreaterEqual(free_up, expected - 60)
+            self.assertLessEqual(free_up, start + 272 + 5 * 3600 + 60)
+            # Must not collapse to a blind 1h retry, and must not wait until UTC midnight.
+            self.assertGreater(free_up - (start + 300), 4 * 3600)
+            self.assertLess(free_up, quota._next_utc_midnight_ts(start + 300) - 60)
+            known = quota.resolve_known_reset_ts(
+                {"token_windows": {"inferaft": entry}},
+                "inferaft",
+                now=start + 300,
+                error_text="Inferaft 5h token limit reached",
+            )
+            self.assertAlmostEqual(known, free_up, delta=2.0)
+
+            # A later free-router record in the same minute must add, not replace, OpenCode usage.
+            quota.record_token_usage(
+                "inferaft",
+                1_000,
+                state_path=state_path,
+                lock_path=lock_path,
+                now=start,
+            )
+            merged = quota.sync_opencode_token_windows(
+                state_path=state_path,
+                lock_path=lock_path,
+                db_path=db_path,
+                now=start + 300,
+                force=True,
+            )
+            minute = str(int(start // 60))
+            self.assertGreaterEqual(int(merged["token_windows"]["inferaft"]["buckets"][minute]), per_msg)
+
+    def test_self_heal_does_not_clear_cooldown_when_opencode_usage_was_missed(self) -> None:
+        now_ts = datetime(2026, 12, 24, 18, 4, 0, tzinfo=timezone.utc).timestamp()
+        state = {
+            "provider_cooldowns": {
+                "inferaft": {"reason": "http_429_daily", "until": now_ts + 4 * 3600},
+            }
+        }
+        missed_snap = {
+            "token_windows": {"inferaft": {"buckets": {}}},
+        }
+        with tempfile.NamedTemporaryFile() as db:
+            orig = quota.opencode_db_path
+            quota.opencode_db_path = lambda: Path(db.name)  # type: ignore[assignment]
+            try:
+                healed = router._self_heal_stale_daily_cooldowns(state, now_ts, quota_snapshot=missed_snap)
+            finally:
+                quota.opencode_db_path = orig  # type: ignore[assignment]
+        self.assertFalse(healed)
+        self.assertIn("inferaft", state["provider_cooldowns"])
+
+    def test_daily_limit_uses_utc_midnight_or_reset_header(self) -> None:
+        now_ts = datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+        midnight = quota._next_utc_midnight_ts(now_ts)
+        reason, cooldown, provider_level = router._classify_failure(
+            "OpenRouter daily RPD limit reached",
+            429,
+            "rate_limit",
+        )
+        self.assertEqual(reason, "http_429_daily")
+        self.assertTrue(provider_level)
+        self.assertGreater(cooldown, 3600.0)
+
+        snap = {
+            "headers": {
+                "infron": {
+                    "reset_day_at": midnight,
+                    "retry_after_at": 0,
+                }
+            }
+        }
+        known = quota.resolve_known_reset_ts(
+            snap,
+            "infron",
+            now=now_ts,
+            reason="http_429_daily",
+            error_text="daily requests per day exceeded",
+        )
+        self.assertAlmostEqual(known, midnight, delta=1.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "router-state.json"
+            lock_path = Path(td) / ".router.lock"
+            router.record_failure(
+                "routeway/gemma-4-26b-a4b-it-chimerax:free",
+                "HTTP 429 daily limit reached",
+                status_code=429,
+                kind="rate_limit",
+                state_path=state_path,
+                lock_path=lock_path,
+                now=now_ts,
+            )
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            until = st["provider_cooldowns"]["routeway"]["until"]
+            self.assertAlmostEqual(until, midnight, delta=2.0)
+            self.assertGreater(until - now_ts, 3600.0)
+
+    def test_opencode_go_quota_uses_matching_reset_ts(self) -> None:
+        now_ts = datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+        rolling_reset = now_ts + 3.5 * 3600
+        weekly_reset = now_ts + 2 * 86400
+        monthly_reset = now_ts + 10 * 86400
+        snap = {
+            "opencode_go": {
+                "fetched_at": now_ts,
+                "rolling": {"status": "rate-limited", "percent": 100, "reset_ts": rolling_reset},
+                "weekly": {"status": "ok", "percent": 40, "reset_ts": weekly_reset},
+                "monthly": {"status": "ok", "percent": 20, "reset_ts": monthly_reset},
+            }
+        }
+        known_5h = quota.resolve_known_reset_ts(
+            snap, "opencode-go", now=now_ts, error_text="GoUsageLimitError: 5h usage limit reached"
+        )
+        self.assertAlmostEqual(known_5h, rolling_reset, delta=1.0)
+        known_week = quota.resolve_known_reset_ts(
+            snap, "opencode-go", now=now_ts, error_text="GoUsageLimitError: weekly usage limit reached"
+        )
+        self.assertAlmostEqual(known_week, weekly_reset, delta=1.0)
+        known_month = quota.resolve_known_reset_ts(
+            {
+                "opencode_go": {
+                    "rolling": {"status": "ok", "percent": 10, "reset_ts": rolling_reset},
+                    "weekly": {"status": "ok", "percent": 40, "reset_ts": weekly_reset},
+                    "monthly": {"status": "rate-limited", "percent": 100, "reset_ts": monthly_reset},
+                }
+            },
+            "opencode-go",
+            now=now_ts,
+            error_text="GoUsageLimitError: monthly usage limit reached",
+        )
+        self.assertAlmostEqual(known_month, monthly_reset, delta=1.0)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "quota-state.json").write_text(json.dumps(snap), encoding="utf-8")
+            state_path = root / "router-state.json"
+            router.record_failure(
+                "opencode-go/deepseek-v4.1-flash",
+                "GoUsageLimitError: 5h usage limit reached",
+                status_code=429,
+                kind="rate_limit",
+                state_path=state_path,
+                lock_path=root / ".router.lock",
+                now=now_ts,
+            )
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            until = st["model_cooldowns"]["opencode-go/deepseek-v4.1-flash"]["until"]
+            self.assertAlmostEqual(until, rolling_reset, delta=2.0)
+            self.assertGreater(until - now_ts, 3600.0)
+
+    def test_groq_short_vs_daily_reset(self) -> None:
+        now_ts = datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+        short_reset = now_ts + 45
+        daily_reset = quota._next_utc_midnight_ts(now_ts)
+        snap = {
+            "headers": {
+                "groq": {
+                    "reset_tokens_at": short_reset,
+                    "reset_requests_at": short_reset,
+                    "reset_day_at": daily_reset,
+                }
+            }
+        }
+        short = quota.resolve_known_reset_ts(
+            snap, "groq", now=now_ts, error_text="Rate limit reached for TPM tokens per minute"
+        )
+        daily = quota.resolve_known_reset_ts(
+            snap, "groq", now=now_ts, reason="http_429_daily", error_text="Rate limit reached for TPD tokens per day"
+        )
+        self.assertAlmostEqual(short, short_reset, delta=1.0)
+        self.assertAlmostEqual(daily, daily_reset, delta=1.0)
+        self.assertLess(short - now_ts, 120)
+        self.assertGreater(daily - now_ts, 3600)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "quota-state.json").write_text(json.dumps(snap), encoding="utf-8")
+            state_path = root / "router-state.json"
+            router.record_failure(
+                "groq/openai/gpt-oss-120b",
+                "HTTP 429 Rate limit reached for TPM. Please try again in 45s",
+                status_code=429,
+                kind="rate_limit",
+                state_path=state_path,
+                lock_path=root / ".router.lock",
+                now=now_ts,
+            )
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            short_until = st["model_cooldowns"]["groq/openai/gpt-oss-120b"]["until"]
+            self.assertLessEqual(short_until - now_ts, 60.0)
+
+            router.record_failure(
+                "groq/openai/gpt-oss-20b",
+                "HTTP 429 Rate limit reached for TPD tokens per day",
+                status_code=429,
+                kind="rate_limit",
+                state_path=state_path,
+                lock_path=root / ".router.lock",
+                now=now_ts,
+            )
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            daily_until = st["provider_cooldowns"]["groq"]["until"]
+            self.assertAlmostEqual(daily_until, daily_reset, delta=2.0)
+
+    def test_tokenlab_budget_reset_and_zen_sync_head(self) -> None:
+        now_ts = datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+        budget_reset = now_ts + 9 * 86400
+        snap = {
+            "headers": {
+                "tokenlab": {
+                    "budget_remaining_usd": 0.01,
+                    "budget_limit_usd": 5.0,
+                    "budget_reset_at": budget_reset,
+                    "updated_at": now_ts,
+                }
+            }
+        }
+        known = quota.resolve_known_reset_ts(
+            snap, "tokenlab", now=now_ts, error_text="budget exhausted"
+        )
+        self.assertAlmostEqual(known, budget_reset, delta=1.0)
+        pacing = quota.compute_header_pacing(snap["headers"]["tokenlab"], now_ts)
+        self.assertTrue(pacing["hard_block"])
+        self.assertAlmostEqual(float(pacing["defer_until"]), budget_reset, delta=1.0)
+
+        template = Path(__file__).resolve().parents[1] / "free-router" / "free-router.env.template"
+        values = {}
+        for raw in template.read_text(encoding="utf-8").splitlines():
+            if "=" in raw and not raw.strip().startswith("#"):
+                k, v = raw.split("=", 1)
+                values[k.strip()] = v.strip()
+        self.assertEqual(values["OPENCODE_MODEL"], "opencode-go/beam-contributor")
+        self.assertTrue(values["OPENCODE_PRIMARY_MODELS"].startswith("opencode-go/beam-contributor"))
+        self.assertFalse(values["OPENCODE_MODEL"].startswith("opencode/"))
+
+        guarded = go_sync.prefer_go_head_when_go_active(
+            "OPENCODE_PRIMARY_MODELS",
+            [
+                "opencode/nemotron-3.5-super-vl-free",
+                "opencode-go/beam-contributor",
+                "tokenlab/DeepSeek-V4-Flash",
+            ],
+            go_active=True,
+        )
+        self.assertEqual(guarded[0], "opencode-go/beam-contributor")
+        self.assertNotEqual(guarded[0], "opencode/nemotron-3.5-super-vl-free")
+        model = go_sync.prefer_go_head_when_go_active(
+            "OPENCODE_MODEL",
+            ["opencode/nemotron-3.5-super-vl-free"],
+            go_active=True,
+        )
+        self.assertEqual(model, ["opencode-go/beam-contributor"])
+
+
+if __name__ == "__main__":
+    unittest.main()

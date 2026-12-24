@@ -80,7 +80,7 @@
       ]
     },
     "vision": {
-      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Zen free hy4-flash (fallback: opencode-go/subq-savant-1.5, opencode/muse-ember-1.1-free, opencode/nemotron-3.5-super-vl-free).",
+      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Zen free hy4-flash (fallback: opencode-go/subq-savant-1.5, opencode/muse-ember-1.1-free).",
       "mode": "subagent",
       "model": "opencode/hy4-flash-free",
       "steps": 15,
@@ -271,9 +271,6 @@
         },
         "DeepSeek-V4.1-Flash": {
           "name": "DeepSeek V4.1 Flash (1M)"
-        },
-        "DeepSeek-V4-Flash": {
-          "name": "DeepSeek V4 Flash (1M)"
         },
         "Gemma-4-31B-IT": {
           "name": "Gemma 4 31B IT (Free 262K Vision)"

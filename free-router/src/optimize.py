@@ -882,7 +882,11 @@ def optimize_configs(
         if s and not s.startswith("#") and "=" in s:
             ek, ev = s.split("=", 1)
             env_cfg[ek.strip()] = ev.strip()
-    demoted_models = ds_symbiosis.parse_demoted_models(env_cfg) if ds_symbiosis is not None else set()
+    demoted_models = (
+        ds_symbiosis.parse_demoted_models(env_cfg, catalog=oc_cat, profiles=profiles, pub_scores=pub_scores)
+        if ds_symbiosis is not None
+        else set()
+    )
 
     changes: list[str] = []
     new_env_lines: list[str] = []
@@ -975,6 +979,8 @@ def optimize_configs(
             metadata=supersede_meta,
             peers=supersede_peers,
         )
+        go_active = bool(live_go_set) or bool(str(env_cfg.get("OPENCODE_GO_API_KEY") or "").strip())
+        new_items = go_sync.prefer_go_head_when_go_active(key, new_items, go_active=go_active)
 
         if new_items and new_items != orig_items:
             env_changed = True

@@ -47,7 +47,9 @@ CAPPED_RPM_PROVIDERS = set(common.CAPPED_RPM_PROVIDERS)
 COOLDOWN_RATE_LIMIT_S = 65.0
 COOLDOWN_OVERLOAD_STEPS_S = (60.0, 120.0, 300.0, 600.0)
 COOLDOWN_OVERLOAD_MAX_S = 600.0
-COOLDOWN_HTTP_429_RETRY_AFTER_MAX_S = 3600.0
+COOLDOWN_HTTP_429_RETRY_AFTER_MAX_S = 7 * 86400.0
+COOLDOWN_APINEX_402_S = 18 * 3600.0
+COOLDOWN_ZEN_GO_ACTIVE_S = 12 * 3600.0
 COOLDOWN_CONCURRENCY_429_S = 10.0
 COOLDOWN_PROVIDER_429_S = 60.0
 COOLDOWN_PAYLOAD_S = 15.0
@@ -310,6 +312,11 @@ def _self_heal_stale_daily_cooldowns(
                 return healed
         if not isinstance(snap, dict):
             continue
+        # Incomplete counts that missed OpenCode direct usage must not clear a valid cooldown.
+        synced_at = float(snap.get("opencode_usage_synced_at") or 0.0)
+        db_path = quota_tracker.opencode_db_path()
+        if db_path.is_file() and (synced_at <= 0.0 or (now - synced_at) > 120.0):
+            continue
         tw_entry = (snap.get("token_windows") or {}).get(prov)
         if prov not in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and not isinstance(tw_entry, dict):
             continue
@@ -319,9 +326,14 @@ def _self_heal_stale_daily_cooldowns(
             )
         except Exception:
             continue
+        blocked_until = float((tw_entry or {}).get("blocked_until") or 0.0) if isinstance(tw_entry, dict) else 0.0
+        defer_until = float(twp.get("defer_until") or 0.0)
+        if blocked_until > now or defer_until > now:
+            continue
         if (
             twp.get("mode") == "normal"
             and float(twp.get("daily_pct") or 0.0) < 85.0
+            and float(twp.get("rolling_5h_pct") or 0.0) < 85.0
             and not twp.get("hard_block")
         ):
             del p_cd[prov]
@@ -860,7 +872,30 @@ def record_success(
 
 
 COOLDOWN_DAILY_429_FALLBACK_S = 3600.0
-COOLDOWN_DAILY_429_MAX_S = 86400.0
+COOLDOWN_DAILY_429_MAX_S = 7 * 86400.0
+_RETRY_UNIT_S = {
+    "ms": 0.001,
+    "millisecond": 0.001,
+    "milliseconds": 0.001,
+    "s": 1.0,
+    "sec": 1.0,
+    "secs": 1.0,
+    "second": 1.0,
+    "seconds": 1.0,
+    "m": 60.0,
+    "min": 60.0,
+    "mins": 60.0,
+    "minute": 60.0,
+    "minutes": 60.0,
+    "h": 3600.0,
+    "hr": 3600.0,
+    "hrs": 3600.0,
+    "hour": 3600.0,
+    "hours": 3600.0,
+    "d": 86400.0,
+    "day": 86400.0,
+    "days": 86400.0,
+}
 
 
 def _parse_retry_after_seconds_raw(text: str) -> float | None:
@@ -868,14 +903,37 @@ def _parse_retry_after_seconds_raw(text: str) -> float | None:
     m_ms = re.search(r"retryafterms[\"']?\s*[:=]\s*(\d+)\b", text)
     if m_ms:
         return float(int(m_ms.group(1))) / 1000.0
-    for pat in (
-        r"try\s+again\s+(?:after|in)\s+(\d+)\s*(?:s|sec|secs|second|seconds)?\b",
-        r"retry[- ]after[:\s=]+(\d+)\b",
-        r"resets?\s+in\s+(\d+)\s*(?:s|sec|secs|second|seconds)\b",
+    m_hdr = re.search(r"retry-after[\"']?\s*[:=]\s*(\d+(?:\.\d+)?)", text)
+    if m_hdr:
+        return float(m_hdr.group(1))
+    m_try = re.search(
+        r"(?:try\s+again|retry)\s+(?:after|in)\s+(\d+(?:\.\d+)?)\s*"
+        r"(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)?",
+        text,
+    )
+    if m_try:
+        qty = float(m_try.group(1))
+        unit = (m_try.group(2) or "s").lower()
+        return qty * _RETRY_UNIT_S.get(unit, 1.0)
+    m_reset = re.search(
+        r"resets?\s+in\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)?",
+        text,
+    )
+    if m_reset:
+        qty = float(m_reset.group(1))
+        unit = (m_reset.group(2) or "s").lower()
+        return qty * _RETRY_UNIT_S.get(unit, 1.0)
+    for hdr in (
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+        "x-ratelimit-reset-day",
+        "x-ratelimit-reset",
     ):
-        m = re.search(pat, text)
-        if m:
-            return float(int(m.group(1)))
+        m_rl = re.search(rf"{hdr}[\"']?\s*[:=]\s*([^\s,;]+)", text)
+        if m_rl:
+            parsed = quota_tracker.parse_reset_duration_s(m_rl.group(1), time.time())
+            if parsed is not None:
+                return parsed
     return None
 
 
@@ -951,28 +1009,36 @@ def _classify_failure(error_text: str, status_code: int | None, kind: str | None
                 "tokens a day",
                 "tokens per day",
                 "daily token",
+                "daily rpd",
+                "rpd limit",
                 "5m tokens",
             )
         )
         if is_daily:
-            daily_cd = _parse_retry_after_seconds(text) or COOLDOWN_DAILY_429_FALLBACK_S
+            daily_cd = _parse_retry_after_seconds_raw(text)
+            if daily_cd is None or daily_cd <= 0:
+                daily_cd = max(60.0, quota_tracker._next_utc_midnight_ts(time.time()) - time.time())
             return "http_429_daily", daily_cd, True
         is_5h = any(
             tok in text
-            for tok in ("5-hour", "5 hour", "5h window", "per 5 hours", "2m tokens")
+            for tok in ("5-hour", "5 hour", "5h window", "per 5 hours", "2m tokens", "5h token")
         )
         if is_5h:
-            cd_5h = _parse_retry_after_seconds(text) or 900.0
+            cd_5h = _parse_retry_after_seconds_raw(text) or 900.0
             return "http_429_5h", cd_5h, True
+        if _is_quota_exhaustion_429(text):
+            go_cd = _parse_retry_after_seconds_raw(text) or COOLDOWN_DAILY_429_FALLBACK_S
+            return "http_429_5h", go_cd, True
         if _is_overload_429(text, status_code, kind):
             return "http_429_overloaded", COOLDOWN_OVERLOAD_STEPS_S[0], False
         retry_after = _parse_retry_after_seconds_raw(text)
         cd_429 = COOLDOWN_RATE_LIMIT_S
-        if retry_after is not None and retry_after > cd_429:
-            cd_429 = min(COOLDOWN_HTTP_429_RETRY_AFTER_MAX_S, retry_after)
+        if retry_after is not None and retry_after > 0:
+            cd_429 = retry_after
         return "http_429", cd_429, True
     if kind == "payment_required" or status_code == 402 or re.search(r"http\s+402\b", text):
-        return "http_402", COOLDOWN_FORBIDDEN_S, True
+        billing_long = any(tok in text for tok in ("top up", "top-up", "apinex"))
+        return "http_402", (COOLDOWN_APINEX_402_S if billing_long else COOLDOWN_FORBIDDEN_S), True
     if (
         status_code == 404
         or re.search(r"http\s+404\b", text)
@@ -1002,6 +1068,31 @@ def record_failure(
 ) -> None:
     prov = provider_from_label(label)
     reason, base_cd, provider_level = _classify_failure(error_text, status_code, kind)
+    retry_after = _parse_retry_after_seconds_raw((error_text or "").lower())
+    quota_path = state_path.parent / "quota-state.json"
+    quota_lock = state_path.parent / ".quota-state.lock"
+    try:
+        snap = quota_tracker.get_quota_snapshot(
+            refresh_async=False,
+            state_path=quota_path,
+            lock_path=quota_lock,
+            now=now,
+        )
+    except Exception:
+        snap = {}
+    known_until = 0.0
+    try:
+        known_until = quota_tracker.resolve_known_reset_ts(
+            snap,
+            prov,
+            now=now if now is not None else time.time(),
+            reason=reason,
+            error_text=error_text or "",
+        )
+    except Exception:
+        known_until = 0.0
+    recorded_until = 0.0
+    recorded_reason = reason
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         if reason == "http_429_concurrency":
             state.setdefault("model_cooldowns", {})[label] = {
@@ -1009,6 +1100,7 @@ def record_failure(
                 "reason": reason,
                 "streak": 0,
             }
+            recorded_until = ts + COOLDOWN_CONCURRENCY_429_S
             return
 
         failures = state.setdefault("model_failures", {})
@@ -1025,7 +1117,6 @@ def record_failure(
         if reason in ("http_429_daily", "http_429_5h"):
             cd_s = base_cd
         elif reason == "http_429_overloaded":
-            retry_after = _parse_retry_after_seconds_raw((error_text or "").lower())
             cd_s = _overload_cooldown_s(streak, retry_after)
         elif reason == "http_429":
             cd_s = base_cd
@@ -1033,6 +1124,8 @@ def record_failure(
             cd_s = COOLDOWN_PAYLOAD_S
         elif reason == "http_404":
             cd_s = COOLDOWN_NOT_FOUND_S
+        elif reason == "http_402":
+            cd_s = base_cd
         elif reason.startswith("http_40"):
             cd_s = COOLDOWN_FORBIDDEN_S
         else:
@@ -1041,11 +1134,24 @@ def record_failure(
                 chronic_cd = COOLDOWN_CHRONIC_MIN_S * (2 ** min(streak - 1, 1))
                 cd_s = min(COOLDOWN_TRANSIENT_MAX_S, max(cd_s, chronic_cd))
 
+        text_low = (error_text or "").lower()
+        is_go_active = any(tok in text_low for tok in ("provider.go-active", "freelimitgoactiveerror", "free usage limit reached"))
+        if retry_after is not None and retry_after > 0 and reason != "http_429_overloaded":
+            cd_s = retry_after
+        elif known_until > ts and reason not in ("http_429_overloaded", "http_429_concurrency"):
+            cd_s = max(cd_s, known_until - ts)
+        if is_go_active and quota_tracker.is_opencode_go_subscription_active(snap, now=ts):
+            cd_s = max(cd_s, COOLDOWN_ZEN_GO_ACTIVE_S)
+        if reason == "http_402" and (prov == "apinex" or "top up" in text_low or "top-up" in text_low):
+            cd_s = max(cd_s, COOLDOWN_APINEX_402_S)
+
         state.setdefault("model_cooldowns", {})[label] = {
             "until": round(ts + cd_s, 1),
             "reason": reason,
             "streak": streak,
         }
+        recorded_until = ts + cd_s
+        recorded_reason = reason
         is_multi_model_402 = False
         if reason == "http_402":
             p402 = state.setdefault("provider_402_models", {})
@@ -1067,7 +1173,7 @@ def record_failure(
                 reason == "http_402"
                 and (
                     is_multi_model_402
-                    or prov in ("openrouter_paid", "opencode-go")
+                    or prov in ("openrouter_paid", "opencode-go", "apinex")
                     or any(
                         tok in (error_text or "").lower()
                         for tok in (
@@ -1076,14 +1182,16 @@ def record_failure(
                             "account balance",
                             "out of credits",
                             "credit balance",
+                            "top up",
+                            "top-up",
                         )
                     )
                 )
             )
         ):
-            if reason in ("http_429_daily", "http_429_5h"):
+            if reason in ("http_429_daily", "http_429_5h", "http_402"):
                 prov_cd = cd_s
-            elif reason in ("http_401", "http_402"):
+            elif reason == "http_401":
                 prov_cd = COOLDOWN_FORBIDDEN_S
             else:
                 prov_cd = COOLDOWN_PROVIDER_429_S
@@ -1118,6 +1226,21 @@ def record_failure(
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
+            )
+        except Exception:
+            pass
+
+    if recorded_until > 0 and prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
+        try:
+            quota_tracker.record_token_window_429(
+                prov,
+                recorded_reason,
+                retry_after_s=max(1.0, recorded_until - (now if now is not None else time.time())),
+                is_daily=recorded_reason == "http_429_daily",
+                is_rolling_5h=recorded_reason == "http_429_5h",
+                state_path=quota_path,
+                lock_path=quota_lock,
+                now=now,
             )
         except Exception:
             pass

@@ -24,12 +24,14 @@ import fcntl
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import quote
 
 import common
 
@@ -41,6 +43,7 @@ OPENCODE_GO_USAGE_URL = "https://opencode.ai/inference/go/v1/usage"
 OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
 OPENCODE_JSON_PATH = Path.home() / ".config" / "opencode" / "opencode.json"
 OPENCODE_AUTH_PATH = Path.home() / ".local" / "share" / "opencode" / "auth.json"
+OPENCODE_DB_PATH = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 ENV_PATH = Path.home() / ".gemini" / "config" / "free-router.env"
 
 OPENCODE_GO_OFF_QUOTA_MODELS = common.OPENCODE_GO_OFF_QUOTA_DEFAULT
@@ -56,11 +59,21 @@ TOKEN_WINDOW_RETENTION_S = 26 * 3600
 TOKEN_WINDOW_CONSERVE_PCT = 85.0
 TOKEN_WINDOW_HARD_BLOCK_PCT = 97.0
 TOKEN_WINDOW_MIN_REMAINING = 32_000
+OPENCODE_USAGE_SYNC_TTL_S = 20.0
+APINEX_402_BACKOFF_S = 18 * 3600.0
+ZEN_GO_ACTIVE_RECHECK_S = 12 * 3600.0
+HARD_LIMIT_FALLBACK_S = 3600.0
 
 _REFRESH_LOCK = threading.Lock()
 _REFRESH_IN_FLIGHT = False
 
 _DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s|m|h|d)", re.IGNORECASE)
+_TRY_AGAIN_RE = re.compile(
+    r"(?:try\s+again|retry)\s+(?:after|in)\s+(\d+(?:\.\d+)?)\s*"
+    r"(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)?",
+    re.IGNORECASE,
+)
+_OPENCODE_USAGE_TABLES = frozenset({"session_message", "message"})
 
 
 def _is_placeholder_key(val: str) -> bool:
@@ -127,6 +140,58 @@ def get_token_window_limits(prov: str, cfg: dict[str, Any] | None = None) -> tup
     return lim_5h, lim_day
 
 
+def _iter_token_buckets(raw_buckets: Any) -> list[tuple[int, int]]:
+    items: list[tuple[int, int]] = []
+    if not isinstance(raw_buckets, dict):
+        return items
+    for k, v in raw_buckets.items():
+        try:
+            minute = int(k)
+            tok = max(0, int(v or 0))
+        except (TypeError, ValueError):
+            continue
+        if tok > 0:
+            items.append((minute, tok))
+    items.sort()
+    return items
+
+
+def _token_window_hard_blocked(used: int, limit: int) -> bool:
+    if limit <= 0:
+        return False
+    remaining = max(0, limit - used)
+    pct = (used * 100.0 / limit) if limit > 0 else 0.0
+    return pct >= TOKEN_WINDOW_HARD_BLOCK_PCT or remaining < TOKEN_WINDOW_MIN_REMAINING
+
+
+def compute_rolling_5h_free_up_ts(
+    raw_buckets: Any,
+    now: float,
+    lim_5h: int,
+) -> float:
+    """Return the timestamp when enough oldest 5h buckets expire to leave hard-block."""
+    cutoff_5h = now - TOKEN_WINDOW_ROLLING_S
+    active: list[tuple[int, int]] = []
+    used = 0
+    for minute, tok in _iter_token_buckets(raw_buckets):
+        b_ts = minute * 60.0
+        if b_ts > cutoff_5h and b_ts <= now + 120.0:
+            active.append((minute, tok))
+            used += tok
+    if not active:
+        return 0.0
+    oldest_expiry = float(active[0][0] * 60) + TOKEN_WINDOW_ROLLING_S
+    if lim_5h <= 0 or not _token_window_hard_blocked(used, lim_5h):
+        return oldest_expiry
+    remaining_used = used
+    for minute, tok in active:
+        remaining_used -= tok
+        expire_at = float(minute * 60) + TOKEN_WINDOW_ROLLING_S
+        if not _token_window_hard_blocked(remaining_used, lim_5h):
+            return expire_at
+    return float(active[-1][0] * 60) + TOKEN_WINDOW_ROLLING_S
+
+
 def compute_token_window_pacing(
     prov: str,
     entry: dict[str, Any] | None,
@@ -143,21 +208,11 @@ def compute_token_window_pacing(
 
     used_5h = 0
     used_day = 0
-    earliest_5h_min: int | None = None
     if isinstance(raw_buckets, dict):
-        for k, v in raw_buckets.items():
-            try:
-                m = int(k)
-                tok = max(0, int(v or 0))
-            except (TypeError, ValueError):
-                continue
-            if tok <= 0:
-                continue
-            b_ts = m * 60.0
+        for minute, tok in _iter_token_buckets(raw_buckets):
+            b_ts = minute * 60.0
             if b_ts > cutoff_5h and b_ts <= now + 120.0:
                 used_5h += tok
-                if earliest_5h_min is None or m < earliest_5h_min:
-                    earliest_5h_min = m
             if _utc_day_str(b_ts) == today_utc:
                 used_day += tok
 
@@ -165,7 +220,7 @@ def compute_token_window_pacing(
     rem_day = max(0, lim_day - used_day) if lim_day > 0 else 0
     pct_5h = round((used_5h * 100.0 / lim_5h), 2) if lim_5h > 0 else 0.0
     pct_day = round((used_day * 100.0 / lim_day), 2) if lim_day > 0 else 0.0
-    reset_5h = float((earliest_5h_min * 60) + TOKEN_WINDOW_ROLLING_S) if earliest_5h_min is not None else 0.0
+    reset_5h = compute_rolling_5h_free_up_ts(raw_buckets, now, lim_5h)
     reset_day = _next_utc_midnight_ts(now)
 
     blocked_until = float((entry or {}).get("blocked_until") or 0.0) if isinstance(entry, dict) else 0.0
@@ -244,6 +299,41 @@ def _configured_token_window_providers(cfg: dict[str, Any] | None = None) -> set
     return found
 
 
+def _prune_minute_buckets(raw: Any, ts: float) -> dict[str, int]:
+    min_keep = int((ts - TOKEN_WINDOW_RETENTION_S) // 60)
+    pruned: dict[str, int] = {}
+    if not isinstance(raw, dict):
+        return pruned
+    for k, v in raw.items():
+        try:
+            minute = int(k)
+            tok = max(0, int(v or 0))
+        except (TypeError, ValueError):
+            continue
+        if minute >= min_keep and tok > 0:
+            pruned[str(minute)] = tok
+    return pruned
+
+
+def _merge_token_window_buckets(entry: dict[str, Any], ts: float) -> dict[str, int]:
+    """Merge free-router and OpenCode minute buckets without double-counting."""
+    router_buckets = entry.get("router_buckets")
+    opencode_buckets = entry.get("opencode_buckets")
+    if not isinstance(router_buckets, dict):
+        # Legacy snapshots stored only the combined `buckets` map.
+        router_buckets = entry.get("buckets") if isinstance(entry.get("buckets"), dict) else {}
+        entry["router_buckets"] = dict(router_buckets)
+    router_pruned = _prune_minute_buckets(router_buckets, ts)
+    opencode_pruned = _prune_minute_buckets(opencode_buckets, ts)
+    entry["router_buckets"] = router_pruned
+    entry["opencode_buckets"] = opencode_pruned
+    merged: dict[str, int] = dict(router_pruned)
+    for minute, tok in opencode_pruned.items():
+        merged[minute] = int(merged.get(minute, 0) or 0) + tok
+    entry["buckets"] = merged
+    return merged
+
+
 def _sync_token_window_entry(
     entry: dict[str, Any],
     prov: str,
@@ -251,20 +341,7 @@ def _sync_token_window_entry(
     *,
     cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    buckets = entry.get("buckets")
-    if not isinstance(buckets, dict):
-        buckets = {}
-    min_keep = int((ts - TOKEN_WINDOW_RETENTION_S) // 60)
-    pruned: dict[str, int] = {}
-    for k, v in buckets.items():
-        try:
-            m = int(k)
-            tok = max(0, int(v or 0))
-        except (TypeError, ValueError):
-            continue
-        if m >= min_keep and tok > 0:
-            pruned[str(m)] = tok
-    entry["buckets"] = pruned
+    _merge_token_window_buckets(entry, ts)
     if float(entry.get("blocked_until") or 0.0) <= ts:
         entry.pop("blocked_until", None)
         entry.pop("blocked_reason", None)
@@ -303,11 +380,11 @@ def record_token_usage(
         if not isinstance(entry, dict):
             entry = {}
             tw[prov] = entry
-        buckets = entry.get("buckets")
-        if not isinstance(buckets, dict):
-            buckets = {}
-            entry["buckets"] = buckets
-        buckets[minute_key] = int(buckets.get(minute_key, 0) or 0) + used
+        router_buckets = entry.get("router_buckets")
+        if not isinstance(router_buckets, dict):
+            router_buckets = dict(entry.get("buckets") or {}) if isinstance(entry.get("buckets"), dict) else {}
+            entry["router_buckets"] = router_buckets
+        router_buckets[minute_key] = int(router_buckets.get(minute_key, 0) or 0) + used
         if entry.get("utc_day") != today_utc:
             entry["prompt_tokens_day"] = in_tok
             entry["completion_tokens_day"] = out_tok
@@ -337,22 +414,37 @@ def record_token_window_429(
         return None
     ts = time.time() if now is None else now
     is_concurrency = common.is_concurrency_429(reason)
-    if is_concurrency:
-        until = ts + min(15.0, max(1.0, float(retry_after_s or 5.0)))
-    elif retry_after_s is not None and retry_after_s > 0:
-        until = ts + min(24 * 3600.0, max(60.0, float(retry_after_s)))
-    elif is_daily:
-        until = _next_utc_midnight_ts(ts)
-    elif is_rolling_5h:
-        until = ts + 900.0
-    else:
-        until = ts + 180.0
     with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
         tw = data.setdefault("token_windows", {})
         entry = tw.get(prov)
         if not isinstance(entry, dict):
             entry = {}
             tw[prov] = entry
+        _sync_token_window_entry(entry, prov, ts, cfg=cfg)
+        pacing = compute_token_window_pacing(prov, entry, ts, cfg=cfg)
+        known_until = 0.0
+        if is_daily:
+            known_until = float(pacing.get("daily_reset_at") or 0.0)
+        elif is_rolling_5h:
+            known_until = float(pacing.get("rolling_5h_reset_at") or pacing.get("defer_until") or 0.0)
+        else:
+            known_until = max(
+                float(pacing.get("defer_until") or 0.0),
+                float(pacing.get("rolling_5h_reset_at") or 0.0) if pacing.get("hard_block") else 0.0,
+                float(pacing.get("daily_reset_at") or 0.0) if pacing.get("hard_block") else 0.0,
+            )
+        if is_concurrency:
+            until = ts + min(15.0, max(1.0, float(retry_after_s or 5.0)))
+        elif retry_after_s is not None and retry_after_s > 0:
+            until = ts + float(retry_after_s)
+        elif known_until > ts:
+            until = known_until
+        elif is_daily:
+            until = _next_utc_midnight_ts(ts)
+        elif is_rolling_5h:
+            until = ts + 900.0
+        else:
+            until = ts + 180.0
         prev_until = float(entry.get("blocked_until") or 0.0)
         if not is_concurrency or until > prev_until:
             entry["blocked_until"] = round(max(prev_until, until), 1)
@@ -673,10 +765,16 @@ def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
         return {**base, "reason": "stale"}
 
     if int(entry.get("status_code") or 0) == 402:
+        prov = str(entry.get("provider") or "").strip().lower()
+        defer_until = 0.0
+        if prov == "apinex":
+            defer_until = updated + APINEX_402_BACKOFF_S
         return {
             **base,
             "mode": "conserve",
+            "hard_block": True,
             "demote_primary": True,
+            "defer_until": defer_until if defer_until > now else 0.0,
             "reason": "http 402 payment required",
         }
 
@@ -695,6 +793,7 @@ def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
                 "mode": "conserve",
                 "hard_block": True,
                 "demote_primary": True,
+                "defer_until": budget_reset_at if budget_reset_at > now else 0.0,
                 "reason": f"budget USD low (${b_rem:.2f}/${b_lim:.2f})",
             }
         if b_rem <= max(0.50, 0.15 * b_lim):
@@ -713,12 +812,13 @@ def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
         rem_day = None
     if rem_day is not None and lim_day and lim_day > 0:
         if rem_day <= 0:
+            daily_until = reset_day_at if reset_day_at > now else _next_utc_midnight_ts(now)
             return {
                 **base,
                 "mode": "conserve",
                 "hard_block": True,
                 "demote_primary": True,
-                "defer_until": reset_day_at if reset_day_at > now else 0.0,
+                "defer_until": daily_until,
                 "reason": f"0/{lim_day} daily requests remaining",
             }
         if rem_day <= max(5, int(0.08 * lim_day)):
@@ -821,6 +921,344 @@ def _read_quota_unlocked(state_path: Path = QUOTA_STATE_PATH) -> dict[str, Any]:
     except Exception:
         pass
     return _empty_quota_state()
+
+
+def opencode_db_path() -> Path:
+    override = os.environ.get("OPENCODE_DB_PATH", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return OPENCODE_DB_PATH
+
+
+def _as_epoch_seconds(raw: Any) -> float:
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if val > 1e12:
+        return val / 1000.0
+    return val
+
+
+def _sqlite_ro_uri(path: Path) -> str:
+    posix = path.expanduser().resolve().as_posix()
+    return f"file:{quote(posix, safe='/')}?mode=ro"
+
+
+def _decode_json_payload(data_raw: Any) -> dict[str, Any] | None:
+    if isinstance(data_raw, bytes):
+        try:
+            data_raw = data_raw.decode("utf-8", errors="replace")
+        except Exception:
+            return None
+    if not isinstance(data_raw, str) or not data_raw.strip():
+        return None
+    try:
+        payload = json.loads(data_raw)
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def opencode_message_token_total(payload: dict[str, Any] | None) -> int:
+    """Count Inferaft-style tokens: input + cache read + output + reasoning."""
+    if not isinstance(payload, dict):
+        return 0
+    tokens = payload.get("tokens") if isinstance(payload.get("tokens"), dict) else {}
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+
+    def _n(raw: Any) -> int:
+        try:
+            return max(0, int(raw or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    return _n(tokens.get("input")) + _n(cache.get("read")) + _n(tokens.get("output")) + _n(tokens.get("reasoning"))
+
+
+def _opencode_payload_provider(payload: dict[str, Any]) -> str:
+    model = payload.get("model")
+    if isinstance(model, dict):
+        return str(model.get("providerID") or model.get("providerId") or "").strip().lower()
+    return str(payload.get("providerID") or payload.get("providerId") or "").strip().lower()
+
+
+def _sqlite_table_names(conn: sqlite3.Connection) -> set[str]:
+    try:
+        rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    except Exception:
+        return set()
+    names: set[str] = set()
+    for row in rows:
+        name = row[0]
+        if name:
+            names.add(str(name))
+    return names
+
+
+def _sqlite_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    if table not in _OPENCODE_USAGE_TABLES:
+        return set()
+    try:
+        rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    except Exception:
+        return set()
+    return {str(row[1]) for row in rows if row and row[1]}
+
+
+def collect_opencode_token_buckets(
+    *,
+    db_path: Path | None = None,
+    providers: set[str] | None = None,
+    now: float | None = None,
+) -> dict[str, dict[str, int]]:
+    """Return per-provider per-minute OpenCode token usage from the local SQLite DB."""
+    path = Path(db_path) if db_path is not None else opencode_db_path()
+    wanted = {p.strip().lower() for p in (providers or set(common.DEFAULT_PROVIDER_TOKEN_WINDOWS)) if p}
+    ts = time.time() if now is None else now
+    cutoff = ts - TOKEN_WINDOW_RETENTION_S
+    out: dict[str, dict[str, int]] = {prov: {} for prov in wanted}
+    if not path.is_file() or not wanted:
+        return out
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(_sqlite_ro_uri(path), uri=True, timeout=2.0)
+        tables = _sqlite_table_names(conn)
+        seen_ids: set[str] = set()
+
+        def _ingest(msg_id: str, msg_type: str, time_created: Any, data_raw: Any) -> None:
+            typed = str(msg_type or "").strip().lower()
+            payload = _decode_json_payload(data_raw)
+            if typed not in ("assistant",) and payload:
+                role = str(payload.get("role") or payload.get("type") or typed).strip().lower()
+                typed = role
+            if typed != "assistant" or not payload:
+                return
+            mid = str(msg_id or "").strip()
+            if mid:
+                if mid in seen_ids:
+                    return
+                seen_ids.add(mid)
+            prov = _opencode_payload_provider(payload)
+            if prov not in wanted:
+                return
+            used = opencode_message_token_total(payload)
+            if used <= 0:
+                return
+            event_ts = _as_epoch_seconds(time_created)
+            if event_ts <= 0:
+                time_obj = payload.get("time") if isinstance(payload.get("time"), dict) else {}
+                event_ts = _as_epoch_seconds(time_obj.get("created") or time_obj.get("completed"))
+            if event_ts <= 0 or event_ts < cutoff:
+                return
+            minute_key = str(int(event_ts // 60))
+            bucket = out.setdefault(prov, {})
+            bucket[minute_key] = int(bucket.get(minute_key, 0) or 0) + used
+
+        if "session_message" in tables:
+            cols = _sqlite_table_columns(conn, "session_message")
+            if {"type", "time_created", "data"} <= cols:
+                id_expr = "id" if "id" in cols else "NULL"
+                try:
+                    cur = conn.execute(
+                        f"SELECT {id_expr}, type, time_created, data FROM session_message WHERE type = ?",
+                        ("assistant",),
+                    )
+                    for msg_id, msg_type, time_created, data_raw in cur:
+                        _ingest(str(msg_id or ""), str(msg_type or ""), time_created, data_raw)
+                except Exception:
+                    pass
+        if "message" in tables:
+            cols = _sqlite_table_columns(conn, "message")
+            if {"time_created", "data"} <= cols:
+                id_expr = "id" if "id" in cols else "NULL"
+                type_expr = "type" if "type" in cols else "NULL"
+                try:
+                    cur = conn.execute(f"SELECT {id_expr}, {type_expr}, time_created, data FROM message")
+                    for msg_id, msg_type, time_created, data_raw in cur:
+                        _ingest(str(msg_id or ""), str(msg_type or ""), time_created, data_raw)
+                except Exception:
+                    pass
+    except Exception:
+        return {prov: {} for prov in wanted}
+    finally:
+        if conn is not None:
+            with contextlib.suppress(Exception):
+                conn.close()
+    return out
+
+
+def sync_opencode_token_windows(
+    *,
+    cfg: dict[str, Any] | None = None,
+    state_path: Path = QUOTA_STATE_PATH,
+    lock_path: Path = QUOTA_LOCK_PATH,
+    db_path: Path | None = None,
+    now: float | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Merge OpenCode direct token usage into token_windows without double-counting router calls."""
+    ts = time.time() if now is None else now
+    snap = _read_quota_unlocked(state_path)
+    last_sync = float(snap.get("opencode_usage_synced_at") or 0.0)
+    if not force and last_sync > 0.0 and (ts - last_sync) < OPENCODE_USAGE_SYNC_TTL_S:
+        return snap
+    if db_path is None and state_path != QUOTA_STATE_PATH and not os.environ.get("OPENCODE_DB_PATH", "").strip():
+        return snap
+    providers = set(common.DEFAULT_PROVIDER_TOKEN_WINDOWS) | set((snap.get("token_windows") or {}).keys())
+    providers |= _configured_token_window_providers(cfg)
+    buckets_by_prov = collect_opencode_token_buckets(db_path=db_path, providers=providers, now=ts)
+    with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
+        tw = data.setdefault("token_windows", {})
+        for prov in sorted(providers):
+            if not prov:
+                continue
+            entry = tw.get(prov)
+            if not isinstance(entry, dict):
+                entry = {}
+                tw[prov] = entry
+            entry["opencode_buckets"] = dict(buckets_by_prov.get(prov) or {})
+            _sync_token_window_entry(entry, prov, ts, cfg=cfg)
+        data["opencode_usage_synced_at"] = round(ts, 1)
+        data["updated_at"] = round(ts, 1)
+        return dict(data)
+
+
+def is_opencode_go_subscription_active(
+    snapshot: dict[str, Any] | None = None,
+    *,
+    cfg: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> bool:
+    """True when an OpenCode Go key or a recent Go usage snapshot is present."""
+    if _resolve_opencode_go_key(cfg):
+        return True
+    snap = snapshot if isinstance(snapshot, dict) else None
+    if not snap:
+        return False
+    go = snap.get("opencode_go") if isinstance(snap.get("opencode_go"), dict) else {}
+    fetched = float(go.get("fetched_at") or 0.0)
+    ts = time.time() if now is None else now
+    return fetched > 0.0 and (ts - fetched) <= 7200.0
+
+
+def resolve_known_reset_ts(
+    snapshot: dict[str, Any] | None,
+    prov: str,
+    *,
+    now: float | None = None,
+    reason: str = "",
+    error_text: str = "",
+    cfg: dict[str, Any] | None = None,
+) -> float:
+    """Return the best known unavailable-until timestamp for a provider, or 0."""
+    if not snapshot or not isinstance(snapshot, dict):
+        snapshot = {}
+    ts = time.time() if now is None else now
+    p = (prov or "").strip().lower()
+    text = f"{reason} {error_text}".lower()
+    candidates: list[float] = []
+
+    tw_entry = (snapshot.get("token_windows") or {}).get(p)
+    if p in common.DEFAULT_PROVIDER_TOKEN_WINDOWS or isinstance(tw_entry, dict):
+        twp = compute_token_window_pacing(p, tw_entry if isinstance(tw_entry, dict) else None, ts, cfg=cfg)
+        defer_until = float(twp.get("defer_until") or 0.0)
+        blocked_until = float((tw_entry or {}).get("blocked_until") or 0.0) if isinstance(tw_entry, dict) else 0.0
+        rolling_reset = float(twp.get("rolling_5h_reset_at") or 0.0)
+        daily_reset = float(twp.get("daily_reset_at") or 0.0)
+        daily_blocked = bool(twp.get("hard_block")) and "daily token cap" in str(twp.get("reason") or "")
+        rolling_blocked = bool(twp.get("hard_block")) and "5h token cap" in str(twp.get("reason") or "")
+        if defer_until > ts:
+            candidates.append(defer_until)
+        if blocked_until > ts:
+            candidates.append(blocked_until)
+        if rolling_reset > ts and (rolling_blocked or "5h" in text or "5-hour" in text or "5 hour" in text):
+            candidates.append(rolling_reset)
+        if daily_reset > ts and (daily_blocked or "daily" in text or "per day" in text or "tpd" in text):
+            candidates.append(daily_reset)
+
+    hdrs = (snapshot.get("headers") or {}).get(p)
+    if isinstance(hdrs, dict):
+        for key in (
+            "retry_after_at",
+            "reset_day_at",
+            "reset_requests_at",
+            "reset_tokens_at",
+            "budget_reset_at",
+        ):
+            val = float(hdrs.get(key) or 0.0)
+            if val > ts:
+                candidates.append(val)
+        hp = compute_header_pacing(hdrs, ts)
+        defer_until = float(hp.get("defer_until") or 0.0)
+        if defer_until > ts:
+            candidates.append(defer_until)
+
+    if p == "opencode-go":
+        go = snapshot.get("opencode_go") if isinstance(snapshot.get("opencode_go"), dict) else {}
+        named = ""
+        if "week" in text:
+            named = "weekly"
+        elif "month" in text:
+            named = "monthly"
+        elif "5h" in text or "5-hour" in text or "rolling" in text or "per 5" in text:
+            named = "rolling"
+        exhausted: list[float] = []
+        named_reset = 0.0
+        for wname in ("rolling", "weekly", "monthly"):
+            win = go.get(wname) if isinstance(go.get(wname), dict) else {}
+            reset_ts = float(win.get("reset_ts") or 0.0)
+            if reset_ts <= ts:
+                parsed = parse_iso_ts(str(win.get("resets_at") or win.get("resetsAt") or ""))
+                reset_ts = float(parsed or 0.0)
+            status = str(win.get("status") or "").lower()
+            pct = float(win.get("percent") or 0.0)
+            if reset_ts <= ts:
+                continue
+            if named and wname == named:
+                named_reset = reset_ts
+            if status == "rate-limited" or pct >= 98.0:
+                exhausted.append(reset_ts)
+        if named_reset > ts:
+            candidates.append(named_reset)
+        elif exhausted:
+            candidates.append(max(exhausted))
+        elif "gousagelimit" in text or "go usage" in text:
+            rolling = go.get("rolling") if isinstance(go.get("rolling"), dict) else {}
+            reset_ts = float(rolling.get("reset_ts") or 0.0)
+            if reset_ts > ts:
+                candidates.append(reset_ts)
+
+    daily_like = "daily" in text or "rpd" in text or "per day" in text or "tpd" in text or str(reason).endswith("daily")
+    short_like = any(tok in text for tok in ("tpm", "rpm", "per minute", "tokens per min", "requests per min"))
+    if p in ("openrouter", "infron", "routeway") and daily_like:
+        candidates.append(_next_utc_midnight_ts(ts))
+    if p == "groq" and daily_like and not short_like:
+        reset_day = float((hdrs or {}).get("reset_day_at") or 0.0) if isinstance(hdrs, dict) else 0.0
+        candidates.append(reset_day if reset_day > ts else _next_utc_midnight_ts(ts))
+    if p == "groq" and short_like:
+        for key in ("reset_tokens_at", "reset_requests_at", "retry_after_at"):
+            val = float((hdrs or {}).get(key) or 0.0) if isinstance(hdrs, dict) else 0.0
+            if val > ts:
+                candidates.append(val)
+
+    if p == "tokenlab":
+        budget_reset = float((hdrs or {}).get("budget_reset_at") or 0.0) if isinstance(hdrs, dict) else 0.0
+        budget_rem = (hdrs or {}).get("budget_remaining_usd") if isinstance(hdrs, dict) else None
+        if budget_reset > ts and budget_rem is not None and float(budget_rem) <= 0.15:
+            candidates.append(budget_reset)
+
+    if p == "opencode" and ("go-active" in text or "freelimitgoactive" in text or "go active" in text):
+        if is_opencode_go_subscription_active(snapshot, cfg=cfg, now=ts):
+            candidates.append(ts + ZEN_GO_ACTIVE_RECHECK_S)
+
+    future = [c for c in candidates if c > ts]
+    if not future:
+        return 0.0
+    # Hard quota waits until the provider is actually usable again.
+    if daily_like or "gousagelimit" in text or "go usage" in text or "5h" in text or "budget" in text:
+        return max(future)
+    return min(future)
 
 
 def _resolve_opencode_go_key(cfg: dict[str, Any] | None = None) -> str:
@@ -951,6 +1389,17 @@ def refresh_quota_sync(
                 updates_or = prev
 
     tw_provs = _configured_token_window_providers(cfg) | set((snap.get("token_windows") or {}).keys())
+    try:
+        sync_opencode_token_windows(
+            cfg=cfg,
+            state_path=state_path,
+            lock_path=lock_path,
+            now=now,
+            force=force,
+        )
+    except Exception:
+        pass
+    snap = _read_quota_unlocked(state_path)
     if updates_go is not None or updates_or is not None or tw_provs:
         with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
             ts_now = time.time()
@@ -1009,6 +1458,21 @@ def get_quota_snapshot(
     """Return current quota snapshot; never blocks hot path unless refresh=True."""
     if refresh:
         return refresh_quota_sync(cfg, force=force, state_path=state_path, lock_path=lock_path)
+    ts_sync = time.time() if now is None else now
+    try:
+        snap_preview = _read_quota_unlocked(state_path)
+        last_sync = float(snap_preview.get("opencode_usage_synced_at") or 0.0)
+        allow_live_db = state_path == QUOTA_STATE_PATH or bool(os.environ.get("OPENCODE_DB_PATH", "").strip())
+        if allow_live_db and (force or last_sync <= 0.0 or (ts_sync - last_sync) >= OPENCODE_USAGE_SYNC_TTL_S):
+            sync_opencode_token_windows(
+                cfg=cfg,
+                state_path=state_path,
+                lock_path=lock_path,
+                now=ts_sync,
+                force=force,
+            )
+    except Exception:
+        pass
     snap = _read_quota_unlocked(state_path)
     if refresh_async and state_path == QUOTA_STATE_PATH:
         ts = time.time() if now is None else now
@@ -1023,6 +1487,24 @@ def get_quota_snapshot(
         if go_stale or or_stale:
             _trigger_async_refresh(cfg, state_path, lock_path)
     return snap
+
+
+def read_quota_snapshot(
+    cfg: dict[str, Any] | None = None,
+    *,
+    now: float | None = None,
+    state_path: Path = QUOTA_STATE_PATH,
+    lock_path: Path = QUOTA_LOCK_PATH,
+) -> dict[str, Any]:
+    """Compatibility alias used by router self-heal; refreshes OpenCode usage on read."""
+    return get_quota_snapshot(
+        cfg,
+        refresh=False,
+        refresh_async=False,
+        state_path=state_path,
+        lock_path=lock_path,
+        now=now,
+    )
 
 
 def record_response_headers(
@@ -1276,11 +1758,25 @@ def get_provider_pacing(
                     "reason": reason,
                 })
             if mode == "conserve":
+                defer_until = 0.0
+                if rate_limited:
+                    exhausted = []
+                    for wname in ("rolling", "weekly", "monthly"):
+                        win = go.get(wname) if isinstance(go.get(wname), dict) else {}
+                        reset_ts = float(win.get("reset_ts") or 0.0)
+                        status = str(win.get("status") or "").lower()
+                        pct = float(win.get("percent") or 0.0)
+                        if reset_ts > ts and (status == "rate-limited" or pct >= 98.0):
+                            exhausted.append(reset_ts)
+                    if exhausted:
+                        defer_until = max(exhausted)
                 return _apply_peak({
                     **default,
                     "mode": mode,
                     "rank": 2 if (rate_limited or pace_limited) else 1,
+                    "hard_block": rate_limited,
                     "demote_primary": rate_limited or pace_limited,
+                    "defer_until": defer_until,
                     "reason": reason,
                 })
             return _apply_peak({**default, "reason": reason})
@@ -1309,7 +1805,17 @@ def get_provider_pacing(
             if mode == "burn":
                 return {**default, "mode": "burn", "rank": -1, "lift_primary_rpd": True, "reason": reason}
             if mode == "conserve":
-                return {**default, "mode": "conserve", "rank": 1, "demote_primary": True, "reason": reason}
+                remaining = orr.get("free_daily_remaining")
+                defer_until = _next_utc_midnight_ts(ts) if remaining is not None and int(remaining) <= 0 else 0.0
+                return {
+                    **default,
+                    "mode": "conserve",
+                    "rank": 1,
+                    "hard_block": defer_until > ts,
+                    "demote_primary": True,
+                    "defer_until": defer_until,
+                    "reason": reason,
+                }
             return {**default, "reason": reason}
         return default
 

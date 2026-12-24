@@ -2,7 +2,9 @@
 
 When two models on the same provider share an exact family and variant and
 differ only by version, the older id is dropped if the newer one is healthy
-and sits in an equal-or-better price/quota/tier bucket. Sizes (`20b` vs
+and sits in an equal-or-better price/quota/tier bucket. Date-version suffixes
+(`-1017` vs `-1214`, or `YYYYMMDD`) count as versions of the same family; an
+undated rolling alias supersedes older dated snapshots. Sizes (`20b` vs
 `120b`), role suffixes (`flash` vs `pro`), and named variants (`uncensored`,
 `fast`, `tee`, ...) stay distinct. An unhealthy newer version never evicts
 the older fallback.
@@ -22,11 +24,14 @@ _UNHEALTHY_STATUSES = frozenset(
 _ROUTING_SUFFIXES = (":free", ":batch", ":tee", ":exacto", ":extended", ":thinking", ":nitro", ":floor")
 _SIZE_RE = re.compile(r"^(?:\d+(?:\.\d+)?[bmk]|a\d+b)$", re.IGNORECASE)
 _DATE_RE = re.compile(r"^(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$")
+_YYYYMMDD_RE = re.compile(r"^20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$")
 _DOTTED_VER_RE = re.compile(r"^\d+(?:\.\d+)+$")
 _V_VER_RE = re.compile(r"^v\d+(?:\.\d+)*$", re.IGNORECASE)
 _ATTACHED_VER_RE = re.compile(r"^([a-z][a-z0-9]*?)(\d+(?:\.\d+)*)$", re.IGNORECASE)
 _INT_RE = re.compile(r"^\d+$")
 _SPLIT_RE = re.compile(r"[-_/:]+")
+# Rolling undated aliases rank above any dated snapshot of the same family.
+_UNDATED_SNAPSHOT = 10**9
 
 
 @dataclass(frozen=True)
@@ -35,6 +40,7 @@ class ModelFamily:
     family_key: str
     version: tuple[int, ...] | None
     model_id: str
+    snapshot: int | None = None
 
 
 def split_label(label: str) -> tuple[str, str]:
@@ -77,6 +83,7 @@ def parse_model_family(label: str) -> ModelFamily:
     family_parts: list[str] = []
     version_parts: list[int] = []
     pending_ints: list[int] = []
+    snapshot: int | None = None
 
     def _flush_ints() -> None:
         nonlocal pending_ints
@@ -90,9 +97,13 @@ def parse_model_family(label: str) -> ModelFamily:
             _flush_ints()
             family_parts.append(low)
             continue
+        if _YYYYMMDD_RE.match(low):
+            _flush_ints()
+            snapshot = int(low)
+            continue
         if _DATE_RE.match(low):
             _flush_ints()
-            family_parts.append(low)
+            snapshot = int(low)
             continue
         if _DOTTED_VER_RE.match(low):
             _flush_ints()
@@ -122,7 +133,13 @@ def parse_model_family(label: str) -> ModelFamily:
     family_parts.extend(routing_tags)
     family_key = "-".join(family_parts) if family_parts else core.lower()
     version = tuple(version_parts) if version_parts else None
-    return ModelFamily(provider=provider, family_key=family_key, version=version, model_id=model_id)
+    return ModelFamily(
+        provider=provider,
+        family_key=family_key,
+        version=version,
+        model_id=model_id,
+        snapshot=snapshot,
+    )
 
 
 def version_greater(left: tuple[int, ...], right: tuple[int, ...]) -> bool:
@@ -130,6 +147,26 @@ def version_greater(left: tuple[int, ...], right: tuple[int, ...]) -> bool:
     lp = left + (0,) * (width - len(left))
     rp = right + (0,) * (width - len(right))
     return lp > rp
+
+
+def family_rank(info: ModelFamily) -> tuple[tuple[int, ...], int]:
+    """Sort key: model version first, then snapshot (undated rolling alias wins)."""
+    version = info.version or ()
+    snapshot = _UNDATED_SNAPSHOT if info.snapshot is None else int(info.snapshot)
+    return (version, snapshot)
+
+
+def family_newer(left: ModelFamily, right: ModelFamily) -> bool:
+    """True when left is a newer same-family version or dated snapshot than right."""
+    left_ver = left.version or ()
+    right_ver = right.version or ()
+    if version_greater(left_ver, right_ver):
+        return True
+    if version_greater(right_ver, left_ver):
+        return False
+    left_snap = _UNDATED_SNAPSHOT if left.snapshot is None else int(left.snapshot)
+    right_snap = _UNDATED_SNAPSHOT if right.snapshot is None else int(right.snapshot)
+    return left_snap > right_snap
 
 
 def is_model_healthy(
@@ -265,7 +302,7 @@ def drop_superseded_versions(
 
     groups: dict[tuple[str, str], list[str]] = {}
     for lbl, info in parsed.items():
-        if info.version is None or not info.provider or not info.family_key:
+        if (info.version is None and info.snapshot is None) or not info.provider or not info.family_key:
             continue
         groups.setdefault((info.provider, info.family_key), []).append(lbl)
 
@@ -274,18 +311,14 @@ def drop_superseded_versions(
     for members in groups.values():
         ranked = sorted(
             members,
-            key=lambda lbl: parsed[lbl].version or (),
+            key=lambda lbl: family_rank(parsed[lbl]),
             reverse=True,
         )
         for idx, older in enumerate(ranked):
             if older not in item_set:
                 continue
-            older_ver = parsed[older].version
-            if older_ver is None:
-                continue
             for newer in ranked[:idx]:
-                newer_ver = parsed[newer].version
-                if newer_ver is None or not version_greater(newer_ver, older_ver):
+                if not family_newer(parsed[newer], parsed[older]):
                     continue
                 if not is_model_healthy(newer, profiles, health):
                     continue

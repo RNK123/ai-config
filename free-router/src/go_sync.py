@@ -10,7 +10,10 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Mapping
 
+import common
 import versions
+
+PREFERRED_GO_OPENCODE_HEAD = "opencode-go/beam-contributor"
 
 MIN_LIVE_GO = 3
 ELIGIBLE_TIERS = frozenset({"off_quota", "eco"})
@@ -229,6 +232,35 @@ def additions_for_key(
     if key == "OPENCODE_MODEL":
         return []
     return [lbl for lbl in candidates if lbl not in present]
+
+
+def is_zen_free_label(label: str) -> bool:
+    low = (label or "").strip().lower()
+    return low.startswith("opencode/") and low.endswith("-free")
+
+
+def prefer_go_head_when_go_active(
+    key: str,
+    items: list[str],
+    *,
+    go_active: bool,
+) -> list[str]:
+    """Keep Zen *-free models off the OpenCode agent head while Go is active."""
+    if not go_active or key not in ("OPENCODE_MODEL", "OPENCODE_PRIMARY_MODELS"):
+        return list(items)
+    cleaned = [lbl for lbl in items if lbl]
+    go_off = [lbl for lbl in cleaned if lbl.startswith("opencode-go/") and common.is_go_off_quota(lbl)]
+    zen = [lbl for lbl in cleaned if is_zen_free_label(lbl)]
+    others = [lbl for lbl in cleaned if lbl not in go_off and lbl not in zen]
+    if PREFERRED_GO_OPENCODE_HEAD not in go_off:
+        go_off = [PREFERRED_GO_OPENCODE_HEAD, *go_off]
+    ordered: list[str] = []
+    for lbl in [*go_off, *others, *zen]:
+        if lbl not in ordered:
+            ordered.append(lbl)
+    if key == "OPENCODE_MODEL":
+        return ordered[:1] or [PREFERRED_GO_OPENCODE_HEAD]
+    return ordered or [PREFERRED_GO_OPENCODE_HEAD]
 
 
 def apply_go_chain_policy(

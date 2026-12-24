@@ -117,7 +117,8 @@ VENDOR_PREFIXES = (
 
 # Explicit canonical aliases where provider model IDs differ from AA/SWE slugs
 CANONICAL_ALIASES: dict[str, list[str]] = {
-    "hy4-flash": ["tencent-hy4-flash", "hy4-flash"],
+    "hy4-flash": ["tencent-hy4-flash", "hy4-flash", "tencent-hy4-1-flash", "hy4-1-flash", "hy4.1-flash"],
+    "hy4-1-flash": ["tencent-hy4-1-flash", "hy4-flash", "hy4.1-flash"],
     "hy4": ["tencent-hy4", "hy4"],
     "beam-contributor": ["reflection-beam", "beam-1-0-501b-a23b", "beam-1-0"],
     "beam-1-0-501b-a23b": ["reflection-beam", "beam-contributor", "beam-1-0"],

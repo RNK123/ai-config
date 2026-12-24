@@ -470,7 +470,7 @@ def _qualify_new_candidates(
         if isinstance(go_models_map, dict) and go_models_map:
             q_snap = _quota_mod.get_quota_snapshot()
             go_mode = str((q_snap.get("opencode_go") or {}).get("mode", "normal"))
-            demoted_set = _symbiosis.parse_demoted_models()
+            demoted_set = _symbiosis.parse_demoted_models(catalog=oc_cat, persist=False)
             configured_go: set[str] = set()
             for items in env_models.values():
                 for lbl in items:
