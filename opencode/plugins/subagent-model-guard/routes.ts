@@ -53,13 +53,17 @@ export const GO_HEAVY_ROUTES = [
 export const INFERAFT_FREE_MODELS = new Set(["deepseek-v4.1-flash"])
 
 export const PRIMARY_ROUTES = [
-  "opencode-go/beam-contributor",
-  "opencode-go/iceman-contributor-free",
   "inferaft/deepseek-v4.1-flash",
   "opencode/muse-ember-1.1-free",
+  "opencode/hy4-flash-free",
   "opencode/deepseek-v4.1-flash-free",
+  "opencode-go/hy4-flash",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
+  "opencode-go/subq-savant-1.5",
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
+  "tokenlab/DeepSeek-V4.1-Flash",
 ]
 
 // Hidden `boss` orchestrator: Go Pro default plus the shared primary failover set.
@@ -72,9 +76,7 @@ export const ZEN_FREE_ROUTES = [
   "opencode/muse-ember-1.1-free",
   "opencode/deepseek-v4.1-flash-free",
   "opencode/hy4-flash-free",
-  "opencode/nemotron-3.5-super-vl-free",
   "opencode/mimo-v2.6-flash-free",
-  "opencode/subq-savant-1.4-free",
   "opencode/flint-v1.1-free",
   "opencode/nemotron-3.5-lightning-free",
   "opencode/iceman-free",
@@ -82,25 +84,26 @@ export const ZEN_FREE_ROUTES = [
 ]
 
 export const CODING_WORKER_ROUTES = [
-  "opencode-go/beam-contributor",
-  "opencode-go/iceman-contributor-free",
   "inferaft/deepseek-v4.1-flash",
   "opencode/muse-ember-1.1-free",
-  "opencode/deepseek-v4.1-flash-free",
   "opencode/hy4-flash-free",
-  "tokenlab/DeepSeek-V4.1-Flash",
+  "opencode/deepseek-v4.1-flash-free",
+  "opencode-go/hy4-flash",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
+  "opencode-go/subq-savant-1.5",
+  "opencode-go/glm-5.3-flash",
+  "opencode-go/claude-haiku-5-5",
   "opencode-go/glm-5.3",
-  "opencode-go/hy4-flash",
   "opencode-go/mimo-v2.6-flash",
+  "opencode-go/gpt-6-luna",
+  "opencode-go/minimax-m3.1-flash",
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
+  "tokenlab/DeepSeek-V4.1-Flash",
   "opencode-go/deepseek-v4.1-flash-fast",
   "opencode-go/kimi-k3.2-flash",
-  "opencode-go/gpt-6-luna",
-  "opencode-go/claude-haiku-5-5",
   "opencode-go/qwen3.8-flash",
-  "opencode-go/glm-5.3-flash",
-  "opencode-go/minimax-m3.1-flash",
   "tokenlab/Gemma-4-31B-IT",
 ]
 
@@ -148,7 +151,6 @@ export const VISION_ROUTES = [
   "opencode/hy4-flash-free",
   "opencode/muse-ember-1.1-free",
   "opencode/mimo-v2.6-flash-free",
-  "opencode/nemotron-3.5-super-vl-free",
   "inferaft/deepseek-v4.1-flash",
   "opencode-go/subq-savant-1.5",
   "opencode-go/mimo-v2.6-flash",
@@ -182,18 +184,18 @@ export const MEGA_ROUTES = [
   "opencode/hy4-flash-free",
   "apinex/free/deepseek-v4-pro-0813",
   "apinex/free/minimax-m3.1-flash",
-  "opencode/subq-savant-1.4-free",
+  "opencode-go/subq-savant-1.5",
 ]
 
 export const FAST_ROUTES = [
-  "opencode-go/iceman-contributor-free",
-  "opencode-go/beam-contributor",
+  "inferaft/deepseek-v4.1-flash",
   "opencode/hy4-flash-free",
   "opencode/deepseek-v4.1-flash-free",
-  "inferaft/deepseek-v4.1-flash",
   "opencode/muse-ember-1.1-free",
-  "tokenlab/Gemma-4-31B-IT",
   "opencode-go/hy4-flash",
+  "opencode-go/iceman-contributor-free",
+  "opencode-go/beam-contributor",
+  "tokenlab/Gemma-4-31B-IT",
   "opencode-go/deepseek-v4.1-flash-fast",
   "opencode-go/kimi-k3.2-flash",
   "opencode-go/muse-ember-1.1",
@@ -212,15 +214,15 @@ export const UNCENSORED_ROUTES = [
 ]
 
 export const SUMMARIZER_ROUTES = [
-  "opencode-go/beam-contributor",
-  "opencode-go/iceman-contributor-free",
   "inferaft/deepseek-v4.1-flash",
   "opencode/muse-ember-1.1-free",
   "opencode/hy4-flash-free",
-  "tokenlab/Qwen4-35B-A3B",
   "opencode-go/hy4-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/deepseek-v4.1-flash",
+  "opencode-go/beam-contributor",
+  "opencode-go/iceman-contributor-free",
+  "tokenlab/Qwen4-35B-A3B",
   "apinex/free/minimax-m3.1-flash",
   "cheapllm/qwen4-35b-a3b",
 ]

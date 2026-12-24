@@ -323,6 +323,44 @@ class VersionSupersedeTests(unittest.TestCase):
             ["opencode-go/subq-savant-1.4", "opencode-go/subq-savant-1.5"],
         )
 
+    def test_date_suffix_snapshots_supersede_older_same_family(self) -> None:
+        older = versions.parse_model_family("infron/deepseek/deepseek-v4.1-flash-1017:free")
+        newer = versions.parse_model_family("infron/deepseek/deepseek-v4.1-flash-1214:free")
+        rolling = versions.parse_model_family("apinex/free/deepseek-v4.1-flash")
+        dated = versions.parse_model_family("apinex/free/deepseek-v4.1-flash-1214")
+        self.assertEqual(older.family_key, newer.family_key)
+        self.assertEqual(older.snapshot, 1017)
+        self.assertEqual(newer.snapshot, 1214)
+        self.assertTrue(versions.family_newer(newer, older))
+        self.assertEqual(rolling.family_key, dated.family_key)
+        self.assertIsNone(rolling.snapshot)
+        self.assertEqual(dated.snapshot, 1214)
+        self.assertTrue(versions.family_newer(rolling, dated))
+
+        kept_dated = versions.drop_superseded_versions(
+            [
+                "infron/deepseek/deepseek-v4.1-flash-1017:free",
+                "infron/deepseek/deepseek-v4.1-flash-1214:free",
+            ]
+        )
+        self.assertEqual(kept_dated, ["infron/deepseek/deepseek-v4.1-flash-1214:free"])
+
+        kept_rolling = versions.drop_superseded_versions(
+            [
+                "apinex/free/deepseek-v4.1-flash-1214",
+                "apinex/free/deepseek-v4.1-flash",
+            ]
+        )
+        self.assertEqual(kept_rolling, ["apinex/free/deepseek-v4.1-flash"])
+
+        kept_tokenlab = versions.drop_superseded_versions(
+            [
+                "tokenlab/DeepSeek-V4-Flash",
+                "tokenlab/DeepSeek-V4.1-Flash",
+            ]
+        )
+        self.assertEqual(kept_tokenlab, ["tokenlab/DeepSeek-V4.1-Flash"])
+
 
 if __name__ == "__main__":
     unittest.main()

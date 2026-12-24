@@ -1125,7 +1125,7 @@ class SymbiosisTests(unittest.TestCase):
         self.assertIn("opencode-go/beam-contributor", http_go)
         self.assertIn("opencode-go/glm-5.3", http_go)
         self.assertNotIn("opencode-go/claude-haiku-5-5", http_go)
-        self.assertNotIn("opencode-go/hy4-flash", http_go)
+        self.assertIn("opencode-go/hy4-flash", http_go)
         self.assertNotIn("opencode-go/gemini-eco", http_go)
 
         cli_go = symbiosis.select_dynamic_go_primaries(cat, {}, [], role="agent", http_only=False)

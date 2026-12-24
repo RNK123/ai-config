@@ -88,6 +88,14 @@ import { dirname, join } from "node:path"
 import { CAPPED_PROVIDERS, INFERAFT_FREE_MODELS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
 import { getGoPeakMultiplier, readDynamicRoutes, STATIC_ROUTE_OVERLAY, type DynamicRouteOverlay } from "./dynamic-routes.ts"
 import { NORMAL_PACING, knownResetMsForProvider, readQuotaPacing } from "./quota.ts"
+import {
+  DEFAULT_LATENCY_STATS_PATH,
+  DEFAULT_OPENCODE_DB_PATH,
+  HIGH_VOLUME_AGENTS,
+  LAST_RESORT_GO,
+  LatencyTracker,
+  rankAdaptiveRoutes,
+} from "./adaptive-routes.ts"
 
 const LOG_PREFIX = "[subagent-model-guard]"
 const DEFAULT_CONFIG_PATH = `${process.env.HOME ?? ""}/.config/opencode/opencode.json`
@@ -733,6 +741,22 @@ export default {
     const dynamicRoutes = options.dynamicRoutes !== false
     const dynamicRoutesPath = typeof options.dynamicRoutesPath === "string" && options.dynamicRoutesPath ? options.dynamicRoutesPath : undefined
     const configPath = typeof options.configPath === "string" && options.configPath ? options.configPath : DEFAULT_CONFIG_PATH
+    const latencyStatsPath =
+      typeof options.latencyStatsPath === "string"
+        ? options.latencyStatsPath || undefined
+        : dynamicQuota
+          ? DEFAULT_LATENCY_STATS_PATH
+          : undefined
+    const opencodeDbPath =
+      typeof options.opencodeDbPath === "string"
+        ? options.opencodeDbPath || undefined
+        : dynamicQuota
+          ? DEFAULT_OPENCODE_DB_PATH
+          : undefined
+    const latencyTracker = options.latencyTracker instanceof LatencyTracker ? options.latencyTracker : new LatencyTracker()
+    if (options.latencySamples && typeof options.latencySamples === "object") {
+      latencyTracker.ingestPersisted({ models: options.latencySamples })
+    }
 
     function currentPacing() {
       return dynamicQuota ? readQuotaPacing(quotaStatePath) : NORMAL_PACING
@@ -781,6 +805,34 @@ export default {
 
     function currentOverlay(): DynamicRouteOverlay {
       return dynamicRoutes ? readDynamicRoutes(dynamicRoutesPath) : STATIC_ROUTE_OVERLAY
+    }
+
+    function refreshLatencySources(now = Date.now()) {
+      if (latencyStatsPath) latencyTracker.loadFile(latencyStatsPath, now)
+      if (opencodeDbPath) latencyTracker.ingestOpenCodeDb(opencodeDbPath, now)
+    }
+
+    function adaptiveContext(agent: string, overlay: DynamicRouteOverlay, pacing: ReturnType<typeof currentPacing>, now: number) {
+      refreshLatencySources(now)
+      const inferaft = pacing.tokenWindows?.inferaft
+      return {
+        agent,
+        mode: pacing.mode,
+        paceLimited: pacing.paceLimited,
+        goActive: pacing.goActive === true,
+        zenBlocked: Boolean(activeZenCooldown(now)),
+        inferaftBlocked: Boolean(inferaft?.hardBlock || inferaft?.demotePrimary),
+        nowMs: now,
+        peakMultiplier: (routeKey: string) => getGoPeakMultiplier(routeKey, overlay, now),
+        slowDemoted: (routeKey: string) => latencyTracker.isSlowDemoted(routeKey, now),
+      }
+    }
+
+    function rankPoolForAgent(agent: string, pool: readonly string[], overlay: DynamicRouteOverlay, pacing: ReturnType<typeof currentPacing>, now: number): string[] {
+      if (!HIGH_VOLUME_AGENTS.has(agent) && agent !== "vision") {
+        return rankAdaptiveRoutes(pool, { ...adaptiveContext(agent, overlay, pacing, now), agent })
+      }
+      return rankAdaptiveRoutes(pool, adaptiveContext(agent, overlay, pacing, now))
     }
 
     type DiskCooldown = { until: number; reason: string; streak?: number }
@@ -1353,24 +1405,18 @@ export default {
         if (p.provider !== "opencode-go" || overlay.goOffQuotaKeys.has(p.key)) return 0
         return getGoPeakMultiplier(p.key, overlay) > 1 ? 1 : 0
       }
+      const nowRank = Date.now()
+      const adaptive = rankPoolForAgent(agent, rawPool, overlay, pacing, nowRank)
       const pool =
         pacing.mode === "burn" || pacing.mode === "burn_heavy"
-          ? [...rawPool].sort((a, b) => {
+          ? [...adaptive].sort((a, b) => {
               const pa = parseRoute(a)
               const pb = parseRoute(b)
               const ra = pa && pa.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pa.key) ? peakPenalty(a) : 2
               const rb = pb && pb.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pb.key) ? peakPenalty(b) : 2
               return ra - rb
             })
-          : pacing.mode === "conserve"
-            ? [...rawPool].sort((a, b) => {
-                const pa = parseRoute(a)
-                const pb = parseRoute(b)
-                const ra = pa && pa.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pa.key) ? 1 + peakPenalty(a) : 0
-                const rb = pb && pb.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(pb.key) ? 1 + peakPenalty(b) : 0
-                return ra - rb
-              })
-            : [...rawPool].sort((a, b) => peakPenalty(a) - peakPenalty(b))
+          : [...adaptive].sort((a, b) => peakPenalty(a) - peakPenalty(b))
       const seen = new Set<string>()
       const out: string[] = []
       const nowAlts = Date.now()
@@ -1383,13 +1429,16 @@ export default {
         if (excludeProviders.has(parsed.provider)) continue
         if (pacing.tokenWindows?.[parsed.provider]?.hardBlock) continue
         const isGoQuota = parsed.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(parsed.key)
-        if (opts.skipGoQuota && isGoQuota) continue
+        const lastResortGo = parsed.key === LAST_RESORT_GO
+        if (opts.skipGoQuota && isGoQuota && !lastResortGo) continue
         if (
           (pacing.mode === "conserve" || pacing.paceLimited) &&
           isGoQuota &&
+          !lastResortGo &&
           (pacing.rateLimited || pacing.paceLimited || overlay.goProKeys.has(parsed.key) || getGoPeakMultiplier(parsed.key, overlay) > 1)
         )
           continue
+        if ((pacing.mode === "conserve" || pacing.paceLimited) && lastResortGo && out.length > 0) continue
         const dedupKey = parsed.provider === "opencode-go" && overlay.goOffQuotaKeys.has(parsed.key) ? "opencode-go-free" : parsed.provider
         if (seen.has(dedupKey)) continue
         const allowedKeys = overlay.agentFreeKeys[agent]
@@ -1454,18 +1503,7 @@ export default {
       const overlay = currentOverlay()
       const rawPool = overlay.suggestionPools[agent] ?? overlay.freeUnionRoutes
       const pacing = currentPacing()
-      const ranked = [...rawPool].sort((a, b) => {
-        const pa = parseRoute(a)
-        const pb = parseRoute(b)
-        const score = (p: ParsedRoute | undefined) => {
-          if (!p) return 9
-          if (p.provider === "opencode-go" && overlay.goOffQuotaKeys.has(p.key)) return 0
-          if (p.provider !== "opencode-go" && overlay.freeKeys.has(p.key) && p.provider !== "opencode") return 1
-          if (p.provider === "opencode-go") return 2
-          return 3
-        }
-        return score(pa) - score(pb)
-      })
+      const ranked = rankPoolForAgent(agent, rawPool, overlay, pacing, now)
       for (const candidate of ranked) {
         const parsed = parseRoute(candidate)
         if (!parsed) continue
@@ -1477,9 +1515,11 @@ export default {
         if (!routeAllowedForAgent(agent, parsed)) continue
         if (classifyRoute(parsed, overlay).kind !== "free-known" && classifyRoute(parsed, overlay).kind !== "paid-p1") continue
         const isGoQuota = parsed.provider === "opencode-go" && !overlay.goOffQuotaKeys.has(parsed.key)
+        const lastResortGo = parsed.key === LAST_RESORT_GO
         if (
           (pacing.mode === "conserve" || pacing.paceLimited) &&
           isGoQuota &&
+          !lastResortGo &&
           (pacing.rateLimited || pacing.paceLimited || overlay.goProKeys.has(parsed.key) || getGoPeakMultiplier(parsed.key, overlay) > 1)
         )
           continue
@@ -2195,6 +2235,12 @@ export default {
           }
         }
         if (TERMINAL_SESSION_EVENTS.has(type)) {
+          const actId = childToActive.get(sessionID)
+          const actEntry = actId ? active.find((e) => e.id === actId) : undefined
+          if (actEntry?.routeKey && actEntry.startedAt) {
+            const turnMs = Date.now() - Number(actEntry.startedAt)
+            if (turnMs > 0) latencyTracker.record(actEntry.routeKey, turnMs)
+          }
           releaseByChildSession(sessionID, type)
         }
       } catch (error) {

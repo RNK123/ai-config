@@ -1,6 +1,7 @@
 """Cross-component feedback loops for free-router."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import time
@@ -27,16 +28,296 @@ except Exception:  # pragma: no cover
 STATE_DIR = Path.home() / ".gemini/config/free-router"
 DYNAMIC_ROUTES_PATH = STATE_DIR / "dynamic-routes.json"
 BUDGET_MODELS_SKILL_PATH = Path.home() / ".gemini/config/skills/budget-models/SKILL.md"
-DEFAULT_DEMOTED_GO_MODELS = frozenset({"opencode-go/hy4-flash"})
+DEMOTION_STATE_PATH = STATE_DIR / "model-demotions.json"
+# Permanent hardcoded demotions stay empty: in-place catalog upgrades (same id,
+# new display name) must not remain penalized forever. Explicit user overrides
+# still come from DEEPSEEK_DEMOTED_MODELS.
+DEFAULT_DEMOTED_GO_MODELS: frozenset[str] = frozenset()
+DEMOTION_TTL_S = 7 * 86400
+DEMOTION_SCORE_FLOOR = 0.40
+WEAK_DYNAMIC_LABELS = frozenset(
+    {
+        "opencode/nemotron-3.5-super-vl-free",
+        "tokenlab/deepseek-v4-flash",
+        "tokenlab/gemma-4-31b-it",
+        "opencode-go/qwen3.8-flash",
+    }
+)
 
 
-def parse_demoted_models(env_cfg: dict[str, str] | None = None) -> set[str]:
+def _catalog_go_meta(label: str, catalog: dict[str, Any] | None) -> dict[str, Any]:
+    if not label or not isinstance(catalog, dict):
+        return {}
+    go_models = catalog.get("go_models") if isinstance(catalog.get("go_models"), dict) else catalog
+    if not isinstance(go_models, dict):
+        return {}
+    mid = label.split("/", 1)[-1] if "/" in label else label
+    raw = go_models.get(mid) or go_models.get(label) or {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def catalog_display_name(label: str, catalog: dict[str, Any] | None = None) -> str:
+    meta = _catalog_go_meta(label, catalog)
+    name = str(meta.get("name") or "").strip()
+    return name
+
+
+def catalog_metadata_hash(label: str, catalog: dict[str, Any] | None = None) -> str:
+    meta = _catalog_go_meta(label, catalog)
+    if not meta:
+        return ""
+    payload = {
+        "name": str(meta.get("name") or ""),
+        "canonical_id": str(meta.get("canonical_id") or ""),
+        "cost_in": meta.get("cost_in"),
+        "cost_out": meta.get("cost_out"),
+        "turns_5h": meta.get("turns_5h"),
+        "monthly_go_usd": meta.get("monthly_go_usd"),
+        "ctx": meta.get("ctx"),
+        "tier": meta.get("tier"),
+    }
+    blob = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
+def _model_score(label: str, profiles: dict[str, Any] | None, pub_scores: dict[str, Any] | None) -> float | None:
+    prof = (profiles or {}).get(label) if isinstance(profiles, dict) else None
+    pub = (pub_scores or {}).get(label) if isinstance(pub_scores, dict) else None
+    vals: list[float] = []
+    if isinstance(prof, dict):
+        for key in ("overall", "coding", "pub_coding", "pub_general"):
+            if isinstance(prof.get(key), (int, float)):
+                vals.append(float(prof[key]))
+    if isinstance(pub, dict):
+        for key in ("pub_coding", "pub_general", "pub_agent"):
+            if isinstance(pub.get(key), (int, float)):
+                vals.append(float(pub[key]))
+    if not vals:
+        return None
+    return max(vals)
+
+
+def _read_demotion_payload(path: Path | str | None = None) -> dict[str, Any]:
+    target = Path(path) if path else DEMOTION_STATE_PATH
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return {"models": {}, "reprobe": {}}
+    if not isinstance(raw, dict):
+        return {"models": {}, "reprobe": {}}
+    models = raw.get("models") if isinstance(raw.get("models"), dict) else raw
+    reprobe = raw.get("reprobe") if isinstance(raw.get("reprobe"), dict) else {}
+    out_models: dict[str, dict[str, Any]] = {}
+    if isinstance(models, dict):
+        for label, rec in models.items():
+            if isinstance(rec, dict) and str(label).strip() and str(label) not in {"version", "reprobe"}:
+                out_models[str(label).strip()] = dict(rec)
+    out_reprobe: dict[str, dict[str, Any]] = {}
+    if isinstance(reprobe, dict):
+        for label, rec in reprobe.items():
+            if isinstance(rec, dict) and str(label).strip():
+                out_reprobe[str(label).strip()] = dict(rec)
+    return {"models": out_models, "reprobe": out_reprobe}
+
+
+def load_demotion_state(path: Path | str | None = None) -> dict[str, dict[str, Any]]:
+    return dict(_read_demotion_payload(path).get("models") or {})
+
+
+def save_demotion_state(
+    state: dict[str, dict[str, Any]],
+    path: Path | str | None = None,
+    *,
+    reprobe: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    target = Path(path) if path else DEMOTION_STATE_PATH
+    payload: dict[str, Any] = {"version": 1, "models": state}
+    if reprobe is None:
+        reprobe = dict(_read_demotion_payload(path).get("reprobe") or {})
+    if reprobe:
+        payload["reprobe"] = reprobe
+    atomic_write_json(target, payload, mode=0o600, sort_keys=True)
+
+
+def record_model_demotion(
+    label: str,
+    *,
+    catalog: dict[str, Any] | None = None,
+    score: float | None = None,
+    reason: str = "score-below-threshold",
+    now: float | None = None,
+    state_path: Path | str | None = None,
+    state: dict[str, dict[str, Any]] | None = None,
+    samples: int | None = None,
+) -> dict[str, dict[str, Any]]:
+    current = state if state is not None else load_demotion_state(state_path)
+    ts = time.time() if now is None else float(now)
+    current[label] = {
+        "name": catalog_display_name(label, catalog),
+        "metadata_hash": catalog_metadata_hash(label, catalog),
+        "demoted_at": ts,
+        "score": score,
+        "reason": reason,
+        "samples": samples,
+    }
+    if state is None:
+        save_demotion_state(current, state_path)
+    return current
+
+
+def invalidate_stale_demotions(
+    state: dict[str, dict[str, Any]],
+    *,
+    catalog: dict[str, Any] | None = None,
+    profiles: dict[str, Any] | None = None,
+    pub_scores: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> tuple[dict[str, dict[str, Any]], list[str], list[str]]:
+    ts = time.time() if now is None else float(now)
+    kept: dict[str, dict[str, Any]] = {}
+    cleared: list[str] = []
+    reprobe_cleared: list[str] = []
+    for label, rec in (state or {}).items():
+        if not isinstance(rec, dict):
+            cleared.append(label)
+            continue
+        stored_name = str(rec.get("name") or "").strip()
+        current_name = catalog_display_name(label, catalog)
+        if stored_name and current_name and stored_name != current_name:
+            cleared.append(label)
+            reprobe_cleared.append(label)
+            continue
+        stored_hash = str(rec.get("metadata_hash") or "").strip()
+        current_hash = catalog_metadata_hash(label, catalog)
+        if stored_hash and current_hash and stored_hash != current_hash:
+            cleared.append(label)
+            reprobe_cleared.append(label)
+            continue
+        score = _model_score(label, profiles, pub_scores)
+        if score is not None and score >= DEMOTION_SCORE_FLOOR:
+            cleared.append(label)
+            continue
+        demoted_at = float(rec.get("demoted_at") or 0.0)
+        if demoted_at > 0 and (ts - demoted_at) >= DEMOTION_TTL_S:
+            cleared.append(label)
+            reprobe_cleared.append(label)
+            continue
+        kept[label] = rec
+    return kept, cleared, reprobe_cleared
+
+
+def refresh_data_driven_demotions(
+    *,
+    catalog: dict[str, Any] | None = None,
+    profiles: dict[str, Any] | None = None,
+    pub_scores: dict[str, Any] | None = None,
+    now: float | None = None,
+    state_path: Path | str | None = None,
+    persist: bool = True,
+) -> set[str]:
+    """Re-evaluate persisted demotions and record newly weak scored models."""
+    ts = time.time() if now is None else float(now)
+    payload = _read_demotion_payload(state_path)
+    state = dict(payload.get("models") or {})
+    reprobe = dict(payload.get("reprobe") or {})
+    previous_records = {label: dict(rec) for label, rec in state.items() if isinstance(rec, dict)}
+    state, _cleared, reprobe_cleared = invalidate_stale_demotions(
+        state, catalog=catalog, profiles=profiles, pub_scores=pub_scores, now=ts
+    )
+    for label in reprobe_cleared:
+        prev = previous_records.get(label) or {}
+        reprobe[label] = {
+            "cleared_at": ts,
+            "score": prev.get("score"),
+            "samples": prev.get("samples"),
+        }
+    for label in list(reprobe):
+        if label in state:
+            reprobe.pop(label, None)
+            continue
+        score = _model_score(label, profiles, pub_scores)
+        if score is not None and score >= DEMOTION_SCORE_FLOOR:
+            reprobe.pop(label, None)
+    labels = set()
+    if isinstance(profiles, dict):
+        labels.update(str(k) for k in profiles)
+    if isinstance(pub_scores, dict):
+        labels.update(str(k) for k in pub_scores)
+    go_models = (catalog or {}).get("go_models") if isinstance(catalog, dict) else None
+    if isinstance(go_models, dict):
+        labels.update(f"opencode-go/{mid}" for mid in go_models)
+    for label in labels:
+        if label in state:
+            continue
+        score = _model_score(label, profiles, pub_scores)
+        pub = (pub_scores or {}).get(label) if isinstance(pub_scores, dict) else None
+        matched = bool(isinstance(pub, dict) and pub.get("matched"))
+        prof = (profiles or {}).get(label) if isinstance(profiles, dict) else None
+        if isinstance(prof, dict) and prof.get("pub_matched"):
+            matched = True
+        local_weak = (
+            isinstance(prof, dict)
+            and int(prof.get("samples") or 0) >= 3
+            and isinstance(prof.get("overall"), (int, float))
+            and float(prof["overall"]) < DEMOTION_SCORE_FLOOR
+        )
+        if score is None or score >= DEMOTION_SCORE_FLOOR:
+            continue
+        if not matched and not local_weak:
+            continue
+        pending = reprobe.get(label)
+        if isinstance(pending, dict):
+            prev_score = pending.get("score")
+            prev_samples = pending.get("samples")
+            samples_now = int(prof.get("samples") or 0) if isinstance(prof, dict) else 0
+            score_changed = prev_score is not None and abs(float(prev_score) - float(score)) > 1e-9
+            samples_changed = prev_samples is not None and samples_now > int(prev_samples or 0)
+            if not score_changed and not samples_changed:
+                continue
+            reprobe.pop(label, None)
+        record_model_demotion(
+            label,
+            catalog=catalog,
+            score=score,
+            reason="score-below-threshold",
+            now=ts,
+            state=state,
+            samples=int(prof.get("samples") or 0) if isinstance(prof, dict) else None,
+        )
+    if persist:
+        try:
+            previous = _read_demotion_payload(state_path)
+            if previous.get("models") != state or previous.get("reprobe") != reprobe:
+                save_demotion_state(state, state_path, reprobe=reprobe)
+        except Exception:
+            pass
+    return set(state)
+
+
+def parse_demoted_models(
+    env_cfg: dict[str, str] | None = None,
+    *,
+    catalog: dict[str, Any] | None = None,
+    profiles: dict[str, Any] | None = None,
+    pub_scores: dict[str, Any] | None = None,
+    now: float | None = None,
+    state_path: Path | str | None = None,
+    persist: bool = True,
+) -> set[str]:
     env_cfg = env_cfg or {}
+    user: set[str] = set()
     if "DEEPSEEK_DEMOTED_MODELS" in env_cfg:
         raw = env_cfg.get("DEEPSEEK_DEMOTED_MODELS", "")
-        out = {x.strip() for x in str(raw).split(",") if x.strip()}
-        return out
-    return set(DEFAULT_DEMOTED_GO_MODELS)
+        user = {x.strip() for x in str(raw).split(",") if x.strip()}
+    data_driven = refresh_data_driven_demotions(
+        catalog=catalog,
+        profiles=profiles,
+        pub_scores=pub_scores,
+        now=now,
+        state_path=state_path,
+        persist=persist,
+    )
+    return set(DEFAULT_DEMOTED_GO_MODELS) | user | data_driven
 
 
 def apply_runtime_reliability(profiles, runtime_health):
@@ -98,7 +379,11 @@ def select_dynamic_go_primaries(
     pub_scores=None,
     include_metered=True,
 ):
-    demoted = DEFAULT_DEMOTED_GO_MODELS if demoted is None else set(demoted)
+    demoted = (
+        parse_demoted_models(catalog=catalog, profiles=profiles, pub_scores=pub_scores, persist=False)
+        if demoted is None
+        else set(demoted)
+    )
     go_models = (catalog or {}).get("go_models") or {}
     off_quota = []
     eco_pro = []
@@ -461,11 +746,21 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
             if gm.get("tier") == tier:
                 out.append(f"opencode-go/{mid}")
         return sorted(out)
-    go_off_quota = go_labels_by_tier("off_quota")
-    go_eco = go_labels_by_tier("eco")
-    go_pro = go_labels_by_tier("pro")
-    go_reviewer = go_labels_by_tier("reviewer")
-    go_heavy = go_labels_by_tier("heavy")
+    try:
+        import versions as _versions
+        go_meta = _versions.metadata_from_go_catalog(go_models)
+    except Exception:
+        _versions = None  # type: ignore[assignment]
+        go_meta = {}
+    demoted = parse_demoted_models(catalog=catalog, profiles=profiles, persist=False)
+    go_off_quota = [lbl for lbl in go_labels_by_tier("off_quota") if lbl not in demoted]
+    go_eco = [lbl for lbl in go_labels_by_tier("eco") if lbl not in demoted]
+    go_pro = [lbl for lbl in go_labels_by_tier("pro") if lbl not in demoted]
+    go_reviewer = [lbl for lbl in go_labels_by_tier("reviewer") if lbl not in demoted]
+    go_heavy = [lbl for lbl in go_labels_by_tier("heavy") if lbl not in demoted]
+    if _versions is not None:
+        go_eco = _versions.drop_superseded_versions(go_eco, metadata=go_meta, profiles=profiles, peers=go_eco)
+        go_pro = _versions.drop_superseded_versions(go_pro, metadata=go_meta, profiles=profiles, peers=go_pro)
     # free routes
     free_routes = []
     for lbl, m in (meta or {}).items():
@@ -482,6 +777,14 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
             continue
         free_routes.append(lbl)
     free_routes = sorted(set(free_routes))
+    if _versions is not None:
+        free_routes = _versions.drop_superseded_versions(
+            free_routes, metadata=go_meta, profiles=profiles, peers=free_routes
+        )
+    free_routes = [
+        lbl for lbl in free_routes
+        if lbl.lower() not in WEAK_DYNAMIC_LABELS and "deepseek-v4-flash" not in lbl.lower().replace("v4.1", "")
+    ]
     go_peak_multipliers = {}
     for mid, gm in go_models.items():
         if not isinstance(gm, dict):
@@ -539,6 +842,12 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
         prov = lbl.split("/", 1)[0] if "/" in lbl else ""
         if prov in ("groq", "cheapllm"):
             return False
+        if lbl.lower() in WEAK_DYNAMIC_LABELS:
+            return False
+        if "deepseek-v4-flash" in lbl.lower() and "v4.1" not in lbl.lower():
+            return False
+        if lbl in demoted:
+            return False
         return True
 
     def _diversify(cands, limit=8, max_per_prov=3):
@@ -572,17 +881,28 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
     all_candidates = list(dict.fromkeys(all_go_allowed + all_free_allowed))
 
     def _pool_cost_rank(lbl: str) -> int:
-        if lbl in go_off_quota:
+        low = lbl.lower()
+        if low.startswith("inferaft/"):
             return 0
-        if lbl in go_eco:
-            return 2
-        if lbl in go_pro:
-            return 3
-        if lbl.startswith("opencode/") and go_off_quota:
+        if low.startswith("opencode/") and low.endswith("-free"):
             return 1
+        if lbl in go_eco:
+            preferred = (
+                "opencode-go/hy4-flash",
+                "opencode-go/deepseek-v4.1-flash",
+                "opencode-go/muse-ember-1.1",
+                "opencode-go/subq-savant-1.5",
+            )
+            return 2 if lbl in preferred else 3
+        if lbl in go_off_quota:
+            return 4
+        if low == "tokenlab/deepseek-v4.1-flash":
+            return 5
+        if lbl in go_pro:
+            return 6
         if common is not None and common.provider_cost_bucket(lbl) == common.BUCKET_RENEWING_FREE:
-            return 0
-        return 1
+            return 1
+        return 5
 
     # Role-specific suggestion pools with capability filtering and free/off-quota-first priority
     agents = ["boss", "worker", "architect", "vision", "mega", "fast", "uncensored", "summarizer", "reviewer", "compaction", "general", "explore"]
@@ -606,7 +926,7 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
             pool = _diversify(filtered, limit=8, max_per_prov=2)
         elif ag in ("boss", "architect", "reviewer"):
             filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
-            filtered.sort(key=lambda lbl: (_pool_cost_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (-_quality_score(lbl, ag)[0], _pool_cost_rank(lbl), lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=3)
         else:
             filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
@@ -660,7 +980,7 @@ def regenerate_budget_models_skill(catalog, env_cfg=None, *, skill_path=BUDGET_M
     go_models = (catalog or {}).get("go_models") or {}
     if not go_models:
         return []
-    demoted = parse_demoted_models(env_cfg)
+    demoted = parse_demoted_models(env_cfg, catalog=catalog)
     env_cfg = env_cfg or {}
     lines = []
     lines.append("---")
