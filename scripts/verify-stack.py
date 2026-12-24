@@ -31,10 +31,13 @@ PROTECTED_BASENAMES = {
     "free-router.env", "service.json", ".credentials.yaml",
     "byok-secrets.json", ".netrc",
 }
+# High-volume roles stay on renewing-free / 0%-quota models.
 NON_HEAVY_AGENTS = (
-    "boss", "worker", "general", "explore", "architect", "vision",
-    "mega", "fast", "uncensored", "summarizer", "compaction",
+    "worker", "general", "explore", "vision",
+    "fast", "uncensored", "summarizer", "compaction",
 )
+# Rare high-stakes roles may use metered OpenCode Go (eco/pro).
+HIGH_STAKES_METERED_AGENTS = ("reviewer", "architect", "boss", "mega")
 GO_SNAPSHOT_KEYS = (
     "mode", "rate_limited", "pace_limited", "monthly_pace_cap",
     "weekly_pace_cap", "rolling", "weekly", "monthly",
@@ -335,6 +338,45 @@ def _cordis_defaults(path: Path) -> list[str]:
     return labels
 
 
+def _is_opencode_go_label(model_str: str) -> bool:
+    return (model_str or "").strip().lower().startswith("opencode-go/")
+
+
+def _high_stakes_model_ok(policy: Any, model_str: str) -> bool:
+    """High-stakes defaults may use metered Go, but never paid OpenRouter credit."""
+    if _is_opencode_go_label(model_str):
+        return True
+    return policy.provider_cost_bucket(model_str) == policy.BUCKET_RENEWING_FREE
+
+
+def opencode_model_invariant_errors(policy: Any, oc: dict) -> list[str]:
+    """Return live opencode.json default-model invariant violations."""
+    errors: list[str] = []
+    if isinstance(oc.get("model"), str) and oc["model"]:
+        model_str = oc["model"]
+        if policy.provider_cost_bucket(model_str) != policy.BUCKET_RENEWING_FREE:
+            errors.append(f"opencode.json model={model_str} bucket != BUCKET_RENEWING_FREE")
+    agents = oc.get("agents") if isinstance(oc.get("agents"), dict) else {}
+    for role in NON_HEAVY_AGENTS:
+        cfg = agents.get(role)
+        if isinstance(cfg, dict) and isinstance(cfg.get("model"), str) and cfg["model"]:
+            model_str = cfg["model"]
+            if policy.provider_cost_bucket(model_str) != policy.BUCKET_RENEWING_FREE:
+                errors.append(
+                    f"opencode.json agents.{role}.model={model_str} bucket != BUCKET_RENEWING_FREE"
+                )
+    for role in HIGH_STAKES_METERED_AGENTS:
+        cfg = agents.get(role)
+        if isinstance(cfg, dict) and isinstance(cfg.get("model"), str) and cfg["model"]:
+            model_str = cfg["model"]
+            if not _high_stakes_model_ok(policy, model_str):
+                errors.append(
+                    f"opencode.json agents.{role}.model={model_str} "
+                    "must be opencode-go/* or BUCKET_RENEWING_FREE"
+                )
+    return errors
+
+
 def check_live_config(policy: Any, quota: Any) -> CheckResult:
     name = "live_config_invariants"
     errors: list[str] = []
@@ -354,7 +396,8 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
             for label in (p.strip() for p in env.get(key, "").split(",") if p.strip()):
                 if label.lower().startswith("opencode-go/") and not policy.is_go_off_quota(label):
                     errors.append(f"free-router.env {key}: metered Go model in primary: {label}")
-    # --- opencode.json: top model + non-heavy agents must be RENEWING_FREE
+    # --- opencode.json: default + high-volume agents must be RENEWING_FREE;
+    # high-stakes agents may use metered opencode-go/* but never paid OpenRouter.
     oc_path = HOME / ".config/opencode/opencode.json"
     if not oc_path.is_file():
         errors.append(f"missing live opencode.json: {oc_path}")
@@ -365,17 +408,7 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
                 raise ValueError("top level is not an object")
         except Exception as exc:
             errors.append(f"opencode.json corrupt/unparseable: {exc}"); oc = {}
-        candidates: list[tuple[str, str]] = []
-        if isinstance(oc.get("model"), str) and oc["model"]:
-            candidates.append(("model", oc["model"]))
-        agents = oc.get("agents") if isinstance(oc.get("agents"), dict) else {}
-        for role in NON_HEAVY_AGENTS:
-            cfg = agents.get(role)
-            if isinstance(cfg, dict) and isinstance(cfg.get("model"), str) and cfg["model"]:
-                candidates.append((f"agents.{role}.model", cfg["model"]))
-        for where, model_str in candidates:
-            if policy.provider_cost_bucket(model_str) != policy.BUCKET_RENEWING_FREE:
-                errors.append(f"opencode.json {where}={model_str} bucket != BUCKET_RENEWING_FREE")
+        errors.extend(opencode_model_invariant_errors(policy, oc))
     # --- cordis.patch.yml (optional): defaults must be RENEWING/SECONDARY free
     cordis_path = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
     if cordis_path.is_file():
