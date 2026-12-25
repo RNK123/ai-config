@@ -1558,8 +1558,11 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _send(obj: dict[str, Any]) -> None:
-    _RPC_OUT.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    _RPC_OUT.flush()
+    try:
+        _RPC_OUT.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        _RPC_OUT.flush()
+    except BrokenPipeError:
+        raise SystemExit(0)
 
 
 def main() -> None:

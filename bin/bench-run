@@ -47,7 +47,11 @@ if [[ "${BENCH_RUN_NO_LOCK:-0}" != "1" && "${BENCH_RUN_LOCKED:-0}" != "1" && "${
     if ! flock -n -x "$LOCK_FILE" true 2>/dev/null; then
         holder_info=""
         if [[ -r "$HOLDER_FILE" ]]; then
-            holder_info="$(head -n 1 "$HOLDER_FILE" 2>/dev/null | tr '\r\n' ' ' || true)"
+            _raw_holder="$(head -n 1 "$HOLDER_FILE" 2>/dev/null | tr '\r\n' ' ' || true)"
+            _hpid="$(printf '%s' "$_raw_holder" | sed -n 's/^pid=\([0-9][0-9]*\) .*/\1/p')"
+            if [[ -n "$_hpid" ]] && kill -0 "$_hpid" 2>/dev/null; then
+                holder_info="$_raw_holder"
+            fi
         fi
         if [[ -n "$holder_info" ]]; then
             echo "[bench-run] waiting for lock held by ${holder_info}" >&2
