@@ -2027,7 +2027,12 @@ def _run_autoconfig_impl(
                     add_missing=True,
                     profiles=bench_profiles,
                 )
-                merged = versions.drop_superseded_versions(
+                drop_fn = (
+                    versions.drop_superseded_for_add
+                    if go_sync.is_primary_key(key) or key == "OPENCODE_MODEL"
+                    else versions.drop_superseded_versions
+                )
+                merged = drop_fn(
                     merged,
                     metadata=supersede_meta,
                     peers=supersede_peers,

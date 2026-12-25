@@ -245,7 +245,12 @@ def prefer_go_head_when_go_active(
     *,
     go_active: bool,
 ) -> list[str]:
-    """Keep Zen *-free models off the OpenCode agent head while Go is active."""
+    """Keep Zen *-free models out of OpenCode primary slots while Go is active.
+
+    Zen ``opencode/*-free`` ids may remain in ``OPENCODE_FALLBACK_MODELS``.
+    They are excluded from ``OPENCODE_PRIMARY_MODELS`` / ``OPENCODE_MODEL``
+    whenever at least one non-Zen model is available.
+    """
     if not go_active or key not in ("OPENCODE_MODEL", "OPENCODE_PRIMARY_MODELS"):
         return list(items)
     cleaned = [lbl for lbl in items if lbl]
@@ -254,10 +259,17 @@ def prefer_go_head_when_go_active(
     others = [lbl for lbl in cleaned if lbl not in go_off and lbl not in zen]
     if PREFERRED_GO_OPENCODE_HEAD not in go_off:
         go_off = [PREFERRED_GO_OPENCODE_HEAD, *go_off]
-    ordered: list[str] = []
-    for lbl in [*go_off, *others, *zen]:
-        if lbl not in ordered:
-            ordered.append(lbl)
+    non_zen: list[str] = []
+    for lbl in [*go_off, *others]:
+        if lbl not in non_zen:
+            non_zen.append(lbl)
+    if non_zen:
+        ordered = non_zen
+    else:
+        ordered = []
+        for lbl in zen:
+            if lbl not in ordered:
+                ordered.append(lbl)
     if key == "OPENCODE_MODEL":
         return ordered[:1] or [PREFERRED_GO_OPENCODE_HEAD]
     return ordered or [PREFERRED_GO_OPENCODE_HEAD]

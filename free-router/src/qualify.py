@@ -113,7 +113,7 @@ def should_skip_candidate(
     if configured_provider_models:
         label = f"{provider}/{model_id}"
         peers = [f"{provider}/{mid}" for mid in configured_provider_models]
-        if versions.is_superseded_version(
+        if versions.is_superseded_for_add(
             label,
             peers,
             metadata=versions.load_go_supersede_metadata(),

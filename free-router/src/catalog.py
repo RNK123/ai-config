@@ -540,7 +540,7 @@ def _qualify_new_candidates(
     )
     http_queue = [
         item for item in http_queue
-        if not versions.is_superseded_version(
+        if not versions.is_superseded_for_add(
             f"{item[0]}/{item[1]}",
             supersede_peers,
             profiles=bench_profiles,
@@ -549,7 +549,7 @@ def _qualify_new_candidates(
     ]
     zen_queue = [
         lbl for lbl in zen_queue
-        if not versions.is_superseded_version(
+        if not versions.is_superseded_for_add(
             lbl,
             supersede_peers,
             profiles=bench_profiles,
@@ -824,6 +824,14 @@ def _sync_free_configs(
     for pname, mid, raw, bench_res in added_http:
         meta = _extract_model_meta(raw, pname)
         lbl = f"{pname}/{mid}"
+        if versions.is_superseded_for_add(
+            lbl,
+            supersede_peers,
+            profiles=profiles,
+            metadata=supersede_meta,
+        ):
+            changes.append(f"SKIP superseded older version {lbl}")
+            continue
         oc_models = (oc_providers.get(pname) or {}).get("models") or {}
         if mid not in oc_models or (isinstance(oc_models.get(mid), dict) and oc_models[mid].get("status") == "deprecated"):
             changes.append(f"ADD qualified {lbl} -> opencode.json")
@@ -847,9 +855,71 @@ def _sync_free_configs(
             ds_opt.upsert_single_result(bench_res)
 
     for lbl, bench_res in added_zen:
+        if versions.is_superseded_for_add(
+            lbl,
+            supersede_peers,
+            profiles=profiles,
+            metadata=supersede_meta,
+        ):
+            changes.append(f"SKIP superseded older version {lbl}")
+            continue
         added_zen_labels.append(lbl)
         if not dry_run:
             ds_opt.upsert_single_result(bench_res)
+
+    # 3b) Purge superseded older versions from provider catalogs when the newer
+    # sibling is healthy (env chains already drop them; catalogs must match).
+    supersede_meta, supersede_peers = versions.build_supersede_bundle(
+        opencode_data=opencode_data,
+        go_models=go_models,
+        extra_labels=env_peer_labels + added_http_labels + added_zen_labels,
+    )
+    configured_oc = versions.labels_from_opencode_data(opencode_data)
+    cordis_labels: list[str] = []
+    for pname, pdata in (c_providers or {}).items():
+        for item in (pdata.get("models") or []):
+            mid = str((item or {}).get("id") or "").strip()
+            if mid:
+                cordis_labels.append(f"{pname}/{mid}")
+    catalog_universe = list(dict.fromkeys([*configured_oc, *cordis_labels, *supersede_peers]))
+    kept_catalog = set(
+        versions.drop_superseded_versions(
+            catalog_universe,
+            profiles=profiles,
+            metadata=supersede_meta,
+            peers=catalog_universe,
+        )
+    )
+    superseded_catalog = [
+        lbl for lbl in dict.fromkeys([*configured_oc, *cordis_labels])
+        if lbl not in kept_catalog
+    ]
+    for lbl in superseded_catalog:
+        pname, mid = lbl.split("/", 1) if "/" in lbl else ("", lbl)
+        oc_models = (oc_providers.get(pname) or {}).get("models") or {}
+        if mid in oc_models:
+            changes.append(f"PURGE superseded {lbl} from opencode.json")
+            if not dry_run:
+                oc_models.pop(mid, None)
+        cp_models = (c_providers.get(pname) or {}).get("models") or []
+        if any(str(item.get("id") or "") == mid for item in cp_models):
+            changes.append(f"PURGE superseded {lbl} from cordis.patch.yml")
+            if not dry_run and pname in c_providers:
+                c_providers[pname]["models"] = [
+                    item for item in cp_models if str(item.get("id") or "") != mid
+                ]
+        retired_labels.add(lbl)
+    if subagent_entry is not None and superseded_catalog:
+        allowed_now = (subagent_entry.get("config") or {}).get("allowedModels") or []
+        purged_allowed = [
+            row for row in allowed_now
+            if f"{row.get('provider')}/{row.get('model')}" not in retired_labels
+        ]
+        if purged_allowed != list(allowed_now):
+            changes.append("PURGE superseded models from cordis.patch.yml allowedModels")
+            if not dry_run:
+                subagent_entry["config"]["allowedModels"] = purged_allowed
+            allowed_models = purged_allowed
 
     # 4) Keep cordis.patch.yml allowedModels in 100% parity
     if subagent_entry is not None and (retired_labels or added_http_labels):
@@ -911,7 +981,12 @@ def _sync_free_configs(
             orig = list(items)
             items = [x for x in items if x not in retired_labels]
             before_supersede = list(items)
-            items = versions.drop_superseded_versions(
+            drop_fn = (
+                versions.drop_superseded_for_add
+                if go_sync.is_primary_key(key) or key == "OPENCODE_MODEL"
+                else versions.drop_superseded_versions
+            )
+            items = drop_fn(
                 items,
                 profiles=profiles,
                 metadata=supersede_meta,
@@ -939,12 +1014,16 @@ def _sync_free_configs(
                 profiles=profiles,
             )
             before_supersede = list(items)
-            items = versions.drop_superseded_versions(
+            items = drop_fn(
                 items,
                 profiles=profiles,
                 metadata=supersede_meta,
                 peers=supersede_peers,
             )
+            go_active = bool(go_models) or any(
+                lbl.startswith("opencode-go/") for chains in env_models.values() for lbl in chains
+            )
+            items = go_sync.prefer_go_head_when_go_active(key, items, go_active=go_active)
             for lbl in before_supersede:
                 if lbl not in items and lbl not in dropped_superseded:
                     dropped_superseded.append(lbl)
