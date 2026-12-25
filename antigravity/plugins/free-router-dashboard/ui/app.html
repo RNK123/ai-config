@@ -1095,9 +1095,13 @@ function findFocusTarget(desc) {
   return rootEl.querySelector(`[${desc.attr}="${cssAttrValue(desc.value)}"]`);
 }
 
-function noteKeyboardActivate(e) {
-  const target = focusTargetFor(e.currentTarget);
+function queueFocusRestore(el) {
+  const target = focusTargetFor(el);
   if (target) pendingKeyboardFocus = target;
+}
+
+function noteKeyboardActivate(e) {
+  queueFocusRestore(e.currentTarget);
 }
 
 function restorePendingKeyboardFocus() {
@@ -2498,12 +2502,10 @@ function bindEvents(snap) {
   });
 
   rootEl.querySelectorAll("[data-chart-metric]").forEach((btn) => {
-    btn.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") noteKeyboardActivate(e);
-    });
     btn.addEventListener("click", () => {
       const m = btn.dataset.chartMetric;
       if (m && m !== state.chartMetric) {
+        queueFocusRestore(btn);
         state.chartMetric = m;
         render();
       }
@@ -2511,12 +2513,10 @@ function bindEvents(snap) {
   });
 
   rootEl.querySelectorAll("[data-chart-source]").forEach((btn) => {
-    btn.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") noteKeyboardActivate(e);
-    });
     btn.addEventListener("click", () => {
       const src = btn.dataset.chartSource;
       if (src && src !== state.chartSource) {
+        queueFocusRestore(btn);
         state.chartSource = src;
         state.expandedDay = "";
         state.chartFocusDay = "";
@@ -2526,12 +2526,10 @@ function bindEvents(snap) {
   });
 
   rootEl.querySelectorAll("[data-chart-stack]").forEach((btn) => {
-    btn.addEventListener("keydown", (e) => {
-      if (e.key === "Enter" || e.key === " ") noteKeyboardActivate(e);
-    });
     btn.addEventListener("click", () => {
       const stack = btn.dataset.chartStack;
       if (stack && stack !== state.chartStack) {
+        queueFocusRestore(btn);
         state.chartStack = stack;
         render();
       }

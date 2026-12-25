@@ -1032,6 +1032,7 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
         self.assertIn("pendingKeyboardFocus", html)
         self.assertIn("function restorePendingKeyboardFocus(", html)
         self.assertIn("function noteKeyboardActivate(", html)
+        self.assertIn("function queueFocusRestore(", html)
         self.assertIn("function findFocusTarget(", html)
         self.assertIn("CSS.escape", html)
         self.assertIn("noteKeyboardActivate(e)", html)
