@@ -834,7 +834,7 @@ test('4-file edit_file gate requires >= 80L total touched (tiny surgical fixes s
   assert.match(r4.reason || '', /free_agent_task/);
 });
 
-test('.system_generated/steps and .system_generated/swarm exempt from multi-file and slice read blocks', () => {
+test('.system_generated/swarm stays exempt; command output.txt is gated while non-output host files stay slice-exempt', () => {
   const swarmDir = path.join(tmpDir, '.system_generated', 'swarm');
   const stepDir = path.join(tmpDir, '.system_generated', 'steps', '159');
   fs.mkdirSync(swarmDir, { recursive: true });
@@ -844,25 +844,34 @@ test('.system_generated/steps and .system_generated/swarm exempt from multi-file
   writeFile(members, 150);
   writeFile(stepOut, 150);
 
-  const cid = convId();
+  const cidMembers = convId();
   assert.equal(
-    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: members } } }).decision,
-    'allow'
-  );
-  assert.equal(
-    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: stepOut } } }).decision,
+    handleReadGuard({ conversationId: cidMembers, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: members } } }).decision,
     'allow'
   );
 
-  // Slices across large host-generated files also stay exempt from cumulative cap
+  const cidOut = convId();
+  assert.equal(
+    handleReadGuard({ conversationId: cidOut, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: stepOut } } }).decision,
+    'deny',
+    'whole-file reads of large command output.txt must be steered to free_analyze_files'
+  );
+  assert.equal(
+    handleReadGuard({ conversationId: cidOut, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: stepOut, StartLine: 1, EndLine: 40 } } }).decision,
+    'allow',
+    'narrow verification slices of command output stay allowed'
+  );
+
+  // Non-output host-generated files stay exempt from cumulative slice caps
   const bigStep = path.join(stepDir, 'big_output.txt');
   writeFile(bigStep, 300);
+  const cidHost = convId();
   assert.equal(
-    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigStep, StartLine: 1, EndLine: 100 } } }).decision,
+    handleReadGuard({ conversationId: cidHost, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigStep, StartLine: 1, EndLine: 100 } } }).decision,
     'allow'
   );
   assert.equal(
-    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigStep, StartLine: 101, EndLine: 200 } } }).decision,
+    handleReadGuard({ conversationId: cidHost, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigStep, StartLine: 101, EndLine: 200 } } }).decision,
     'allow'
   );
 });
@@ -1263,4 +1272,169 @@ test('PreInvocation 170K hint distinguishes standalone MCP vs swarm worker CLI',
   });
   const wMsg = worker?.injectSteps?.[0]?.systemMessage?.systemMessage || '';
   assert.match(wMsg, /free-router analyze/);
+});
+
+test('single-file 120L read cap stays unchanged for targeted source reads', () => {
+  const f = path.join(tmpDir, 'cap120_source.js');
+  writeFile(f, 200);
+  const cid = convId();
+  assert.equal(
+    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 120 } } }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleReadGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 121 } } }).decision,
+    'deny'
+  );
+});
+
+test('3 consecutive read_file calls across >=2 files nudge free_analyze_files and reset after analyze/edit', () => {
+  const files = ['streak_a.js', 'streak_b.js', 'streak_c.js', 'streak_d.js'].map((n) => {
+    const p = path.join(tmpDir, n);
+    writeFile(p, 40);
+    return p;
+  });
+  const cid = convId();
+  assert.equal(handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[0] } } }).decision, 'allow');
+  assert.equal(handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[1] } } }).decision, 'allow');
+  const third = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } });
+  assert.equal(third.decision, 'deny');
+  assert.match(third.reason || '', /free_analyze_files/);
+  assert.match(third.reason || '', /consecutive file reads/);
+
+  const repeat = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } });
+  assert.equal(repeat.decision, 'allow', '1-repeat override should allow a surgical verification read');
+
+  const cid2 = convId();
+  assert.equal(handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[0] } } }).decision, 'allow');
+  assert.equal(handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[1] } } }).decision, 'allow');
+  assert.equal(
+    handleMcpToolTracker({
+      conversationId: cid2,
+      cwd: tmpDir,
+      toolCall: {
+        name: 'call_mcp_tool',
+        args: {
+          ServerName: 'free-router',
+          ToolName: 'free_analyze_files',
+          Arguments: JSON.stringify({ paths: [files[0], files[1], files[2]], instruction: 'summarize the three modules with line numbers' }),
+        },
+      },
+    }).decision,
+    'allow'
+  );
+  assert.equal(handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } }).decision, 'allow');
+  assert.equal(handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[3] } } }).decision, 'allow');
+
+  const cid3 = convId();
+  assert.equal(handleReadGuard({ conversationId: cid3, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[0] } } }).decision, 'allow');
+  assert.equal(handleReadGuard({ conversationId: cid3, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[1] } } }).decision, 'allow');
+  writeFile(files[0], 40);
+  assert.equal(
+    handleEditGuard({ conversationId: cid3, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[0], Edits: [{ Target: 'line 1', Replacement: 'line 1 edited' }] } } }).decision,
+    'allow'
+  );
+  assert.equal(handleReadGuard({ conversationId: cid3, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } }).decision, 'allow');
+});
+
+test('narrow surgical slices and same-file repeats do not trigger consecutive-read streak', () => {
+  const fa = path.join(tmpDir, 'surg_streak_a.js');
+  const fb = path.join(tmpDir, 'surg_streak_b.js');
+  const fc = path.join(tmpDir, 'surg_streak_c.js');
+  writeFile(fa, 80);
+  writeFile(fb, 80);
+  writeFile(fc, 80);
+  const cid = convId();
+  for (const fp of [fa, fb, fc]) {
+    assert.equal(
+      handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: fp, StartLine: 1, EndLine: 40 } } }).decision,
+      'allow'
+    );
+  }
+
+  const same = path.join(tmpDir, 'same_file_streak.js');
+  writeFile(same, 50);
+  const cidSame = convId();
+  for (let i = 0; i < 4; i++) {
+    assert.equal(
+      handleReadGuard({ conversationId: cidSame, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: same } } }).decision,
+      'allow'
+    );
+  }
+});
+
+test('large .log files over 120L are steered to free_analyze_files while small logs and slices stay allowed', () => {
+  const bigLog = path.join(tmpDir, 'pytest.log');
+  const smallLog = path.join(tmpDir, 'tiny.log');
+  writeFile(bigLog, 180);
+  writeFile(smallLog, 40);
+  const cid = convId();
+  const whole = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigLog } } });
+  assert.equal(whole.decision, 'deny');
+  assert.match(whole.reason || '', /free_analyze_files/);
+  assert.equal(
+    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigLog, StartLine: 1, EndLine: 50 } } }).decision,
+    'allow'
+  );
+  assert.equal(
+    handleReadGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: smallLog } } }).decision,
+    'allow'
+  );
+  const shell = handleRunCommandGuard({
+    conversationId: convId(),
+    cwd: tmpDir,
+    toolCall: { name: 'run_command', args: { CommandLine: `cat ${bigLog}` } },
+  });
+  assert.equal(shell.decision, 'deny');
+});
+
+test('test-file edits over 45L nudge free_write_draft; small test edits and 1-repeat stay allowed', () => {
+  const testFile = path.join(tmpDir, 'pkg.test.js');
+  writeFile(testFile, 80);
+  const cid = convId();
+  assert.equal(
+    handleEditGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'edit_file', args: { Path: testFile, Edits: [{ Target: 'line 1', Replacement: makeLines(20) }] } },
+    }).decision,
+    'allow'
+  );
+  const big = handleEditGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'edit_file', args: { Path: testFile, Edits: [{ Target: 'line 2', Replacement: makeLines(50) }] } },
+  });
+  assert.equal(big.decision, 'deny');
+  assert.match(big.reason || '', /free_write_draft/);
+  assert.equal(
+    handleEditGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'edit_file', args: { Path: testFile, Edits: [{ Target: 'line 2', Replacement: makeLines(50) }] } },
+    }).decision,
+    'allow'
+  );
+
+  const cid2 = convId();
+  handleMcpToolTracker({
+    conversationId: cid2,
+    cwd: tmpDir,
+    toolCall: {
+      name: 'call_mcp_tool',
+      args: {
+        ServerName: 'free-router',
+        ToolName: 'free_write_draft',
+        Arguments: JSON.stringify({ output_path: testFile, instruction: 'rewrite the unit tests for pkg module' }),
+      },
+    },
+  });
+  assert.equal(
+    handleEditGuard({
+      conversationId: cid2,
+      cwd: tmpDir,
+      toolCall: { name: 'edit_file', args: { Path: testFile, Edits: [{ Target: 'line 2', Replacement: makeLines(50) }] } },
+    }).decision,
+    'allow'
+  );
 });

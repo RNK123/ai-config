@@ -366,6 +366,19 @@ class TestAntiFragilityRemediation(unittest.TestCase):
             self.assertFalse(res_cli_def["isError"])
             self.assertEqual(captured, [160, 165, 300])
 
+            captured.clear()
+            with mock.patch.dict("os.environ", {"FREE_ROUTER_AGENT_JOBS_DIR": td}), mock.patch.object(
+                server.subprocess, "Popen", return_value=type("P", (), {"pid": 99})()
+            ):
+                res_bg = server.handle_tool_call(
+                    "free_agent_task",
+                    {"workspace_dir": td, "task": "t-bg", "background": True, "timeout_seconds": 900},
+                    mcp_transport=True,
+                )
+            self.assertFalse(res_bg["isError"])
+            self.assertEqual(captured, [])
+            self.assertIn("timeout_seconds=600", res_bg["content"][0]["text"])
+
     def test_runtime_degraded_unbenchmarked_go_model_excluded_from_primaries_kept_in_fallbacks(self):
         import go_sync
 

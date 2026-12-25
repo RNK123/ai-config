@@ -1017,6 +1017,84 @@ class AgentAndCliAskTests(unittest.TestCase):
         self.assertIn("Applied fix", res["content"][0]["text"])
         self.assertIn("[free-router: opencode-go/glm-5.3]", res["content"][0]["text"])
 
+    def test_tools_advertise_background_agent_and_status(self) -> None:
+        names = {tool["name"] for tool in server.TOOLS}
+        self.assertIn("free_agent_task", names)
+        self.assertIn("free_agent_status", names)
+        agent = next(tool for tool in server.TOOLS if tool["name"] == "free_agent_task")
+        self.assertIn("background", agent["inputSchema"]["properties"])
+        self.assertIn("background:true", agent["description"])
+
+    def test_background_agent_task_returns_job_id_without_blocking_on_opencode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as jobs:
+            with mock.patch.dict(os.environ, {"FREE_ROUTER_AGENT_JOBS_DIR": jobs}), mock.patch.object(
+                server.subprocess, "Popen"
+            ) as popen_mock, mock.patch.object(server, "call_opencode") as opencode_mock:
+                popen_mock.return_value = mock.Mock(pid=4242)
+                res = server.handle_tool_call(
+                    "free_agent_task",
+                    {"workspace_dir": tmp, "task": "Refactor three modules and add tests", "background": True},
+                    mcp_transport=True,
+                )
+            self.assertFalse(res["isError"])
+            text = res["content"][0]["text"]
+            self.assertIn("job_id=", text)
+            self.assertIn("free_agent_status", text)
+            opencode_mock.assert_not_called()
+            popen_mock.assert_called_once()
+            worker_argv = popen_mock.call_args[0][0]
+            self.assertEqual(worker_argv[1], str(Path(server.__file__).resolve()))
+            self.assertEqual(worker_argv[2], "--agent-job")
+            job_id = worker_argv[3]
+            self.assertRegex(job_id, r"^[a-f0-9]{32}$")
+            status_path = Path(jobs) / f"{job_id}.json"
+            self.assertTrue(status_path.is_file())
+            payload = json.loads(status_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload["status"], "running")
+            self.assertEqual(payload["timeout_seconds"], 300)
+            self.assertTrue(popen_mock.call_args.kwargs.get("start_new_session"))
+
+    def test_background_agent_worker_and_status_round_trip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as jobs:
+            with mock.patch.dict(os.environ, {"FREE_ROUTER_AGENT_JOBS_DIR": jobs}):
+                job_id = "a" * 32
+                status_path = Path(jobs) / f"{job_id}.json"
+                log_path = Path(jobs) / f"{job_id}.log"
+                log_path.write_text("worker starting\n", encoding="utf-8")
+                status_path.write_text(
+                    json.dumps(
+                        {
+                            "job_id": job_id,
+                            "status": "queued",
+                            "workspace_dir": tmp,
+                            "task": "Apply mechanical edits",
+                            "timeout_seconds": 300,
+                            "created_at": time.time(),
+                            "log_path": str(log_path),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(server, "call_opencode", return_value=("Edited 3 files", "opencode-go/beam-contributor")), mock.patch.object(
+                    server, "load_config", return_value={"DEEPSEEK_BACKEND": "http"}
+                ):
+                    rc = server.run_agent_job(job_id)
+                self.assertEqual(rc, 0)
+                done = json.loads(status_path.read_text(encoding="utf-8"))
+                self.assertEqual(done["status"], "succeeded")
+                self.assertIn("Edited 3 files", done["result"])
+
+                status = server.handle_tool_call("free_agent_status", {"job_id": job_id}, mcp_transport=True)
+                self.assertFalse(status["isError"])
+                self.assertIn("status=succeeded", status["content"][0]["text"])
+                self.assertIn("Edited 3 files", status["content"][0]["text"])
+
+    def test_agent_status_rejects_invalid_or_unknown_job_id(self) -> None:
+        bad = server.handle_tool_call("free_agent_status", {"job_id": "../etc/passwd"}, mcp_transport=True)
+        self.assertTrue(bad["isError"])
+        missing = server.handle_tool_call("free_agent_status", {"job_id": "b" * 32}, mcp_transport=True)
+        self.assertTrue(missing["isError"])
+
     def test_cli_ask_diff_range_and_cwd_flags(self) -> None:
         import importlib.machinery
         import importlib.util
@@ -1032,6 +1110,10 @@ class AgentAndCliAskTests(unittest.TestCase):
         self.assertEqual(ns.diff_range, "main..HEAD")
         self.assertEqual(ns.cwd, "/tmp")
         self.assertEqual(ns.max_tokens, 4096)
+        agent_ns = parser.parse_args(["agent", "-w", "/tmp", "-T", "edit files", "--background"])
+        self.assertTrue(agent_ns.background)
+        status_ns = parser.parse_args(["agent-status", "c" * 32])
+        self.assertEqual(status_ns.job_id, "c" * 32)
 
         with mock.patch.object(cli.subprocess, "run") as run_mock:
             run_mock.return_value = mock.Mock(returncode=0, stdout="diff --git a/x b/x\n+ok\n")
