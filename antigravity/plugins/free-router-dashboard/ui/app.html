@@ -64,7 +64,9 @@
     }
     button, input, select { font: inherit; color: inherit; }
     button { cursor: pointer; }
-    .num { font-variant-numeric: tabular-nums; }
+    .num, .stat-val, .stat-sub, .pill, .q-chip, .q-filter, table, .period-strip, .chart-axis, .legend, .src-split, .tt-row, .day-origin, .m-sub, .filter-count {
+      font-variant-numeric: tabular-nums;
+    }
     .mono { font-family: var(--mono); }
     .dim { color: var(--tx-3); }
     .ok-tx { color: var(--ok); }
@@ -246,11 +248,15 @@
       background: var(--bg-2);
       border: 1px solid var(--bd-1);
       border-radius: var(--radius);
-      padding: 12px 14px;
+      padding: 13px 14px 12px;
       display: flex;
       flex-direction: column;
-      gap: 4px;
+      gap: 5px;
       min-width: 0;
+      box-shadow: 0 1px 0 color-mix(in srgb, var(--tx-1) 4%, transparent), 0 10px 24px color-mix(in srgb, #000 16%, transparent);
+    }
+    [data-theme="light"] .stat {
+      box-shadow: 0 1px 0 rgba(15, 23, 42, 0.03), 0 8px 20px rgba(15, 23, 42, 0.06);
     }
     .stat-label {
       font-size: 11px;
@@ -335,8 +341,9 @@
       flex-direction: column;
       gap: 10px;
       cursor: pointer;
-      transition: border-color 0.14s, background 0.14s;
+      transition: border-color 0.14s, background 0.14s, box-shadow 0.14s;
       min-width: 0;
+      box-shadow: 0 1px 0 color-mix(in srgb, var(--tx-1) 3%, transparent);
     }
     .p-card:hover { border-color: var(--ring); background: color-mix(in srgb, var(--bg-2) 85%, var(--bg-3)); }
     .p-card.idle { opacity: 0.82; }
@@ -434,10 +441,14 @@
       background: var(--bg-2);
       border: 1px solid var(--bd-1);
       border-radius: var(--radius);
-      padding: 13px 14px;
+      padding: 14px 15px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 11px;
+      box-shadow: 0 1px 0 color-mix(in srgb, var(--tx-1) 4%, transparent), 0 10px 24px color-mix(in srgb, #000 14%, transparent);
+    }
+    [data-theme="light"] .card {
+      box-shadow: 0 1px 0 rgba(15, 23, 42, 0.03), 0 8px 20px rgba(15, 23, 42, 0.05);
     }
     .card-head {
       display: flex;
@@ -450,13 +461,83 @@
     .card-sub { font-size: 11.5px; color: var(--tx-3); }
 
     .chart-wrap { display: flex; flex-direction: column; gap: 6px; }
+    .period-strip {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 8px;
+    }
+    .period-cell {
+      background: var(--bg-3);
+      border: 1px solid var(--bd-2);
+      border-radius: 10px;
+      padding: 8px 10px;
+      min-width: 0;
+    }
+    .period-k {
+      font-size: 10.5px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--tx-3);
+    }
+    .period-v {
+      font-size: 15px;
+      font-weight: 750;
+      letter-spacing: -0.02em;
+      margin-top: 2px;
+    }
+    .period-s { font-size: 11px; color: var(--tx-3); margin-top: 1px; }
+    .chart-plot {
+      position: relative;
+      padding-top: 2px;
+    }
+    .chart-grid {
+      position: absolute;
+      left: 0;
+      right: 0;
+      top: 8px;
+      bottom: 1px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      pointer-events: none;
+      z-index: 0;
+    }
+    .chart-grid span {
+      display: block;
+      border-top: 1px solid var(--bd-1);
+      opacity: 0.7;
+    }
+    .chart-avg {
+      position: absolute;
+      left: 0;
+      right: 0;
+      border-top: 1px dashed color-mix(in srgb, var(--tx-2) 55%, transparent);
+      pointer-events: none;
+      z-index: 2;
+    }
+    .chart-plot .chart-avg { bottom: 0; }
+    .chart-avg-lbl {
+      position: absolute;
+      left: 0;
+      top: -14px;
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--tx-2);
+      background: color-mix(in srgb, var(--bg-2) 92%, transparent);
+      padding: 0 4px;
+      border-radius: 4px;
+      white-space: nowrap;
+    }
     .chart-bars {
+      position: relative;
+      z-index: 1;
       display: grid;
       grid-template-columns: repeat(14, minmax(0, 1fr));
       gap: 5px;
-      height: 112px;
+      height: 118px;
       align-items: end;
-      padding-top: 6px;
+      padding-top: 8px;
       border-bottom: 1px solid var(--bd-2);
     }
     .day-col {
@@ -468,8 +549,15 @@
       cursor: pointer;
       padding: 0 1px;
       border-radius: 4px 4px 0 0;
+      outline: none;
     }
-    .day-col:hover { background: color-mix(in srgb, var(--tx-3) 10%, transparent); }
+    .day-col:hover, .day-col.focus, .day-col:focus-visible {
+      background: color-mix(in srgb, var(--tx-3) 12%, transparent);
+    }
+    .day-col.focus .bar-stack, .day-col:focus-visible .bar-stack {
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--ring) 70%, transparent);
+    }
+    .day-col:focus-visible { box-shadow: inset 0 0 0 1px var(--ring); }
     .bar-stack {
       display: flex;
       flex-direction: column-reverse;
@@ -512,7 +600,21 @@
     [data-theme="light"] .pill.src-ag { background: rgba(2, 132, 199, 0.11); }
     [data-theme="light"] .pill.src-oc { background: rgba(5, 150, 105, 0.11); }
     .src-split { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
-    .src-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .src-pills { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .src-share { font-size: 11.5px; color: var(--tx-2); font-weight: 600; }
+    .trend-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      border: 1px solid transparent;
+    }
+    .trend-pill.up { background: var(--ok-bg); color: var(--ok); }
+    .trend-pill.down { background: var(--err-bg); color: var(--err); }
+    .trend-pill.flat { background: var(--bg-3); color: var(--tx-2); border-color: var(--bd-2); }
     .src-bar {
       display: flex;
       width: 100%;
@@ -541,8 +643,11 @@
       background: transparent;
     }
     .day-table th.num, .day-table td.num { text-align: right; }
-    .day-row { cursor: pointer; }
-    .day-row:hover, .day-row.open { background: color-mix(in srgb, var(--bg-3) 55%, transparent); }
+    .day-row { cursor: pointer; outline: none; }
+    .day-row:hover, .day-row.open, .day-row.focus, .day-row:focus-visible {
+      background: color-mix(in srgb, var(--bg-3) 55%, transparent);
+    }
+    .day-row:focus-visible { box-shadow: inset 0 0 0 1px var(--ring); }
     .day-origin { display: flex; flex-direction: column; gap: 5px; min-width: 120px; }
     .day-origin-pills { display: flex; flex-wrap: wrap; gap: 4px; }
     .mini-src-bar {
@@ -563,7 +668,34 @@
       grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
       gap: 10px;
     }
+    .day-detail-split {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+    }
     .day-detail-k { font-size: 11px; font-weight: 700; color: var(--tx-3); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }
+    .src-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 20px;
+      padding: 0 5px;
+      border-radius: 5px;
+      font-size: 10px;
+      font-weight: 800;
+      letter-spacing: 0.03em;
+      border: 1px solid transparent;
+    }
+    .src-badge.ag { background: rgba(56, 189, 248, 0.14); color: #38bdf8; }
+    .src-badge.oc { background: rgba(52, 211, 153, 0.14); color: #34d399; }
+    [data-theme="light"] .src-badge.ag { background: rgba(2, 132, 199, 0.11); color: #0284c7; }
+    [data-theme="light"] .src-badge.oc { background: rgba(5, 150, 105, 0.11); color: #059669; }
+    .model-filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
     .day-foot {
       font-size: 11px;
       color: var(--tx-3);
@@ -618,6 +750,7 @@
       border: 1px solid var(--bd-1);
       border-radius: var(--radius);
       overflow-x: auto;
+      box-shadow: 0 1px 0 color-mix(in srgb, var(--tx-1) 3%, transparent);
     }
     table {
       width: 100%;
@@ -846,6 +979,18 @@
       .col-recent { width: 25%; }
       .day-table th, .day-table td { padding: 7px 6px; font-size: 12px; }
       .chart-controls { justify-content: flex-start; }
+      .period-strip { grid-template-columns: 1fr; }
+      .day-detail-split { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 420px) {
+      .shell { padding: 8px 10px 16px; gap: 10px; }
+      .brand-title { font-size: 14px; }
+      .stat-val { font-size: 17px; }
+      .chart-bars { gap: 3px; height: 100px; }
+      .chart-avg-lbl { font-size: 9px; }
+      .period-v { font-size: 14px; }
+      .src-pills { flex-direction: column; align-items: flex-start; }
+      .day-table th:nth-child(2), .day-table td:nth-child(2) { min-width: 92px; }
     }
   </style>
 </head>
@@ -866,13 +1011,14 @@ const {
   applyHostFonts,
 } = __MCP_EXT_APPS__;
 
-const app = new App({ name: "Free Router", version: "1.1.0" }, {});
+const app = new App({ name: "Free Router", version: "1.2.0" }, {});
 
 const state = {
   snap: null,
   view: "providers",
   selectedProvider: "",
   modelFilter: "all", // all | active | alert | healthy | degraded
+  modelSource: "all", // all | antigravity | opencode
   modelSearch: "",
   modelSort: { key: "last_used", dir: "desc" },
   selectedChain: "analyze",
@@ -882,6 +1028,9 @@ const state = {
   chartSource: "all", // all | antigravity | opencode
   chartStack: "source", // source | provider
   expandedDay: "",
+  chartFocusDay: "",
+  scrollToDay: "",
+  suppressRowHover: false,
   busyRefresh: false,
   busyReset: false,
   lastClientSyncMs: 0,
@@ -1035,6 +1184,7 @@ function filteredDayView(day, source) {
       out_tok: Number(day?.out_tok) || 0,
       by_provider: day?.by_provider || {},
       by_source: day?.by_source || {},
+      top_models: day?.top_models || [],
     };
   }
   return {
@@ -1045,6 +1195,54 @@ function filteredDayView(day, source) {
     out_tok: Number(slice.out_tok) || 0,
     by_provider: slice.by_provider || {},
     by_source: day?.by_source || {},
+    top_models: slice.top_models || [],
+  };
+}
+
+function modelSourceUsage(m, source) {
+  const by = m?.by_source || {};
+  if (source === "antigravity" || source === "opencode") return by[source] || {};
+  return {
+    req: (Number(by.antigravity?.req) || 0) + (Number(by.opencode?.req) || 0) || (Number(m?.total) || 0),
+    ok: Number(m?.ok) || 0,
+    err: Number(m?.err) || 0,
+    in_tok: Number(m?.in_tok) || 0,
+    out_tok: Number(m?.out_tok) || 0,
+  };
+}
+
+function modelHasSource(m, source) {
+  if (source !== "antigravity" && source !== "opencode") return true;
+  const slice = modelSourceUsage(m, source);
+  return (Number(slice.req) || 0) > 0 || usageTok(slice) > 0 || (Array.isArray(m?.sources) && m.sources.includes(source));
+}
+
+function periodStats(history, source, metric) {
+  const days = history || [];
+  const isTok = metric === "tok";
+  let total = 0;
+  let active = 0;
+  let ag = 0;
+  let oc = 0;
+  for (const day of days) {
+    const view = filteredDayView(day, source);
+    const val = isTok ? usageTok(view) : (Number(view.req) || 0);
+    total += val;
+    if (val > 0) active += 1;
+    const agSlice = day?.by_source?.antigravity || {};
+    const ocSlice = day?.by_source?.opencode || {};
+    ag += isTok ? usageTok(agSlice) : (Number(agSlice.req) || 0);
+    oc += isTok ? usageTok(ocSlice) : (Number(ocSlice.req) || 0);
+  }
+  const shareTotal = ag + oc;
+  return {
+    total,
+    active,
+    avg: active > 0 ? total / active : 0,
+    ag,
+    oc,
+    agPct: shareTotal > 0 ? Math.round((ag / shareTotal) * 100) : 0,
+    ocPct: shareTotal > 0 ? Math.max(0, 100 - Math.round((ag / shareTotal) * 100)) : 0,
   };
 }
 
@@ -1434,6 +1632,21 @@ function renderProviderCard(p, maxToday) {
     </div>`;
 }
 
+function renderYesterdayTrend(summary) {
+  const y = summary?.yesterday;
+  const yReq = Number(y?.req) || 0;
+  if (yReq <= 0) return "";
+  const todayReq = Number(summary?.requests_today) || 0;
+  const pct = summary?.vs_yesterday?.req_pct;
+  if (pct == null || !Number.isFinite(Number(pct))) {
+    return `<span class="trend-pill flat num">Hier : ${fmtInt(yReq)} req</span>`;
+  }
+  const n = Number(pct);
+  const cls = n > 0.4 ? "up" : n < -0.4 ? "down" : "flat";
+  const sign = n > 0 ? "+" : "";
+  return `<span class="trend-pill ${cls} num" title="Hier : ${fmtInt(yReq)} req">${sign}${fmtDec(n, 0)} % vs hier</span>`;
+}
+
 function renderTodaySourceSplit(summary) {
   const by = summary?.by_source;
   if (!by || typeof by !== "object") return "";
@@ -1444,13 +1657,17 @@ function renderTodaySourceSplit(summary) {
   const total = agReq + ocReq;
   const agPct = total > 0 ? (agReq / total) * 100 : 0;
   const ocPct = total > 0 ? (ocReq / total) * 100 : 0;
+  const agShare = total > 0 ? Math.round(agPct) : 0;
+  const ocShare = total > 0 ? Math.max(0, 100 - agShare) : 0;
   return `
     <div class="src-split" aria-label="Répartition Antigravity et OpenCode aujourd'hui">
       <div class="src-pills">
         <span class="pill src-ag num">Antigravity · ${fmtInt(agReq)} req · ${fmtCompactUsage(usageTok(ag))} tok</span>
         <span class="pill src-oc num">OpenCode · ${fmtInt(ocReq)} req · ${fmtCompactUsage(usageTok(oc))} tok</span>
       </div>
-      ${total > 0 ? `<div class="src-bar" title="Antigravity ${agPct.toFixed(0)}% · OpenCode ${ocPct.toFixed(0)}%"><div class="src-bar-ag" style="width:${agPct.toFixed(1)}%"></div><div class="src-bar-oc" style="width:${ocPct.toFixed(1)}%"></div></div>` : ""}
+      ${total > 0 ? `
+        <div class="src-share num">Antigravity ${agShare} % · OpenCode ${ocShare} %</div>
+        <div class="src-bar" title="Antigravity ${agShare} % · OpenCode ${ocShare} %"><div class="src-bar-ag" style="width:${agPct.toFixed(1)}%"></div><div class="src-bar-oc" style="width:${ocPct.toFixed(1)}%"></div></div>` : ""}
     </div>`;
 }
 
@@ -1472,9 +1689,28 @@ function renderOriginCell(day) {
     </div>`;
 }
 
+function renderDayModelRows(models, source) {
+  const rows = Array.isArray(models) ? models.slice(0, 5) : [];
+  if (!rows.length) return `<div class="dim">Aucun modèle</div>`;
+  return rows.map((row) => {
+    const src = row.source || source;
+    const badge = src === "opencode"
+      ? `<span class="src-badge oc" title="OpenCode">OC</span>`
+      : src === "antigravity"
+        ? `<span class="src-badge ag" title="Antigravity">AG</span>`
+        : "";
+    const tok = usageTok(row);
+    return `
+      <div class="tt-row num">
+        <span>${badge} ${esc(row.model_id || row.label)}</span>
+        <span>${fmtInt(row.req)} req${tok > 0 ? ` · ${fmtCompactUsage(tok)} tok` : ""}</span>
+      </div>`;
+  }).join("");
+}
+
 function renderDayProviderDetail(day, provMap, source = "all") {
   const sources = source === "antigravity" || source === "opencode" ? [source] : ["antigravity", "opencode"];
-  const blocks = sources.map((src) => {
+  const providerBlocks = sources.map((src) => {
     const slice = day?.by_source?.[src] || {};
     const rows = Object.entries(slice.by_provider || {})
       .sort((a, b) => (Number(b[1]?.req) || 0) - (Number(a[1]?.req) || 0))
@@ -1490,7 +1726,26 @@ function renderDayProviderDetail(day, provMap, source = "all") {
           </div>`).join("") : `<div class="dim">Aucune requête</div>`}
       </div>`;
   });
-  return `<div class="day-detail-grid">${blocks.join("")}</div>`;
+  const modelBlocks = sources.map((src) => {
+    const slice = day?.by_source?.[src] || {};
+    const meta = SOURCE_META[src];
+    return `
+      <div>
+        <div class="day-detail-k">${esc(meta.label)}</div>
+        ${renderDayModelRows(slice.top_models || [], src)}
+      </div>`;
+  });
+  return `
+    <div class="day-detail-split">
+      <div>
+        <div class="day-detail-k">Providers</div>
+        <div class="day-detail-grid">${providerBlocks.join("")}</div>
+      </div>
+      <div>
+        <div class="day-detail-k">Top modèles</div>
+        <div class="day-detail-grid">${modelBlocks.join("")}</div>
+      </div>
+    </div>`;
 }
 
 function renderDailyUsageTable(history, provMap, todayIso) {
@@ -1518,8 +1773,9 @@ function renderDailyUsageTable(history, provMap, todayIso) {
             const open = state.expandedDay === day.day;
             const tok = usageTok(view);
             const err = Number(view.err) || 0;
+            const focused = state.chartFocusDay === day.day || open;
             return `
-              <tr class="day-row ${open ? "open" : ""}" data-expand-day="${esc(day.day)}" tabindex="0" aria-expanded="${open ? "true" : "false"}">
+              <tr class="day-row ${open ? "open" : ""} ${focused ? "focus" : ""}" data-expand-day="${esc(day.day)}" tabindex="0" aria-expanded="${open ? "true" : "false"}">
                 <td>${esc(fmtDayLabel(day.day, todayIso))}</td>
                 <td>${source === "all" ? renderOriginCell(day) : `<span class="pill ${source === "antigravity" ? "src-ag" : "src-oc"}">${esc(SOURCE_META[source]?.label || source)}</span>`}</td>
                 <td class="num">${fmtInt(view.req)}${err > 0 ? ` <span class="err-tx">· ${fmtInt(err)} err</span>` : ""}</td>
@@ -1541,8 +1797,11 @@ function renderHistoryChart(history, provMap, todayIso) {
   const dayVal = (d) => isTok ? usageTok(d) : (Number(d.req) || 0);
   const provVal = (row) => isTok ? usageTok(row) : (Number(row?.req) || 0);
 
-  const total14 = views.reduce((a, d) => a + dayVal(d), 0);
+  const period = periodStats(days, source, state.chartMetric);
+  const total14 = period.total;
   const maxDay = Math.max(1, ...views.map(dayVal));
+  const avgDay = period.avg;
+  const avgPct = maxDay > 0 && avgDay > 0 ? Math.min(100, (avgDay / maxDay) * 100) : 0;
   const usedProvs = new Set();
   if (!stackBySource) {
     for (const d of views) {
@@ -1556,6 +1815,10 @@ function renderHistoryChart(history, provMap, todayIso) {
   const firstDay = days[0]?.day ? fmtShortDay(days[0].day) : "";
   const midDay = days[Math.floor(days.length / 2)]?.day ? fmtShortDay(days[Math.floor(days.length / 2)].day) : "";
   const lastDay = days[days.length - 1]?.day ? fmtShortDay(days[days.length - 1].day) : "";
+  const metricLbl = isTok ? "tokens" : "requêtes";
+  const shareTxt = source === "all"
+    ? `Antigravity ${period.agPct} % · OpenCode ${period.ocPct} %`
+    : (source === "antigravity" ? "Antigravity 100 %" : "OpenCode 100 %");
 
   return `
     <div class="card">
@@ -1581,14 +1844,36 @@ function renderHistoryChart(history, provMap, todayIso) {
             </div>` : ""}
         </div>
       </div>
+      <div class="period-strip num" aria-label="Synthèse de la période">
+        <div class="period-cell">
+          <div class="period-k">Total 14 j</div>
+          <div class="period-v">${isTok ? fmtCompact(total14) : fmtInt(total14)}</div>
+          <div class="period-s">${esc(metricLbl)}</div>
+        </div>
+        <div class="period-cell">
+          <div class="period-k">Moy. / jour actif</div>
+          <div class="period-v">${isTok ? fmtCompact(avgDay) : fmtDec(avgDay, avgDay >= 10 ? 0 : 1)}</div>
+          <div class="period-s">${fmtInt(period.active)} jour${period.active > 1 ? "s" : ""} actif${period.active > 1 ? "s" : ""}</div>
+        </div>
+        <div class="period-cell">
+          <div class="period-k">Part Antigravity / OpenCode</div>
+          <div class="period-v" style="font-size:13.5px">${esc(shareTxt)}</div>
+          <div class="period-s">${source === "all" ? "selon le filtre actif" : esc(SOURCE_META[source]?.label || source)}</div>
+        </div>
+      </div>
       ${total14 === 0 ? `<div class="empty" style="padding:18px 0">Aucune activité enregistrée sur les 14 derniers jours.</div>` : `
         <div class="chart-wrap">
-          <div class="chart-bars">
+          <div class="chart-plot">
+            <div class="chart-grid" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+            ${avgPct > 0 ? `<div class="chart-avg" style="bottom:${avgPct.toFixed(1)}%"><span class="chart-avg-lbl">Moy. / jour actif</span></div>` : ""}
+            <div class="chart-bars">
             ${days.map((d, idx) => {
               const view = views[idx];
               const val = dayVal(view);
+              const focused = state.chartFocusDay === d.day || state.expandedDay === d.day;
+              const label = `${fmtDayLabel(d.day, todayIso)} · ${isTok ? `${fmtCompact(val)} tokens` : `${fmtInt(val)} requêtes`}`;
               if (val <= 0) {
-                return `<div class="day-col" data-day-idx="${idx}"><div class="bar-empty"></div></div>`;
+                return `<div class="day-col ${focused ? "focus" : ""}" data-day-idx="${idx}" data-chart-day="${esc(d.day)}" role="button" tabindex="0" aria-label="${esc(label)}"><div class="bar-empty"></div></div>`;
               }
               const hPct = Math.max(5, Math.round((val / maxDay) * 100));
               let segs = "";
@@ -1611,8 +1896,9 @@ function renderHistoryChart(history, provMap, todayIso) {
                   })
                   .join("");
               }
-              return `<div class="day-col" data-day-idx="${idx}"><div class="bar-stack" style="height:${hPct}%">${segs}</div></div>`;
+              return `<div class="day-col ${focused ? "focus" : ""}" data-day-idx="${idx}" data-chart-day="${esc(d.day)}" role="button" tabindex="0" aria-label="${esc(label)}"><div class="bar-stack" style="height:${hPct}%">${segs}</div></div>`;
             }).join("")}
+            </div>
           </div>
           <div class="chart-axis">
             <span>${esc(firstDay)}</span>
@@ -1689,6 +1975,9 @@ function getFilteredModels(snap) {
   if (state.selectedProvider) {
     rows = rows.filter((m) => m.provider === state.selectedProvider);
   }
+  if (state.modelSource === "antigravity" || state.modelSource === "opencode") {
+    rows = rows.filter((m) => modelHasSource(m, state.modelSource));
+  }
   if (state.modelFilter === "active") {
     rows = rows.filter((m) => (m.total || 0) > 0);
   } else if (state.modelFilter === "alert") {
@@ -1742,6 +2031,12 @@ function renderModelRows(rows, provMap) {
 
     const tags = [];
     tags.push(`<span>${esc(p?.name || m.provider)}</span>`);
+    if (modelHasSource(m, "antigravity")) {
+      tags.push(`<span class="src-badge ag" title="Antigravity">AG</span>`);
+    }
+    if (modelHasSource(m, "opencode")) {
+      tags.push(`<span class="src-badge oc" title="OpenCode">OC</span>`);
+    }
     const gt = goTierLabel(m.go_tier);
     if (gt) tags.push(`<span class="mini-badge ${gt[1]}">${esc(gt[0])}</span>`);
     if (m.vision) tags.push(`<span class="mini-badge">Vision</span>`);
@@ -1795,12 +2090,13 @@ function renderModelsView(snap) {
   const rows = getFilteredModels(snap);
   const arrow = (k) => state.modelSort.key === k ? (state.modelSort.dir === "asc" ? " ↑" : " ↓") : "";
 
+  const scoped = all.filter((m) => modelHasSource(m, state.modelSource));
   const counts = {
-    all: all.length,
-    active: all.filter((m) => (m.total || 0) > 0).length,
-    alert: all.filter(isModelAlert).length,
-    healthy: all.filter((m) => m.bench_status === "healthy").length,
-    degraded: all.filter(isModelDegraded).length,
+    all: scoped.length,
+    active: scoped.filter((m) => (m.total || 0) > 0).length,
+    alert: scoped.filter(isModelAlert).length,
+    healthy: scoped.filter((m) => m.bench_status === "healthy").length,
+    degraded: scoped.filter(isModelDegraded).length,
   };
   const qPills = [
     ["all", "Tous", counts.all],
@@ -1809,13 +2105,24 @@ function renderModelsView(snap) {
     ["healthy", "Sains", counts.healthy],
     ["degraded", "Dégradés", counts.degraded],
   ];
+  const srcPills = [
+    ["all", "Tout"],
+    ["antigravity", "Antigravity"],
+    ["opencode", "OpenCode"],
+  ];
 
   return `
-    <div class="quick-pills">
-      ${qPills.map(([id, lbl, cnt]) => `
-        <button type="button" class="q-filter num ${state.modelFilter === id ? "active" : ""}" data-mfilter="${id}">
-          <span>${lbl}</span><span class="dim">${cnt}</span>
-        </button>`).join("")}
+    <div class="model-filters">
+      <div class="quick-pills">
+        ${qPills.map(([id, lbl, cnt]) => `
+          <button type="button" class="q-filter num ${state.modelFilter === id ? "active" : ""}" data-mfilter="${id}">
+            <span>${lbl}</span><span class="dim">${cnt}</span>
+          </button>`).join("")}
+      </div>
+      <div class="seg" role="group" aria-label="Filtrer les modèles par origine">
+        ${srcPills.map(([id, lbl]) => `
+          <button type="button" class="seg-btn ${state.modelSource === id ? "active" : ""}" data-msource="${id}">${lbl}</button>`).join("")}
+      </div>
     </div>
     <div class="filters">
       <input class="input" id="model-search" type="search" placeholder="Rechercher un modèle, provider ou tier…" value="${esc(state.modelSearch)}" />
@@ -2065,6 +2372,7 @@ function render() {
           <span>${fmtInt(s.requests_today)}</span>
           <span class="stat-unit">requêtes</span>
           ${s.rpm_60s > 0 ? `<span class="pill info">${s.rpm_60s} /min</span>` : ""}
+          ${renderYesterdayTrend(s)}
         </div>
         <div class="stat-sub num">
           <span>${todayTok > 0 ? `${fmtCompact(todayTok)} tok aujourd'hui` : `${fmtCompact(allTok)} tok cumulés`}</span>
@@ -2083,6 +2391,16 @@ function render() {
   `;
 
   bindEvents(snap);
+  if (state.scrollToDay) {
+    const day = state.scrollToDay;
+    state.scrollToDay = "";
+    requestAnimationFrame(() => {
+      const safeDay = (window.CSS && typeof CSS.escape === "function") ? CSS.escape(day) : String(day).replace(/"/g, "");
+      const row = rootEl.querySelector(`[data-expand-day="${safeDay}"]`);
+      const detail = rootEl.querySelector(".day-detail");
+      (detail || row)?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }
 }
 
 /* ---------- Event Wiring & Tooltip ---------- */
@@ -2149,6 +2467,7 @@ function bindEvents(snap) {
       if (src && src !== state.chartSource) {
         state.chartSource = src;
         state.expandedDay = "";
+        state.chartFocusDay = "";
         render();
       }
     });
@@ -2164,10 +2483,30 @@ function bindEvents(snap) {
     });
   });
 
+  const highlightChartDay = (day) => {
+    rootEl.querySelectorAll(".day-col[data-chart-day]").forEach((col) => {
+      col.classList.toggle("focus", Boolean(day) && col.dataset.chartDay === day);
+    });
+    rootEl.querySelectorAll("[data-expand-day]").forEach((row) => {
+      row.classList.toggle("focus", Boolean(day) && row.dataset.expandDay === day);
+    });
+  };
   const toggleDay = (day) => {
     if (!day) return;
     state.expandedDay = state.expandedDay === day ? "" : day;
+    state.chartFocusDay = state.expandedDay;
     render();
+  };
+  const openDayFromChart = (day) => {
+    if (!day) return;
+    state.expandedDay = day;
+    state.chartFocusDay = day;
+    state.scrollToDay = day;
+    state.suppressRowHover = true;
+    render();
+    window.addEventListener("pointermove", () => {
+      state.suppressRowHover = false;
+    }, { once: true });
   };
   rootEl.querySelectorAll("[data-expand-day]").forEach((row) => {
     row.addEventListener("click", () => toggleDay(row.dataset.expandDay || ""));
@@ -2177,6 +2516,13 @@ function bindEvents(snap) {
         toggleDay(row.dataset.expandDay || "");
       }
     });
+    row.addEventListener("mouseenter", () => {
+      if (state.suppressRowHover) return;
+      highlightChartDay(row.dataset.expandDay || "");
+    });
+    row.addEventListener("mouseleave", () => highlightChartDay(state.expandedDay || state.chartFocusDay || ""));
+    row.addEventListener("focus", () => highlightChartDay(row.dataset.expandDay || ""));
+    row.addEventListener("blur", () => highlightChartDay(state.expandedDay || state.chartFocusDay || ""));
   });
 
   // Models tab events
@@ -2184,6 +2530,15 @@ function bindEvents(snap) {
     btn.addEventListener("click", () => {
       state.modelFilter = btn.dataset.mfilter || "all";
       render();
+    });
+  });
+  rootEl.querySelectorAll("[data-msource]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const src = btn.dataset.msource || "all";
+      if (src !== state.modelSource) {
+        state.modelSource = src;
+        render();
+      }
     });
   });
 
@@ -2283,7 +2638,18 @@ function bindEvents(snap) {
       positionTooltip(e);
     });
     col.addEventListener("mousemove", positionTooltip);
-    col.addEventListener("mouseleave", () => tooltipEl.classList.remove("show"));
+    col.addEventListener("mouseleave", () => {
+      tooltipEl.classList.remove("show");
+      highlightChartDay(state.expandedDay || state.chartFocusDay || "");
+    });
+    col.addEventListener("click", () => openDayFromChart(day.day));
+    col.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        openDayFromChart(day.day);
+      }
+    });
+    col.addEventListener("mouseenter", () => highlightChartDay(day.day));
   });
 }
 

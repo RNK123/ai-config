@@ -241,6 +241,7 @@ def _source_usage_payload(
     by_provider: dict[str, dict[str, int]] | None = None,
     *,
     include_providers: bool = False,
+    top_models: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "req": int(totals.get("req", 0) or 0),
@@ -251,7 +252,190 @@ def _source_usage_payload(
     }
     if include_providers:
         payload["by_provider"] = by_provider or {}
+    if top_models is not None:
+        payload["top_models"] = top_models
     return payload
+
+
+_TOP_MODELS_LIMIT = 5
+
+
+def _model_id_from_label(label: str) -> str:
+    text = str(label or "")
+    return text.split("/", 1)[1] if "/" in text else text
+
+
+def _ag_model_counts(row: Any) -> dict[str, int]:
+    """Antigravity `model_history` rows store ok/err (tokens are not tracked per day)."""
+    if not isinstance(row, dict):
+        return _empty_usage_counts()
+    ok = int(row.get("ok", 0) or 0)
+    err = int(row.get("err", 0) or 0)
+    req = int(row.get("req", 0) or 0)
+    if req <= 0:
+        req = ok + err
+    return {
+        "req": req,
+        "ok": ok,
+        "err": err,
+        "in_tok": int(row.get("in_tok", 0) or 0),
+        "out_tok": int(row.get("out_tok", 0) or 0),
+    }
+
+
+def _top_models_from_bucket(
+    bucket: Any,
+    *,
+    source: str | None = None,
+    ag_style: bool = False,
+    limit: int = _TOP_MODELS_LIMIT,
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    if not isinstance(bucket, dict):
+        return items
+    for raw_label, row in bucket.items():
+        label = str(raw_label or "").strip()
+        if not label:
+            continue
+        counts = _ag_model_counts(row) if ag_style else _usage_row_counts(row)
+        if not any(counts.values()):
+            continue
+        item: dict[str, Any] = {
+            "label": label,
+            "model_id": _model_id_from_label(label),
+            **counts,
+        }
+        if source:
+            item["source"] = source
+        items.append(item)
+    items.sort(
+        key=lambda r: (
+            -int(r.get("req", 0) or 0),
+            -(int(r.get("in_tok", 0) or 0) + int(r.get("out_tok", 0) or 0)),
+            str(r.get("label") or ""),
+        )
+    )
+    return items[: max(1, int(limit))]
+
+
+def _merge_top_models(
+    left: list[dict[str, Any]],
+    right: list[dict[str, Any]],
+    *,
+    limit: int = _TOP_MODELS_LIMIT,
+) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    for src_list in (left, right):
+        for row in src_list or []:
+            if not isinstance(row, dict):
+                continue
+            label = str(row.get("label") or "").strip()
+            if not label:
+                continue
+            dst = merged.setdefault(
+                label,
+                {
+                    "label": label,
+                    "model_id": str(row.get("model_id") or _model_id_from_label(label)),
+                    **_empty_usage_counts(),
+                },
+            )
+            _add_usage_counts(dst, _usage_row_counts(row))
+    items = list(merged.values())
+    items.sort(
+        key=lambda r: (
+            -int(r.get("req", 0) or 0),
+            -(int(r.get("in_tok", 0) or 0) + int(r.get("out_tok", 0) or 0)),
+            str(r.get("label") or ""),
+        )
+    )
+    return items[: max(1, int(limit))]
+
+
+def _shift_day(day: str, delta: int) -> str:
+    try:
+        return (_dt.date.fromisoformat(str(day)) + _dt.timedelta(days=int(delta))).isoformat()
+    except Exception:
+        return str(day)
+
+
+def _usage_tokens(row: Any) -> int:
+    counts = _usage_row_counts(row) if isinstance(row, dict) else _empty_usage_counts()
+    return int(counts["in_tok"]) + int(counts["out_tok"])
+
+
+def _pct_delta(current: float, previous: float) -> float | None:
+    if previous <= 0:
+        return None
+    return round(((current - previous) / previous) * 100.0, 1)
+
+
+def _period_aggregates(history_days: list[dict[str, Any]]) -> dict[str, Any]:
+    """14-day totals, active-day count, and daily averages over active days."""
+    totals = _empty_usage_counts()
+    by_source = {
+        "antigravity": _empty_usage_counts(),
+        "opencode": _empty_usage_counts(),
+    }
+    active_days = 0
+    active_by_source = {"antigravity": 0, "opencode": 0}
+    for day in history_days or []:
+        if not isinstance(day, dict):
+            continue
+        day_counts = _usage_row_counts(day)
+        _add_usage_counts(totals, day_counts)
+        day_active = day_counts["req"] > 0 or (day_counts["in_tok"] + day_counts["out_tok"]) > 0
+        if day_active:
+            active_days += 1
+        src_map = day.get("by_source") if isinstance(day.get("by_source"), dict) else {}
+        for src in ("antigravity", "opencode"):
+            slice_counts = _usage_row_counts(src_map.get(src) if isinstance(src_map, dict) else {})
+            _add_usage_counts(by_source[src], slice_counts)
+            if slice_counts["req"] > 0 or (slice_counts["in_tok"] + slice_counts["out_tok"]) > 0:
+                active_by_source[src] += 1
+
+    def _avg(total: int, days: int) -> float:
+        return round(total / days, 1) if days > 0 else 0.0
+
+    tokens = totals["in_tok"] + totals["out_tok"]
+    payload_by_source: dict[str, Any] = {}
+    for src, counts in by_source.items():
+        src_tok = counts["in_tok"] + counts["out_tok"]
+        src_active = active_by_source[src]
+        payload_by_source[src] = {
+            **counts,
+            "tokens": src_tok,
+            "active_days": src_active,
+            "avg_req_per_active_day": _avg(counts["req"], src_active),
+            "avg_tokens_per_active_day": _avg(src_tok, src_active),
+        }
+    return {
+        "days": len(history_days or []),
+        "active_days": active_days,
+        "req": totals["req"],
+        "ok": totals["ok"],
+        "err": totals["err"],
+        "in_tok": totals["in_tok"],
+        "out_tok": totals["out_tok"],
+        "tokens": tokens,
+        "avg_req_per_active_day": _avg(totals["req"], active_days),
+        "avg_tokens_per_active_day": _avg(tokens, active_days),
+        "by_source": payload_by_source,
+    }
+
+
+def _model_source_counts(row: Any) -> dict[str, int]:
+    if not isinstance(row, dict):
+        return _empty_usage_counts()
+    ok = int(row.get("ok", 0) or 0)
+    err = int(row.get("err", 0) or 0)
+    return {
+        "req": ok + err,
+        "ok": ok,
+        "err": err,
+        "in_tok": int(row.get("in_tok", 0) or 0),
+        "out_tok": int(row.get("out_tok", 0) or 0),
+    }
 
 
 def _opencode_db_path() -> Path:
@@ -276,7 +460,7 @@ def _opencode_cache_key(db_path: Path) -> tuple[Any, ...]:
 
 
 def _empty_opencode_usage() -> dict[str, Any]:
-    return {"models": {}, "history": {}, "model_history": {}}
+    return {"models": {}, "history": {}, "model_history": {}, "paris_model_history": {}}
 
 
 def _sqlite_ro_uri(path: Path) -> str:
@@ -573,6 +757,16 @@ def _accumulate_opencode_event(usage: dict[str, Any], event: dict[str, Any]) -> 
     mrow["err"] = int(mrow.get("err", 0)) + err
     if latency_s > 0:
         mrow["sum_s"] = round(float(mrow.get("sum_s", 0.0)) + latency_s, 3)
+
+    # Paris-day per-model totals for the dashboard history breakdown.
+    p_mhist = usage.setdefault("paris_model_history", {})
+    p_mday = p_mhist.setdefault(day, {})
+    p_mrow = p_mday.setdefault(label, {"req": 0, "ok": 0, "err": 0, "in_tok": 0, "out_tok": 0})
+    p_mrow["req"] = int(p_mrow.get("req", 0)) + 1
+    p_mrow["ok"] = int(p_mrow.get("ok", 0)) + ok
+    p_mrow["err"] = int(p_mrow.get("err", 0)) + err
+    p_mrow["in_tok"] = int(p_mrow.get("in_tok", 0)) + in_tok
+    p_mrow["out_tok"] = int(p_mrow.get("out_tok", 0)) + out_tok
 
 
 _OPENCODE_USAGE_TABLES = frozenset({"session_message", "message"})
@@ -974,14 +1168,20 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     raw_cooldowns: dict[str, dict[str, Any]] = status_snap.get("cooldowns") or {}
     raw_stats: dict[str, dict[str, Any]] = status_snap.get("stats") or {}
     raw_history: dict[str, dict[str, dict[str, Any]]] = status_snap.get("history") or {}
+    ag_stats: dict[str, dict[str, Any]] = {
+        str(lbl): dict(st) if isinstance(st, dict) else {}
+        for lbl, st in (raw_stats or {}).items()
+    }
 
     try:
         oc_usage = load_opencode_usage()
     except Exception:
         oc_usage = _empty_opencode_usage()
-    raw_stats = merge_opencode_model_stats(raw_stats, oc_usage.get("models") or {})
+    oc_models = oc_usage.get("models") or {}
+    raw_stats = merge_opencode_model_stats(raw_stats, oc_models)
     oc_history = oc_usage.get("history") or {}
-    oc_labels = set((oc_usage.get("models") or {}).keys())
+    oc_paris_model_history = oc_usage.get("paris_model_history") or {}
+    oc_labels = set(oc_models.keys())
     oc_db_providers = {_dashboard_provider_from_label(str(lbl)) for lbl in oc_labels}
 
     # Load rolling benchmark profiles + maintenance metadata
@@ -1112,6 +1312,14 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
         has_vision = bool(go_info.get("vision")) if isinstance(go_info, dict) else False
         turns_5h = int(go_info.get("turns_5h") or 0) if isinstance(go_info, dict) else 0
 
+        ag_src = _model_source_counts(ag_stats.get(lbl) or {})
+        oc_src = _model_source_counts(oc_models.get(lbl) or {})
+        model_sources = []
+        if ag_src["req"] > 0 or (ag_src["in_tok"] + ag_src["out_tok"]) > 0:
+            model_sources.append("antigravity")
+        if oc_src["req"] > 0 or (oc_src["in_tok"] + oc_src["out_tok"]) > 0:
+            model_sources.append("opencode")
+
         models_out.append(
             {
                 "label": lbl,
@@ -1144,6 +1352,11 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
                 "vision": has_vision,
                 "turns_5h": turns_5h,
                 "chains": model_chains.get(lbl) or [],
+                "sources": model_sources,
+                "by_source": {
+                    "antigravity": ag_src,
+                    "opencode": oc_src,
+                },
             }
         )
 
@@ -1188,9 +1401,12 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
 
     models_out.sort(key=lambda m: (-float(m.get("last_used") or 0.0), -int(m.get("total") or 0), str(m.get("label") or "")))
 
-    # Read raw provider cooldown reasons from router-state.json
+    # Read raw provider cooldown reasons and per-day model history from router-state.json
     raw_state_disk = _read_json_safe(FREE_ROUTER_DIR / "router-state.json")
     prov_cd_map = raw_state_disk.get("provider_cooldowns") or {}
+    ag_model_history = raw_state_disk.get("model_history") or {}
+    if not isinstance(ag_model_history, dict):
+        ag_model_history = {}
 
     # Build provider cards
     all_prov_ids = set(raw_providers.keys()) | configured_provs | set(prov_agg.keys())
@@ -1381,6 +1597,15 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
         day_tot = _empty_usage_counts()
         _add_usage_counts(day_tot, ag_tot)
         _add_usage_counts(day_tot, oc_tot)
+        ag_top = _top_models_from_bucket(
+            ag_model_history.get(d_str) or {},
+            source="antigravity",
+            ag_style=True,
+        )
+        oc_top = _top_models_from_bucket(
+            oc_paris_model_history.get(d_str) or {},
+            source="opencode",
+        )
         history_days.append(
             {
                 "day": d_str,
@@ -1390,9 +1615,14 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
                 "in_tok": day_tot["in_tok"],
                 "out_tok": day_tot["out_tok"],
                 "by_provider": by_prov,
+                "top_models": _merge_top_models(ag_top, oc_top),
                 "by_source": {
-                    "antigravity": _source_usage_payload(ag_tot, ag_prov, include_providers=True),
-                    "opencode": _source_usage_payload(oc_tot, oc_prov, include_providers=True),
+                    "antigravity": _source_usage_payload(
+                        ag_tot, ag_prov, include_providers=True, top_models=ag_top
+                    ),
+                    "opencode": _source_usage_payload(
+                        oc_tot, oc_prov, include_providers=True, top_models=oc_top
+                    ),
                 },
             }
         )
@@ -1420,6 +1650,47 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     today_ok = int(today_by_source["antigravity"]["ok"]) + int(today_by_source["opencode"]["ok"])
     today_err = int(today_by_source["antigravity"]["err"]) + int(today_by_source["opencode"]["err"])
     today_sr = round((today_ok / (today_ok + today_err)) * 100.0, 1) if (today_ok + today_err) > 0 else None
+
+    compare_today = max(today_str, paris_today)
+    yesterday_str = _shift_day(compare_today, -1)
+    yesterday_row = next((d for d in history_days if d.get("day") == yesterday_str), None)
+    if yesterday_row is None:
+        y_ag_tot, y_ag_prov = _aggregate_history_bucket(raw_history.get(yesterday_str) or {})
+        y_oc_tot, y_oc_prov = _aggregate_history_bucket(oc_history.get(yesterday_str) or {})
+        y_tot = _empty_usage_counts()
+        _add_usage_counts(y_tot, y_ag_tot)
+        _add_usage_counts(y_tot, y_oc_tot)
+        yesterday_row = {
+            "day": yesterday_str,
+            **y_tot,
+            "by_source": {
+                "antigravity": _source_usage_payload(y_ag_tot, y_ag_prov, include_providers=True),
+                "opencode": _source_usage_payload(y_oc_tot, y_oc_prov, include_providers=True),
+            },
+        }
+    yesterday_req = int(yesterday_row.get("req", 0) or 0)
+    yesterday_tokens = _usage_tokens(yesterday_row)
+    today_tokens = today_in_tok + today_out_tok
+    yesterday_payload = {
+        "day": yesterday_str,
+        "req": yesterday_req,
+        "ok": int(yesterday_row.get("ok", 0) or 0),
+        "err": int(yesterday_row.get("err", 0) or 0),
+        "in_tok": int(yesterday_row.get("in_tok", 0) or 0),
+        "out_tok": int(yesterday_row.get("out_tok", 0) or 0),
+        "tokens": yesterday_tokens,
+        "by_source": yesterday_row.get("by_source") or {
+            "antigravity": _source_usage_payload(_empty_usage_counts()),
+            "opencode": _source_usage_payload(_empty_usage_counts()),
+        },
+    }
+    vs_yesterday = {
+        "req_delta": total_today - yesterday_req,
+        "req_pct": _pct_delta(float(total_today), float(yesterday_req)),
+        "tokens_delta": today_tokens - yesterday_tokens,
+        "tokens_pct": _pct_delta(float(today_tokens), float(yesterday_tokens)),
+    }
+    period_14d = _period_aggregates(history_days)
 
     total_rpm = sum(p["rpm_60s"] for p in cfg_provs)
     total_ok = sum(p["ok"] for p in cfg_provs)
@@ -1486,6 +1757,9 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
             "today_in_tok": today_in_tok,
             "today_out_tok": today_out_tok,
             "by_source": today_by_source,
+            "yesterday": yesterday_payload,
+            "vs_yesterday": vs_yesterday,
+            "period_14d": period_14d,
             "rpm_60s": total_rpm,
             "total_ok": total_ok,
             "total_err": total_err,
