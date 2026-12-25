@@ -1045,6 +1045,16 @@ const rootEl = document.getElementById("app-root");
 const tooltipEl = document.getElementById("chart-tooltip");
 const toastEl = document.getElementById("toast");
 let toastTimer = null;
+/** @type {{ attr: string, value: string } | null} */
+let pendingKeyboardFocus = null;
+
+const KEYBOARD_FOCUS_ATTRS = [
+  "data-expand-day",
+  "data-chart-day",
+  "data-chart-metric",
+  "data-chart-source",
+  "data-chart-stack",
+];
 
 const MONTHS_FR = ["jan", "fév", "mar", "avr", "mai", "jun", "jul", "aoû", "sep", "oct", "nov", "déc"];
 
@@ -1062,6 +1072,42 @@ function esc(v) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function cssAttrValue(v) {
+  const s = String(v ?? "");
+  if (window.CSS && typeof CSS.escape === "function") return CSS.escape(s);
+  return s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function focusTargetFor(el) {
+  if (!el) return null;
+  for (const attr of KEYBOARD_FOCUS_ATTRS) {
+    const camel = attr.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    const raw = el.dataset?.[camel];
+    if (raw != null && String(raw).length > 0) return { attr, value: String(raw) };
+  }
+  return null;
+}
+
+function findFocusTarget(desc) {
+  if (!desc?.attr) return null;
+  return rootEl.querySelector(`[${desc.attr}="${cssAttrValue(desc.value)}"]`);
+}
+
+function noteKeyboardActivate(e) {
+  const target = focusTargetFor(e.currentTarget);
+  if (target) pendingKeyboardFocus = target;
+}
+
+function restorePendingKeyboardFocus() {
+  const desc = pendingKeyboardFocus;
+  if (!desc) return;
+  pendingKeyboardFocus = null;
+  requestAnimationFrame(() => {
+    const el = findFocusTarget(desc);
+    if (el && typeof el.focus === "function") el.focus({ preventScroll: true });
+  });
 }
 
 function fmtInt(n) {
@@ -2395,12 +2441,12 @@ function render() {
     const day = state.scrollToDay;
     state.scrollToDay = "";
     requestAnimationFrame(() => {
-      const safeDay = (window.CSS && typeof CSS.escape === "function") ? CSS.escape(day) : String(day).replace(/"/g, "");
-      const row = rootEl.querySelector(`[data-expand-day="${safeDay}"]`);
+      const row = rootEl.querySelector(`[data-expand-day="${cssAttrValue(day)}"]`);
       const detail = rootEl.querySelector(".day-detail");
       (detail || row)?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
   }
+  restorePendingKeyboardFocus();
 }
 
 /* ---------- Event Wiring & Tooltip ---------- */
@@ -2452,6 +2498,9 @@ function bindEvents(snap) {
   });
 
   rootEl.querySelectorAll("[data-chart-metric]").forEach((btn) => {
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") noteKeyboardActivate(e);
+    });
     btn.addEventListener("click", () => {
       const m = btn.dataset.chartMetric;
       if (m && m !== state.chartMetric) {
@@ -2462,6 +2511,9 @@ function bindEvents(snap) {
   });
 
   rootEl.querySelectorAll("[data-chart-source]").forEach((btn) => {
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") noteKeyboardActivate(e);
+    });
     btn.addEventListener("click", () => {
       const src = btn.dataset.chartSource;
       if (src && src !== state.chartSource) {
@@ -2474,6 +2526,9 @@ function bindEvents(snap) {
   });
 
   rootEl.querySelectorAll("[data-chart-stack]").forEach((btn) => {
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") noteKeyboardActivate(e);
+    });
     btn.addEventListener("click", () => {
       const stack = btn.dataset.chartStack;
       if (stack && stack !== state.chartStack) {
@@ -2513,6 +2568,7 @@ function bindEvents(snap) {
     row.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
+        noteKeyboardActivate(e);
         toggleDay(row.dataset.expandDay || "");
       }
     });
@@ -2646,6 +2702,7 @@ function bindEvents(snap) {
     col.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") {
         e.preventDefault();
+        noteKeyboardActivate(e);
         openDayFromChart(day.day);
       }
     });
