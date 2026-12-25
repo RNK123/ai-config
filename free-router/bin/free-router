@@ -115,14 +115,18 @@ def cmd_draft(ns: argparse.Namespace) -> None:
 def cmd_agent(ns: argparse.Namespace) -> None:
     direct = ns.task if ns.task is not None else ns.task_pos
     task = resolve_text(direct, ns.task_file, "task")
-    dispatch(
-        "free_agent_task",
-        {
-            "workspace_dir": resolve_path(ns.workspace),
-            "task": task,
-            "timeout_seconds": ns.timeout,
-        },
-    )
+    args = {
+        "workspace_dir": resolve_path(ns.workspace),
+        "task": task,
+        "timeout_seconds": ns.timeout,
+    }
+    if getattr(ns, "background", False):
+        args["background"] = True
+    dispatch("free_agent_task", args)
+
+
+def cmd_agent_status(ns: argparse.Namespace) -> None:
+    dispatch("free_agent_status", {"job_id": ns.job_id})
 
 
 def read_git_diff(staged_only: bool = False, diff_range: str | None = None, cwd: str | None = None) -> str:
@@ -370,7 +374,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("-T", "--task", help="Task description (or '-' / stdin)")
     p_agent.add_argument("--task-file", help="Read task from file")
     p_agent.add_argument("task_pos", nargs="?", help="Optional positional task description")
+    p_agent.add_argument(
+        "--background",
+        action="store_true",
+        help="Start the agent job asynchronously and print job_id + log_path (poll with agent-status)",
+    )
     p_agent.set_defaults(func=cmd_agent)
+
+    p_agent_status = sub.add_parser("agent-status", help="Poll a background free-router agent job")
+    p_agent_status.add_argument("job_id", help="32-char hex job_id returned by agent --background")
+    p_agent_status.set_defaults(func=cmd_agent_status)
 
     p_ask = sub.add_parser("ask", help="Long-form drafting, diff review, or independent second opinion")
     p_ask.add_argument("-s", "--system", help="Optional system prompt")

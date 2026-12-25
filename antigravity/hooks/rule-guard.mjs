@@ -7,11 +7,12 @@
 //   2. PostToolUse(call_mcp_tool|run_command): tracks genuine free-router errors to unlock safe fallback.
 //   3. PreToolUse(read_file|view_file): hard-blocks protected secrets; enforces free_analyze_files for
 //      files > 180L (single > 120L, cumulative > 150L unanalyzed; <= 160L / 350L analyzed; <= 110L at >= 185K),
-//      >= 2 files > 120L in 10m, and ByteOffset bypasses with NO blind 2x repeat escape hatch when free-router is installed.
+//      >= 2 files > 120L in 10m, 3+ consecutive reads across >= 2 distinct files, large command/test/diff
+//      logs, and ByteOffset bypasses with NO blind 2x repeat escape hatch when free-router is installed.
 //   4. PreToolUse(write_file|write_to_file|edit_file|...): hard-blocks secret writes; enforces
-//      free_write_draft for new files > 45L (draftable) / > 75L (general) and free_agent_task for
-//      bulk edits (>= 3 files & > 150L, or >= 4 files), with NO blind repeat, NO Append=true bypass,
-//      NO 1-line stub + overwrite/edit bypass, and NO global draft-unlock bypass.
+//      free_write_draft for new files > 45L (draftable) / > 75L (general), test-file edits > 45L, and
+//      free_agent_task / CLI agent for bulk edits (>= 3 files & > 150L, or >= 4 files), with NO blind
+//      repeat, NO Append=true bypass, NO 1-line stub + overwrite/edit bypass, and NO global draft-unlock bypass.
 //   5. PreToolUse(run_command): blocks secret reads/env dumps; blocks shell read/write bypasses of
 //      free-router (cat/head/tail/sed/awk/rtk read/heredocs/inline scripts); asks on git push --force;
 //      verifies CLI free-router/codegraph usage; enforces codegraph before repeated repo-wide search;
@@ -76,6 +77,11 @@ const AGENT_EDIT_HARD_FILES = 4;
 const AGENT_EDIT_HARD_MIN_LINES = 80;
 const MAX_NEON_WORKERS_PER_SWARM = 2;
 const AGENT_BYPASS_TTL_MS = 15 * 60 * 1000;
+const CONSECUTIVE_READ_STREAK_MIN = 3;
+const CONSECUTIVE_READ_DISTINCT_MIN = 2;
+const CONSECUTIVE_READ_WINDOW_MS = 10 * 60 * 1000;
+const LARGE_LOG_MIN_LINES = 120;
+const MAX_TEST_EDIT_LINES = 45;
 const CODEGRAPH_TTL_MS = 20 * 60 * 1000;
 const CODEGRAPH_RG_MAX_WITHOUT_CALL = 1;
 const ESCAPE_TTL_MS = 3 * 60 * 1000;
@@ -91,15 +97,17 @@ const HELIUM_LOW_RE = /helium.*low|low.*helium/i;
 const MONITOR_NAME_RE = /^monitor(?:-|$)/;
 const STEP_OUTPUT_PATH_RE = /\/\.system_generated\/steps\/\d+\/output\.txt$/;
 const HOST_GENERATED_PATH_RE = /\/\.system_generated\/(?:steps|swarm)\//;
+const LOG_FILE_RE = /\.log$/i;
+const TEST_FILE_RE = /(?:^|\/)(?:tests?|__tests__|specs?)\/|\.(?:test|spec)\.[a-z0-9]+$/i;
 const SWARM_WORKER_TRANSCRIPT_RE = /\(recorded on the board as #\d+\s+for\s+@/i;
 const UUID_CONV_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const SWARM_BRIEF_FOOTER =
   '\n\n[Mandatory rules — auto-enforced]\n' +
   '- Tier 0 (`~/.local/bin/free-router`, $0 quota — maximize usage without lowering quality; NO shell cat/heredoc bypasses):\n' +
-  '  • Analyze >180L files/logs (or >=2 files >120L) BEFORE reading: `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
-  '  • Draft new files >45L (tests/docs/scripts) or >75L (general): `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
-  '  • Delegate bounded multi-file/bulk edits (>=3 files & >150L, or >=4 files & >=80L of mechanical/refactor/test/doc work): `~/.local/bin/free-router agent -w "<dir>" -T "<spec>"` (always review `git diff` + run tests)\n' +
+  '  • Analyze >180L files/logs, large command/test/diff outputs, >=2 files >120L, or 3+ consecutive file reads: `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
+  '  • Draft new files >45L (tests/docs/scripts) or >75L (general), and test-file edits >45L: `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
+  '  • Delegate bounded multi-file/bulk edits (>=3 files & >150L, or >=4 files & >=80L of mechanical/refactor/test/doc work): `~/.local/bin/free-router agent -w "<dir>" -T "<spec>"` (always review `git diff` + run tests; CLI has no 3-min MCP cap)\n' +
   '  • First-pass diff/code review & synthesis: `~/.local/bin/free-router ask --diff-range <base>..HEAD "<review prompt>"` (or `--diff`)\n' +
   '- CodeGraph: run `codegraph explore "<query>"` BEFORE grep/find/read_file whenever `.codegraph/` exists.\n' +
   '- Builds/tests/benchmarks: wrap builds/tests/linters with `~/.local/bin/bg-build` (cap `-j4`/`--maxWorkers=4`; serialized via lock) and benchmarks with `~/.local/bin/bench-run`.\n' +
@@ -108,9 +116,9 @@ const SWARM_BRIEF_FOOTER =
 const SUBAGENT_MCP_FOOTER =
   '\n\n[Mandatory rules — auto-enforced]\n' +
   '- Tier 0 (`free-router` MCP, $0 quota — maximize usage without lowering quality):\n' +
-  '  • `free_analyze_files` BEFORE reading >180L files/logs or >=2 files >120L (targeted slices <=160L after).\n' +
-  '  • `free_write_draft` for new files >45L (tests/docs/scripts) or >75L (general).\n' +
-  '  • `free_agent_task` for bounded multi-file/bulk edits (>=3 files & >150L, or >=4 files & >=80L; review `git diff` + verify).\n' +
+  '  • `free_analyze_files` BEFORE reading >180L files/logs, large command/test/diff outputs, >=2 files >120L, or 3+ consecutive file reads (targeted slices <=160L after).\n' +
+  '  • `free_write_draft` for new files >45L (tests/docs/scripts) or >75L (general), and test-file edits >45L.\n' +
+  '  • Multi-file edits (>=3 files & >150L, or >=4 files & >=80L): CLI `~/.local/bin/free-router agent` (no 3-min MCP cap) or `free_agent_task` with `background:true` + `free_agent_status`; review `git diff` + verify.\n' +
   '  • `free_ask` for first-pass reviews, second opinions, and long synthesis.\n' +
   '- CodeGraph: call `codegraph_explore` BEFORE grep/find/read_file when `.codegraph/` exists.\n' +
   '- Builds/tests: wrap heavy builds/tests with `~/.local/bin/bg-build` (`-j4`) and benchmarks with `~/.local/bin/bench-run`.';
@@ -328,6 +336,17 @@ function resolveSwarmWorker(state, payload, convId) {
   }
 }
 
+function resetConsecutiveReads(state) {
+  state.consecutiveReads = { ts: 0, files: [], count: 0 };
+}
+
+function isLogOrCommandOutput(resolved, base) {
+  const norm = String(resolved || '').replace(/\\/g, '/');
+  if (STEP_OUTPUT_PATH_RE.test(norm)) return true;
+  if (LOG_FILE_RE.test(String(base || ''))) return true;
+  return false;
+}
+
 function recordCliUsage(state, cliUsage, nowMs) {
   let dirty = false;
   if (cliUsage.analyzePaths.length > 0) {
@@ -359,6 +378,10 @@ function recordCliUsage(state, cliUsage, nowMs) {
   if (cliUsage.usedCodegraph) {
     state.lastCodegraphAt = nowMs;
     state.rgWithoutCodegraph = {};
+    dirty = true;
+  }
+  if (cliUsage.analyzePaths.length > 0 || cliUsage.draftPaths.length > 0 || cliUsage.usedAgent) {
+    resetConsecutiveReads(state);
     dirty = true;
   }
   return dirty;
@@ -415,6 +438,66 @@ function pruneTimestampMap(map, nowMs, ttlMs) {
   return map;
 }
 
+function consecutiveReadState(state, nowMs) {
+  const cur = state.consecutiveReads && typeof state.consecutiveReads === 'object' ? state.consecutiveReads : {};
+  const ts = Number(cur.ts || 0);
+  if (!ts || nowMs - ts > CONSECUTIVE_READ_WINDOW_MS) {
+    return { ts: 0, files: [], count: 0 };
+  }
+  const files = Array.isArray(cur.files) ? cur.files.filter((p) => typeof p === 'string' && p) : [];
+  return { ts, files, count: Number(cur.count || 0) };
+}
+
+function evaluateConsecutiveReadStreak(state, opts, nowMs) {
+  const { resolved, requestedLines, hasExplicitBounds, wasAnalyzed, isSwarm } = opts;
+  if (wasAnalyzed) return { deny: false, dirty: false };
+  if (hasExplicitBounds && requestedLines > 0 && requestedLines <= NARROW_SURGICAL_SLICE_MAX) {
+    return { deny: false, dirty: false };
+  }
+  if (!hasFreeRouterInstalled()) return { deny: false, dirty: false };
+
+  const streak = consecutiveReadState(state, nowMs);
+  const nextFiles = streak.files.includes(resolved) ? streak.files : [...streak.files, resolved];
+  const nextCount = streak.count + 1;
+  const distinct = nextFiles.length;
+  if (nextCount < CONSECUTIVE_READ_STREAK_MIN || distinct < CONSECUTIVE_READ_DISTINCT_MIN) {
+    return { deny: false, dirty: false, next: { ts: nowMs, files: nextFiles, count: nextCount } };
+  }
+
+  state.readEscapes = pruneTimestampMap(state.readEscapes, nowMs, ESCAPE_TTL_MS);
+  const escapeKey = `streak:${resolved}`;
+  if (state.readEscapes[escapeKey]) {
+    delete state.readEscapes[escapeKey];
+    resetConsecutiveReads(state);
+    return { deny: false, dirty: true };
+  }
+  state.readEscapes[escapeKey] = nowMs;
+  const pathsJson = JSON.stringify(nextFiles.slice(-6));
+  const cliPaths = nextFiles.slice(-6).map((p) => JSON.stringify(p)).join(' ');
+  const hint = isSwarm
+    ? `\`~/.local/bin/free-router analyze -i "<what you need from these files>" ${cliPaths}\``
+    : `call_mcp_tool(ServerName="free-router", ToolName="free_analyze_files", Arguments={"paths": ${pathsJson}, "instruction": "<what you need from these files>"})`;
+  return {
+    deny: true,
+    dirty: true,
+    reason:
+      `[rule-guard] ${nextCount} consecutive file reads across ${distinct} files without calling free-router. ` +
+      `Batch the remaining recon into one Tier 0 ($0 quota) analyze call: ${hint}. ` +
+      `Targeted <= ${NARROW_SURGICAL_SLICE_MAX}L slices with explicit StartLine/EndLine stay allowed. ` +
+      `Only if this exact read is required for a surgical verification step, repeat this exact call once to override.`,
+  };
+}
+
+function recordConsecutiveRead(state, next, nowMs) {
+  if (next) {
+    state.consecutiveReads = next;
+    return true;
+  }
+  const streak = consecutiveReadState(state, nowMs);
+  state.consecutiveReads = streak;
+  return false;
+}
+
 function findCodegraphRepoRoot(startDir) {
   if (!startDir || typeof startDir !== 'string') return null;
   let dir = realpathSafe(path.resolve(startDir));
@@ -444,6 +527,7 @@ function evaluateReadBudget(state, opts, nowMs) {
     hasExplicitBounds,
     hasByteOffset,
     isHostGenerated,
+    isLogOrCommandOutput: isLogOutput,
     escapeKey,
     channel, // 'read_file' | 'shell'
   } = opts;
@@ -504,6 +588,16 @@ function evaluateReadBudget(state, opts, nowMs) {
     targetDesc = hasSlice
       ? `${channel === 'shell' ? 'Shell read' : 'Slice'} of ${base} (${lineCount}L file) requests ${requestedLines} lines (> ${singleCap}L cap${ctxNote}).`
       : `Whole-file ${channel === 'shell' ? 'shell read' : 'read'} of ${base} has ${lineCount} lines (> ${singleCap}L cap${ctxNote}).`;
+  } else if (
+    isLogOutput &&
+    !wasAnalyzed &&
+    !hasFailed &&
+    lineCount > LARGE_LOG_MIN_LINES &&
+    requestedLines > LARGE_LOG_MIN_LINES
+  ) {
+    denyKind = 'log';
+    targetDesc =
+      `Large saved command/test/diff output ${base} (${lineCount}L > ${LARGE_LOG_MIN_LINES}L) should be analyzed, not dumped into context.`;
   } else if (!isHostGenerated && isLargeFile && !wasAnalyzed && !hasFailed && projectedLines > unanalyzedCumCap && existingLines > 0) {
     denyKind = 'cumulative';
     targetDesc =
@@ -716,6 +810,7 @@ export function handleMcpToolTracker(payload, nowMs = Date.now()) {
         for (const res of Object.keys(nextAnalyzed)) {
           delete state.recentLargeReads[res];
         }
+        resetConsecutiveReads(state);
         saveState(convId, state);
         return { decision: 'allow' };
       });
@@ -743,6 +838,7 @@ export function handleMcpToolTracker(payload, nowMs = Date.now()) {
         state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
         const res = resolveCanonicalPath(outPath, cwd);
         if (res) state.draftedFiles[res] = nowMs;
+        resetConsecutiveReads(state);
         saveState(convId, state);
         return { decision: 'allow' };
       });
@@ -753,6 +849,16 @@ export function handleMcpToolTracker(payload, nowMs = Date.now()) {
         const state = loadState(convId);
         state.lastFreeAgentAt = nowMs;
         state.recentExistingEdits = {};
+        resetConsecutiveReads(state);
+        saveState(convId, state);
+        return { decision: 'allow' };
+      });
+    }
+
+    if (toolName === 'free_agent_status' || toolName === 'free_ask') {
+      return withSessionLock(convId, () => {
+        const state = loadState(convId);
+        resetConsecutiveReads(state);
         saveState(convId, state);
         return { decision: 'allow' };
       });
@@ -908,7 +1014,9 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
   if (ALLOWLIST_BASENAMES.has(base) || BINARY_EXTS.has(ext) || isFreeRouterStepOutput(resolved)) {
     return { decision: 'allow' };
   }
-  const isHostGenerated = HOST_GENERATED_PATH_RE.test(resolved.replace(/\\/g, '/'));
+  const normResolved = resolved.replace(/\\/g, '/');
+  const logOrCommandOutput = isLogOrCommandOutput(resolved, base);
+  const isHostGenerated = HOST_GENERATED_PATH_RE.test(normResolved) && !logOrCommandOutput;
 
   const lineCount = countLinesFast(resolved);
   const hasStart = args.StartLine !== undefined && args.StartLine !== null;
@@ -954,13 +1062,35 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
         hasExplicitBounds: hasStart && hasEnd,
         hasByteOffset,
         isHostGenerated,
+        isLogOrCommandOutput: logOrCommandOutput,
         escapeKey,
         channel: 'read_file',
       },
       nowMs
     );
-    if (verdict.dirty || swarmDirty) saveState(convId, state);
-    return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
+    if (!verdict.allowed) {
+      if (verdict.dirty || swarmDirty) saveState(convId, state);
+      return { decision: 'deny', reason: verdict.reason };
+    }
+    state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+    const streak = evaluateConsecutiveReadStreak(
+      state,
+      {
+        resolved,
+        requestedLines,
+        hasExplicitBounds: hasStart && hasEnd,
+        wasAnalyzed: Boolean(state.analyzedFiles[resolved]),
+        isSwarm: Boolean(state.isSwarmWorker),
+      },
+      nowMs
+    );
+    if (streak.deny) {
+      saveState(convId, state);
+      return { decision: 'deny', reason: streak.reason };
+    }
+    if (streak.next) recordConsecutiveRead(state, streak.next, nowMs);
+    if (verdict.dirty || swarmDirty || streak.dirty || streak.next) saveState(convId, state);
+    return { decision: 'allow' };
   });
 }
 
@@ -1001,7 +1131,8 @@ export function handleWriteGuard(payload, nowMs = Date.now()) {
       { resolved, base, lineCount, append, existsNow, channel: 'write_file' },
       nowMs
     );
-    if (verdict.dirty || swarmDirty) saveState(convId, state);
+    if (verdict.allowed) resetConsecutiveReads(state);
+    if (verdict.dirty || swarmDirty || verdict.allowed) saveState(convId, state);
     return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
   });
 }
@@ -1057,7 +1188,8 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
     state.createdFiles = pruneTimestampMap(state.createdFiles, nowMs, CREATED_FILE_TTL_MS);
     if (state.createdFiles[resolved]) {
       if (addedLines <= 0) {
-        if (swarmDirty) saveState(convId, state);
+        resetConsecutiveReads(state);
+        saveState(convId, state);
         return { decision: 'allow' };
       }
       const verdict = evaluateWriteBudget(
@@ -1065,14 +1197,57 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
         { resolved, base, lineCount: addedLines, append: true, existsNow: true, channel: 'edit_file' },
         nowMs
       );
-      if (verdict.dirty || swarmDirty) saveState(convId, state);
+      if (verdict.allowed) resetConsecutiveReads(state);
+      if (verdict.dirty || swarmDirty || verdict.allowed) saveState(convId, state);
       return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
     }
 
     // Track multi-file / bulk edits to pre-existing files to encourage Tier 0 free_agent_task without risking quality
     if (ALLOWLIST_BASENAMES.has(base) || WRITE_SKIP_PATH_RE.test(resolved.replace(/\\/g, '/'))) {
+      resetConsecutiveReads(state);
+      saveState(convId, state);
       return { decision: 'allow' };
     }
+
+    resetConsecutiveReads(state);
+
+    if (
+      TEST_FILE_RE.test(resolved.replace(/\\/g, '/')) &&
+      changedLines > MAX_TEST_EDIT_LINES &&
+      hasFreeRouterInstalled()
+    ) {
+      state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
+      state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
+      state.testEditEscapes = pruneTimestampMap(state.testEditEscapes, nowMs, ESCAPE_TTL_MS);
+      const draftedThisFile = Boolean(state.draftedFiles[resolved]);
+      const failedThisFile = Boolean(state.freeRouterFailed[resolved]);
+      if (!draftedThisFile && !failedThisFile) {
+        const escapeKey = `testedit:${resolved}`;
+        if (state.testEditEscapes[escapeKey]) {
+          delete state.testEditEscapes[escapeKey];
+        } else {
+          state.testEditEscapes[escapeKey] = nowMs;
+          saveState(convId, state);
+          const isSwarm = Boolean(state.isSwarmWorker);
+          const mcpCall =
+            `call_mcp_tool(ServerName="free-router", ToolName="free_write_draft", ` +
+            `Arguments={"output_path": ${JSON.stringify(resolved)}, "instruction": "<updated test spec>", "context_paths": []})`;
+          const cliCall = `\`~/.local/bin/free-router draft -o ${JSON.stringify(resolved)} -i "<spec>" -c <refs>\``;
+          const agentHint = isSwarm
+            ? `\`~/.local/bin/free-router agent -w ${JSON.stringify(cwd)} -T "<multi-file test suite spec>"\``
+            : `CLI \`~/.local/bin/free-router agent -w ${JSON.stringify(cwd)} -T "<spec>"\` (no 3-min MCP cap) or \`free_agent_task\` with background:true`;
+          return {
+            decision: 'deny',
+            reason:
+              `[rule-guard] Test-file edit on ${base} touches ~${changedLines}L (> ${MAX_TEST_EDIT_LINES}L). ` +
+              `Draft the updated tests via Tier 0 ($0 quota) FIRST: ${isSwarm ? cliCall : `${mcpCall} — or ${cliCall}`}. ` +
+              `For multi-file test suites, use ${agentHint}. You still review the draft and run the tests. ` +
+              `Only if this is a tightly coupled surgical test fix, repeat this exact edit once to override.`,
+          };
+        }
+      }
+    }
+
     state.recentExistingEdits = pruneTimestampMap(state.recentExistingEdits, nowMs, AGENT_EDIT_WINDOW_MS);
     state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
     state.editAgentEscapes = pruneTimestampMap(state.editAgentEscapes, nowMs, ESCAPE_TTL_MS);
@@ -1110,8 +1285,10 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
       const agentToolLabel = isSwarm ? 'free-router agent' : 'free_agent_task';
       const agentCallHint = isSwarm
         ? `\`~/.local/bin/free-router agent -w ${wsDir} -T "<exact spec + files + test command>"\``
-        : `call_mcp_tool(ServerName="free-router", ToolName="free_agent_task", Arguments={"workspace_dir": ${wsDir}, "task": "<exact spec + files + test command>"}) ` +
-          `— or in /swarm: \`~/.local/bin/free-router agent -w ${wsDir} -T "<spec>"\``;
+        : `CLI \`~/.local/bin/free-router agent -w ${wsDir} -T "<exact spec + files + test command>"\` ` +
+          `(no 3-min MCP timeout) or call_mcp_tool(ServerName="free-router", ToolName="free_agent_task", ` +
+          `Arguments={"workspace_dir": ${wsDir}, "task": "<exact spec + files + test command>", "background": true}) ` +
+          `then poll free_agent_status — or in /swarm: \`~/.local/bin/free-router agent -w ${wsDir} -T "<spec>"\``;
       return {
         decision: 'deny',
         reason:
@@ -1406,6 +1583,8 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
             requestedLines: rd.requestedLines,
             hasSlice: !rd.wholeFile,
             hasByteOffset: false,
+            isHostGenerated: false,
+            isLogOrCommandOutput: isLogOrCommandOutput(rd.resolved, rd.base),
             escapeKey: `shell:${rd.resolved}:${rd.start}-${rd.end}`,
             channel: 'shell',
           },

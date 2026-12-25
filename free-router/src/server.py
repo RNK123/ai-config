@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -475,6 +476,264 @@ MCP_AGENT_DEFAULT_TIMEOUT_S = 160
 MCP_AGENT_MAX_TIMEOUT_S = 165
 CLI_AGENT_DEFAULT_TIMEOUT_S = 300
 CLI_AGENT_MAX_TIMEOUT_S = 600
+AGENT_JOB_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+AGENT_JOB_LOG_TAIL_LINES = 40
+AGENT_JOB_STALE_GRACE_S = 15
+
+
+def _truthy_flag(val: object) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return val != 0
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def agent_jobs_dir() -> Path:
+    override = str(os.environ.get("FREE_ROUTER_AGENT_JOBS_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".gemini" / "config" / "free-router" / "agent-jobs"
+
+
+def _agent_job_paths(job_id: str) -> tuple[Path, Path]:
+    jobs = agent_jobs_dir()
+    return jobs / f"{job_id}.json", jobs / f"{job_id}.log"
+
+
+def _read_agent_job(job_id: str) -> dict | None:
+    if not AGENT_JOB_ID_RE.fullmatch(job_id):
+        return None
+    path, _log = _agent_job_paths(job_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_agent_job(job: dict) -> None:
+    job_id = str(job.get("job_id") or "")
+    if not AGENT_JOB_ID_RE.fullmatch(job_id):
+        raise RuntimeError("invalid agent job id")
+    path, _log = _agent_job_paths(job_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    common.atomic_write_text(path, json.dumps(job, ensure_ascii=False, indent=2) + "\n", mode=0o600, backup=False)
+
+
+def _pid_alive(pid: object) -> bool:
+    try:
+        n = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if n <= 0:
+        return False
+    try:
+        os.kill(n, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _tail_text_file(path: Path, max_lines: int = AGENT_JOB_LOG_TAIL_LINES) -> str:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = raw.splitlines()
+    if len(lines) <= max_lines:
+        return "\n".join(lines)
+    return "\n".join(lines[-max_lines:])
+
+
+def _refresh_agent_job_liveness(job: dict) -> dict:
+    status = str(job.get("status") or "")
+    if status not in ("queued", "running"):
+        return job
+    started = float(job.get("started_at") or job.get("created_at") or 0)
+    if started and (time.time() - started) < AGENT_JOB_STALE_GRACE_S:
+        return job
+    if _pid_alive(job.get("pid")):
+        return job
+    job["status"] = "failed"
+    job["finished_at"] = time.time()
+    job["error"] = job.get("error") or "background agent worker exited before writing a result"
+    try:
+        _write_agent_job(job)
+    except Exception:
+        pass
+    return job
+
+
+def format_agent_job_status(job: dict) -> str:
+    job = _refresh_agent_job_liveness(dict(job))
+    job_id = str(job.get("job_id") or "")
+    status = str(job.get("status") or "unknown")
+    log_path = str(job.get("log_path") or "")
+    created = float(job.get("created_at") or 0)
+    finished = float(job.get("finished_at") or 0)
+    now = time.time()
+    elapsed = (finished or now) - created if created else 0
+    lines = [
+        f"job_id={job_id}",
+        f"status={status}",
+        f"elapsed_s={int(max(0, elapsed))}",
+        f"workspace_dir={job.get('workspace_dir') or ''}",
+        f"log_path={log_path}",
+    ]
+    if status in ("queued", "running"):
+        tail = _tail_text_file(Path(log_path)) if log_path else ""
+        lines.append("Poll free_agent_status with this job_id; do not relaunch the same task.")
+        if tail.strip():
+            lines.append("progress:")
+            lines.append(tail)
+        return "\n".join(lines)
+    if status == "succeeded":
+        result = str(job.get("result") or "").strip()
+        if result:
+            lines.append(result)
+        return "\n".join(lines)
+    err = str(job.get("error") or "agent job failed").strip()
+    lines.append(err)
+    tail = _tail_text_file(Path(log_path)) if log_path else ""
+    if tail.strip():
+        lines.append("log_tail:")
+        lines.append(tail)
+    return "\n".join(lines)
+
+
+def start_background_agent_job(args: dict) -> dict:
+    ws = Path(str(args.get("workspace_dir") or "")).expanduser().resolve()
+    if not ws.is_dir():
+        raise RuntimeError(f"Répertoire introuvable: {ws}")
+    task = str(args.get("task") or "").strip()
+    if not task:
+        raise RuntimeError("free_agent_task background requires a non-empty task")
+    timeout_s = max(
+        30,
+        min(int(args.get("timeout_seconds") or CLI_AGENT_DEFAULT_TIMEOUT_S), CLI_AGENT_MAX_TIMEOUT_S),
+    )
+    job_id = secrets.token_hex(16)
+    status_path, log_path = _agent_job_paths(job_id)
+    status_path.parent.mkdir(parents=True, exist_ok=True)
+    job = {
+        "job_id": job_id,
+        "status": "queued",
+        "workspace_dir": str(ws),
+        "task": task,
+        "timeout_seconds": timeout_s,
+        "created_at": time.time(),
+        "started_at": None,
+        "finished_at": None,
+        "pid": None,
+        "log_path": str(log_path),
+        "status_path": str(status_path),
+        "result": "",
+        "error": "",
+        "model": "",
+    }
+    _write_agent_job(job)
+    log_path.touch(exist_ok=True)
+    os.chmod(log_path, 0o600)
+    worker_env = os.environ.copy()
+    worker_env["FREE_ROUTER_AGENT_JOBS_DIR"] = str(agent_jobs_dir())
+    log_fh = open(log_path, "a", encoding="utf-8")
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "--agent-job", job_id],
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+            env=worker_env,
+            cwd=str(ws),
+        )
+    finally:
+        log_fh.close()
+    job["pid"] = proc.pid
+    job["status"] = "running"
+    job["started_at"] = time.time()
+    _write_agent_job(job)
+    text = (
+        f"Started background free_agent_task job_id={job_id}\n"
+        f"status=running\n"
+        f"timeout_seconds={timeout_s}\n"
+        f"log_path={log_path}\n"
+        f"status_path={status_path}\n"
+        "This job is not bound by Antigravity's ~3 minute MCP timeout. "
+        "Poll free_agent_status with this job_id (or read log_path) until status is succeeded or failed, "
+        "then review `git diff` and run tests yourself. "
+        "Alternatively launch CLI `~/.local/bin/free-router agent` in a terminal command."
+    )
+    return {"content": [{"type": "text", "text": text}], "isError": False}
+
+
+def run_agent_job(job_id: str) -> int:
+    job = _read_agent_job(job_id)
+    if not job:
+        sys.stderr.write(f"free-router: unknown agent job {job_id}\n")
+        return 2
+    job["status"] = "running"
+    job["pid"] = os.getpid()
+    job["started_at"] = job.get("started_at") or time.time()
+    _write_agent_job(job)
+    try:
+        result = handle_tool_call(
+            "free_agent_task",
+            {
+                "workspace_dir": job.get("workspace_dir"),
+                "task": job.get("task"),
+                "timeout_seconds": job.get("timeout_seconds") or CLI_AGENT_DEFAULT_TIMEOUT_S,
+                "background": False,
+            },
+            mcp_transport=False,
+        )
+        text = "\n".join(
+            item.get("text", "")
+            for item in result.get("content", [])
+            if isinstance(item, dict) and item.get("type") == "text"
+        )
+        if result.get("isError"):
+            job["status"] = "failed"
+            job["error"] = text or "agent job failed"
+            job["result"] = ""
+        else:
+            job["status"] = "succeeded"
+            job["result"] = text
+            job["error"] = ""
+            model_match = re.search(r"\[free-router:\s*([^\]]+)\]", text)
+            if model_match:
+                job["model"] = model_match.group(1).strip()
+        job["finished_at"] = time.time()
+        _write_agent_job(job)
+        if text:
+            sys.stdout.write(text if text.endswith("\n") else text + "\n")
+        return 1 if result.get("isError") else 0
+    except Exception as exc:
+        job["status"] = "failed"
+        job["error"] = str(exc)
+        job["finished_at"] = time.time()
+        try:
+            _write_agent_job(job)
+        except Exception:
+            pass
+        sys.stderr.write(f"{exc}\n")
+        return 1
+
+
+def get_agent_job_status(args: dict) -> dict:
+    job_id = str(args.get("job_id") or "").strip().lower()
+    if not AGENT_JOB_ID_RE.fullmatch(job_id):
+        raise RuntimeError("free_agent_status requires a 32-char hex job_id returned by background free_agent_task")
+    job = _read_agent_job(job_id)
+    if not job:
+        raise RuntimeError(f"unknown free_agent_task job_id: {job_id}")
+    job = _refresh_agent_job_liveness(job)
+    text = format_agent_job_status(job)
+    return {"content": [{"type": "text", "text": text}], "isError": str(job.get("status") or "") == "failed"}
 
 
 def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bool = False, timeout_override: int | None = None) -> tuple[str, str]:
@@ -1857,7 +2116,9 @@ TOOLS = [
         "description": (
             "Delegate a full autonomous multi-step coding task (read/edit files, lint cleanup, unit tests, "
             "well-specified features/refactors) to the free-model router via OpenCode inside workspace_dir "
-            "($0 Antigravity quota). Returns a concise summary of changes."
+            "($0 Antigravity quota). Sync MCP calls are capped ~160s; for jobs expected to take >2 minutes "
+            "pass background:true and poll free_agent_status, or use CLI `free-router agent`. "
+            "Returns a concise summary of changes."
         ),
         "inputSchema": {
             "type": "object",
@@ -1873,12 +2134,38 @@ TOOLS = [
                 "timeout_seconds": {
                     "type": "integer",
                     "description": (
-                        "Max total runtime in seconds (MCP default 160, capped at 165 to stay below "
-                        "Antigravity's 180s MCP timeout; CLI `free-router agent` defaults to 300, max 600)."
+                        "Max total runtime in seconds. Sync MCP default 160, capped at 165 to stay below "
+                        "Antigravity's 180s MCP timeout. background:true and CLI `free-router agent` "
+                        "default to 300, max 600."
+                    ),
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": (
+                        "If true, start the agent job asynchronously and return immediately with job_id + "
+                        "log_path. Poll free_agent_status until succeeded/failed. Use for multi-file edits, "
+                        "test suites, or refactors expected to take >2 minutes."
                     ),
                 },
             },
             "required": ["workspace_dir", "task"],
+        },
+    },
+    {
+        "name": "free_agent_status",
+        "description": (
+            "Poll a background free_agent_task job. Returns status (queued/running/succeeded/failed), "
+            "log_path, recent progress, and the final summary when complete."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "32-char hex job_id returned by free_agent_task with background:true.",
+                },
+            },
+            "required": ["job_id"],
         },
     },
 ]
@@ -2011,10 +2298,15 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 "isError": False,
             }
 
+        if name in ("free_agent_status", "deepseek_agent_status"):
+            return get_agent_job_status(args)
+
         if name in ("free_agent_task", "deepseek_agent_task"):
             ws = Path(args["workspace_dir"]).expanduser().resolve()
             if not ws.is_dir():
                 raise RuntimeError(f"Répertoire introuvable: {ws}")
+            if _truthy_flag(args.get("background")):
+                return start_background_agent_job(args)
             if mcp_transport:
                 default_timeout = MCP_AGENT_DEFAULT_TIMEOUT_S
                 max_timeout = max(
@@ -2114,4 +2406,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) >= 3 and sys.argv[1] == "--agent-job":
+        raise SystemExit(run_agent_job(sys.argv[2]))
     main()
