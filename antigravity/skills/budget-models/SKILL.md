@@ -43,7 +43,6 @@ description: >-
 - grok-4.7: $15.0/mo, ~63 turns/5h, ctx 500000, peak *2=False, ZDR=False
 - kimi-k3: $15.0/mo, ~50 turns/5h, ctx 1048576, peak *2=False, ZDR=True
 - kimi-k3.1-pro-fast: $20.0/mo, ~50 turns/5h, ctx 1048576, peak *2=False, ZDR=True
-- qwen3.8-max: $15.0/mo, ~86 turns/5h, ctx 1000000, peak *2=False, ZDR=True
 
 ## Dynamic quota pacing
 DEEPSEEK_OPENCODE_GO_RPM=25

@@ -280,6 +280,9 @@
         },
         "Qwen3.8-27B": {
           "name": "Qwen 3.8 27B (Free 262K Vision)"
+        },
+        "DeepSeek-V4-Flash": {
+          "name": "DeepSeek V4 Flash (1M)"
         }
       }
     },
