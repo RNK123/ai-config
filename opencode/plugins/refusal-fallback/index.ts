@@ -44,39 +44,91 @@ function errorMessage(error) {
 }
 
 import { readFileSync, statSync } from "node:fs"
+import { dirname, join } from "node:path"
 
 const DEFAULT_ROUTER_STATE_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/router-state.json`
-let routerStateCache = { path: "", mtimeMs: -1, data: null }
+const DEFAULT_OPENCODE_COOLDOWNS_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/opencode-cooldowns.json`
+const cooldownFileCaches = new Map()
 
-function readRouterCooldowns(routerStatePath) {
-  const target = routerStatePath || DEFAULT_ROUTER_STATE_PATH
+function readCooldownFile(target) {
+  if (!target) return { models: {}, providers: {} }
+  const cached = cooldownFileCaches.get(target)
   try {
     const st = statSync(target)
-    if (target !== routerStateCache.path || st.mtimeMs !== routerStateCache.mtimeMs) {
-      routerStateCache = { path: target, mtimeMs: st.mtimeMs, data: JSON.parse(readFileSync(target, "utf8")) }
+    let raw = cached?.data
+    if (!cached || st.mtimeMs !== cached.mtimeMs) {
+      raw = JSON.parse(readFileSync(target, "utf8"))
+      cooldownFileCaches.set(target, { mtimeMs: st.mtimeMs, data: raw })
     }
-    const raw = routerStateCache.data
     if (!raw || typeof raw !== "object") return { models: {}, providers: {} }
     return {
       models: raw.model_cooldowns && typeof raw.model_cooldowns === "object" ? raw.model_cooldowns : {},
       providers: raw.provider_cooldowns && typeof raw.provider_cooldowns === "object" ? raw.provider_cooldowns : {},
     }
-  } catch {
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      cooldownFileCaches.delete(target)
+      return { models: {}, providers: {} }
+    }
+    // Transient parse/I/O error: preserve last valid snapshot instead of blinding cooldown visibility.
+    const raw = cached?.data
+    if (raw && typeof raw === "object") {
+      return {
+        models: raw.model_cooldowns && typeof raw.model_cooldowns === "object" ? raw.model_cooldowns : {},
+        providers: raw.provider_cooldowns && typeof raw.provider_cooldowns === "object" ? raw.provider_cooldowns : {},
+      }
+    }
     return { models: {}, providers: {} }
   }
 }
 
+function mergeCooldownMaps(a, b) {
+  const out = {}
+  for (const src of [a, b]) {
+    if (!src || typeof src !== "object") continue
+    for (const [k, entry] of Object.entries(src)) {
+      if (!entry || typeof entry !== "object") continue
+      const normKey = String(k).trim().toLowerCase()
+      if (!normKey) continue
+      const until = Number(entry.until || 0)
+      if (!Number.isFinite(until)) continue
+      const prev = out[normKey]
+      if (!prev || until >= Number(prev.until || 0)) out[normKey] = entry
+    }
+  }
+  return out
+}
+
+function readRouterCooldowns(routerStatePath, opencodeCooldownsPath) {
+  const rsTarget = routerStatePath || DEFAULT_ROUTER_STATE_PATH
+  const ocTarget =
+    opencodeCooldownsPath ||
+    (routerStatePath ? join(dirname(routerStatePath), "opencode-cooldowns.json") : DEFAULT_OPENCODE_COOLDOWNS_PATH)
+  const rs = readCooldownFile(rsTarget)
+  const oc = readCooldownFile(ocTarget)
+  return {
+    models: mergeCooldownMaps(rs.models, oc.models),
+    providers: mergeCooldownMaps(rs.providers, oc.providers),
+  }
+}
+
 function isCandidateInCooldown(candidate, cooldowns, nowSec) {
-  const label = `${candidate.providerID}/${candidate.id}`
+  const label = `${candidate.providerID}/${candidate.id}`.toLowerCase()
   const mc = cooldowns.models[label]
   if (mc && Number(mc.until || 0) > nowSec) return true
-  const pc = cooldowns.providers[candidate.providerID]
+  const prov = String(candidate.providerID || "").toLowerCase()
+  const pc = cooldowns.providers[prov]
   if (pc && Number(pc.until || 0) > nowSec) return true
   return false
 }
 
 function envDisabled() {
   const raw = String(process.env.REFUSAL_FALLBACK_DISABLED || "").toLowerCase()
+  return raw === "1" || raw === "true"
+}
+
+function isHeadlessWorker() {
+  const raw = String(process.env.OPENCODE_HEADLESS_WORKER || "").toLowerCase()
   return raw === "1" || raw === "true"
 }
 
@@ -91,6 +143,10 @@ export default {
       logInfo("disabled via REFUSAL_FALLBACK_DISABLED")
       return () => {}
     }
+    if (isHeadlessWorker()) {
+      logInfo("disabled in headless worker (OPENCODE_HEADLESS_WORKER)")
+      return () => {}
+    }
     if (!options.enabled) {
       logInfo("disabled via options.enabled=false")
       return () => {}
@@ -98,6 +154,12 @@ export default {
 
     const chain = options.chain
     const routerStatePath = typeof ctx.options?.routerStatePath === "string" && ctx.options.routerStatePath ? ctx.options.routerStatePath : DEFAULT_ROUTER_STATE_PATH
+    const opencodeCooldownsPath =
+      typeof ctx.options?.opencodeCooldownsPath === "string" && ctx.options.opencodeCooldownsPath
+        ? ctx.options.opencodeCooldownsPath
+        : typeof ctx.options?.routerStatePath === "string" && ctx.options.routerStatePath
+          ? join(dirname(ctx.options.routerStatePath), "opencode-cooldowns.json")
+          : DEFAULT_OPENCODE_COOLDOWNS_PATH
     logInfo("loaded", `chain=[${chain.map(formatModel).join(", ")}]`)
     if (chain.length === 0) {
       logInfo("empty chain; plugin will not reroute")
@@ -167,7 +229,7 @@ export default {
     // switches and the synthetic retry message.
     async function tryFallback({ sessionID, messages, pending, originalModel, startIndex, detection, messageID, attemptedOut }) {
       const bindings = collectCompactionBindings(messages)
-      const cooldowns = readRouterCooldowns(routerStatePath)
+      const cooldowns = readRouterCooldowns(routerStatePath, opencodeCooldownsPath)
       const nowSec = Date.now() / 1000
       const orderedIndices = []
       const cooledIndices = []

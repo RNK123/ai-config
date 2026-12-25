@@ -84,7 +84,7 @@ DSH_ACCOUNT_RE = re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")
 YAML_KV_RE = re.compile(r'^(\s*(?:-\s*)?)(["\']?)([A-Za-z0-9_.-]+)\2(\s*:\s*)(.+)$')
 
 # Files/dirs inside repo to skip when scanning
-SCAN_SKIP_DIRS = {".git", "__pycache__", "node_modules"}
+SCAN_SKIP_DIRS = {".git", ".codegraph", "__pycache__", "node_modules"}
 # Files whose HARD_SECRET_REGEXES definition block lines are exempt from regex self-matching.
 # HOME_STR and live-secret checks are NEVER exempted anywhere.
 SCAN_SELF_ALLOW_FILES = {"scripts/export-sync.py"}
@@ -185,32 +185,43 @@ def collect_live_secrets() -> set[str]:
             if is_secret_key(k):
                 add_secret(v)
 
+    def harvest_raw_json_secrets(raw_text: str) -> None:
+        for m in re.finditer(r'"([^"\\]{2,64})"\s*:\s*"([^"\\]{8,})"', raw_text):
+            if is_secret_key(m.group(1)):
+                add_secret(m.group(2))
+
     # 2) opencode.json
     oc_path = HOME / ".config/opencode/opencode.json"
     if oc_path.is_file():
+        raw_oc = oc_path.read_text(encoding="utf-8", errors="ignore")
         try:
-            walk_json(json.loads(oc_path.read_text(encoding="utf-8")))
-        except Exception:
-            pass
+            walk_json(json.loads(raw_oc))
+        except Exception as exc:
+            print(f"[WARN] Failed to parse {oc_path} while harvesting live secrets ({exc}); falling back to regex harvest.", file=sys.stderr)
+            harvest_raw_json_secrets(raw_oc)
 
     # 3) opencode/service.json (never exported, but verify its password never leaks anywhere)
     svc_path = HOME / ".config/opencode/service.json"
     if svc_path.is_file():
+        raw_svc = svc_path.read_text(encoding="utf-8", errors="ignore")
         try:
-            svc = json.loads(svc_path.read_text(encoding="utf-8"))
+            svc = json.loads(raw_svc)
             if isinstance(svc, dict):
                 add_secret(svc.get("password"))
                 walk_json(svc)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] Failed to parse {svc_path} while harvesting live secrets ({exc}); falling back to regex harvest.", file=sys.stderr)
+            harvest_raw_json_secrets(raw_svc)
 
     # 4) mcp_config.json (harvest any secret env/header values across all configured MCP servers)
     mcp_path = HOME / ".gemini/config/mcp_config.json"
     if mcp_path.is_file():
+        raw_mcp = mcp_path.read_text(encoding="utf-8", errors="ignore")
         try:
-            walk_json(json.loads(mcp_path.read_text(encoding="utf-8")))
-        except Exception:
-            pass
+            walk_json(json.loads(raw_mcp))
+        except Exception as exc:
+            print(f"[WARN] Failed to parse {mcp_path} while harvesting live secrets ({exc}); falling back to regex harvest.", file=sys.stderr)
+            harvest_raw_json_secrets(raw_mcp)
 
     # 5) dsh cordis.patch.yml (harvest DSH Go account IDs + any literal YAML secrets)
     cordis_path = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
@@ -583,8 +594,8 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
             updated, notes = routes_sync.align_routes_plan_with_template(tmpl[0], routes[0])
             if notes and updated != routes[0]:
                 plan["opencode/plugins/subagent-model-guard/routes.ts"] = (updated, routes[1])
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[WARN] routes_sync alignment skipped during export plan: {exc}", file=sys.stderr)
 
     return plan
 
@@ -788,19 +799,59 @@ def _print_leak_abort(findings: list[str], *, stage: str) -> None:
         print(f"  - {item}", file=sys.stderr)
 
 
+def _git_path_exists(name: str) -> bool:
+    res = git("rev-parse", "--git-path", name, check=False)
+    if res.returncode != 0:
+        return False
+    raw = res.stdout.strip()
+    if not raw:
+        return False
+    p = Path(raw)
+    if not p.is_absolute():
+        p = REPO_DIR / p
+    return p.exists()
+
+
 def _rebase_in_progress() -> bool:
     """Return True if a git rebase is currently in progress (works in worktrees too)."""
-    for name in ("rebase-merge", "rebase-apply"):
-        res = git("rev-parse", "--git-path", name, check=False)
-        if res.returncode == 0:
-            raw = res.stdout.strip()
-            if raw:
-                p = Path(raw)
-                if not p.is_absolute():
-                    p = REPO_DIR / p
-                if p.exists():
-                    return True
-    return False
+    return _git_path_exists("rebase-merge") or _git_path_exists("rebase-apply")
+
+
+def _git_preflight_block_reason(*, allow_dirty: bool = False) -> str | None:
+    """Return a human-readable block reason if the repo is unsafe for automated export-sync."""
+    if not (REPO_DIR / ".git").exists():
+        return None
+    if _git_path_exists("index.lock"):
+        return ".git/index.lock is present (another git operation is active)"
+    if _rebase_in_progress():
+        return "git rebase is currently in progress"
+    for op_file, label in (
+        ("MERGE_HEAD", "git merge"),
+        ("CHERRY_PICK_HEAD", "git cherry-pick"),
+        ("REVERT_HEAD", "git revert"),
+    ):
+        if _git_path_exists(op_file):
+            return f"{label} is currently in progress"
+    head_res = git("rev-parse", "--abbrev-ref", "HEAD", check=False)
+    if head_res.returncode == 0 and head_res.stdout.strip() in ("", "HEAD"):
+        return "repository is on a detached HEAD"
+    if not allow_dirty:
+        status_res = git("status", "--porcelain", check=False)
+        if status_res.returncode != 0:
+            return f"git status failed ({status_res.stderr.strip() or status_res.returncode})"
+        if status_res.stdout.strip():
+            return "uncommitted changes present in repository (pass --allow-dirty to override)"
+    return None
+
+
+def _acquire_shared_maintenance_lock():
+    """Acquire shared flock on free-router's maintenance lock so export never sees torn configs."""
+    mlock = HOME / ".gemini/config/free-router/.maintenance.lock"
+    mlock.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(mlock), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fh = os.fdopen(fd, "r+")
+    fcntl.flock(fh.fileno(), fcntl.LOCK_SH)
+    return fh
 
 
 def main() -> int:
@@ -809,6 +860,12 @@ def main() -> int:
     parser.add_argument("--no-push", action="store_true", help="Commit locally if changed, but skip git push")
     parser.add_argument("--scan-only", action="store_true", help="Only run the secret leak scanner on the repo")
     parser.add_argument("--quiet", action="store_true", help="Suppress output when nothing changed")
+    parser.add_argument("--allow-dirty", action="store_true", help="Allow exporting on top of uncommitted repo changes")
+    parser.add_argument(
+        "--skip-if-dirty",
+        action="store_true",
+        help="Exit 0 cleanly instead of failing when repo is dirty/locked/rebasing (intended for systemd timer)",
+    )
     parser.add_argument("-m", "--message", help="Custom git commit message")
     args = parser.parse_args()
 
@@ -818,9 +875,10 @@ def main() -> int:
     with os.fdopen(fd, "r+") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
 
-        live_secrets = collect_live_secrets()
         if not args.scan_only:
-            plan = build_export_plan()
+            with _acquire_shared_maintenance_lock() as _mlf:
+                live_secrets = collect_live_secrets()
+                plan = build_export_plan()
             pre_findings = scan_plan_for_leaks(plan, live_secrets)
             if pre_findings:
                 _print_leak_abort(pre_findings, stage="pre-write in-memory scan; repo untouched")
@@ -839,11 +897,21 @@ def main() -> int:
                     for line in changes:
                         print(f"  {line}")
                 return 0
+            block_reason = _git_preflight_block_reason(allow_dirty=args.allow_dirty)
+            if block_reason:
+                level = "SKIP" if args.skip_if_dirty else "ABORT"
+                print(
+                    f"[{level}] ai-config-sync refused to modify repo: {block_reason}.",
+                    file=sys.stderr,
+                )
+                return 0 if args.skip_if_dirty else 3
             apply_export_plan(plan)
             post_findings = scan_repo_for_leaks(live_secrets)
             if post_findings:
                 _print_leak_abort(post_findings, stage="post-write repository scan; nothing staged or committed")
                 return 2
+        else:
+            live_secrets = collect_live_secrets()
 
         if args.scan_only:
             findings = scan_repo_for_leaks(live_secrets)

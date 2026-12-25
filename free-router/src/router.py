@@ -347,8 +347,10 @@ def _read_state_unlocked(state_path: Path, now: float) -> dict[str, Any]:
     try:
         data = json.loads(state_path.read_text(encoding="utf-8", errors="replace"))
         if not isinstance(data, dict):
+            common.backup_corrupt_file(state_path, "top-level JSON is not an object", label="router-state")
             return _empty_state()
-    except Exception:
+    except Exception as exc:
+        common.backup_corrupt_file(state_path, exc, label="router-state")
         return _empty_state()
     _prune_state(data, now)
     _self_heal_stale_daily_cooldowns(data, now, state_path=state_path)
@@ -484,6 +486,115 @@ def _hard_rpd_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
 
 def _opencode_cooldowns_path(state_path: Path) -> Path:
     return Path(state_path).parent / OPENCODE_COOLDOWNS_NAME
+
+
+def _opencode_cooldowns_lock_path(state_path: Path) -> Path:
+    return Path(state_path).parent / ".opencode-cooldowns.wlock"
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+@contextlib.contextmanager
+def _opencode_cooldowns_wlock(state_path: Path, timeout_s: float = 0.5, stale_s: float = 10.0):
+    """Cross-language O_EXCL lock matching subagent-model-guard's `.opencode-cooldowns.wlock`."""
+    lock_path = _opencode_cooldowns_lock_path(state_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    token = f"{os.getpid()}:{time.time_ns()}"
+    deadline = time.monotonic() + timeout_s
+    acquired = False
+    while time.monotonic() <= deadline:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, f"{token}\n".encode("utf-8"))
+            finally:
+                os.close(fd)
+            acquired = True
+            break
+        except FileExistsError:
+            try:
+                st = lock_path.stat()
+                age_s = time.time() - st.st_mtime
+                owner_dead = False
+                try:
+                    raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+                    pid = int(raw.split(":", 1)[0])
+                    if pid > 0 and not _pid_alive(pid):
+                        owner_dead = True
+                except Exception:
+                    pass
+                if owner_dead or age_s > stale_s:
+                    stale_path = lock_path.with_name(f"{lock_path.name}.stale.{os.getpid()}.{time.time_ns()}")
+                    try:
+                        os.replace(lock_path, stale_path)
+                        stale_path.unlink(missing_ok=True)
+                        continue
+                    except OSError:
+                        pass
+            except FileNotFoundError:
+                continue
+            time.sleep(0.008)
+        except OSError:
+            break
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                if lock_path.read_text(encoding="utf-8", errors="replace").strip() == token:
+                    lock_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _clear_opencode_cooldown_on_success(
+    state_path: Path,
+    label: str,
+    prov: str,
+    *,
+    clear_provider: bool,
+    now: float,
+) -> None:
+    """Best-effort purge of recovered model/provider entries from opencode-cooldowns.json."""
+    path = _opencode_cooldowns_path(state_path)
+    if not path.is_file():
+        return
+    try:
+        with _opencode_cooldowns_wlock(state_path):
+            if not path.is_file():
+                return
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            if not isinstance(data, dict):
+                return
+            changed = False
+            m_cd = data.get("model_cooldowns")
+            if isinstance(m_cd, dict):
+                lbl_low = label.strip().lower()
+                for k in [k for k in m_cd if str(k).strip().lower() == lbl_low]:
+                    m_cd.pop(k, None)
+                    changed = True
+            p_cd = data.get("provider_cooldowns")
+            if clear_provider and isinstance(p_cd, dict):
+                prov_low = prov.strip().lower()
+                for k in [k for k in p_cd if str(k).strip().lower() == prov_low]:
+                    p_cd.pop(k, None)
+                    changed = True
+            if changed:
+                common.atomic_write_json(path, data, mode=0o600, sort_keys=True)
+    except Exception:
+        return
 
 
 def _cooldown_until_value(entry: Any) -> float:
@@ -832,6 +943,35 @@ def try_claim_candidate(
         return True
 
 
+def refund_claim(
+    label: str,
+    *,
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+    now: float | None = None,
+) -> None:
+    """Undo one prior RPM/RPD claim when pre-dispatch checks (token window / slot / deadline) reject the attempt."""
+    prov = provider_from_label(label)
+    daily_key = "opencode-go:off_quota" if (prov == "opencode-go" and quota_tracker.is_opencode_go_off_quota(label)) else prov
+    with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
+        today = _today_str(ts)
+        rpm_list = (state.get("provider_rpm") or {}).get(prov)
+        if isinstance(rpm_list, list) and rpm_list:
+            rpm_list.pop()
+        daily = state.get("provider_daily")
+        if isinstance(daily, dict):
+            entry = daily.get(daily_key)
+            if isinstance(entry, dict) and entry.get("day") == today and int(entry.get("count", 0)) > 0:
+                entry["count"] = int(entry.get("count", 0)) - 1
+        hist = state.get("history")
+        if isinstance(hist, dict):
+            day_rec = hist.get(today)
+            if isinstance(day_rec, dict):
+                prec = day_rec.get(prov)
+                if isinstance(prec, dict) and int(prec.get("req", 0)) > 0:
+                    prec["req"] = int(prec.get("req", 0)) - 1
+
+
 def record_success(
     label: str,
     latency_s: float,
@@ -844,9 +984,15 @@ def record_success(
 ) -> None:
     in_tok = max(0, int(input_tokens or 0))
     out_tok = max(0, int(output_tokens or 0))
+    prov = provider_from_label(label)
+    off_quota_go = common.is_go_off_quota(label)
+    cleared_prov = False
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         state.setdefault("model_cooldowns", {}).pop(label, None)
-        state.setdefault("provider_cooldowns", {}).pop(provider_from_label(label), None)
+        p_cds = state.setdefault("provider_cooldowns", {})
+        if not off_quota_go:
+            p_cds.pop(prov, None)
+            cleared_prov = True
         failures = state.setdefault("model_failures", {})
         prev_streak = max(0, int(failures.get(label, 0)))
         last_reason = str((state.get("stats") or {}).get(label, {}).get("last_err_reason") or "")
@@ -863,12 +1009,20 @@ def record_success(
         stats["ok"] = ok_count
         stats["avg_s"] = round(latency_s if ok_count == 1 else (0.7 * prev_avg + 0.3 * latency_s), 2)
         stats["last_ok"] = round(ts, 1)
+        success_ts = ts
         if in_tok:
             stats["in_tok"] = int(stats.get("in_tok", 0)) + in_tok
         if out_tok:
             stats["out_tok"] = int(stats.get("out_tok", 0)) + out_tok
         _bump_history(state, _today_str(ts), provider_from_label(label), ok=1, in_tok=in_tok, out_tok=out_tok)
         _bump_model_history(state, _today_str(ts), label, ok=1, latency_s=latency_s)
+    _clear_opencode_cooldown_on_success(
+        state_path,
+        label,
+        prov,
+        clear_provider=cleared_prov,
+        now=success_ts,
+    )
 
 
 COOLDOWN_DAILY_429_FALLBACK_S = 3600.0
@@ -898,14 +1052,18 @@ _RETRY_UNIT_S = {
 }
 
 
-def _parse_retry_after_seconds_raw(text: str) -> float | None:
-    """Extract provider-supplied retry delay without applying a cooldown floor."""
+def _parse_retry_after_seconds_raw(text: str, *, now: float | None = None) -> float | None:
+    """Extract provider-supplied retry delay without applying a cooldown floor (capped at 7d)."""
+    text = (text or "").lower()
+    def _cap(val: float) -> float:
+        return max(0.0, min(COOLDOWN_HTTP_429_RETRY_AFTER_MAX_S, val))
+
     m_ms = re.search(r"retryafterms[\"']?\s*[:=]\s*(\d+)\b", text)
     if m_ms:
-        return float(int(m_ms.group(1))) / 1000.0
+        return _cap(float(int(m_ms.group(1))) / 1000.0)
     m_hdr = re.search(r"retry-after[\"']?\s*[:=]\s*(\d+(?:\.\d+)?)", text)
     if m_hdr:
-        return float(m_hdr.group(1))
+        return _cap(float(m_hdr.group(1)))
     m_try = re.search(
         r"(?:try\s+again|retry)\s+(?:after|in)\s+(\d+(?:\.\d+)?)\s*"
         r"(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?|d|days?)?",
@@ -914,7 +1072,7 @@ def _parse_retry_after_seconds_raw(text: str) -> float | None:
     if m_try:
         qty = float(m_try.group(1))
         unit = (m_try.group(2) or "s").lower()
-        return qty * _RETRY_UNIT_S.get(unit, 1.0)
+        return _cap(qty * _RETRY_UNIT_S.get(unit, 1.0))
     m_reset = re.search(
         r"resets?\s+in\s+(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|seconds?|m|min|mins|minutes?|h|hr|hrs|hours?)?",
         text,
@@ -922,7 +1080,8 @@ def _parse_retry_after_seconds_raw(text: str) -> float | None:
     if m_reset:
         qty = float(m_reset.group(1))
         unit = (m_reset.group(2) or "s").lower()
-        return qty * _RETRY_UNIT_S.get(unit, 1.0)
+        return _cap(qty * _RETRY_UNIT_S.get(unit, 1.0))
+    ts_ref = time.time() if now is None else now
     for hdr in (
         "x-ratelimit-reset-requests",
         "x-ratelimit-reset-tokens",
@@ -931,9 +1090,9 @@ def _parse_retry_after_seconds_raw(text: str) -> float | None:
     ):
         m_rl = re.search(rf"{hdr}[\"']?\s*[:=]\s*([^\s,;]+)", text)
         if m_rl:
-            parsed = quota_tracker.parse_reset_duration_s(m_rl.group(1), time.time())
+            parsed = quota_tracker.parse_reset_duration_s(m_rl.group(1), ts_ref)
             if parsed is not None:
-                return parsed
+                return _cap(parsed)
     return None
 
 
@@ -973,8 +1132,15 @@ def _overload_cooldown_s(streak: int, retry_after_s: float | None) -> float:
     return min(COOLDOWN_OVERLOAD_MAX_S, max(retry, stepped))
 
 
-def _classify_failure(error_text: str, status_code: int | None, kind: str | None) -> tuple[str, float, bool]:
+def _classify_failure(
+    error_text: str,
+    status_code: int | None,
+    kind: str | None,
+    *,
+    now: float | None = None,
+) -> tuple[str, float, bool]:
     """Return (reason_tag, cooldown_seconds, also_cooldown_provider)."""
+    ts_ref = time.time() if now is None else now
     text = (error_text or "").lower()
     if kind == "payload_too_large" or status_code == 413 or re.search(r"http\s+413\b", text):
         return "http_413", COOLDOWN_PAYLOAD_S, False
@@ -1015,26 +1181,30 @@ def _classify_failure(error_text: str, status_code: int | None, kind: str | None
             )
         )
         if is_daily:
-            daily_cd = _parse_retry_after_seconds_raw(text)
+            daily_cd = _parse_retry_after_seconds_raw(text, now=ts_ref)
             if daily_cd is None or daily_cd <= 0:
-                daily_cd = max(60.0, quota_tracker._next_utc_midnight_ts(time.time()) - time.time())
+                daily_cd = max(60.0, quota_tracker._next_utc_midnight_ts(ts_ref) - ts_ref)
+            else:
+                daily_cd = max(COOLDOWN_RATE_LIMIT_S, min(COOLDOWN_DAILY_429_MAX_S, daily_cd))
             return "http_429_daily", daily_cd, True
         is_5h = any(
             tok in text
             for tok in ("5-hour", "5 hour", "5h window", "per 5 hours", "2m tokens", "5h token")
         )
         if is_5h:
-            cd_5h = _parse_retry_after_seconds_raw(text) or 900.0
+            ra_5h = _parse_retry_after_seconds_raw(text, now=ts_ref)
+            cd_5h = max(COOLDOWN_RATE_LIMIT_S, min(COOLDOWN_DAILY_429_MAX_S, ra_5h)) if (ra_5h and ra_5h > 0) else 900.0
             return "http_429_5h", cd_5h, True
         if _is_quota_exhaustion_429(text):
-            go_cd = _parse_retry_after_seconds_raw(text) or COOLDOWN_DAILY_429_FALLBACK_S
+            ra_go = _parse_retry_after_seconds_raw(text, now=ts_ref)
+            go_cd = max(COOLDOWN_RATE_LIMIT_S, min(COOLDOWN_DAILY_429_MAX_S, ra_go)) if (ra_go and ra_go > 0) else COOLDOWN_DAILY_429_FALLBACK_S
             return "http_429_5h", go_cd, True
         if _is_overload_429(text, status_code, kind):
             return "http_429_overloaded", COOLDOWN_OVERLOAD_STEPS_S[0], False
-        retry_after = _parse_retry_after_seconds_raw(text)
+        retry_after = _parse_retry_after_seconds_raw(text, now=ts_ref)
         cd_429 = COOLDOWN_RATE_LIMIT_S
         if retry_after is not None and retry_after > 0:
-            cd_429 = retry_after
+            cd_429 = max(COOLDOWN_CONCURRENCY_429_S, min(COOLDOWN_DAILY_429_MAX_S, retry_after))
         return "http_429", cd_429, True
     if kind == "payment_required" or status_code == 402 or re.search(r"http\s+402\b", text):
         billing_long = any(tok in text for tok in ("top up", "top-up", "apinex"))
@@ -1067,8 +1237,9 @@ def record_failure(
     now: float | None = None,
 ) -> None:
     prov = provider_from_label(label)
-    reason, base_cd, provider_level = _classify_failure(error_text, status_code, kind)
-    retry_after = _parse_retry_after_seconds_raw((error_text or "").lower())
+    ts_eval = time.time() if now is None else now
+    reason, base_cd, provider_level = _classify_failure(error_text, status_code, kind, now=ts_eval)
+    retry_after = _parse_retry_after_seconds_raw((error_text or "").lower(), now=ts_eval)
     quota_path = state_path.parent / "quota-state.json"
     quota_lock = state_path.parent / ".quota-state.lock"
     try:
@@ -1136,10 +1307,21 @@ def record_failure(
 
         text_low = (error_text or "").lower()
         is_go_active = any(tok in text_low for tok in ("provider.go-active", "freelimitgoactiveerror", "free usage limit reached"))
-        if retry_after is not None and retry_after > 0 and reason != "http_429_overloaded":
-            cd_s = retry_after
-        elif known_until > ts and reason not in ("http_429_overloaded", "http_429_concurrency"):
-            cd_s = max(cd_s, known_until - ts)
+        has_retry_after = retry_after is not None and retry_after > 0 and reason != "http_429_overloaded"
+        if has_retry_after:
+            clamped_ra = max(COOLDOWN_CONCURRENCY_429_S, min(COOLDOWN_DAILY_429_MAX_S, float(retry_after)))
+            if reason in ("http_401", "http_402", "http_403"):
+                cd_s = max(cd_s, clamped_ra)
+            elif reason in ("http_429_daily", "http_429_5h"):
+                cd_s = max(COOLDOWN_RATE_LIMIT_S, clamped_ra)
+            else:
+                cd_s = clamped_ra
+        if known_until > ts and reason not in ("http_429_overloaded", "http_429_concurrency"):
+            known_cd = max(COOLDOWN_CONCURRENCY_429_S, min(COOLDOWN_DAILY_429_MAX_S, known_until - ts))
+            if not has_retry_after and reason in ("http_429_daily", "http_429_5h"):
+                cd_s = known_cd
+            else:
+                cd_s = max(cd_s, known_cd)
         if is_go_active and quota_tracker.is_opencode_go_subscription_active(snap, now=ts):
             cd_s = max(cd_s, COOLDOWN_ZEN_GO_ACTIVE_S)
         if reason == "http_402" and (prov == "apinex" or "top up" in text_low or "top-up" in text_low):

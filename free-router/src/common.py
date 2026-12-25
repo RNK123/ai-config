@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from policy import (
     ALL_FREE_PROVIDERS,
@@ -149,3 +154,138 @@ def atomic_write_json(
 
 _atomic_write_text = atomic_write_text
 _atomic_write_json = atomic_write_json
+
+MAINTENANCE_LOCK_PATH = Path.home() / ".gemini" / "config" / "free-router" / ".maintenance.lock"
+_MAINT_LOCK_GUARD = threading.Lock()
+_MAINT_LOCKS: dict[str, list[Any]] = {}
+
+
+@contextlib.contextmanager
+def maintenance_lock(
+    lock_path: Path = MAINTENANCE_LOCK_PATH,
+    *,
+    shared: bool = False,
+) -> Iterator[None]:
+    """Re-entrant cross-process advisory flock shared by maintenance, apply, and export-sync.
+
+    Safe to nest within the same process (e.g. optimize -> autoconfig/symbiosis) without
+    Linux flock self-deadlock. Use shared=True for readers (export-sync) and shared=False
+    for config writers.
+    """
+    resolved = str(Path(lock_path).expanduser().resolve())
+    p = Path(resolved)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    acquired_fresh = False
+    with _MAINT_LOCK_GUARD:
+        entry = _MAINT_LOCKS.get(resolved)
+        if entry is not None:
+            fh, refcount, is_ex = entry
+            if not shared and not is_ex:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                entry[2] = True
+            entry[1] = refcount + 1
+        else:
+            fd = os.open(resolved, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            fh = os.fdopen(fd, "r+")
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+            except Exception:
+                fh.close()
+                raise
+            _MAINT_LOCKS[resolved] = [fh, 1, not shared]
+            acquired_fresh = True
+    try:
+        yield
+    finally:
+        with _MAINT_LOCK_GUARD:
+            entry = _MAINT_LOCKS.get(resolved)
+            if entry is not None:
+                entry[1] -= 1
+                if entry[1] <= 0:
+                    _MAINT_LOCKS.pop(resolved, None)
+                    fh = entry[0]
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    finally:
+                        fh.close()
+            elif acquired_fresh:
+                pass
+
+
+@contextlib.contextmanager
+def try_maintenance_lock(
+    lock_path: Path = MAINTENANCE_LOCK_PATH,
+    *,
+    shared: bool = False,
+    timeout_s: float = 15.0,
+) -> Iterator[bool]:
+    """Re-entrant bounded-wait variant of `maintenance_lock` yielding True if acquired."""
+    resolved = str(Path(lock_path).expanduser().resolve())
+    p = Path(resolved)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(timeout_s))
+    op = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
+    acquired = False
+    while True:
+        with _MAINT_LOCK_GUARD:
+            entry = _MAINT_LOCKS.get(resolved)
+            if entry is not None:
+                fh, refcount, is_ex = entry
+                if not shared and not is_ex:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        entry[2] = True
+                    except BlockingIOError:
+                        entry = None
+                if entry is not None:
+                    entry[1] = refcount + 1
+                    acquired = True
+                    break
+            else:
+                fd = os.open(resolved, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+                fh = os.fdopen(fd, "r+")
+                try:
+                    fcntl.flock(fh.fileno(), op | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    fh.close()
+                except Exception:
+                    fh.close()
+                    raise
+                else:
+                    _MAINT_LOCKS[resolved] = [fh, 1, not shared]
+                    acquired = True
+                    break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.25)
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            with _MAINT_LOCK_GUARD:
+                entry = _MAINT_LOCKS.get(resolved)
+                if entry is not None:
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        _MAINT_LOCKS.pop(resolved, None)
+                        fh = entry[0]
+                        try:
+                            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                        finally:
+                            fh.close()
+
+
+def backup_corrupt_file(path: Path, exc: Exception | str, *, label: str = "") -> Path | None:
+    """Preserve a corrupt state file as `<name>.corrupt` (0600) and warn on stderr."""
+    tag = label or path.name
+    corrupt_path: Path | None = None
+    try:
+        if path.is_file():
+            corrupt_path = path.with_name(f"{path.name}.corrupt")
+            shutil.copy2(path, corrupt_path)
+            os.chmod(corrupt_path, 0o600)
+    except OSError:
+        corrupt_path = None
+    note = f" (backed up to {corrupt_path})" if corrupt_path else ""
+    print(f"[free-router] WARN: corrupt {tag} at {path}: {exc}{note}; resetting to empty state", file=sys.stderr)
+    return corrupt_path

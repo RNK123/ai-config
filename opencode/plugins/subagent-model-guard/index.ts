@@ -91,7 +91,7 @@
 // maxOpenRouterPerMinute, openRouterWindowMs, allowPaidP2, allowPaidP1ForAll,
 // allowUnknownRoutes.
 
-import { mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
+import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { CAPPED_PROVIDERS, INFERAFT_FREE_MODELS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
 import { getGoPeakMultiplier, readDynamicRoutes, STATIC_ROUTE_OVERLAY, type DynamicRouteOverlay } from "./dynamic-routes.ts"
@@ -133,7 +133,97 @@ const GROQ_SHORT_LIMIT_DEFAULT_MS = 60_000
 const MAX_TRACKED_SESSIONS = 500
 const MAX_ACTIVE_ENTRIES = 500
 const RECENT_ENDED_TTL_MS = 30_000
+const OPENCODE_COOLDOWNS_LOCK_WAIT_MS = 500
+const OPENCODE_COOLDOWNS_LOCK_STALE_MS = 10_000
 const SHARED_STATE_KEY = Symbol.for("opencode.subagent-model-guard.state.v1")
+
+function sleepSyncMs(ms: number): void {
+  if (!(ms > 0)) return
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+    return
+  } catch {
+    const end = Date.now() + ms
+    while (Date.now() < end) {
+      /* fallback short spin */
+    }
+  }
+}
+
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err: any) {
+    return err?.code === "EPERM"
+  }
+}
+
+function withCooldownsFileLock<T>(targetPath: string, fn: () => T): T {
+  const dir = dirname(targetPath)
+  mkdirSync(dir, { recursive: true })
+  const lockPath = join(dir, ".opencode-cooldowns.wlock")
+  const token = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2, 10)}`
+  const deadline = Date.now() + OPENCODE_COOLDOWNS_LOCK_WAIT_MS
+  let acquired = false
+  while (Date.now() <= deadline) {
+    try {
+      const fd = openSync(lockPath, "wx", 0o600)
+      try {
+        writeFileSync(fd, `${token}\n`, "utf8")
+      } finally {
+        closeSync(fd)
+      }
+      acquired = true
+      break
+    } catch (err: any) {
+      if (err?.code !== "EEXIST") break
+      try {
+        const st = statSync(lockPath)
+        const ageMs = Date.now() - st.mtimeMs
+        let ownerDead = false
+        try {
+          const raw = readFileSync(lockPath, "utf8").trim()
+          const pid = Number.parseInt(raw.split(":")[0] || "", 10)
+          if (Number.isInteger(pid) && pid > 0 && !isPidAlive(pid)) ownerDead = true
+        } catch {
+          /* ignore transient read error */
+        }
+        if (ownerDead || ageMs > OPENCODE_COOLDOWNS_LOCK_STALE_MS) {
+          const stalePath = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`
+          try {
+            renameSync(lockPath, stalePath)
+            try {
+              unlinkSync(stalePath)
+            } catch {
+              /* ignore cleanup race */
+            }
+            continue
+          } catch {
+            /* another process reclaimed it */
+          }
+        }
+      } catch {
+        /* lock vanished; retry immediately */
+        continue
+      }
+      sleepSyncMs(8)
+    }
+  }
+  try {
+    return fn()
+  } finally {
+    if (acquired) {
+      try {
+        const current = readFileSync(lockPath, "utf8").trim()
+        if (current === token) unlinkSync(lockPath)
+      } catch {
+        /* already removed */
+      }
+    }
+  }
+}
 
 type SharedRegistryState = {
   active: any[]
@@ -926,8 +1016,18 @@ export default {
         const parsed = JSON.parse(readFileSync(filePath, "utf8"))
         const snapshot = snapshotFromParsed(parsed, now, mtimeMs)
         return { snapshot, cache: snapshot }
-      } catch {
-        const empty = emptyCooldownSnapshot(now)
+      } catch (err: any) {
+        if (err?.code === "ENOENT") {
+          const empty = emptyCooldownSnapshot(now)
+          return { snapshot: empty, cache: empty }
+        }
+        // Transient I/O or JSON parse error: preserve last valid snapshot and retry shortly
+        // rather than poisoning the 10s cache with an empty snapshot.
+        if (cache) {
+          const retrySoon = { ...cache, checkedAt: now - ROUTER_STATE_CACHE_TTL_MS + 1_000 }
+          return { snapshot: cache, cache: retrySoon }
+        }
+        const empty = emptyCooldownSnapshot(0)
         return { snapshot: empty, cache: empty }
       }
     }
@@ -952,39 +1052,153 @@ export default {
       return a ?? b
     }
 
-    function persistOpenCodeCooldowns(now = Date.now()) {
+    function persistOpenCodeCooldowns(
+      now = Date.now(),
+      cleared?: { models?: Iterable<string>; providers?: Iterable<string> },
+    ) {
       if (!opencodeCooldownsPath) return
-      const provider_cooldowns: Record<string, { until: number; reason: string }> = {}
-      const model_cooldowns: Record<string, { until: number; reason: string; streak: number }> = {}
-      if (reg.zenCooldownUntil > now) {
-        provider_cooldowns.opencode = {
-          until: Math.round(reg.zenCooldownUntil / 1000),
-          reason: reg.zenCooldownReason || "opencode-zen-429",
-        }
+      const nowSec = now / 1000
+      const clearedModels = new Set<string>()
+      const clearedProviders = new Set<string>()
+      for (const m of cleared?.models ?? []) {
+        const k = String(m || "").trim().toLowerCase()
+        if (k) clearedModels.add(k)
       }
-      for (const [provider, entry] of reg.providerCooldowns) {
-        if (!entry || entry.until <= now) continue
-        const prev = provider_cooldowns[provider]
-        if (!prev || entry.until / 1000 >= prev.until) {
-          provider_cooldowns[provider] = { until: Math.round(entry.until / 1000), reason: entry.reason }
-        }
-      }
-      for (const [routeKey, entry] of reg.modelCooldowns) {
-        if (!entry || entry.until <= now) continue
-        model_cooldowns[routeKey] = {
-          until: Math.round(entry.until / 1000),
-          reason: entry.reason,
-          streak: entry.streak,
-        }
+      for (const p of cleared?.providers ?? []) {
+        const k = String(p || "").trim().toLowerCase()
+        if (k) clearedProviders.add(k)
       }
       try {
-        mkdirSync(dirname(opencodeCooldownsPath), { recursive: true })
-        const tmpPath = `${opencodeCooldownsPath}.${process.pid}.${now}.tmp`
-        writeFileSync(tmpPath, `${JSON.stringify({ provider_cooldowns, model_cooldowns }, null, 2)}\n`, "utf8")
-        renameSync(tmpPath, opencodeCooldownsPath)
-        opencodeCooldownsCache = undefined
+        withCooldownsFileLock(opencodeCooldownsPath, () => {
+          const provider_cooldowns: Record<string, { until: number; reason: string }> = {}
+          const model_cooldowns: Record<string, { until: number; reason: string; streak: number }> = {}
+
+          // Read-merge existing active disk entries first so concurrent processes do not clobber each other.
+          try {
+            const rawDisk = JSON.parse(readFileSync(opencodeCooldownsPath, "utf8"))
+            if (rawDisk && typeof rawDisk === "object") {
+              const rawProv = (rawDisk as any).provider_cooldowns
+              if (rawProv && typeof rawProv === "object") {
+                for (const [prov, entry] of Object.entries(rawProv)) {
+                  const pKey = String(prov || "").trim().toLowerCase()
+                  if (!pKey || clearedProviders.has(pKey)) continue
+                  const until = Number((entry as any)?.until ?? 0)
+                  if (!Number.isFinite(until) || until <= nowSec) continue
+                  const prev = provider_cooldowns[pKey]
+                  if (!prev || until >= prev.until) {
+                    provider_cooldowns[pKey] = {
+                      until: Math.round(until),
+                      reason: typeof (entry as any)?.reason === "string" ? (entry as any).reason : "",
+                    }
+                  }
+                }
+              }
+              const rawMod = (rawDisk as any).model_cooldowns
+              if (rawMod && typeof rawMod === "object") {
+                for (const [rk, entry] of Object.entries(rawMod)) {
+                  const mKey = String(rk || "").trim().toLowerCase()
+                  if (!mKey || clearedModels.has(mKey)) continue
+                  const until = Number((entry as any)?.until ?? 0)
+                  if (!Number.isFinite(until) || until <= nowSec) continue
+                  const streak = Number((entry as any)?.streak ?? 1)
+                  const prev = model_cooldowns[mKey]
+                  if (!prev || until >= prev.until) {
+                    model_cooldowns[mKey] = {
+                      until: Math.round(until),
+                      reason: typeof (entry as any)?.reason === "string" ? (entry as any).reason : "",
+                      streak: Number.isFinite(streak) && streak > 0 ? Math.floor(streak) : 1,
+                    }
+                  }
+                }
+              }
+            }
+          } catch {
+            /* missing or unreadable disk file — start from in-memory state */
+          }
+
+          if (reg.zenCooldownUntil > now && !clearedProviders.has("opencode")) {
+            const untilSec = Math.round(reg.zenCooldownUntil / 1000)
+            const prev = provider_cooldowns.opencode
+            if (!prev || untilSec >= prev.until) {
+              provider_cooldowns.opencode = {
+                until: untilSec,
+                reason: reg.zenCooldownReason || "opencode-zen-429",
+              }
+            }
+          }
+          for (const [provider, entry] of reg.providerCooldowns) {
+            if (!entry || entry.until <= now) continue
+            const pKey = provider.trim().toLowerCase()
+            if (!pKey || clearedProviders.has(pKey)) continue
+            const untilSec = Math.round(entry.until / 1000)
+            const prev = provider_cooldowns[pKey]
+            if (!prev || untilSec >= prev.until) {
+              provider_cooldowns[pKey] = { until: untilSec, reason: entry.reason }
+            }
+          }
+          for (const [routeKey, entry] of reg.modelCooldowns) {
+            if (!entry || entry.until <= now) continue
+            const mKey = routeKey.trim().toLowerCase()
+            if (!mKey || clearedModels.has(mKey)) continue
+            const untilSec = Math.round(entry.until / 1000)
+            const prev = model_cooldowns[mKey]
+            if (!prev || untilSec >= prev.until) {
+              model_cooldowns[mKey] = {
+                until: untilSec,
+                reason: entry.reason,
+                streak: entry.streak,
+              }
+            }
+          }
+
+          mkdirSync(dirname(opencodeCooldownsPath), { recursive: true })
+          const tmpPath = `${opencodeCooldownsPath}.${process.pid}.${now}.${Math.random().toString(36).slice(2, 8)}.tmp`
+          writeFileSync(
+            tmpPath,
+            `${JSON.stringify({ provider_cooldowns, model_cooldowns }, null, 2)}\n`,
+            { encoding: "utf8", mode: 0o600 },
+          )
+          try {
+            chmodSync(tmpPath, 0o600)
+          } catch {
+            /* best effort */
+          }
+          renameSync(tmpPath, opencodeCooldownsPath)
+          opencodeCooldownsCache = undefined
+        })
       } catch (error) {
         logWarn("cannot persist opencode-cooldowns.json", errorMessage(error))
+      }
+    }
+
+    function clearRouteCooldownOnSuccess(routeKey: string, provider: string, now = Date.now()) {
+      const mKey = String(routeKey || "").trim().toLowerCase()
+      const pKey = String(provider || "").trim().toLowerCase()
+      if (!mKey) return
+      const overlay = currentOverlay()
+      const offQuotaGo = pKey === "opencode-go" && overlay.goOffQuotaKeys.has(mKey)
+      const clearProvider = Boolean(pKey) && !offQuotaGo
+
+      let changed = false
+      if (reg.modelCooldowns.delete(mKey)) changed = true
+      if (clearProvider) {
+        if (reg.providerCooldowns.delete(pKey)) changed = true
+        if (pKey === "opencode" && reg.zenCooldownUntil > 0) {
+          reg.zenCooldownUntil = 0
+          reg.zenCooldownReason = ""
+          changed = true
+        }
+      }
+      // Also check disk snapshot so cooldowns written by another process get purged on recovery.
+      const disk = readOpenCodeCooldowns(now)
+      const diskHasModel = Boolean(disk.modelCooldowns[mKey] && disk.modelCooldowns[mKey].until > now)
+      const diskHasProvider = clearProvider && Boolean(disk.providerCooldowns[pKey] && disk.providerCooldowns[pKey].until > now)
+      if (changed || diskHasModel || diskHasProvider) {
+        persistOpenCodeCooldowns(now, {
+          models: [mKey],
+          providers: clearProvider ? [pKey] : [],
+        })
+        logInfo("cooldown-cleared-on-success", `route=${mKey}`, `providerCleared=${clearProvider && (diskHasProvider || changed)}`)
       }
     }
 
@@ -2414,10 +2628,8 @@ export default {
         }
         const replacement = pickHealthyAlternative(agent, new Set([route.key]), now)
         if (!replacement) {
-          if (hard || attempt >= 2) {
-            event.decision = { retry: false }
-            logWarn("retry-fallback-exhausted", `session=${sessionID}`, `route=${route.display}`, `attempt=${attempt}`)
-          }
+          event.decision = { retry: false }
+          logWarn("retry-fallback-exhausted", `session=${sessionID}`, `route=${route.display}`, `attempt=${attempt}`)
           return
         }
         if (typeof ctx?.session?.switchModel === "function" && sessionID) {
@@ -2446,15 +2658,24 @@ export default {
       "session.deleted",
     ])
 
+    const recentFailedSessions = new Map<string, number>()
+
     function onSessionEvent(event: any) {
       try {
         const type = stringOrEmpty(event?.type)
         const data = unwrapData(event?.data ?? event)
         const sessionID = stringOrEmpty(data?.sessionID ?? data?.sessionId ?? data?.session?.id ?? data?.id)
         if (!sessionID) return
+        const now = Date.now()
+        for (const [sid, ts] of recentFailedSessions) {
+          if (now - ts > 60_000) recentFailedSessions.delete(sid)
+        }
         if (type === "session.idle") {
           const background = Array.isArray(data?.background) ? data.background : []
           if (background.length > 0) return
+        }
+        if (type === "session.execution.failed" || type === "session.execution.interrupted") {
+          recentFailedSessions.set(sessionID, now)
         }
         if (type === "session.execution.failed") {
           const actId = childToActive.get(sessionID)
@@ -2470,7 +2691,7 @@ export default {
             if (classified?.kind === "transient") {
               recordModelOverloadCooldown(failedRoute.key, classified.retryAfterMs)
             } else if (classified?.kind === "hard") {
-              const cooldownMs = resolveHardCooldownMs(classified, failedRoute, failErr, Date.now())
+              const cooldownMs = resolveHardCooldownMs(classified, failedRoute, failErr, now)
               recordModelCooldown(failedRoute.key, cooldownMs, classified.reason)
               if (classified.providerWide) recordProviderCooldown(failedRoute.provider, cooldownMs, classified.reason)
               if (classified.coolMeteredGo) coolMeteredGoModels(cooldownMs, classified.reason)
@@ -2480,8 +2701,16 @@ export default {
         if (TERMINAL_SESSION_EVENTS.has(type)) {
           const actId = childToActive.get(sessionID)
           const actEntry = actId ? active.find((e) => e.id === actId) : undefined
+          if (type === "session.idle" && !recentFailedSessions.has(sessionID)) {
+            const succeededRoute = actEntry?.routeKey
+              ? { key: actEntry.routeKey, provider: actEntry.provider }
+              : parseRoute(data?.model ?? event?.model)
+            if (succeededRoute?.key) {
+              clearRouteCooldownOnSuccess(succeededRoute.key, succeededRoute.provider, now)
+            }
+          }
           if (actEntry?.routeKey && actEntry.startedAt) {
-            const turnMs = Date.now() - Number(actEntry.startedAt)
+            const turnMs = now - Number(actEntry.startedAt)
             if (turnMs > 0) latencyTracker.record(actEntry.routeKey, turnMs)
           }
           releaseByChildSession(sessionID, type)
