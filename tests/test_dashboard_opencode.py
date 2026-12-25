@@ -8,7 +8,9 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import tempfile
 import time
 import unittest
@@ -1017,6 +1019,238 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
         self.assertIn("Europe/Paris", html)
         self.assertIn("function esc(", html)
         self.assertNotIn("innerHTML = day.", html)
+        self.assertIn("tabular-nums", html)
+        self.assertIn("vs hier", html)
+        self.assertIn("Moy. / jour actif", html)
+        self.assertIn("Total 14 j", html)
+        self.assertIn("Part Antigravity / OpenCode", html)
+        self.assertIn("Top modèles", html)
+        self.assertIn("data-msource", html)
+        self.assertIn("data-chart-day", html)
+        self.assertIn('title="Antigravity"', html)
+        self.assertIn('title="OpenCode"', html)
+
+    def test_dashboard_ui_script_syntax(self):
+        html_path = REPO_ROOT / "antigravity/plugins/free-router-dashboard/ui/app.html"
+        html = html_path.read_text(encoding="utf-8")
+        match = re.search(r'<script type="module">(.*)</script>', html, re.S)
+        self.assertIsNotNone(match)
+        assert match is not None
+        script = match.group(1).replace(
+            "/*__MCP_EXT_APPS_SDK__*/",
+            "const __MCP_EXT_APPS__ = { App: class {}, applyDocumentTheme() {}, applyHostStyleVariables() {}, applyHostFonts() {} };",
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False, encoding="utf-8") as tmp:
+            tmp.write(script)
+            tmp_path = tmp.name
+        try:
+            proc = subprocess.run(["node", "--check", tmp_path], capture_output=True, text=True)
+        finally:
+            os.unlink(tmp_path)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+
+    def _write_router_state(self, payload: dict) -> None:
+        state_dir = self.tmp / "free-router"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        (state_dir / "router-state.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_history_top_models_from_antigravity_and_opencode(self):
+        today = _utc_today()
+        paris_today = dash._paris_day_str(time.time())
+        now_ms = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    now_ms,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="oc-alpha",
+                        created_ms=now_ms,
+                        input_tokens=30,
+                        output_tokens=6,
+                    ),
+                ),
+                (
+                    "assistant",
+                    now_ms + 10,
+                    _assistant_payload(
+                        provider_id="groq",
+                        model_id="oc-beta",
+                        created_ms=now_ms + 10,
+                        input_tokens=12,
+                        output_tokens=3,
+                    ),
+                ),
+            ],
+        )
+        self._write_router_state(
+            {
+                "model_history": {
+                    today: {
+                        "infron/ag-alpha": {"ok": 4, "err": 1, "sum_s": 3.2},
+                        "groq/ag-beta": {"ok": 2, "err": 0, "sum_s": 1.1},
+                    }
+                }
+            }
+        )
+        snap = self._snapshot(
+            stats={
+                "infron/ag-alpha": {"ok": 4, "err": 1, "avg_s": 1.0, "in_tok": 80, "out_tok": 10, "last_ok": 1_700_000_000.0},
+                "groq/ag-beta": {"ok": 2, "err": 0, "avg_s": 0.8, "in_tok": 20, "out_tok": 4, "last_ok": 1_700_000_000.0},
+            },
+            history={
+                today: {
+                    "infron": {"req": 5, "ok": 4, "err": 1, "in_tok": 80, "out_tok": 10},
+                    "groq": {"req": 2, "ok": 2, "err": 0, "in_tok": 20, "out_tok": 4},
+                }
+            },
+            providers={"infron": {"today": 5, "rpm_60s": 0}, "groq": {"today": 2, "rpm_60s": 0}},
+            discovered={"infron": "present", "groq": "present"},
+        )
+        ag_day = next(d for d in snap["history"] if d["day"] == today)
+        oc_day = next(d for d in snap["history"] if d["day"] == paris_today)
+        ag_top = ag_day["by_source"]["antigravity"]["top_models"]
+        self.assertGreaterEqual(len(ag_top), 2)
+        self.assertEqual(ag_top[0]["label"], "infron/ag-alpha")
+        self.assertEqual(ag_top[0]["req"], 5)
+        self.assertEqual(ag_top[0]["ok"], 4)
+        self.assertEqual(ag_top[0]["err"], 1)
+        self.assertEqual(ag_top[1]["label"], "groq/ag-beta")
+        oc_top = oc_day["by_source"]["opencode"]["top_models"]
+        oc_labels = [row["label"] for row in oc_top]
+        self.assertIn("infron/oc-alpha", oc_labels)
+        self.assertIn("groq/oc-beta", oc_labels)
+        oc_alpha = next(row for row in oc_top if row["label"] == "infron/oc-alpha")
+        self.assertEqual(oc_alpha["req"], 1)
+        self.assertEqual(oc_alpha["in_tok"], 30)
+        self.assertEqual(oc_alpha["out_tok"], 6)
+        self.assertTrue(ag_day["top_models"])
+        self.assertLessEqual(len(ag_day["top_models"]), 5)
+        self.assertLessEqual(len(oc_day["by_source"]["opencode"]["top_models"]), 5)
+
+        usage = dash.load_opencode_usage(db_path=self.db_path)
+        self.assertIn(paris_today, usage["paris_model_history"])
+        self.assertEqual(usage["paris_model_history"][paris_today]["infron/oc-alpha"]["req"], 1)
+
+    def test_yesterday_comparison_and_period_summary(self):
+        today = _utc_today()
+        compare_today = max(today, dash._paris_day_str(time.time()))
+        yesterday = dash._shift_day(compare_today, -1)
+        snap = self._snapshot(
+            stats={
+                "infron/ag-model": {
+                    "ok": 3,
+                    "err": 0,
+                    "avg_s": 1.0,
+                    "in_tok": 90,
+                    "out_tok": 12,
+                    "last_ok": 1_700_000_000.0,
+                }
+            },
+            history={
+                today: {"infron": {"req": 3, "ok": 3, "err": 0, "in_tok": 90, "out_tok": 12}},
+                yesterday: {"infron": {"req": 10, "ok": 9, "err": 1, "in_tok": 200, "out_tok": 40}},
+            },
+            providers={"infron": {"today": 3, "rpm_60s": 0}},
+            discovered={"infron": "present"},
+        )
+        summary = snap["summary"]
+        self.assertIn("yesterday", summary)
+        self.assertIn("vs_yesterday", summary)
+        self.assertIn("period_14d", summary)
+        self.assertEqual(summary["yesterday"]["day"], yesterday)
+        self.assertEqual(summary["yesterday"]["req"], 10)
+        self.assertEqual(summary["yesterday"]["tokens"], 240)
+        # Yesterday totals come from the history series for that calendar day.
+        y_row = next(d for d in snap["history"] if d["day"] == summary["yesterday"]["day"])
+        self.assertEqual(summary["yesterday"]["req"], y_row["req"])
+        self.assertEqual(summary["yesterday"]["tokens"], y_row["in_tok"] + y_row["out_tok"])
+        self.assertEqual(summary["yesterday"]["by_source"]["antigravity"]["req"], y_row["by_source"]["antigravity"]["req"])
+        period = summary["period_14d"]
+        self.assertEqual(period["days"], 14)
+        self.assertGreaterEqual(period["active_days"], 1)
+        self.assertEqual(period["req"], sum(int(d["req"]) for d in snap["history"]))
+        self.assertEqual(period["tokens"], sum(int(d["in_tok"]) + int(d["out_tok"]) for d in snap["history"]))
+        self.assertGreater(period["avg_req_per_active_day"], 0)
+        self.assertIn("antigravity", period["by_source"])
+        self.assertIn("opencode", period["by_source"])
+        self.assertEqual(
+            period["by_source"]["antigravity"]["req"] + period["by_source"]["opencode"]["req"],
+            period["req"],
+        )
+
+    def test_models_include_source_attribution(self):
+        now_ms = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    now_ms,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="shared-model",
+                        created_ms=now_ms,
+                        input_tokens=15,
+                        output_tokens=5,
+                    ),
+                ),
+                (
+                    "assistant",
+                    now_ms + 5,
+                    _assistant_payload(
+                        provider_id="groq",
+                        model_id="oc-only",
+                        created_ms=now_ms + 5,
+                        input_tokens=7,
+                        output_tokens=1,
+                    ),
+                ),
+            ],
+        )
+        snap = self._snapshot(
+            stats={
+                "infron/shared-model": {
+                    "ok": 2,
+                    "err": 0,
+                    "avg_s": 1.0,
+                    "in_tok": 40,
+                    "out_tok": 8,
+                    "last_ok": 1_700_000_000.0,
+                },
+                "infron/ag-only": {
+                    "ok": 1,
+                    "err": 0,
+                    "avg_s": 0.7,
+                    "in_tok": 11,
+                    "out_tok": 2,
+                    "last_ok": 1_700_000_000.0,
+                },
+            },
+            history={
+                _utc_today(): {
+                    "infron": {"req": 3, "ok": 3, "err": 0, "in_tok": 51, "out_tok": 10},
+                }
+            },
+            providers={"infron": {"today": 3, "rpm_60s": 0}, "groq": {"today": 0, "rpm_60s": 0}},
+            discovered={"infron": "present", "groq": "present"},
+        )
+        by_label = {m["label"]: m for m in snap["models"]}
+        shared = by_label["infron/shared-model"]
+        self.assertEqual(shared["by_source"]["antigravity"]["req"], 2)
+        self.assertEqual(shared["by_source"]["antigravity"]["in_tok"], 40)
+        self.assertEqual(shared["by_source"]["opencode"]["req"], 1)
+        self.assertEqual(shared["by_source"]["opencode"]["in_tok"], 15)
+        self.assertEqual(shared["sources"], ["antigravity", "opencode"])
+        ag_only = by_label["infron/ag-only"]
+        self.assertEqual(ag_only["sources"], ["antigravity"])
+        self.assertEqual(ag_only["by_source"]["opencode"]["req"], 0)
+        oc_only = by_label["groq/oc-only"]
+        self.assertEqual(oc_only["sources"], ["opencode"])
+        self.assertEqual(oc_only["by_source"]["antigravity"]["req"], 0)
+        self.assertEqual(oc_only["by_source"]["opencode"]["ok"], 1)
 
 
 if __name__ == "__main__":
