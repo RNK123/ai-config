@@ -1029,6 +1029,13 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
         self.assertIn("data-chart-day", html)
         self.assertIn('title="Antigravity"', html)
         self.assertIn('title="OpenCode"', html)
+        self.assertIn("pendingKeyboardFocus", html)
+        self.assertIn("function restorePendingKeyboardFocus(", html)
+        self.assertIn("function noteKeyboardActivate(", html)
+        self.assertIn("function queueFocusRestore(", html)
+        self.assertIn("function findFocusTarget(", html)
+        self.assertIn("CSS.escape", html)
+        self.assertIn("noteKeyboardActivate(e)", html)
 
     def test_dashboard_ui_script_syntax(self):
         html_path = REPO_ROOT / "antigravity/plugins/free-router-dashboard/ui/app.html"
