@@ -166,6 +166,20 @@ def is_primary_key(key: str) -> bool:
     return str(key).endswith(PRIMARY_KEYS_SUFFIX) or key == "OPENCODE_PRIMARY_MODELS"
 
 
+def _is_primary_excluded(
+    lbl: str,
+    profiles: Mapping[str, Mapping[str, Any]] | None,
+    excluded_primaries: set[str],
+) -> bool:
+    if lbl in excluded_primaries:
+        return True
+    if isinstance(profiles, Mapping):
+        prof = profiles.get(lbl)
+        if isinstance(prof, Mapping) and prof.get("runtime_degraded"):
+            return True
+    return False
+
+
 def filter_chain_go_models(
     items: Iterable[str],
     go_models: Mapping[str, Mapping[str, Any]] | None,
@@ -173,8 +187,10 @@ def filter_chain_go_models(
     key: str,
     retired: Iterable[str] | None = None,
     profiles: Mapping[str, Mapping[str, Any]] | None = None,
+    excluded_primaries: Iterable[str] | None = None,
 ) -> list[str]:
     retired_set = {str(x) for x in (retired or [])}
+    excluded_set = {str(x) for x in (excluded_primaries or [])}
     live = live_go_labels(go_models) if catalog_is_trustworthy(go_models) else set()
     http_key = is_http_chain_key(key)
     primary = is_primary_key(key)
@@ -194,6 +210,13 @@ def filter_chain_go_models(
                 if catalog_is_trustworthy(go_models):
                     continue
         kept.append(lbl)
+    if primary and (excluded_set or profiles):
+        healthy_kept = [
+            lbl for lbl in kept
+            if not (lbl.startswith("opencode-go/") and _is_primary_excluded(lbl, profiles, excluded_set))
+        ]
+        if healthy_kept:
+            kept = healthy_kept
     meta = versions.metadata_from_go_catalog(go_models if isinstance(go_models, Mapping) else None)
     peers = list(live) if live else None
     return versions.drop_superseded_versions(
@@ -210,17 +233,23 @@ def additions_for_key(
     go_models: Mapping[str, Mapping[str, Any]] | None,
     *,
     profiles: Mapping[str, Mapping[str, Any]] | None = None,
+    excluded_primaries: Iterable[str] | None = None,
 ) -> list[str]:
     """Newly discovered eligible Go models to append for this env key."""
     if not catalog_is_trustworthy(go_models):
         return []
     present = set(current)
+    excluded_set = {str(x) for x in (excluded_primaries or [])}
     http_key = is_http_chain_key(key)
     primary = is_primary_key(key)
     if primary:
-        candidates = eligible_live_go(
-            go_models, http_only=http_key, off_quota_only=True, profiles=profiles
-        )
+        candidates = [
+            lbl
+            for lbl in eligible_live_go(
+                go_models, http_only=http_key, off_quota_only=True, profiles=profiles
+            )
+            if not _is_primary_excluded(lbl, profiles, excluded_set)
+        ]
     elif key in OPENCODE_CHAIN_KEYS or key == "OPENCODE_FALLBACK_MODELS":
         candidates = eligible_live_go(go_models, http_only=False, off_quota_only=False, profiles=profiles)
     elif http_key:
@@ -283,16 +312,33 @@ def apply_go_chain_policy(
     retired: Iterable[str] | None = None,
     add_missing: bool = True,
     profiles: Mapping[str, Mapping[str, Any]] | None = None,
+    excluded_primaries: Iterable[str] | None = None,
 ) -> list[str]:
     filtered = filter_chain_go_models(
-        items, go_models, key=key, retired=retired, profiles=profiles
+        items,
+        go_models,
+        key=key,
+        retired=retired,
+        profiles=profiles,
+        excluded_primaries=excluded_primaries,
     )
     if add_missing:
-        for lbl in additions_for_key(key, filtered, go_models, profiles=profiles):
+        for lbl in additions_for_key(
+            key,
+            filtered,
+            go_models,
+            profiles=profiles,
+            excluded_primaries=excluded_primaries,
+        ):
             if lbl not in filtered:
                 filtered.append(lbl)
         filtered = filter_chain_go_models(
-            filtered, go_models, key=key, retired=retired, profiles=profiles
+            filtered,
+            go_models,
+            key=key,
+            retired=retired,
+            profiles=profiles,
+            excluded_primaries=excluded_primaries,
         )
     return filtered
 

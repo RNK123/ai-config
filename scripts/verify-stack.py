@@ -478,7 +478,37 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
             else:
                 if go.get("pace_limited") is not False:
                     errors.append("under pace caps but pace_limited is not False")
-    return _fail(name, errors) if errors else _pass(name, "live env/opencode/cordis/quota invariants OK")
+    # --- dynamic-routes.json: must exist and contain populated live pools
+    dr_path = HOME / ".gemini/config/free-router/dynamic-routes.json"
+    if not dr_path.is_file():
+        errors.append(f"missing dynamic-routes.json: {dr_path}")
+    else:
+        try:
+            dr = json.loads(_read_text(dr_path))
+            if not isinstance(dr, dict):
+                raise ValueError("top level is not an object")
+        except Exception as exc:
+            errors.append(f"dynamic-routes.json corrupt/unparseable: {exc}"); dr = {}
+        if dr:
+            free_routes = dr.get("free_routes")
+            if not isinstance(free_routes, list) or not free_routes:
+                errors.append("dynamic-routes.json: free_routes missing or empty")
+            builtin_defaults = dr.get("builtin_agent_defaults")
+            if not isinstance(builtin_defaults, dict) or not builtin_defaults:
+                errors.append("dynamic-routes.json: builtin_agent_defaults missing or empty")
+            elif any(v is None or not str(v).strip() for v in builtin_defaults.values()):
+                errors.append("dynamic-routes.json: builtin_agent_defaults contains empty/null model")
+            go_active_cfg = isinstance(q_snap.get("opencode_go") if isinstance(q_snap, dict) else None, dict) and bool(
+                (q_snap.get("opencode_go") or {}) if isinstance(q_snap, dict) else False
+            )
+            if go_active_cfg:
+                has_go_pool = any(
+                    isinstance(dr.get(k), list) and len(dr[k]) > 0
+                    for k in ("go_off_quota", "go_eco", "go_pro")
+                )
+                if not has_go_pool:
+                    errors.append("dynamic-routes.json: all Go pools (go_off_quota/go_eco/go_pro) are empty while Go is active")
+    return _fail(name, errors) if errors else _pass(name, "live env/opencode/cordis/quota/dynamic-routes invariants OK")
 
 
 # ---------------------------------------------------------------------------
@@ -890,6 +920,7 @@ def check_security_and_timers() -> CheckResult:
         HOME / ".gemini" / "config" / "free-router" / "router-state.json",
         HOME / ".gemini" / "config" / "free-router" / "quota-state.json",
         HOME / ".gemini" / "config" / "free-router" / "opencode-cooldowns.json",
+        HOME / ".gemini" / "config" / "free-router" / "dynamic-routes.json",
         HOME / ".gemini" / "config" / "free-router" / "bench-results.json",
         HOME / ".gemini" / "config" / "free-router" / "bench-zen-results.json",
         HOME / ".gemini" / "config" / "free-router" / "sync.log",

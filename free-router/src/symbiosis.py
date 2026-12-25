@@ -410,6 +410,31 @@ def parse_demoted_models(
     return set(DEFAULT_DEMOTED_GO_MODELS) | user | data_driven
 
 
+def _evaluate_runtime_health(rh) -> tuple[float, bool, float, int, int, int]:
+    """Return (mult, degraded_flag, err_rate, total, streak, err_n) from a runtime_health row."""
+    if not isinstance(rh, dict):
+        return 1.0, False, 0.0, 0, 0, 0
+    total = int(rh.get("total", 0) or 0)
+    err_rate = float(rh.get("err_rate", 0.0) or 0.0)
+    streak = int(rh.get("fail_streak", 0) or 0)
+    err_n = int(rh.get("err", 0) or 0)
+    mult = 1.0
+    degraded_flag = False
+    if total >= 6 and err_rate >= 0.70:
+        mult = 0.35
+        degraded_flag = True
+    elif total >= 4 and err_rate > 0.25:
+        mult = max(0.55, 1.0 - (err_rate - 0.25) * 1.0)
+        degraded_flag = err_rate >= 0.65
+    if streak >= 3:
+        mult = min(mult, 0.60)
+        if streak >= 4:
+            degraded_flag = True
+            mult = min(mult, 0.40)
+    mult = max(0.05, min(1.0, mult))
+    return mult, degraded_flag, err_rate, total, streak, err_n
+
+
 def apply_runtime_reliability(profiles, runtime_health):
     degraded: dict[str, str] = {}
     for lbl, prof in profiles.items():
@@ -421,25 +446,7 @@ def apply_runtime_reliability(profiles, runtime_health):
         rh = runtime_health.get(lbl) if isinstance(runtime_health, dict) else None
         if not rh:
             continue
-        total = int(rh.get("total", 0))
-        err_rate = float(rh.get("err_rate", 0.0))
-        streak = int(rh.get("fail_streak", 0))
-        mult = 1.0
-        degraded_flag = False
-        if total >= 6 and err_rate >= 0.70:
-            mult = 0.35
-            degraded_flag = True
-        elif total >= 4 and err_rate > 0.25:
-            mult = max(0.55, 1.0 - (err_rate - 0.25) * 1.0)
-            degraded_flag = err_rate >= 0.65
-        else:
-            degraded_flag = False
-        if streak >= 3:
-            mult = min(mult, 0.60)
-            if streak >= 4:
-                degraded_flag = True
-                mult = min(mult, 0.40)
-        mult = max(0.05, min(1.0, mult))
+        mult, degraded_flag, err_rate, total, streak, err_n = _evaluate_runtime_health(rh)
         prof["runtime_reliability"] = round(mult, 3)
         prof["runtime_degraded"] = degraded_flag
         prof["runtime_err_rate"] = err_rate
@@ -452,8 +459,16 @@ def apply_runtime_reliability(profiles, runtime_health):
                 if key in prof and isinstance(prof[key], (int, float)):
                     prof[key] = prof[key] * mult
         if degraded_flag:
-            err_n = int(rh.get("err", 0))
             degraded[lbl] = f"err={err_n}/{total}({err_rate*100:.0f}%),streak={streak}"
+    # Also surface unbenchmarked models that are failing heavily in live router-state.json
+    # without mutating `profiles` with incomplete stub dicts.
+    if isinstance(runtime_health, dict):
+        for lbl, rh in runtime_health.items():
+            if lbl in profiles or not rh:
+                continue
+            _mult, degraded_flag, err_rate, total, streak, err_n = _evaluate_runtime_health(rh)
+            if degraded_flag:
+                degraded[lbl] = f"err={err_n}/{total}({err_rate*100:.0f}%),streak={streak}"
     return degraded
 
 
@@ -468,12 +483,14 @@ def select_dynamic_go_primaries(
     http_only=True,
     pub_scores=None,
     include_metered=True,
+    runtime_degraded=None,
 ):
     demoted = (
         parse_demoted_models(catalog=catalog, profiles=profiles, pub_scores=pub_scores, persist=False)
         if demoted is None
         else set(demoted)
     )
+    degraded_set = set(runtime_degraded) if runtime_degraded else set()
     go_models = (catalog or {}).get("go_models") or {}
     off_quota = []
     eco_pro = []
@@ -489,7 +506,7 @@ def select_dynamic_go_primaries(
     for lbl in orig_go or []:
         if not lbl.startswith("opencode-go/"):
             continue
-        if lbl in demoted:
+        if lbl in demoted or lbl in degraded_set:
             continue
         prof = profiles.get(lbl) or {}
         if prof.get("runtime_degraded"):
@@ -517,7 +534,7 @@ def select_dynamic_go_primaries(
     # Newly discovered or qualified live Go models (off_quota / eco / pro only)
     for mid, gm in go_models.items():
         lbl = f"opencode-go/{mid}"
-        if lbl in demoted or lbl in off_quota or lbl in eco_pro:
+        if lbl in demoted or lbl in degraded_set or lbl in off_quota or lbl in eco_pro:
             continue
         tier = gm.get("tier")
         allowed_tiers = ("off_quota", "eco", "pro") if include_metered else ("off_quota",)
@@ -820,8 +837,27 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
     return changes
 
 
-def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_path=DYNAMIC_ROUTES_PATH, dry_run=False):
+def _has_live_dynamic_routes(payload: Any) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    return any(
+        isinstance(payload.get(k), list) and len(payload[k]) > 0
+        for k in ("free_routes", "go_off_quota", "go_eco", "go_pro")
+    )
+
+
+def generate_dynamic_routes(
+    opencode_data,
+    meta,
+    profiles,
+    catalog,
+    *,
+    output_path=DYNAMIC_ROUTES_PATH,
+    dry_run=False,
+    runtime_degraded=None,
+):
     changes = []
+    degraded_set = set(runtime_degraded) if runtime_degraded else set()
     go_models = (catalog or {}).get("go_models") or {}
     # fallback to common defaults if empty
     if not go_models:
@@ -861,7 +897,7 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
         if m.get("deprecated"):
             continue
         prof = profiles.get(lbl) or {}
-        if prof.get("hard_dead") or prof.get("runtime_degraded"):
+        if lbl in degraded_set or prof.get("hard_dead") or prof.get("runtime_degraded"):
             continue
         if m.get("status") in ("unhealthy", "hard_dead"):
             continue
@@ -924,6 +960,8 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
         return base, lat
 
     def _is_healthy_pool_lbl(lbl):
+        if lbl in degraded_set:
+            return False
         prof = profiles.get(lbl) or {}
         if prof.get("hard_dead") or prof.get("runtime_degraded"):
             return False
@@ -1062,6 +1100,12 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
         if isinstance(d, list):
             return [strip(x) for x in d]
         return d
+    if existing is not None and _has_live_dynamic_routes(existing) and not _has_live_dynamic_routes(payload):
+        import sys as _sys
+        _sys.stderr.write(
+            f"[free-router] WARN: refusing to overwrite populated {output_path} with empty route pools\n"
+        )
+        return changes
     if existing is not None and strip(existing) == strip(payload):
         return changes
     changes.append("dynamic routes regenerated")

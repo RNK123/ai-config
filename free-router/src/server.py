@@ -471,6 +471,12 @@ def _run_opencode_once(
     raise RuntimeError(f"OpenCode ({model}) a terminé sans réponse (code {returncode}): {detail}")
 
 
+MCP_AGENT_DEFAULT_TIMEOUT_S = 160
+MCP_AGENT_MAX_TIMEOUT_S = 165
+CLI_AGENT_DEFAULT_TIMEOUT_S = 300
+CLI_AGENT_MAX_TIMEOUT_S = 600
+
+
 def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bool = False, timeout_override: int | None = None) -> tuple[str, str]:
     opencode_bin = cfg["OPENCODE_BIN"]
     if not Path(opencode_bin).is_file():
@@ -491,13 +497,6 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
             parts.append(content)
     prompt = "\n\n".join(parts)
 
-    per_attempt_timeout = max(10, int(timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "120") or "120"))
-    total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "145") or "145"))
-    min_remaining = min(
-        per_attempt_timeout,
-        max(8, int(cfg.get("DEEPSEEK_MIN_REMAINING_TIMEOUT", "18") or "18")),
-    )
-    deadline = time.monotonic() + total_timeout
     primary_models = [
         m.strip() for m in (cfg.get("OPENCODE_PRIMARY_MODELS") or "").split(",")
         if m.strip() and _is_opencode_model_allowed(m.strip(), cfg=cfg)
@@ -520,6 +519,31 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
                 seen.add(m)
                 plan.append((m, False, True))
 
+    cfg_min_remaining = max(8, int(cfg.get("DEEPSEEK_MIN_REMAINING_TIMEOUT", "18") or "18"))
+    if timeout_override is not None:
+        total_timeout = max(10, int(timeout_override))
+        min_remaining = min(cfg_min_remaining, max(8, total_timeout // 3))
+        if len(plan) >= 2:
+            # Reserve headroom (~40% and >= min_remaining) so one hung candidate cannot
+            # consume 100% of total_timeout and starve fallback candidates.
+            per_attempt_timeout = max(
+                min_remaining,
+                min(int(total_timeout * 0.60), total_timeout - min_remaining - 2),
+            )
+            per_attempt_timeout = max(10, min(per_attempt_timeout, total_timeout))
+        else:
+            per_attempt_timeout = total_timeout
+    else:
+        per_attempt_timeout = max(10, int(cfg.get("DEEPSEEK_TIMEOUT", "120") or "120"))
+        total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "145") or "145"))
+        min_remaining = min(per_attempt_timeout, cfg_min_remaining)
+        if len(plan) >= 2 and total_timeout > min_remaining + 10:
+            per_attempt_timeout = min(
+                per_attempt_timeout,
+                max(min_remaining, total_timeout - min_remaining - 2),
+            )
+    deadline = time.monotonic() + total_timeout
+
     errors = []
     for idx, (model, is_primary_slot, is_deferred_slot) in enumerate(plan):
         remaining = deadline - time.monotonic()
@@ -534,7 +558,8 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
                 model, is_primary_slot, cfg, allow_deferred=is_deferred_slot
             ):
                 continue
-        attempt_timeout = min(per_attempt_timeout, max(8, int(remaining)))
+        is_last = idx == len(plan) - 1
+        attempt_timeout = max(8, int(remaining)) if is_last else min(per_attempt_timeout, max(8, int(remaining)))
         oc_prov_slot = smart_router.provider_from_label(model)
         t0 = time.monotonic()
         try:
@@ -1847,7 +1872,10 @@ TOOLS = [
                 },
                 "timeout_seconds": {
                     "type": "integer",
-                    "description": "Max runtime in seconds (default 300, max 600).",
+                    "description": (
+                        "Max total runtime in seconds (MCP default 160, capped at 165 to stay below "
+                        "Antigravity's 180s MCP timeout; CLI `free-router agent` defaults to 300, max 600)."
+                    ),
                 },
             },
             "required": ["workspace_dir", "task"],
@@ -1856,7 +1884,7 @@ TOOLS = [
 ]
 
 
-def handle_tool_call(name: str, args: dict) -> dict:
+def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> dict:
     try:
         cfg = load_config()
         max_bytes = MAX_CONTEXT_BYTES_CLI if cfg["DEEPSEEK_BACKEND"].lower() == "opencode" else MAX_CONTEXT_BYTES_HTTP
@@ -1987,7 +2015,22 @@ def handle_tool_call(name: str, args: dict) -> dict:
             ws = Path(args["workspace_dir"]).expanduser().resolve()
             if not ws.is_dir():
                 raise RuntimeError(f"Répertoire introuvable: {ws}")
-            timeout_s = max(30, min(int(args.get("timeout_seconds", 300) or 300), 600))
+            if mcp_transport:
+                default_timeout = MCP_AGENT_DEFAULT_TIMEOUT_S
+                max_timeout = max(
+                    30,
+                    min(
+                        int(
+                            cfg.get("DEEPSEEK_MCP_AGENT_MAX_TIMEOUT", str(MCP_AGENT_MAX_TIMEOUT_S))
+                            or MCP_AGENT_MAX_TIMEOUT_S
+                        ),
+                        175,
+                    ),
+                )
+            else:
+                default_timeout = CLI_AGENT_DEFAULT_TIMEOUT_S
+                max_timeout = CLI_AGENT_MAX_TIMEOUT_S
+            timeout_s = max(30, min(int(args.get("timeout_seconds") or default_timeout), max_timeout))
             guardrails = (
                 "Mandatory constraints:\n"
                 "- Stay strictly inside the current workspace directory.\n"
@@ -2056,7 +2099,7 @@ def main() -> None:
             elif method == "tools/list":
                 send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
             elif method == "tools/call":
-                result = handle_tool_call(params.get("name", ""), params.get("arguments") or {})
+                result = handle_tool_call(params.get("name", ""), params.get("arguments") or {}, mcp_transport=True)
                 send({"jsonrpc": "2.0", "id": req_id, "result": result})
             else:
                 send(

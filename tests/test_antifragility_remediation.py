@@ -5,6 +5,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "free-router" / "src"))
@@ -261,6 +262,266 @@ class TestAntiFragilityRemediation(unittest.TestCase):
                 except Exception:
                     pass
             self.assertEqual(routes.read_text(), "ORIGINAL")
+
+    def test_dynamic_routes_refuses_to_overwrite_populated_with_empty(self):
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "dynamic-routes.json"
+            populated = {
+                "version": 1,
+                "generated_at": 1000.0,
+                "go_off_quota": ["opencode-go/beam-contributor"],
+                "go_eco": ["opencode-go/glm-5.3"],
+                "go_pro": [],
+                "go_reviewer": [],
+                "go_heavy": [],
+                "go_peak_multipliers": {},
+                "free_routes": ["inferaft/deepseek-v4.1-flash"],
+                "suggestion_pools": {"worker": ["opencode-go/beam-contributor"]},
+                "builtin_agent_defaults": {"default": "opencode-go/beam-contributor"},
+            }
+            out_path.write_text(json.dumps(populated))
+            changes = symbiosis.generate_dynamic_routes({}, {}, {}, {}, output_path=out_path)
+            self.assertEqual(changes, [])
+            after = json.loads(out_path.read_text())
+            self.assertEqual(after["free_routes"], ["inferaft/deepseek-v4.1-flash"])
+            self.assertEqual(after["go_off_quota"], ["opencode-go/beam-contributor"])
+
+    def test_call_opencode_decouples_attempt_timeout_and_allows_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "opencode"
+            fake_bin.write_text("#!/bin/sh\n")
+            fake_bin.chmod(0o755)
+            cfg = {
+                "OPENCODE_BIN": str(fake_bin),
+                "OPENCODE_PRIMARY_MODELS": "opencode-go/iceman-contributor-free,opencode-go/beam-contributor",
+                "OPENCODE_FALLBACK_MODELS": "",
+                "DEEPSEEK_SMART_ROUTING": "0",
+                "DEEPSEEK_MIN_REMAINING_TIMEOUT": "18",
+            }
+            seen_timeouts: list[tuple[str, int]] = []
+
+            def fake_run(_bin, model, _prompt, _cwd, _auto, timeout, cfg=None):
+                seen_timeouts.append((model, int(timeout)))
+                if model == "opencode-go/iceman-contributor-free":
+                    raise RuntimeError(f"Timeout OpenCode ({timeout}s) sur {model}.")
+                return "Recovered on fallback"
+
+            with mock.patch.object(server, "_run_opencode_once", side_effect=fake_run):
+                reply, used = server.call_opencode(
+                    [{"role": "user", "content": "fix it"}],
+                    cfg,
+                    cwd=td,
+                    auto_approve=True,
+                    timeout_override=160,
+                )
+            self.assertEqual(reply, "Recovered on fallback")
+            self.assertEqual(used, "opencode-go/beam-contributor")
+            self.assertEqual(len(seen_timeouts), 2)
+            # First attempt must be capped below total_timeout so fallback has ample headroom.
+            self.assertLessEqual(seen_timeouts[0][1], 100)
+            self.assertGreaterEqual(seen_timeouts[0][1], 60)
+
+            # Single candidate gets the full budget.
+            single_seen: list[int] = []
+            cfg_single = dict(cfg, OPENCODE_PRIMARY_MODELS="opencode-go/beam-contributor")
+            with mock.patch.object(
+                server,
+                "_run_opencode_once",
+                side_effect=lambda _b, _m, _p, _c, _a, t, cfg=None: (single_seen.append(int(t)) or "Solo OK"),
+            ):
+                reply2, used2 = server.call_opencode(
+                    [{"role": "user", "content": "solo"}],
+                    cfg_single,
+                    cwd=td,
+                    auto_approve=True,
+                    timeout_override=160,
+                )
+            self.assertEqual(reply2, "Solo OK")
+            self.assertEqual(used2, "opencode-go/beam-contributor")
+            self.assertGreaterEqual(single_seen[0], 155)
+
+    def test_free_agent_task_caps_mcp_timeout_below_180s_while_cli_keeps_300s(self):
+        with tempfile.TemporaryDirectory() as td:
+            captured: list[int] = []
+
+            def fake_call_opencode(_msgs, _cfg, cwd="", auto_approve=False, timeout_override=None):
+                captured.append(int(timeout_override))
+                return ("done", "opencode-go/beam-contributor")
+
+            with mock.patch.object(server, "load_config", return_value={"DEEPSEEK_BACKEND": "http"}), \
+                 mock.patch.object(server, "call_opencode", side_effect=fake_call_opencode):
+                res_mcp_def = server.handle_tool_call(
+                    "free_agent_task", {"workspace_dir": td, "task": "t1"}, mcp_transport=True
+                )
+                res_mcp_hi = server.handle_tool_call(
+                    "free_agent_task",
+                    {"workspace_dir": td, "task": "t2", "timeout_seconds": 300},
+                    mcp_transport=True,
+                )
+                res_cli_def = server.handle_tool_call(
+                    "free_agent_task", {"workspace_dir": td, "task": "t3"}, mcp_transport=False
+                )
+            self.assertFalse(res_mcp_def["isError"])
+            self.assertFalse(res_mcp_hi["isError"])
+            self.assertFalse(res_cli_def["isError"])
+            self.assertEqual(captured, [160, 165, 300])
+
+    def test_runtime_degraded_unbenchmarked_go_model_excluded_from_primaries_kept_in_fallbacks(self):
+        import go_sync
+
+        profiles: dict = {}
+        runtime_health = {
+            "opencode-go/iceman-contributor-free": {
+                "ok": 1,
+                "err": 11,
+                "total": 12,
+                "err_rate": 0.9167,
+                "fail_streak": 0,
+            },
+            "opencode-go/beam-contributor": {
+                "ok": 100,
+                "err": 1,
+                "total": 101,
+                "err_rate": 0.0099,
+                "fail_streak": 0,
+            },
+        }
+        degraded = symbiosis.apply_runtime_reliability(profiles, runtime_health)
+        self.assertIn("opencode-go/iceman-contributor-free", degraded)
+        self.assertNotIn("opencode-go/beam-contributor", degraded)
+        # Must NOT pollute profiles with incomplete stub dicts.
+        self.assertEqual(profiles, {})
+
+        go_models = {
+            "beam-contributor": {"tier": "off_quota", "apis": ["chat-completions"]},
+            "iceman-contributor-free": {"tier": "off_quota", "apis": ["chat-completions"]},
+            "glm-5.3": {"tier": "eco", "apis": ["chat-completions"]},
+        }
+        catalog = {"go_models": go_models}
+        selected = symbiosis.select_dynamic_go_primaries(
+            catalog,
+            profiles,
+            ["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"],
+            role="ask",
+            include_metered=False,
+            runtime_degraded=degraded,
+        )
+        self.assertEqual(selected, ["opencode-go/beam-contributor"])
+
+        prim = go_sync.apply_go_chain_policy(
+            "DEEPSEEK_ASK_PRIMARY",
+            ["groq/openai/gpt-oss-120b", "opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"],
+            go_models,
+            add_missing=True,
+            profiles=profiles,
+            excluded_primaries=degraded.keys(),
+        )
+        self.assertIn("opencode-go/beam-contributor", prim)
+        self.assertNotIn("opencode-go/iceman-contributor-free", prim)
+
+        # Fallback/models chains keep degraded model so it can still be probed and self-heal.
+        models = go_sync.apply_go_chain_policy(
+            "DEEPSEEK_ASK_MODELS",
+            ["groq/openai/gpt-oss-120b"],
+            go_models,
+            add_missing=True,
+            profiles=profiles,
+            excluded_primaries=degraded.keys(),
+        )
+        self.assertIn("opencode-go/iceman-contributor-free", models)
+
+        # Anti-emptying: if degraded model is the ONLY entry in a primary list, do not empty it.
+        solo_prim = go_sync.filter_chain_go_models(
+            ["opencode-go/iceman-contributor-free"],
+            {"iceman-contributor-free": {"tier": "off_quota", "apis": ["chat-completions"]}},
+            key="DEEPSEEK_ASK_PRIMARY",
+            excluded_primaries=degraded.keys(),
+        )
+        self.assertEqual(solo_prim, ["opencode-go/iceman-contributor-free"])
+
+        # Dynamic routes: excluded from suggestion_pools, kept in go_off_quota metadata.
+        with tempfile.TemporaryDirectory() as td:
+            out_path = Path(td) / "dynamic-routes.json"
+            symbiosis.generate_dynamic_routes(
+                {"model": "opencode-go/beam-contributor"},
+                {"inferaft/deepseek-v4.1-flash": {"paid": False}},
+                profiles,
+                catalog,
+                output_path=out_path,
+                runtime_degraded=degraded,
+            )
+            dr = json.loads(out_path.read_text())
+            self.assertIn("opencode-go/iceman-contributor-free", dr["go_off_quota"])
+            for ag, pool in dr["suggestion_pools"].items():
+                self.assertNotIn("opencode-go/iceman-contributor-free", pool, f"leaked into pool {ag}")
+
+    def test_verify_stack_catches_empty_dynamic_routes(self):
+        spec = importlib.util.spec_from_file_location("verify_stack", REPO_ROOT / "scripts" / "verify-stack.py")
+        vs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vs)
+        with tempfile.TemporaryDirectory() as td:
+            fake_home = Path(td)
+            (fake_home / ".gemini" / "config" / "free-router").mkdir(parents=True)
+            (fake_home / ".config" / "opencode").mkdir(parents=True)
+            (fake_home / ".gemini" / "config" / "free-router.env").write_text(
+                "DEEPSEEK_ASK_PRIMARY=opencode-go/beam-contributor\n"
+            )
+            (fake_home / ".config" / "opencode" / "opencode.json").write_text(
+                json.dumps({"model": "opencode-go/beam-contributor", "agent": {}})
+            )
+            (fake_home / ".gemini" / "config" / "free-router" / "quota-state.json").write_text(
+                json.dumps(
+                    {
+                        "opencode_go": {
+                            "fetched_at": 1700000000.0,
+                            "rolling": {"percent": 5},
+                            "weekly": {"percent": 10},
+                            "monthly": {"percent": 10},
+                            "monthly_pace_cap": 50,
+                            "weekly_pace_cap": 50,
+                            "pace_limited": False,
+                            "rate_limited": False,
+                            "mode": "normal",
+                        }
+                    }
+                )
+            )
+            dr_path = fake_home / ".gemini" / "config" / "free-router" / "dynamic-routes.json"
+            dr_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "go_off_quota": [],
+                        "go_eco": [],
+                        "go_pro": [],
+                        "free_routes": [],
+                        "builtin_agent_defaults": {},
+                    }
+                )
+            )
+            orig_home = vs.HOME
+            try:
+                vs.HOME = fake_home
+                res_bad = vs.check_live_config(policy, quota)
+                self.assertEqual(res_bad.status, "FAIL")
+                self.assertTrue(any("dynamic-routes.json" in d for d in res_bad.errors))
+
+                dr_path.write_text(
+                    json.dumps(
+                        {
+                            "version": 1,
+                            "go_off_quota": ["opencode-go/beam-contributor"],
+                            "go_eco": ["opencode-go/glm-5.3"],
+                            "go_pro": [],
+                            "free_routes": ["inferaft/deepseek-v4.1-flash"],
+                            "builtin_agent_defaults": {"default": "opencode-go/beam-contributor"},
+                        }
+                    )
+                )
+                res_ok = vs.check_live_config(policy, quota)
+                self.assertEqual(res_ok.status, "PASS", res_ok.errors)
+            finally:
+                vs.HOME = orig_home
 
 
 if __name__ == "__main__":

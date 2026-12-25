@@ -1966,6 +1966,25 @@ def _run_autoconfig_impl(
         new_lines: list[str] = []
         seen_keys: set[str] = set()
 
+        excluded_go_primaries: set[str] = set()
+        raw_demoted = env_kv.get("DEEPSEEK_DEMOTED_MODELS", "")
+        if raw_demoted:
+            excluded_go_primaries |= {x.strip() for x in raw_demoted.split(",") if x.strip()}
+        try:
+            import router as _ds_router
+            import symbiosis as _ds_symbiosis
+            rstate_path = h / ".gemini" / "config" / "free-router" / "router-state.json"
+            if rstate_path.is_file():
+                rh = _ds_router.get_runtime_health(window_days=3, state_path=rstate_path)
+                excluded_go_primaries |= set(_ds_symbiosis.apply_runtime_reliability({}, rh).keys())
+            dem_path = h / ".gemini" / "config" / "free-router" / "model-demotions.json"
+            if dem_path.is_file():
+                excluded_go_primaries |= _ds_symbiosis.parse_demoted_models(
+                    env_kv, state_path=dem_path, persist=False
+                )
+        except Exception:
+            pass
+
         for raw in env_lines:
             s = raw.strip()
             if not s or s.startswith("#") or "=" not in raw:
@@ -2026,6 +2045,7 @@ def _run_autoconfig_impl(
                     retired=retired_go,
                     add_missing=True,
                     profiles=bench_profiles,
+                    excluded_primaries=excluded_go_primaries,
                 )
                 drop_fn = (
                     versions.drop_superseded_for_add

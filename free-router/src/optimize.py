@@ -754,11 +754,12 @@ def optimize_configs(
     except Exception:
         oc_cat = {}
 
+    runtime_degraded: dict[str, str] = {}
     try:
         import router as ds_router
         import symbiosis as ds_symbiosis
         runtime_health = ds_router.get_runtime_health(window_days=3)
-        ds_symbiosis.apply_runtime_reliability(profiles, runtime_health)
+        runtime_degraded = ds_symbiosis.apply_runtime_reliability(profiles, runtime_health)
     except Exception:
         ds_symbiosis = None  # type: ignore[assignment]
 
@@ -867,6 +868,7 @@ def optimize_configs(
         if ds_symbiosis is not None
         else set()
     )
+    excluded_go_primaries = set(demoted_models) | set(runtime_degraded.keys())
 
     changes: list[str] = []
     new_env_lines: list[str] = []
@@ -919,11 +921,12 @@ def optimize_configs(
                     http_only=http_only,
                     pub_scores=pub_scores,
                     include_metered=False,
+                    runtime_degraded=runtime_degraded,
                 )
             else:
                 selected_go = [
                     g for g in orig_go
-                    if g not in demoted_models and common.is_go_off_quota(g)
+                    if g not in excluded_go_primaries and common.is_go_off_quota(g)
                 ]
             new_items = _merge_primary_go_models(
                 key,
@@ -951,6 +954,7 @@ def optimize_configs(
             retired=retired_go,
             add_missing=True,
             profiles=profiles,
+            excluded_primaries=excluded_go_primaries,
         )
 
         drop_fn = (
@@ -995,7 +999,16 @@ def optimize_configs(
         side: list[str] = []
         if ds_symbiosis is not None:
             side.extend(ds_symbiosis.heal_cordis_defaults(CORDIS_YML, meta, profiles, dry_run=is_dry_run))
-            side.extend(ds_symbiosis.generate_dynamic_routes(opencode_data, meta, profiles, oc_cat, dry_run=is_dry_run))
+            side.extend(
+                ds_symbiosis.generate_dynamic_routes(
+                    opencode_data,
+                    meta,
+                    profiles,
+                    oc_cat,
+                    dry_run=is_dry_run,
+                    runtime_degraded=runtime_degraded,
+                )
+            )
             side.extend(ds_symbiosis.regenerate_budget_models_skill(oc_cat, env_cfg, dry_run=is_dry_run))
         side.extend(
             routes_sync.align_routes_with_opencode(
