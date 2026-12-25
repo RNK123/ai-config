@@ -12,6 +12,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -877,6 +878,62 @@ def check_live_ping(enabled: bool, policy: Any | None) -> CheckResult:
     return _pass(name, f"live renewing-free ping OK via {model_used} (0 metered Go calls)")
 
 
+def check_security_and_timers() -> CheckResult:
+    """Verify 0600 permissions on sensitive live config/state files and systemd user timers."""
+    name = "permissions_and_timers"
+    errors: list[str] = []
+    sensitive_files = [
+        HOME / ".gemini" / "config" / "free-router.env",
+        HOME / ".gemini" / "config" / "mcp_config.json",
+        HOME / ".config" / "opencode" / "opencode.json",
+        HOME / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml",
+        HOME / ".gemini" / "config" / "free-router" / "router-state.json",
+        HOME / ".gemini" / "config" / "free-router" / "quota-state.json",
+        HOME / ".gemini" / "config" / "free-router" / "opencode-cooldowns.json",
+        HOME / ".gemini" / "config" / "free-router" / "bench-results.json",
+        HOME / ".gemini" / "config" / "free-router" / "bench-zen-results.json",
+        HOME / ".gemini" / "config" / "free-router" / "sync.log",
+        HOME / ".gemini" / "config" / "free-router" / "bench.log",
+    ]
+    checked_files = 0
+    for path in sensitive_files:
+        if not path.is_file():
+            continue
+        checked_files += 1
+        mode = path.stat().st_mode & 0o777
+        if mode & 0o077:
+            errors.append(f"overly permissive mode {oct(mode)} on {path} (expected 0o600)")
+
+    timers = ("free-router-sync.timer", "free-router-bench.timer", "ai-config-sync.timer")
+    timer_note = "timers skipped (no systemd user bus)"
+    systemctl = shutil.which("systemctl")
+    if systemctl:
+        probe = subprocess.run([systemctl, "--user", "is-system-running"], capture_output=True, text=True, check=False)
+        bus_ok = probe.returncode == 0 or probe.stdout.strip() in {"running", "degraded", "starting"}
+        if bus_ok:
+            enabled_count = 0
+            for timer in timers:
+                unit_file = HOME / ".config" / "systemd" / "user" / timer
+                if not unit_file.is_file():
+                    continue
+                res = subprocess.run(
+                    [systemctl, "--user", "is-enabled", timer],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                state = (res.stdout or res.stderr or "").strip()
+                if res.returncode != 0 or state != "enabled":
+                    errors.append(f"systemd user timer not enabled: {timer} (state={state or 'unknown'})")
+                else:
+                    enabled_count += 1
+            timer_note = f"{enabled_count}/{len(timers)} timers enabled"
+
+    if errors:
+        return _fail(name, errors)
+    return _pass(name, f"{checked_files} sensitive live file(s) 0600-safe; {timer_note}")
+
+
 # ---------------------------------------------------------------------------
 # CLI entrypoint
 # ---------------------------------------------------------------------------
@@ -902,6 +959,7 @@ def main(argv: list[str] | None = None) -> int:
         live_cfg_res,
         check_cross_layer(),
         check_parity(),
+        check_security_and_timers(),
         check_leak_scan(),
         check_live_ping(args.live_ping, policy),
     ]
