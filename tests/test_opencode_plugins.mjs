@@ -13,6 +13,7 @@ import { readQuotaPacing, NORMAL_PACING } from "../opencode/plugins/subagent-mod
 import {
   LatencyTracker,
   PRIMARY_MODEL_DIVERSITY_PENALTY,
+  adaptiveRankScore,
   rankAdaptiveRoutes,
 } from "../opencode/plugins/subagent-model-guard/adaptive-routes.ts"
 import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
@@ -1226,34 +1227,93 @@ describe("subagent-model-guard Zen free cooldown", () => {
     return { beforeHook }
   }
 
-  test("session.execution.failed FreeLimitGoActiveError cools Zen and reroutes the next Zen spawn", async (t) => {
-    const { beforeHook } = await setupGuard(t, {}, [
-      {
-        type: "session.execution.failed",
-        data: {
-          sessionID: "child_zen_1",
-          error: {
-            type: "provider.go-active",
-            status: 429,
-            retryAfterMs: 4111000,
-            message: "OpenCode Go is active...",
-            response: { body: "{\"error\":{\"type\":\"FreeLimitGoActiveError\"}}" },
+  test("session.execution.failed FreeLimitGoActiveError cools only that Zen model", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    const { beforeHook } = await setupGuard(
+      t,
+      { opencodeCooldownsPath: cooldownPath, routerStatePath: join(tmpDir, "router-state.json") },
+      [
+        {
+          type: "session.execution.failed",
+          data: {
+            sessionID: "child_zen_1",
+            model: "opencode/deepseek-v4.1-flash-free",
+            error: {
+              type: "provider.go-active",
+              status: 429,
+              retryAfterMs: 4111000,
+              message: "OpenCode Go is active...",
+              response: { body: "{\"error\":{\"type\":\"FreeLimitGoActiveError\"}}" },
+            },
           },
         },
-      },
-    ])
-    const event = {
+      ],
+    )
+    const cooled = {
       tool: "subagent",
       sessionID: "sess_zen_reroute",
       messageID: "m_zen_reroute",
       input: { agent: "worker", model: "opencode/deepseek-v4.1-flash-free" },
     }
-    await assert.doesNotReject(() => beforeHook(event))
-    assert.ok(event.input.model, "event.input.model must be rewritten by the auto-reroute")
-    assert.ok(
-      !event.input.model.startsWith("opencode/"),
-      `expected a non-Zen auto-reroute, got "${event.input.model}"`,
+    await assert.doesNotReject(() => beforeHook(cooled))
+    assert.ok(cooled.input.model, "event.input.model must be rewritten by the auto-reroute")
+    assert.notEqual(
+      cooled.input.model,
+      "opencode/deepseek-v4.1-flash-free",
+      `expected the cooled Zen model to be rerouted, got "${cooled.input.model}"`,
     )
+
+    const sibling = {
+      tool: "subagent",
+      sessionID: "sess_zen_sibling",
+      messageID: "m_zen_sibling",
+      input: { agent: "worker", model: "opencode/big-pickle" },
+    }
+    await assert.doesNotReject(() => beforeHook(sibling))
+    assert.equal(
+      sibling.input.model,
+      "opencode/big-pickle",
+      `other healthy Zen models must stay usable, got "${sibling.input.model}"`,
+    )
+
+    const disk = JSON.parse(readFileSync(cooldownPath, "utf8"))
+    assert.equal(disk.provider_cooldowns?.opencode, undefined)
+    const modelCd = disk.model_cooldowns?.["opencode/deepseek-v4.1-flash-free"]
+    assert.ok(modelCd, "failed Zen model must be recorded in model_cooldowns")
+    const remainingSec = modelCd.until - Math.floor(Date.now() / 1000)
+    assert.ok(remainingSec > 4000 && remainingSec < 4200, `expected ~4111s cooldown, got ${remainingSec}s`)
+    assert.ok(remainingSec < 12 * 3600, "go-active cooldown must not use a 12h floor")
+  })
+
+  test("FreeLimitGoActiveError without retryAfterMs falls back to ~75 minutes on that model only", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    await setupGuard(
+      t,
+      { opencodeCooldownsPath: cooldownPath, routerStatePath: join(tmpDir, "router-state.json") },
+      [
+        {
+          type: "session.execution.failed",
+          data: {
+            sessionID: "child_zen_fallback",
+            model: { providerID: "opencode", id: "hy4-flash-free" },
+            error: {
+              type: "provider.go-active",
+              status: 429,
+              message: "FreeLimitGoActiveError",
+              response: { body: "{\"error\":{\"type\":\"FreeLimitGoActiveError\"}}" },
+            },
+          },
+        },
+      ],
+    )
+    const disk = JSON.parse(readFileSync(cooldownPath, "utf8"))
+    assert.equal(disk.provider_cooldowns?.opencode, undefined)
+    const modelCd = disk.model_cooldowns?.["opencode/hy4-flash-free"]
+    assert.ok(modelCd, "fallback cooldown must be stored on the failed model")
+    const remainingSec = modelCd.until - Math.floor(Date.now() / 1000)
+    assert.ok(remainingSec > 70 * 60 && remainingSec <= 75 * 60 + 5, `expected ~75 min fallback, got ${remainingSec}s`)
   })
 
   test("conserve Go block never suggests Zen free routes while Zen is cooling down", async (t) => {
@@ -2154,6 +2214,34 @@ describe("subagent-model-guard adaptive routing", () => {
     assert.equal(routes.PRIMARY_ROUTES.includes("tokenlab/DeepSeek-V4-Flash"), false)
     assert.ok(routes.PRIMARY_ROUTES.includes("opencode-go/hy4-flash"))
     assert.ok(routes.MEGA_ROUTES.includes("opencode-go/subq-savant-1.5"))
+  })
+
+  test("goActive does not penalize healthy Zen free models, including big-pickle", () => {
+    const zenPool = [
+      "opencode/big-pickle",
+      "opencode/hy4-flash-free",
+      "opencode-go/hy4-flash",
+      "opencode-go/deepseek-v4.1-flash",
+      "opencode-go/beam-contributor",
+    ]
+    const ranked = rankAdaptiveRoutes(zenPool, { agent: "worker", mode: "normal", goActive: true })
+    assert.ok(ranked.indexOf("opencode/hy4-flash-free") < ranked.indexOf("opencode-go/hy4-flash"))
+    assert.ok(ranked.indexOf("opencode/big-pickle") < ranked.indexOf("opencode-go/hy4-flash"))
+    assert.ok(
+      adaptiveRankScore("opencode/big-pickle", { agent: "worker", mode: "normal", goActive: true }) <
+        adaptiveRankScore("opencode-go/hy4-flash", { agent: "worker", mode: "normal", goActive: true }),
+    )
+    assert.equal(
+      adaptiveRankScore("opencode/hy4-flash-free", { agent: "worker", mode: "normal", goActive: true }),
+      adaptiveRankScore("opencode/hy4-flash-free", { agent: "worker", mode: "normal", goActive: false }),
+    )
+    const conserve = rankAdaptiveRoutes(zenPool, {
+      agent: "worker",
+      mode: "conserve",
+      paceLimited: true,
+      goActive: true,
+    })
+    assert.ok(conserve.indexOf("opencode/hy4-flash-free") < conserve.indexOf("opencode-go/beam-contributor"))
   })
 
   test("primary-model diversity penalty is a moderate tie-breaker, not a hard ban", () => {

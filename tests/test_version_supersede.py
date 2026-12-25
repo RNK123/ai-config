@@ -485,6 +485,7 @@ class VersionSupersedeTests(unittest.TestCase):
             "OPENCODE_PRIMARY_MODELS",
             [
                 "opencode/nemotron-3.5-super-vl-free",
+                "opencode/big-pickle",
                 "opencode-go/beam-contributor",
                 "tokenlab/DeepSeek-V4.1-Flash",
             ],
@@ -495,18 +496,20 @@ class VersionSupersedeTests(unittest.TestCase):
             ["opencode-go/beam-contributor", "tokenlab/DeepSeek-V4.1-Flash"],
         )
         self.assertNotIn("opencode/nemotron-3.5-super-vl-free", primary)
+        self.assertNotIn("opencode/big-pickle", primary)
         model = go_sync.prefer_go_head_when_go_active(
             "OPENCODE_MODEL",
-            ["opencode/nemotron-3.5-super-vl-free", "tokenlab/DeepSeek-V4.1-Flash"],
+            ["opencode/big-pickle", "tokenlab/DeepSeek-V4.1-Flash"],
             go_active=True,
         )
         self.assertEqual(model, ["opencode-go/beam-contributor"])
         fallback = go_sync.prefer_go_head_when_go_active(
             "OPENCODE_FALLBACK_MODELS",
-            ["opencode/nemotron-3.5-super-vl-free", "tokenlab/DeepSeek-V4.1-Flash"],
+            ["opencode/nemotron-3.5-super-vl-free", "opencode/big-pickle", "tokenlab/DeepSeek-V4.1-Flash"],
             go_active=True,
         )
         self.assertIn("opencode/nemotron-3.5-super-vl-free", fallback)
+        self.assertIn("opencode/big-pickle", fallback)
 
     def test_templates_omit_regressed_older_and_zen_primary(self) -> None:
         repo = Path(__file__).resolve().parents[1]

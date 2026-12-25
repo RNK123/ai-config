@@ -127,7 +127,7 @@ const MAX_OVERLOAD_COOLDOWN_MS = 600_000
 const OVERLOAD_RETRY_DELAY_MS = 250
 const HARD_LIMIT_DEFAULT_MS = 3_600_000
 const APINEX_402_COOLDOWN_MS = 18 * 3_600_000
-const ZEN_GO_ACTIVE_RECHECK_MS = 12 * 3_600_000
+const ZEN_GO_ACTIVE_FALLBACK_MS = 75 * 60_000
 const MODEL_UNAVAILABLE_COOLDOWN_MS = 21_600_000
 const GROQ_SHORT_LIMIT_DEFAULT_MS = 60_000
 const MAX_TRACKED_SESSIONS = 500
@@ -281,58 +281,35 @@ function getRegistryState(shared: boolean): SharedRegistryState {
   return state
 }
 
-function detectZenFreeLimitError(err: any, childProvider?: string): { retryAfterMs: number; reason: string } | null {
+function detectZenFreeLimitError(
+  err: any,
+  childProvider?: string,
+): { retryAfterMs: number; reason: string; goActive: boolean } | null {
   if (!err) return null
-  const chunks: string[] = []
-  let status: number | undefined
-  let retryAfterMs: number | undefined
-  let cur: any = err
-  for (let depth = 0; depth < 4 && cur; depth++) {
-    if (typeof cur === "string") {
-      chunks.push(cur)
-      break
-    }
-    if (typeof cur !== "object") break
-    for (const k of ["type", "name", "code", "reason", "message"]) {
-      if (typeof cur[k] === "string" && cur[k]) chunks.push(cur[k])
-    }
-    if (typeof cur.status === "number") status = status ?? cur.status
-    if (typeof cur.statusCode === "number") status = status ?? cur.statusCode
-    if (typeof cur.retryAfterMs === "number" && Number.isFinite(cur.retryAfterMs) && cur.retryAfterMs > 0) {
-      retryAfterMs = retryAfterMs ?? cur.retryAfterMs
-    }
-    if (cur.response && typeof cur.response === "object") {
-      if (typeof cur.response.body === "string" && cur.response.body) chunks.push(cur.response.body)
-      if (typeof cur.response.status === "number") status = status ?? cur.response.status
-    }
-    cur = cur.cause ?? cur.error
-  }
-  const combined = chunks.join(" | ").toLowerCase()
-  const isGoActiveZenLimit =
-    combined.includes("provider.go-active") ||
-    combined.includes("freelimitgoactiveerror") ||
-    combined.includes("free usage limit reached")
+  const { combined, status, retryAfterMs } = collectErrorSignals(err)
+  const low = combined.toLowerCase()
+  const isGoActiveZenLimit = low.includes("provider.go-active") || low.includes("freelimitgoactiveerror")
   const isZenProviderLimit =
     childProvider === "opencode" &&
     (status === 429 ||
-      combined.includes("daily token limit reached") ||
-      combined.includes("quotaexceeded") ||
-      combined.includes("rate limit") ||
-      combined.includes("too many requests"))
+      low.includes("daily token limit reached") ||
+      low.includes("quotaexceeded") ||
+      low.includes("rate limit") ||
+      low.includes("too many requests") ||
+      low.includes("free usage limit reached") ||
+      low.includes("freeusagelimiterror"))
   if (!isGoActiveZenLimit && !isZenProviderLimit) return null
-  if (retryAfterMs === undefined) {
-    const m = combined.match(/retryafterms["']?\s*[:=]\s*(\d+)/)
-    if (m) retryAfterMs = Number(m[1])
-  }
   const serverMs =
     retryAfterMs !== undefined && Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? Math.round(retryAfterMs) : 0
   const clampedMs = isGoActiveZenLimit
-    ? Math.max(serverMs, ZEN_GO_ACTIVE_RECHECK_MS)
+    ? serverMs > 0
+      ? serverMs
+      : ZEN_GO_ACTIVE_FALLBACK_MS
     : serverMs > 0
       ? Math.max(MIN_ZEN_COOLDOWN_MS, serverMs)
       : DEFAULT_ZEN_COOLDOWN_MS
   const reason = isGoActiveZenLimit ? "provider.go-active / FreeLimitGoActiveError" : "opencode-zen-429"
-  return { retryAfterMs: clampedMs, reason }
+  return { retryAfterMs: clampedMs, reason, goActive: isGoActiveZenLimit }
 }
 
 function parseDurationToMs(raw: string): number | undefined {
@@ -538,7 +515,13 @@ function classifyRetryError(err: any, route: ParsedRoute): RetryErrorClass | nul
   }
   const zen = detectZenFreeLimitError(err, route.provider)
   if (zen) {
-    return { kind: "hard", providerWide: true, coolMeteredGo: false, reason: zen.reason, retryAfterMs: zen.retryAfterMs }
+    return {
+      kind: "hard",
+      providerWide: !zen.goActive,
+      coolMeteredGo: false,
+      reason: zen.reason,
+      retryAfterMs: zen.retryAfterMs,
+    }
   }
   if (is402) {
     const accountLevel =
@@ -864,13 +847,13 @@ export default {
 
     function resolveHardCooldownMs(classified: RetryErrorClass, route: ParsedRoute, err: any, now = Date.now()): number {
       const serverMs = classified.retryAfterMs > 0 ? classified.retryAfterMs : 0
-      if (serverMs > 0 && classified.reason !== "provider.go-active / FreeLimitGoActiveError") return serverMs
+      if (classified.reason === "provider.go-active / FreeLimitGoActiveError") {
+        return serverMs > 0 ? serverMs : ZEN_GO_ACTIVE_FALLBACK_MS
+      }
+      if (serverMs > 0) return serverMs
       const pacing = currentPacing()
       const hint = `${classified.reason} ${collectErrorSignals(err).combined}`
       const knownMs = knownResetMsForProvider(pacing, route.provider, now, hint)
-      if (classified.reason === "provider.go-active / FreeLimitGoActiveError") {
-        return Math.max(serverMs, knownMs, pacing.goActive ? ZEN_GO_ACTIVE_RECHECK_MS : DEFAULT_ZEN_COOLDOWN_MS)
-      }
       if (knownMs > 0) return knownMs
       if (classified.reason === "groq-short-limit") return serverMs || GROQ_SHORT_LIMIT_DEFAULT_MS
       if (classified.reason === "http_402" && route.provider === "apinex") return APINEX_402_COOLDOWN_MS
@@ -2681,11 +2664,13 @@ export default {
           const actId = childToActive.get(sessionID)
           const actEntry = actId ? active.find((e) => e.id === actId) : undefined
           const failErr = data?.error ?? event?.error
-          const zenErr = detectZenFreeLimitError(failErr, actEntry?.provider)
-          if (zenErr) {
+          const failedRoute = parseRoute(actEntry?.route) ?? parseRoute(data?.model ?? event?.model)
+          const zenErr = detectZenFreeLimitError(failErr, actEntry?.provider ?? failedRoute?.provider)
+          if (zenErr?.goActive) {
+            if (failedRoute) recordModelCooldown(failedRoute.key, zenErr.retryAfterMs, zenErr.reason)
+          } else if (zenErr) {
             recordZenCooldown(zenErr.retryAfterMs, zenErr.reason)
           }
-          const failedRoute = parseRoute(actEntry?.route) ?? parseRoute(data?.model ?? event?.model)
           if (failedRoute) {
             const classified = classifyRetryError(failErr, failedRoute)
             if (classified?.kind === "transient") {
