@@ -494,6 +494,81 @@
       color: var(--tx-2);
     }
     .legend-item { display: inline-flex; align-items: center; gap: 5px; }
+    .chart-controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .src-ag { color: #38bdf8; }
+    .src-oc { color: #34d399; }
+    .pill.src-ag { background: rgba(56, 189, 248, 0.14); color: #38bdf8; }
+    .pill.src-oc { background: rgba(52, 211, 153, 0.14); color: #34d399; }
+    [data-theme="light"] .src-ag,
+    [data-theme="light"] .pill.src-ag { color: #0284c7; }
+    [data-theme="light"] .src-oc,
+    [data-theme="light"] .pill.src-oc { color: #059669; }
+    [data-theme="light"] .pill.src-ag { background: rgba(2, 132, 199, 0.11); }
+    [data-theme="light"] .pill.src-oc { background: rgba(5, 150, 105, 0.11); }
+    .src-split { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+    .src-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+    .src-bar {
+      display: flex;
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--bg-3);
+    }
+    .src-bar-ag { background: #38bdf8; height: 100%; }
+    .src-bar-oc { background: #34d399; height: 100%; }
+    .day-table-wrap { overflow-x: auto; margin-top: 2px; }
+    .day-table { width: 100%; border-collapse: collapse; table-layout: auto; }
+    .day-table th, .day-table td {
+      padding: 8px 8px;
+      text-align: left;
+      border-bottom: 1px solid var(--bd-2);
+      vertical-align: middle;
+      cursor: default;
+    }
+    .day-table th {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--tx-3);
+      background: transparent;
+    }
+    .day-table th.num, .day-table td.num { text-align: right; }
+    .day-row { cursor: pointer; }
+    .day-row:hover, .day-row.open { background: color-mix(in srgb, var(--bg-3) 55%, transparent); }
+    .day-origin { display: flex; flex-direction: column; gap: 5px; min-width: 120px; }
+    .day-origin-pills { display: flex; flex-wrap: wrap; gap: 4px; }
+    .mini-src-bar {
+      display: flex;
+      width: 100%;
+      max-width: 140px;
+      height: 5px;
+      border-radius: 999px;
+      overflow: hidden;
+      background: var(--bg-3);
+    }
+    .day-detail td {
+      background: var(--bg-3);
+      padding: 8px 10px 10px;
+    }
+    .day-detail-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+    }
+    .day-detail-k { font-size: 11px; font-weight: 700; color: var(--tx-3); text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 4px; }
+    .day-foot {
+      font-size: 11px;
+      color: var(--tx-3);
+      line-height: 1.4;
+    }
 
     /* Filters & Models Table */
     .quick-pills {
@@ -769,6 +844,8 @@
       .col-model { width: 50%; }
       .col-calls { width: 25%; }
       .col-recent { width: 25%; }
+      .day-table th, .day-table td { padding: 7px 6px; font-size: 12px; }
+      .chart-controls { justify-content: flex-start; }
     }
   </style>
 </head>
@@ -802,6 +879,9 @@ const state = {
   showFallbacks: false,
   showUnconfigured: false,
   chartMetric: "req", // req | tok
+  chartSource: "all", // all | antigravity | opencode
+  chartStack: "source", // source | provider
+  expandedDay: "",
   busyRefresh: false,
   busyReset: false,
   lastClientSyncMs: 0,
@@ -846,6 +926,17 @@ function fmtCompact(n) {
   if (!Number.isFinite(v)) return "0";
   if (Math.abs(v) >= 1e6) return `${(v / 1e6).toFixed(2).replace(".", ",")} M`;
   if (Math.abs(v) >= 1e3) return `${(v / 1e3).toFixed(1).replace(".", ",")} k`;
+  return String(Math.round(v));
+}
+
+function fmtCompactUsage(n) {
+  const v = Number(n);
+  if (!Number.isFinite(v)) return "0";
+  if (Math.abs(v) >= 1e6) {
+    const txt = (v / 1e6).toFixed(1).replace(".", ",").replace(/,0$/, "");
+    return `${txt} M`;
+  }
+  if (Math.abs(v) >= 1e3) return `${Math.round(v / 1e3)} k`;
   return String(Math.round(v));
 }
 
@@ -897,6 +988,64 @@ function fmtShortDay(iso) {
   const d = parseInt(parts[2], 10);
   const m = parseInt(parts[1], 10) - 1;
   return `${d} ${MONTHS_FR[m] || parts[1]}`;
+}
+
+function shiftIsoDay(iso, delta) {
+  if (!iso || typeof iso !== "string") return "";
+  const parts = iso.split("-").map((x) => parseInt(x, 10));
+  if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return "";
+  const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + delta));
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, "0");
+  const d = String(dt.getUTCDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+function fmtDayLabel(iso, todayIso) {
+  const short = fmtShortDay(iso);
+  if (!iso) return "";
+  if (todayIso && iso === todayIso) return `Aujourd'hui · ${short}`;
+  if (todayIso && iso === shiftIsoDay(todayIso, -1)) return `Hier · ${short}`;
+  return short;
+}
+
+const SOURCE_META = {
+  antigravity: { id: "antigravity", label: "Antigravity", color: "#38bdf8" },
+  opencode: { id: "opencode", label: "OpenCode", color: "#34d399" },
+};
+
+function usageTok(row) {
+  return (Number(row?.in_tok) || 0) + (Number(row?.out_tok) || 0);
+}
+
+function sourceSlice(day, source) {
+  const by = day?.by_source || {};
+  if (source === "antigravity" || source === "opencode") return by[source] || {};
+  return day || {};
+}
+
+function filteredDayView(day, source) {
+  const slice = sourceSlice(day, source);
+  if (source === "all") {
+    return {
+      req: Number(day?.req) || 0,
+      ok: Number(day?.ok) || 0,
+      err: Number(day?.err) || 0,
+      in_tok: Number(day?.in_tok) || 0,
+      out_tok: Number(day?.out_tok) || 0,
+      by_provider: day?.by_provider || {},
+      by_source: day?.by_source || {},
+    };
+  }
+  return {
+    req: Number(slice.req) || 0,
+    ok: Number(slice.ok) || 0,
+    err: Number(slice.err) || 0,
+    in_tok: Number(slice.in_tok) || 0,
+    out_tok: Number(slice.out_tok) || 0,
+    by_provider: slice.by_provider || {},
+    by_source: day?.by_source || {},
+  };
 }
 
 function translateReason(raw) {
@@ -1285,18 +1434,121 @@ function renderProviderCard(p, maxToday) {
     </div>`;
 }
 
-function renderHistoryChart(history, provMap) {
+function renderTodaySourceSplit(summary) {
+  const by = summary?.by_source;
+  if (!by || typeof by !== "object") return "";
+  const ag = by.antigravity || {};
+  const oc = by.opencode || {};
+  const agReq = Number(ag.req) || 0;
+  const ocReq = Number(oc.req) || 0;
+  const total = agReq + ocReq;
+  const agPct = total > 0 ? (agReq / total) * 100 : 0;
+  const ocPct = total > 0 ? (ocReq / total) * 100 : 0;
+  return `
+    <div class="src-split" aria-label="Répartition Antigravity et OpenCode aujourd'hui">
+      <div class="src-pills">
+        <span class="pill src-ag num">Antigravity · ${fmtInt(agReq)} req · ${fmtCompactUsage(usageTok(ag))} tok</span>
+        <span class="pill src-oc num">OpenCode · ${fmtInt(ocReq)} req · ${fmtCompactUsage(usageTok(oc))} tok</span>
+      </div>
+      ${total > 0 ? `<div class="src-bar" title="Antigravity ${agPct.toFixed(0)}% · OpenCode ${ocPct.toFixed(0)}%"><div class="src-bar-ag" style="width:${agPct.toFixed(1)}%"></div><div class="src-bar-oc" style="width:${ocPct.toFixed(1)}%"></div></div>` : ""}
+    </div>`;
+}
+
+function renderOriginCell(day) {
+  const ag = day?.by_source?.antigravity || {};
+  const oc = day?.by_source?.opencode || {};
+  const agReq = Number(ag.req) || 0;
+  const ocReq = Number(oc.req) || 0;
+  const total = agReq + ocReq;
+  const agPct = total > 0 ? Math.round((agReq / total) * 100) : 0;
+  const ocPct = total > 0 ? Math.max(0, 100 - agPct) : 0;
+  return `
+    <div class="day-origin">
+      ${total > 0 ? `<div class="mini-src-bar" title="Antigravity ${agPct}% · OpenCode ${ocPct}%"><div class="src-bar-ag" style="width:${agPct}%"></div><div class="src-bar-oc" style="width:${ocPct}%"></div></div>` : ""}
+      <div class="day-origin-pills">
+        <span class="pill src-ag num">AG ${fmtInt(agReq)}${total > 0 ? ` · ${agPct}%` : ""}</span>
+        <span class="pill src-oc num">OC ${fmtInt(ocReq)}${total > 0 ? ` · ${ocPct}%` : ""}</span>
+      </div>
+    </div>`;
+}
+
+function renderDayProviderDetail(day, provMap, source = "all") {
+  const sources = source === "antigravity" || source === "opencode" ? [source] : ["antigravity", "opencode"];
+  const blocks = sources.map((src) => {
+    const slice = day?.by_source?.[src] || {};
+    const rows = Object.entries(slice.by_provider || {})
+      .sort((a, b) => (Number(b[1]?.req) || 0) - (Number(a[1]?.req) || 0))
+      .slice(0, 5);
+    const meta = SOURCE_META[src];
+    return `
+      <div>
+        <div class="day-detail-k">${esc(meta.label)}</div>
+        ${rows.length ? rows.map(([pid, row]) => `
+          <div class="tt-row num">
+            <span><span class="dot" style="background:${esc(provMap[pid]?.accent || meta.color)};margin-right:4px"></span>${esc(provMap[pid]?.name || pid)}</span>
+            <span>${fmtInt(row.req)} req · ${fmtCompactUsage(usageTok(row))} tok</span>
+          </div>`).join("") : `<div class="dim">Aucune requête</div>`}
+      </div>`;
+  });
+  return `<div class="day-detail-grid">${blocks.join("")}</div>`;
+}
+
+function renderDailyUsageTable(history, provMap, todayIso) {
+  const source = state.chartSource;
+  const rows = [...(history || [])]
+    .reverse()
+    .map((day) => ({ day, view: filteredDayView(day, source) }))
+    .filter(({ view }) => (view.req || 0) > 0 || usageTok(view) > 0);
+  if (!rows.length) {
+    return `<div class="empty" style="padding:12px 0">Aucun jour avec activité pour ce filtre.</div>`;
+  }
+  return `
+    <div class="day-table-wrap">
+      <table class="day-table" aria-label="Détail par jour">
+        <thead>
+          <tr>
+            <th>Jour</th>
+            <th>Origine</th>
+            <th class="num">Requêtes</th>
+            <th class="num">Tokens</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${rows.map(({ day, view }) => {
+            const open = state.expandedDay === day.day;
+            const tok = usageTok(view);
+            const err = Number(view.err) || 0;
+            return `
+              <tr class="day-row ${open ? "open" : ""}" data-expand-day="${esc(day.day)}" tabindex="0" aria-expanded="${open ? "true" : "false"}">
+                <td>${esc(fmtDayLabel(day.day, todayIso))}</td>
+                <td>${source === "all" ? renderOriginCell(day) : `<span class="pill ${source === "antigravity" ? "src-ag" : "src-oc"}">${esc(SOURCE_META[source]?.label || source)}</span>`}</td>
+                <td class="num">${fmtInt(view.req)}${err > 0 ? ` <span class="err-tx">· ${fmtInt(err)} err</span>` : ""}</td>
+                <td class="num" title="Entrée ${fmtInt(view.in_tok)} · Sortie ${fmtInt(view.out_tok)}">${tok > 0 ? fmtCompactUsage(tok) : "—"}</td>
+              </tr>
+              ${open ? `<tr class="day-detail"><td colspan="4">${renderDayProviderDetail(day, provMap, source)}</td></tr>` : ""}`;
+          }).join("")}
+        </tbody>
+      </table>
+    </div>`;
+}
+
+function renderHistoryChart(history, provMap, todayIso) {
   const days = history || [];
   const isTok = state.chartMetric === "tok";
-  const dayVal = (d) => isTok ? (d.in_tok || 0) + (d.out_tok || 0) : (d.req || 0);
-  const provVal = (row) => isTok ? (row?.in_tok || 0) + (row?.out_tok || 0) : (row?.req || 0);
+  const source = state.chartSource;
+  const stackBySource = source === "all" && state.chartStack === "source";
+  const views = days.map((d) => filteredDayView(d, source));
+  const dayVal = (d) => isTok ? usageTok(d) : (Number(d.req) || 0);
+  const provVal = (row) => isTok ? usageTok(row) : (Number(row?.req) || 0);
 
-  const total14 = days.reduce((a, d) => a + dayVal(d), 0);
-  const maxDay = Math.max(1, ...days.map(dayVal));
+  const total14 = views.reduce((a, d) => a + dayVal(d), 0);
+  const maxDay = Math.max(1, ...views.map(dayVal));
   const usedProvs = new Set();
-  for (const d of days) {
-    for (const [k, row] of Object.entries(d.by_provider || {})) {
-      if (provVal(row) > 0) usedProvs.add(k);
+  if (!stackBySource) {
+    for (const d of views) {
+      for (const [k, row] of Object.entries(d.by_provider || {})) {
+        if (provVal(row) > 0) usedProvs.add(k);
+      }
     }
   }
   const provOrder = [...usedProvs];
@@ -1312,29 +1564,53 @@ function renderHistoryChart(history, provMap) {
           <div class="card-title">Activité sur 14 jours</div>
           <div class="card-sub num">${isTok ? `${fmtCompact(total14)} tokens` : `${fmtInt(total14)} requêtes`} au total · pic ${isTok ? fmtCompact(maxDay) : fmtInt(maxDay)}/jour</div>
         </div>
-        <div class="seg" role="group" aria-label="Métrique du graphique">
-          <button type="button" class="seg-btn ${!isTok ? "active" : ""}" data-chart-metric="req">Requêtes</button>
-          <button type="button" class="seg-btn ${isTok ? "active" : ""}" data-chart-metric="tok">Tokens</button>
+        <div class="chart-controls">
+          <div class="seg" role="group" aria-label="Filtrer par origine">
+            <button type="button" class="seg-btn ${source === "all" ? "active" : ""}" data-chart-source="all">Tout</button>
+            <button type="button" class="seg-btn ${source === "antigravity" ? "active" : ""}" data-chart-source="antigravity">Antigravity</button>
+            <button type="button" class="seg-btn ${source === "opencode" ? "active" : ""}" data-chart-source="opencode">OpenCode</button>
+          </div>
+          <div class="seg" role="group" aria-label="Métrique du graphique">
+            <button type="button" class="seg-btn ${!isTok ? "active" : ""}" data-chart-metric="req">Requêtes</button>
+            <button type="button" class="seg-btn ${isTok ? "active" : ""}" data-chart-metric="tok">Tokens</button>
+          </div>
+          ${source === "all" ? `
+            <div class="seg" role="group" aria-label="Empilement du graphique">
+              <button type="button" class="seg-btn ${state.chartStack === "source" ? "active" : ""}" data-chart-stack="source">Par source</button>
+              <button type="button" class="seg-btn ${state.chartStack === "provider" ? "active" : ""}" data-chart-stack="provider">Par provider</button>
+            </div>` : ""}
         </div>
       </div>
       ${total14 === 0 ? `<div class="empty" style="padding:18px 0">Aucune activité enregistrée sur les 14 derniers jours.</div>` : `
         <div class="chart-wrap">
           <div class="chart-bars">
             ${days.map((d, idx) => {
-              const val = dayVal(d);
+              const view = views[idx];
+              const val = dayVal(view);
               if (val <= 0) {
                 return `<div class="day-col" data-day-idx="${idx}"><div class="bar-empty"></div></div>`;
               }
               const hPct = Math.max(5, Math.round((val / maxDay) * 100));
-              const segs = provOrder
-                .map((pid) => {
-                  const v = provVal(d.by_provider?.[pid]);
+              let segs = "";
+              if (stackBySource) {
+                segs = ["antigravity", "opencode"].map((src) => {
+                  const slice = d.by_source?.[src] || {};
+                  const v = isTok ? usageTok(slice) : (Number(slice.req) || 0);
                   if (v <= 0) return "";
                   const share = (v / val) * 100;
-                  const color = provMap[pid]?.accent || "#6366f1";
-                  return `<div class="bar-seg" style="height:${share.toFixed(1)}%;background:${esc(color)}"></div>`;
-                })
-                .join("");
+                  return `<div class="bar-seg" style="height:${share.toFixed(1)}%;background:${esc(SOURCE_META[src].color)}"></div>`;
+                }).join("");
+              } else {
+                segs = provOrder
+                  .map((pid) => {
+                    const v = provVal(view.by_provider?.[pid]);
+                    if (v <= 0) return "";
+                    const share = (v / val) * 100;
+                    const color = provMap[pid]?.accent || "#6366f1";
+                    return `<div class="bar-seg" style="height:${share.toFixed(1)}%;background:${esc(color)}"></div>`;
+                  })
+                  .join("");
+              }
               return `<div class="day-col" data-day-idx="${idx}"><div class="bar-stack" style="height:${hPct}%">${segs}</div></div>`;
             }).join("")}
           </div>
@@ -1344,15 +1620,22 @@ function renderHistoryChart(history, provMap) {
             <span>${esc(lastDay)}</span>
           </div>
         </div>
-        ${provOrder.length ? `
+        ${stackBySource ? `
+          <div class="legend">
+            <span class="legend-item"><span class="dot" style="background:${esc(SOURCE_META.antigravity.color)}"></span><span>Antigravity</span></span>
+            <span class="legend-item"><span class="dot" style="background:${esc(SOURCE_META.opencode.color)}"></span><span>OpenCode</span></span>
+          </div>` : (provOrder.length ? `
           <div class="legend">
             ${provOrder.map((pid) => `
               <span class="legend-item">
                 <span class="dot" style="background:${esc(provMap[pid]?.accent || "#6366f1")}"></span>
                 <span>${esc(provMap[pid]?.name || pid)}</span>
               </span>`).join("")}
-          </div>` : ""}
+          </div>` : "")}
       `}
+      <div class="card-title" style="font-size:12.5px;margin-top:4px">Détail par jour</div>
+      ${renderDailyUsageTable(days, provMap, todayIso)}
+      <div class="day-foot">Les jours OpenCode suivent l'heure locale (Europe/Paris) ; l'historique Antigravity (free-router) est découpé en jours UTC.</div>
     </div>`;
 }
 
@@ -1388,7 +1671,7 @@ function renderProvidersView(snap) {
     ${configured.length
       ? `<div class="prov-grid">${configured.map((p) => renderProviderCard(p, maxToday)).join("")}</div>`
       : `<div class="card"><div class="empty">Aucun provider configuré. Ajoutez vos clés dans <span class="mono">~/.gemini/config/free-router.env</span>.</div></div>`}
-    ${renderHistoryChart(snap.history, provMap)}
+    ${renderHistoryChart(snap.history, provMap, (snap.history || []).slice(-1)[0]?.day || snap.today)}
     ${state.showUnconfigured && unconfigured.length ? renderUnconfiguredPanel(unconfigured) : ""}
     <div class="footer-bar">
       <div>
@@ -1788,6 +2071,7 @@ function render() {
           <span>· ${s.active_today_providers || 0}/${s.configured_providers || 0} APIs</span>
           ${activeCds > 0 ? `<button type="button" class="pill warn clickable" id="kpi-cd">${activeCds} en pause</button>` : ""}
         </div>
+        ${renderTodaySourceSplit(s)}
       </div>
       <div class="stat">
         <div class="stat-label">Quotas en direct</div>
@@ -1855,6 +2139,42 @@ function bindEvents(snap) {
       if (m && m !== state.chartMetric) {
         state.chartMetric = m;
         render();
+      }
+    });
+  });
+
+  rootEl.querySelectorAll("[data-chart-source]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const src = btn.dataset.chartSource;
+      if (src && src !== state.chartSource) {
+        state.chartSource = src;
+        state.expandedDay = "";
+        render();
+      }
+    });
+  });
+
+  rootEl.querySelectorAll("[data-chart-stack]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const stack = btn.dataset.chartStack;
+      if (stack && stack !== state.chartStack) {
+        state.chartStack = stack;
+        render();
+      }
+    });
+  });
+
+  const toggleDay = (day) => {
+    if (!day) return;
+    state.expandedDay = state.expandedDay === day ? "" : day;
+    render();
+  };
+  rootEl.querySelectorAll("[data-expand-day]").forEach((row) => {
+    row.addEventListener("click", () => toggleDay(row.dataset.expandDay || ""));
+    row.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleDay(row.dataset.expandDay || "");
       }
     });
   });
@@ -1939,15 +2259,21 @@ function bindEvents(snap) {
     const day = (snap.history || [])[idx];
     if (!day) return;
     col.addEventListener("mouseenter", (e) => {
-      const tok = (day.in_tok || 0) + (day.out_tok || 0);
-      const topProvs = Object.entries(day.by_provider || {})
+      const view = filteredDayView(day, state.chartSource);
+      const tok = usageTok(view);
+      const ag = day.by_source?.antigravity || {};
+      const oc = day.by_source?.opencode || {};
+      const topProvs = Object.entries(view.by_provider || {})
         .sort((a, b) => (b[1]?.req || 0) - (a[1]?.req || 0))
         .slice(0, 5);
       tooltipEl.innerHTML = `
         <div class="tt-title">${esc(fmtShortDay(day.day))} <span class="dim">(${esc(day.day)})</span></div>
-        <div class="tt-row num"><span>Requêtes</span><strong>${fmtInt(day.req)}</strong></div>
-        ${(day.ok || day.err) ? `<div class="tt-row num"><span>Succès / Erreurs</span><span><span class="ok-tx">${fmtInt(day.ok)}</span> / <span class="${day.err ? "err-tx" : "dim"}">${fmtInt(day.err)}</span></span></div>` : ""}
+        <div class="tt-row num"><span>Requêtes</span><strong>${fmtInt(view.req)}</strong></div>
+        ${(view.ok || view.err) ? `<div class="tt-row num"><span>Succès / Erreurs</span><span><span class="ok-tx">${fmtInt(view.ok)}</span> / <span class="${view.err ? "err-tx" : "dim"}">${fmtInt(view.err)}</span></span></div>` : ""}
         ${tok > 0 ? `<div class="tt-row num"><span>Tokens</span><span>${fmtCompact(tok)}</span></div>` : ""}
+        ${state.chartSource === "all" ? `
+          <div class="tt-row num"><span class="src-ag">Antigravity</span><span>${fmtInt(ag.req)} · ${fmtCompactUsage(usageTok(ag))}</span></div>
+          <div class="tt-row num"><span class="src-oc">OpenCode</span><span>${fmtInt(oc.req)} · ${fmtCompactUsage(usageTok(oc))}</span></div>` : ""}
         ${topProvs.length ? `<div style="border-top:1px solid var(--bd-2);margin-top:5px;padding-top:4px">${topProvs.map(([pid, row]) => `
           <div class="tt-row num">
             <span><span class="dot" style="background:${esc(provMap[pid]?.accent || "#6366f1")};margin-right:4px"></span>${esc(provMap[pid]?.name || pid)}</span>
