@@ -395,6 +395,47 @@ function hasFreeRouterInstalled() {
   }
 }
 
+function normEditField(val) {
+  return val === undefined || val === null ? '' : String(val);
+}
+
+/** Deterministic serialization of edit args for test-file override keys. */
+function normalizeEditPayloadForDigest(args) {
+  if (Array.isArray(args.Edits)) {
+    return JSON.stringify({
+      kind: 'Edits',
+      edits: args.Edits.map((e) => ({
+        Target: normEditField(e?.Target),
+        Replacement: normEditField(e?.Replacement),
+        StartLine: e?.StartLine ?? null,
+        EndLine: e?.EndLine ?? null,
+      })),
+    });
+  }
+  if (Array.isArray(args.ReplacementChunks)) {
+    return JSON.stringify({
+      kind: 'ReplacementChunks',
+      chunks: args.ReplacementChunks.map((c) => ({
+        TargetContent: normEditField(c?.TargetContent),
+        ReplacementContent: normEditField(c?.ReplacementContent),
+        StartLine: c?.StartLine ?? null,
+        EndLine: c?.EndLine ?? null,
+      })),
+    });
+  }
+  return JSON.stringify({
+    kind: 'single',
+    Target: normEditField(args.Target ?? args.TargetContent),
+    Replacement: normEditField(args.Replacement ?? args.ReplacementContent),
+    StartLine: args.StartLine ?? null,
+    EndLine: args.EndLine ?? null,
+  });
+}
+
+function editPayloadDigest(args) {
+  return crypto.createHash('sha256').update(normalizeEditPayloadForDigest(args)).digest('hex');
+}
+
 function parseMaybeJson(val) {
   if (val && typeof val === 'object') return val;
   if (typeof val !== 'string') return {};
@@ -449,7 +490,8 @@ function consecutiveReadState(state, nowMs) {
 }
 
 function evaluateConsecutiveReadStreak(state, opts, nowMs) {
-  const { resolved, requestedLines, hasExplicitBounds, wasAnalyzed, isSwarm } = opts;
+  const { resolved, escapeKey: rangeEscapeKey, requestedLines, hasExplicitBounds, wasAnalyzed, isSwarm } =
+    opts;
   if (wasAnalyzed) return { deny: false, dirty: false };
   if (hasExplicitBounds && requestedLines > 0 && requestedLines <= NARROW_SURGICAL_SLICE_MAX) {
     return { deny: false, dirty: false };
@@ -465,7 +507,7 @@ function evaluateConsecutiveReadStreak(state, opts, nowMs) {
   }
 
   state.readEscapes = pruneTimestampMap(state.readEscapes, nowMs, ESCAPE_TTL_MS);
-  const escapeKey = `streak:${resolved}`;
+  const escapeKey = `streak:${rangeEscapeKey ?? resolved}`;
   if (state.readEscapes[escapeKey]) {
     delete state.readEscapes[escapeKey];
     resetConsecutiveReads(state);
@@ -1044,6 +1086,9 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
     requestedLines = end;
     escapeKey = `${resolved}:1-${requestedLines}`;
   }
+  if (hasByteOffset) {
+    escapeKey = `${escapeKey}:byte@${Number(args.ByteOffset) || 0}`;
+  }
 
   const convId = payload?.conversationId || 'default';
   return withSessionLock(convId, () => {
@@ -1077,6 +1122,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
       state,
       {
         resolved,
+        escapeKey,
         requestedLines,
         hasExplicitBounds: hasStart && hasEnd,
         wasAnalyzed: Boolean(state.analyzedFiles[resolved]),
@@ -1222,7 +1268,7 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
       const draftedThisFile = Boolean(state.draftedFiles[resolved]);
       const failedThisFile = Boolean(state.freeRouterFailed[resolved]);
       if (!draftedThisFile && !failedThisFile) {
-        const escapeKey = `testedit:${resolved}`;
+        const escapeKey = `testedit:${resolved}:${editPayloadDigest(args)}`;
         if (state.testEditEscapes[escapeKey]) {
           delete state.testEditEscapes[escapeKey];
         } else {

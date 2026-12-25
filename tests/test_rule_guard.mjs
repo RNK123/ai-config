@@ -1438,3 +1438,40 @@ test('test-file edits over 45L nudge free_write_draft; small test edits and 1-re
     'allow'
   );
 });
+
+test('consecutive-read 1-repeat override keys exact read range not file path only', () => {
+  const files = ['override_a.js', 'override_b.js', 'override_c.js'].map((n) => {
+    const p = path.join(tmpDir, n);
+    writeFile(p, 80);
+    return p;
+  });
+  const cid = convId();
+  assert.equal(handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[0] } } }).decision, 'allow');
+  assert.equal(handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[1] } } }).decision, 'allow');
+  const thirdFull = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } });
+  assert.equal(thirdFull.decision, 'deny');
+  assert.match(thirdFull.reason || '', /consecutive file reads/);
+  const differentSlice = handleReadGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'read_file', args: { Path: files[2], StartLine: 11, EndLine: 80 } },
+  });
+  assert.equal(differentSlice.decision, 'deny', 'different wide slice must not consume whole-file override');
+  const repeatFull = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } });
+  assert.equal(repeatFull.decision, 'allow', 'exact repeat of denied whole-file read overrides once');
+});
+
+test('test-file edit 1-repeat override keys exact edit payload not file path only', () => {
+  const testFile = path.join(tmpDir, 'override.test.js');
+  writeFile(testFile, 80);
+  const cid = convId();
+  const editA = { Path: testFile, Edits: [{ Target: 'line 1', Replacement: makeLines(50) }] };
+  const editB = { Path: testFile, Edits: [{ Target: 'line 2', Replacement: makeLines(50) }] };
+  const denied = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: editA } });
+  assert.equal(denied.decision, 'deny');
+  assert.match(denied.reason || '', /free_write_draft/);
+  const otherEdit = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: editB } });
+  assert.equal(otherEdit.decision, 'deny', 'different 50L replacement must stay denied');
+  const repeat = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: editA } });
+  assert.equal(repeat.decision, 'allow', 'exact repeat of denied edit overrides once');
+});
