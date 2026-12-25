@@ -848,6 +848,176 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
             "provider_error",
         )
 
+    def test_source_split_separates_antigravity_and_opencode(self):
+        now_ms = _ms()
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    now_ms,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="oc-model",
+                        created_ms=now_ms,
+                        input_tokens=40,
+                        output_tokens=8,
+                    ),
+                )
+            ],
+        )
+        today = _utc_today()
+        snap = self._snapshot(
+            stats={
+                "infron/ag-model": {
+                    "ok": 2,
+                    "err": 0,
+                    "avg_s": 1.0,
+                    "in_tok": 100,
+                    "out_tok": 20,
+                    "last_ok": 1_700_000_000.0,
+                }
+            },
+            history={
+                today: {
+                    "infron": {"req": 2, "ok": 2, "err": 0, "in_tok": 100, "out_tok": 20},
+                }
+            },
+            providers={"infron": {"today": 2, "rpm_60s": 0}},
+            discovered={"infron": "present"},
+        )
+        by_source = snap["summary"]["by_source"]
+        self.assertEqual(by_source["antigravity"]["req"], 2)
+        self.assertEqual(by_source["antigravity"]["in_tok"], 100)
+        self.assertEqual(by_source["antigravity"]["out_tok"], 20)
+        self.assertEqual(by_source["opencode"]["req"], 1)
+        self.assertEqual(by_source["opencode"]["in_tok"], 40)
+        self.assertEqual(by_source["opencode"]["out_tok"], 8)
+        self.assertEqual(snap["summary"]["requests_today"], 3)
+        self.assertEqual(snap["summary"]["today_in_tok"], 140)
+        self.assertEqual(snap["summary"]["today_out_tok"], 28)
+
+        self.assertEqual(len(snap["history"]), 14)
+        today_row = next(d for d in snap["history"] if d["day"] in {today, dash._paris_day_str(time.time())})
+        # Combined totals must equal the source split, even if UTC/Paris today differ.
+        ag_req = sum(int((d.get("by_source") or {}).get("antigravity", {}).get("req", 0) or 0) for d in snap["history"])
+        oc_req = sum(int((d.get("by_source") or {}).get("opencode", {}).get("req", 0) or 0) for d in snap["history"])
+        self.assertEqual(ag_req, 2)
+        self.assertEqual(oc_req, 1)
+        for day in snap["history"]:
+            src = day["by_source"]
+            self.assertEqual(day["req"], src["antigravity"]["req"] + src["opencode"]["req"])
+            self.assertEqual(day["ok"], src["antigravity"]["ok"] + src["opencode"]["ok"])
+            self.assertEqual(day["err"], src["antigravity"]["err"] + src["opencode"]["err"])
+            self.assertEqual(day["in_tok"], src["antigravity"]["in_tok"] + src["opencode"]["in_tok"])
+            self.assertEqual(day["out_tok"], src["antigravity"]["out_tok"] + src["opencode"]["out_tok"])
+        self.assertGreaterEqual(today_row["req"], 1)
+
+    def test_synthetic_colon_provider_keys_are_excluded_from_totals(self):
+        today = _utc_today()
+        snap = self._snapshot(
+            stats={
+                "opencode-go/beam-contributor": {
+                    "ok": 5,
+                    "err": 0,
+                    "avg_s": 1.0,
+                    "in_tok": 200,
+                    "out_tok": 40,
+                    "last_ok": 1_700_000_000.0,
+                }
+            },
+            history={
+                today: {
+                    "opencode-go": {"req": 5, "ok": 5, "err": 0, "in_tok": 200, "out_tok": 40},
+                    "opencode-go:off_quota": {"req": 3, "ok": 3, "err": 0, "in_tok": 90, "out_tok": 10},
+                }
+            },
+            providers={
+                "opencode-go": {"today": 5, "rpm_60s": 0},
+                "opencode-go:off_quota": {"today": 3, "rpm_60s": 0},
+            },
+            discovered={"opencode-go": "present"},
+        )
+        self.assertEqual(snap["summary"]["requests_today"], 5)
+        self.assertEqual(snap["summary"]["today_in_tok"], 200)
+        self.assertEqual(snap["summary"]["today_out_tok"], 40)
+        self.assertEqual(snap["summary"]["by_source"]["antigravity"]["req"], 5)
+        self.assertEqual(snap["summary"]["by_source"]["opencode"]["req"], 0)
+        day = next(d for d in snap["history"] if d["day"] == today)
+        self.assertEqual(day["req"], 5)
+        self.assertEqual(day["in_tok"], 200)
+        self.assertNotIn("opencode-go:off_quota", day["by_provider"])
+        self.assertNotIn("opencode-go:off_quota", day["by_source"]["antigravity"]["by_provider"])
+        self.assertFalse(any(p["id"] == "opencode-go:off_quota" for p in snap["providers"]))
+
+    def test_opencode_paris_day_bucketing_crosses_utc_midnight(self):
+        # 23:30 UTC is 00:30 Europe/Paris the next calendar day (CET or CEST).
+        ts = dt.datetime(2026, 12, 24, 23, 30, tzinfo=dt.timezone.utc).timestamp()
+        created = int(ts * 1000)
+        event = dash._parse_opencode_message(
+            "assistant",
+            created,
+            json.dumps(
+                _assistant_payload(
+                    provider_id="infron",
+                    model_id="paris-model",
+                    created_ms=created,
+                    input_tokens=9,
+                    output_tokens=2,
+                )
+            ),
+        )
+        self.assertIsNotNone(event)
+        assert event is not None
+        self.assertEqual(event["utc_day"], "2026-12-24")
+        self.assertEqual(event["day"], "2026-12-25")
+
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    created,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="paris-model",
+                        created_ms=created,
+                        input_tokens=9,
+                        output_tokens=2,
+                    ),
+                )
+            ],
+        )
+        usage = dash.load_opencode_usage(db_path=self.db_path)
+        self.assertIn("2026-12-25", usage["history"])
+        self.assertNotIn("2026-12-24", usage["history"])
+        self.assertEqual(usage["history"]["2026-12-25"]["infron"]["req"], 1)
+        self.assertEqual(usage["history"]["2026-12-25"]["infron"]["in_tok"], 9)
+        self.assertIn("2026-12-24", usage["model_history"])
+
+        fallback = dash._ParisFallbackTz()
+        paris_fallback = dt.datetime.fromtimestamp(ts, tz=fallback)
+        self.assertEqual(paris_fallback.strftime("%Y-%m-%d"), "2026-12-25")
+        self.assertEqual(paris_fallback.hour, 0)
+        self.assertEqual(paris_fallback.minute, 30)
+
+    def test_dashboard_ui_source_filter_and_daily_table_markers(self):
+        html_path = REPO_ROOT / "antigravity/plugins/free-router-dashboard/ui/app.html"
+        html = html_path.read_text(encoding="utf-8")
+        self.assertIn("<!doctype html>", html.lower())
+        self.assertIn('<script type="module">', html)
+        self.assertIn("/*__MCP_EXT_APPS_SDK__*/", html)
+        self.assertIn('data-chart-source="all"', html)
+        self.assertIn('data-chart-source="antigravity"', html)
+        self.assertIn('data-chart-source="opencode"', html)
+        self.assertIn("Détail par jour", html)
+        self.assertIn("by_source", html)
+        self.assertIn("Antigravity", html)
+        self.assertIn("OpenCode", html)
+        self.assertIn("Europe/Paris", html)
+        self.assertIn("function esc(", html)
+        self.assertNotIn("innerHTML = day.", html)
+
 
 if __name__ == "__main__":
     unittest.main()

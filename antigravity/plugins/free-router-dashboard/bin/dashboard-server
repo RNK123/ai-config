@@ -117,6 +117,143 @@ def _utc_day_str(ts: float) -> str:
     return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).strftime("%Y-%m-%d")
 
 
+class _ParisFallbackTz(_dt.tzinfo):
+    """CET/CEST fallback when zoneinfo/tzdata cannot load Europe/Paris."""
+
+    def _dst_bounds_utc(self, year: int) -> tuple[_dt.datetime, _dt.datetime]:
+        def _last_sunday(month: int) -> _dt.date:
+            day = _dt.date(year, month, 31)
+            return day - _dt.timedelta(days=(day.weekday() + 1) % 7)
+
+        start = _dt.datetime.combine(_last_sunday(3), _dt.time(1, 0), tzinfo=_dt.timezone.utc)
+        end = _dt.datetime.combine(_last_sunday(10), _dt.time(1, 0), tzinfo=_dt.timezone.utc)
+        return start, end
+
+    def _is_dst_utc_naive(self, utc_naive: _dt.datetime) -> bool:
+        start, end = self._dst_bounds_utc(utc_naive.year)
+        utc_aware = utc_naive.replace(tzinfo=_dt.timezone.utc)
+        return start <= utc_aware < end
+
+    def fromutc(self, dt: _dt.datetime) -> _dt.datetime:
+        utc_naive = dt.replace(tzinfo=None)
+        offset = _dt.timedelta(hours=2 if self._is_dst_utc_naive(utc_naive) else 1)
+        return (utc_naive + offset).replace(tzinfo=self)
+
+    def utcoffset(self, dt: _dt.datetime | None) -> _dt.timedelta:
+        if dt is None:
+            return _dt.timedelta(hours=1)
+        naive = dt.replace(tzinfo=None)
+        utc_as_cest = naive - _dt.timedelta(hours=2)
+        if self._is_dst_utc_naive(utc_as_cest):
+            return _dt.timedelta(hours=2)
+        return _dt.timedelta(hours=1)
+
+    def dst(self, dt: _dt.datetime | None) -> _dt.timedelta:
+        return _dt.timedelta(hours=1) if self.utcoffset(dt) == _dt.timedelta(hours=2) else _dt.timedelta(0)
+
+    def tzname(self, dt: _dt.datetime | None) -> str:
+        return "CEST" if self.dst(dt) else "CET"
+
+
+_PARIS_TZ: _dt.tzinfo | None = None
+
+
+def _europe_paris_tz() -> _dt.tzinfo:
+    """Europe/Paris zone, with a DST-aware fallback if tzdata is missing."""
+    global _PARIS_TZ
+    if _PARIS_TZ is not None:
+        return _PARIS_TZ
+    try:
+        from zoneinfo import ZoneInfo
+
+        _PARIS_TZ = ZoneInfo("Europe/Paris")
+        return _PARIS_TZ
+    except Exception:
+        _PARIS_TZ = _ParisFallbackTz()
+        return _PARIS_TZ
+
+
+def _paris_day_str(ts: float) -> str:
+    """Local Europe/Paris calendar day for OpenCode `time_created` timestamps."""
+    return _dt.datetime.fromtimestamp(ts, tz=_europe_paris_tz()).strftime("%Y-%m-%d")
+
+
+def _is_synthetic_provider_key(prov: Any) -> bool:
+    """True for quota-only aliases such as `opencode-go:off_quota`."""
+    return ":" in str(prov or "")
+
+
+def _empty_usage_counts() -> dict[str, int]:
+    return {"req": 0, "ok": 0, "err": 0, "in_tok": 0, "out_tok": 0}
+
+
+def _usage_row_counts(row: Any) -> dict[str, int]:
+    if not isinstance(row, dict):
+        return _empty_usage_counts()
+    return {
+        "req": int(row.get("req", 0) or 0),
+        "ok": int(row.get("ok", 0) or 0),
+        "err": int(row.get("err", 0) or 0),
+        "in_tok": int(row.get("in_tok", 0) or 0),
+        "out_tok": int(row.get("out_tok", 0) or 0),
+    }
+
+
+def _add_usage_counts(dst: dict[str, int], src: dict[str, int]) -> None:
+    dst["req"] += int(src.get("req", 0) or 0)
+    dst["ok"] += int(src.get("ok", 0) or 0)
+    dst["err"] += int(src.get("err", 0) or 0)
+    dst["in_tok"] += int(src.get("in_tok", 0) or 0)
+    dst["out_tok"] += int(src.get("out_tok", 0) or 0)
+
+
+def _aggregate_history_bucket(
+    bucket: Any,
+    *,
+    skip_synthetic: bool = True,
+) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    totals = _empty_usage_counts()
+    by_prov: dict[str, dict[str, int]] = {}
+    if not isinstance(bucket, dict):
+        return totals, by_prov
+    for p_id, row in sorted(bucket.items()):
+        prov = str(p_id)
+        if skip_synthetic and _is_synthetic_provider_key(prov):
+            continue
+        counts = _usage_row_counts(row)
+        if not any(counts.values()):
+            continue
+        by_prov[prov] = counts
+        _add_usage_counts(totals, counts)
+    return totals, by_prov
+
+
+def _history_day_keys(now: float, days: int = 14) -> list[str]:
+    """Last `days` calendar dates, ending on the later of UTC today and Paris today."""
+    end = max(_utc_day_str(now), _paris_day_str(now))
+    end_date = _dt.date.fromisoformat(end)
+    span = max(1, int(days))
+    return [(end_date - _dt.timedelta(days=offset)).isoformat() for offset in range(span - 1, -1, -1)]
+
+
+def _source_usage_payload(
+    totals: dict[str, int],
+    by_provider: dict[str, dict[str, int]] | None = None,
+    *,
+    include_providers: bool = False,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "req": int(totals.get("req", 0) or 0),
+        "ok": int(totals.get("ok", 0) or 0),
+        "err": int(totals.get("err", 0) or 0),
+        "in_tok": int(totals.get("in_tok", 0) or 0),
+        "out_tok": int(totals.get("out_tok", 0) or 0),
+    }
+    if include_providers:
+        payload["by_provider"] = by_provider or {}
+    return payload
+
+
 def _opencode_db_path() -> Path:
     override = os.environ.get("OPENCODE_DB_PATH", "").strip()
     if override:
@@ -366,13 +503,14 @@ def _parse_opencode_message(msg_type: str, time_created: Any, data_raw: Any) -> 
         "label": label,
         "provider": _dashboard_provider_from_label(label),
         "ts": ts,
-        "day": _utc_day_str(ts),
+        "day": _paris_day_str(ts),
         "ok": 0 if is_error else 1,
         "err": 1 if is_error else 0,
         "in_tok": in_tok,
         "out_tok": out_tok,
         "latency_s": latency_s if not is_error else 0.0,
         "error_reason": _opencode_error_reason(payload) if is_error else "",
+        "utc_day": _utc_day_str(ts),
     }
 
 
@@ -429,7 +567,7 @@ def _accumulate_opencode_event(usage: dict[str, Any], event: dict[str, Any]) -> 
     prow["out_tok"] = int(prow.get("out_tok", 0)) + out_tok
 
     mhist = usage.setdefault("model_history", {})
-    mday = mhist.setdefault(day, {})
+    mday = mhist.setdefault(str(event.get("utc_day") or day), {})
     mrow = mday.setdefault(label, {"ok": 0, "err": 0, "sum_s": 0.0})
     mrow["ok"] = int(mrow.get("ok", 0)) + ok
     mrow["err"] = int(mrow.get("err", 0)) + err
@@ -656,13 +794,14 @@ def merge_opencode_history(
         merged[str(day)] = {
             str(prov): dict(row) if isinstance(row, dict) else {}
             for prov, row in bucket.items()
+            if not _is_synthetic_provider_key(prov)
         }
     for day, bucket in (oc_history or {}).items():
         if not isinstance(bucket, dict):
             continue
         day_out = merged.setdefault(str(day), {})
         for prov, row in bucket.items():
-            if not isinstance(row, dict):
+            if not isinstance(row, dict) or _is_synthetic_provider_key(prov):
                 continue
             dst = day_out.setdefault(str(prov), {"req": 0, "ok": 0, "err": 0, "in_tok": 0, "out_tok": 0})
             dst["req"] = int(dst.get("req", 0) or 0) + int(row.get("req", 0) or 0)
@@ -841,7 +980,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     except Exception:
         oc_usage = _empty_opencode_usage()
     raw_stats = merge_opencode_model_stats(raw_stats, oc_usage.get("models") or {})
-    raw_history = merge_opencode_history(raw_history, oc_usage.get("history") or {})
+    oc_history = oc_usage.get("history") or {}
     oc_labels = set((oc_usage.get("models") or {}).keys())
     oc_db_providers = {_dashboard_provider_from_label(str(lbl)) for lbl in oc_labels}
 
@@ -1056,13 +1195,15 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     # Build provider cards
     all_prov_ids = set(raw_providers.keys()) | configured_provs | set(prov_agg.keys())
     all_prov_ids -= NON_LLM_PROVIDERS
+    all_prov_ids = {prov for prov in all_prov_ids if prov and not _is_synthetic_provider_key(prov)}
 
     go_snap = (q_snap or {}).get("opencode_go") or {}
     headers_snap = (q_snap or {}).get("headers") or {}
     tw_snap = (q_snap or {}).get("token_windows") or {}
     today_str = str(status_snap.get("today") or _dt.datetime.fromtimestamp(now, tz=_dt.timezone.utc).strftime("%Y-%m-%d"))
-    today_hist = raw_history.get(today_str) or {}
-    oc_today_hist = (oc_usage.get("history") or {}).get(today_str) or {}
+    paris_today = _paris_day_str(now)
+    _, today_hist = _aggregate_history_bucket(raw_history.get(today_str) or {})
+    _, oc_today_hist = _aggregate_history_bucket(oc_history.get(paris_today) or {})
 
     providers_out: list[dict[str, Any]] = []
     for prov in sorted(all_prov_ids):
@@ -1070,6 +1211,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
         meta = _provider_meta(prov)
         agg = prov_agg.get(prov) or {}
         t_hist = today_hist.get(prov) or {}
+        oc_t_hist = oc_today_hist.get(prov) or {}
 
         pacing = ds_quota.get_provider_pacing(q_snap, prov, "", now=now)
         is_configured = prov in configured_provs
@@ -1180,9 +1322,10 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
                 "has_key": has_key,
                 "rpm_60s": int(p_info.get("rpm_60s", 0) or 0),
                 "rpm_cap": p_info.get("rpm_cap"),
-                "today": int(p_info.get("today", 0) or 0) + int((oc_today_hist.get(prov) or {}).get("req", 0) or 0),
-                "today_in_tok": int(t_hist.get("in_tok", 0) or 0),
-                "today_out_tok": int(t_hist.get("out_tok", 0) or 0),
+                "today": max(int(p_info.get("today", 0) or 0), int(t_hist.get("req", 0) or 0))
+                + int((oc_today_hist.get(prov) or {}).get("req", 0) or 0),
+                "today_in_tok": int(t_hist.get("in_tok", 0) or 0) + int(oc_t_hist.get("in_tok", 0) or 0),
+                "today_out_tok": int(t_hist.get("out_tok", 0) or 0) + int(oc_t_hist.get("out_tok", 0) or 0),
                 "primary_rpd_cap": p_info.get("primary_rpd_cap"),
                 "hard_rpd_cap": p_info.get("hard_rpd_cap"),
                 "cooldown_s": cd_s,
@@ -1225,53 +1368,57 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
 
     providers_out.sort(key=_prov_sort_key)
 
-    # Build continuous 14-day history series
+    # Build continuous 14-day history series with Antigravity vs OpenCode split
     history_days: list[dict[str, Any]] = []
-    for offset in range(13, -1, -1):
-        d_str = _dt.datetime.fromtimestamp(now - offset * 86400.0, tz=_dt.timezone.utc).strftime("%Y-%m-%d")
-        bucket = raw_history.get(d_str) or {}
+    for d_str in _history_day_keys(now, 14):
+        ag_tot, ag_prov = _aggregate_history_bucket(raw_history.get(d_str) or {})
+        oc_tot, oc_prov = _aggregate_history_bucket(oc_history.get(d_str) or {})
         by_prov: dict[str, dict[str, int]] = {}
-        day_req = 0
-        day_ok = 0
-        day_err = 0
-        day_in = 0
-        day_out = 0
-        for p_id, row in sorted(bucket.items()):
-            if not isinstance(row, dict):
-                continue
-            r = int(row.get("req", 0) or 0)
-            o = int(row.get("ok", 0) or 0)
-            e = int(row.get("err", 0) or 0)
-            it = int(row.get("in_tok", 0) or 0)
-            ot = int(row.get("out_tok", 0) or 0)
-            if r or o or e or it or ot:
-                by_prov[p_id] = {"req": r, "ok": o, "err": e, "in_tok": it, "out_tok": ot}
-                day_req += r
-                day_ok += o
-                day_err += e
-                day_in += it
-                day_out += ot
+        for src_map in (ag_prov, oc_prov):
+            for p_id, row in src_map.items():
+                dst = by_prov.setdefault(p_id, _empty_usage_counts())
+                _add_usage_counts(dst, row)
+        day_tot = _empty_usage_counts()
+        _add_usage_counts(day_tot, ag_tot)
+        _add_usage_counts(day_tot, oc_tot)
         history_days.append(
             {
                 "day": d_str,
-                "req": day_req,
-                "ok": day_ok,
-                "err": day_err,
-                "in_tok": day_in,
-                "out_tok": day_out,
+                "req": day_tot["req"],
+                "ok": day_tot["ok"],
+                "err": day_tot["err"],
+                "in_tok": day_tot["in_tok"],
+                "out_tok": day_tot["out_tok"],
                 "by_provider": by_prov,
+                "by_source": {
+                    "antigravity": _source_usage_payload(ag_tot, ag_prov, include_providers=True),
+                    "opencode": _source_usage_payload(oc_tot, oc_prov, include_providers=True),
+                },
             }
         )
 
     # Compute summary KPIs
     cfg_provs = [p for p in providers_out if p["configured"]]
     cfg_prov_ids = {p["id"] for p in cfg_provs}
-    total_today = sum(p["today"] for p in cfg_provs)
-    today_in_tok = sum(p["today_in_tok"] for p in cfg_provs)
-    today_out_tok = sum(p["today_out_tok"] for p in cfg_provs)
-    today_bucket = history_days[-1] if history_days else {}
-    today_ok = int(today_bucket.get("ok", 0) or 0)
-    today_err = int(today_bucket.get("err", 0) or 0)
+    ag_today_tot, _ag_today_prov = _aggregate_history_bucket(raw_history.get(today_str) or {})
+    oc_today_tot, _oc_today_prov = _aggregate_history_bucket(oc_history.get(paris_today) or {})
+    ag_daily_req = 0
+    for prov, p_info in (raw_providers or {}).items():
+        if _is_synthetic_provider_key(prov) or prov in NON_LLM_PROVIDERS:
+            continue
+        if configured_provs and prov not in configured_provs:
+            continue
+        ag_daily_req += int((p_info or {}).get("today", 0) or 0)
+    ag_today_req = max(int(ag_today_tot.get("req", 0) or 0), ag_daily_req)
+    today_by_source = {
+        "antigravity": _source_usage_payload({**ag_today_tot, "req": ag_today_req}),
+        "opencode": _source_usage_payload(oc_today_tot),
+    }
+    total_today = int(today_by_source["antigravity"]["req"]) + int(today_by_source["opencode"]["req"])
+    today_in_tok = int(today_by_source["antigravity"]["in_tok"]) + int(today_by_source["opencode"]["in_tok"])
+    today_out_tok = int(today_by_source["antigravity"]["out_tok"]) + int(today_by_source["opencode"]["out_tok"])
+    today_ok = int(today_by_source["antigravity"]["ok"]) + int(today_by_source["opencode"]["ok"])
+    today_err = int(today_by_source["antigravity"]["err"]) + int(today_by_source["opencode"]["err"])
     today_sr = round((today_ok / (today_ok + today_err)) * 100.0, 1) if (today_ok + today_err) > 0 else None
 
     total_rpm = sum(p["rpm_60s"] for p in cfg_provs)
@@ -1338,6 +1485,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
             "today_success_rate": today_sr,
             "today_in_tok": today_in_tok,
             "today_out_tok": today_out_tok,
+            "by_source": today_by_source,
             "rpm_60s": total_rpm,
             "total_ok": total_ok,
             "total_err": total_err,
