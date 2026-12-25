@@ -280,7 +280,7 @@ export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}):
     score = 20
   } else if (conserveMode(ctx)) {
     if (isInferaft(key) && !ctx.inferaftBlocked) score = 0
-    else if (isZenFree(key) && !ctx.zenBlocked && !ctx.goActive) score = 1
+    else if (isZenFree(key) && !ctx.zenBlocked) score = 1
     else if (isOffQuota(key)) score = 2
     else if (isTokenlabFlash(key)) score = 3
     else if (key === LAST_RESORT_GO) score = 4
@@ -288,8 +288,8 @@ export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}):
     else score = 6
   } else {
     if (isInferaft(key) && !ctx.inferaftBlocked) score = 0
-    else if (FAST_ZEN_FREE.includes(key) && !ctx.zenBlocked && !ctx.goActive) score = 1
-    else if (isZenFree(key) && !ctx.zenBlocked && !ctx.goActive) score = 2
+    else if (FAST_ZEN_FREE.includes(key) && !ctx.zenBlocked) score = 1
+    else if (isZenFree(key) && !ctx.zenBlocked) score = 2
     else if (key === "opencode-go/hy4-flash") score = 3
     else if (key === "opencode-go/deepseek-v4.1-flash") score = peak > 1 ? 7 : 4
     else if (key === "opencode-go/muse-ember-1.1" || key === "opencode-go/subq-savant-1.5") score = 5
@@ -303,7 +303,7 @@ export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}):
   if (isWeak(key)) score += 20
   if (slow) score += 30
   if (ctx.inferaftBlocked && isInferaft(key)) score += 25
-  if ((ctx.zenBlocked || ctx.goActive) && isZenFree(key)) score += 25
+  if (ctx.zenBlocked && isZenFree(key)) score += 25
   const primaryKey = ctx.primaryModelKey ? routeKey(ctx.primaryModelKey) : ""
   if (primaryKey && key === primaryKey && DIVERSITY_AGENTS.has(String(ctx.agent || "").toLowerCase())) {
     score += PRIMARY_MODEL_DIVERSITY_PENALTY

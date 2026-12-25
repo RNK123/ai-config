@@ -400,8 +400,8 @@ class ApplyConfigTests(unittest.TestCase):
                 "\n".join(
                     [
                         f"OPENCODE_GO_API_KEY={fake_key}",
-                        "OPENCODE_MODEL=opencode/nemotron-3.5-super-vl-free",
-                        "OPENCODE_PRIMARY_MODELS=opencode/nemotron-3.5-super-vl-free,opencode-go/beam-contributor,tokenlab/DeepSeek-V4-Flash",
+                        "OPENCODE_MODEL=opencode/big-pickle",
+                        "OPENCODE_PRIMARY_MODELS=opencode/big-pickle,opencode/nemotron-3.5-super-vl-free,opencode-go/beam-contributor,tokenlab/DeepSeek-V4-Flash",
                     ]
                 )
                 + "\n",
@@ -413,7 +413,10 @@ class ApplyConfigTests(unittest.TestCase):
                 "OPENCODE_PRIMARY_MODELS=opencode-go/beam-contributor,tokenlab/DeepSeek-V4-Flash",
                 sanitized,
             )
-            self.assertNotIn("opencode/nemotron-3.5-super-vl-free", sanitized.split("OPENCODE_PRIMARY_MODELS=", 1)[1].splitlines()[0])
+            primary_line = sanitized.split("OPENCODE_PRIMARY_MODELS=", 1)[1].splitlines()[0]
+            self.assertNotIn("opencode/nemotron-3.5-super-vl-free", primary_line)
+            self.assertNotIn("opencode/big-pickle", primary_line)
+            self.assertNotIn("OPENCODE_MODEL=opencode/big-pickle", sanitized)
             self.assertNotIn(fake_key, sanitized)
 
     def test_dashboard_app_html_nan_guards_and_server_traceback(self):

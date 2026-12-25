@@ -265,7 +265,10 @@ def additions_for_key(
 
 def is_zen_free_label(label: str) -> bool:
     low = (label or "").strip().lower()
-    return low.startswith("opencode/") and low.endswith("-free")
+    if not low.startswith("opencode/"):
+        return False
+    mid = low.split("/", 1)[1]
+    return mid.endswith("-free") or mid == "big-pickle"
 
 
 def prefer_go_head_when_go_active(
@@ -274,11 +277,12 @@ def prefer_go_head_when_go_active(
     *,
     go_active: bool,
 ) -> list[str]:
-    """Keep Zen *-free models out of OpenCode primary slots while Go is active.
+    """Keep Zen free models out of OpenCode primary slots while Go is active.
 
-    Zen ``opencode/*-free`` ids may remain in ``OPENCODE_FALLBACK_MODELS``.
-    They are excluded from ``OPENCODE_PRIMARY_MODELS`` / ``OPENCODE_MODEL``
-    whenever at least one non-Zen model is available.
+    Zen ``opencode/*-free`` and ``opencode/big-pickle`` ids may remain in
+    ``OPENCODE_FALLBACK_MODELS``. They are excluded from
+    ``OPENCODE_PRIMARY_MODELS`` / ``OPENCODE_MODEL`` whenever at least one
+    non-Zen model is available. Direct HTTP calls cannot use Zen free models.
     """
     if not go_active or key not in ("OPENCODE_MODEL", "OPENCODE_PRIMARY_MODELS"):
         return list(items)

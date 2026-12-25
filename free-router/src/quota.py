@@ -61,7 +61,6 @@ TOKEN_WINDOW_HARD_BLOCK_PCT = 97.0
 TOKEN_WINDOW_MIN_REMAINING = 32_000
 OPENCODE_USAGE_SYNC_TTL_S = 20.0
 APINEX_402_BACKOFF_S = 18 * 3600.0
-ZEN_GO_ACTIVE_RECHECK_S = 12 * 3600.0
 HARD_LIMIT_FALLBACK_S = 3600.0
 
 _REFRESH_LOCK = threading.Lock()
@@ -1260,10 +1259,6 @@ def resolve_known_reset_ts(
         budget_rem = (hdrs or {}).get("budget_remaining_usd") if isinstance(hdrs, dict) else None
         if budget_reset > ts and budget_rem is not None and float(budget_rem) <= 0.15:
             candidates.append(budget_reset)
-
-    if p == "opencode" and ("go-active" in text or "freelimitgoactive" in text or "go active" in text):
-        if is_opencode_go_subscription_active(snapshot, cfg=cfg, now=ts):
-            candidates.append(ts + ZEN_GO_ACTIVE_RECHECK_S)
 
     future = [c for c in candidates if c > ts]
     if not future:

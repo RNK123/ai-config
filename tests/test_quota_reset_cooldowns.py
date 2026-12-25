@@ -324,6 +324,7 @@ class QuotaResetCooldownTests(unittest.TestCase):
             "OPENCODE_PRIMARY_MODELS",
             [
                 "opencode/nemotron-3.5-super-vl-free",
+                "opencode/big-pickle",
                 "opencode-go/beam-contributor",
                 "tokenlab/DeepSeek-V4-Flash",
             ],
@@ -331,13 +332,33 @@ class QuotaResetCooldownTests(unittest.TestCase):
         )
         self.assertEqual(guarded[0], "opencode-go/beam-contributor")
         self.assertNotIn("opencode/nemotron-3.5-super-vl-free", guarded)
+        self.assertNotIn("opencode/big-pickle", guarded)
         self.assertNotEqual(guarded[0], "opencode/nemotron-3.5-super-vl-free")
         model = go_sync.prefer_go_head_when_go_active(
             "OPENCODE_MODEL",
-            ["opencode/nemotron-3.5-super-vl-free"],
+            ["opencode/big-pickle"],
             go_active=True,
         )
         self.assertEqual(model, ["opencode-go/beam-contributor"])
+        self.assertTrue(go_sync.is_zen_free_label("opencode/big-pickle"))
+        self.assertTrue(go_sync.is_zen_free_label("opencode/hy4-flash-free"))
+        self.assertFalse(go_sync.is_zen_free_label("opencode-go/hy4-flash"))
+
+        now_ts = datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+        go_snap = {
+            "opencode_go": {
+                "fetched_at": now_ts - 10,
+                "rolling": {"percent": 0.0, "reset_ts": now_ts + 3600},
+            }
+        }
+        known = quota.resolve_known_reset_ts(
+            go_snap,
+            "opencode",
+            now=now_ts,
+            reason="http_429_zen_go_active",
+            error_text='provider.go-active {"error":{"type":"FreeLimitGoActiveError"}}',
+        )
+        self.assertEqual(known, 0.0)
 
 
 if __name__ == "__main__":

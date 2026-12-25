@@ -49,7 +49,7 @@ COOLDOWN_OVERLOAD_STEPS_S = (60.0, 120.0, 300.0, 600.0)
 COOLDOWN_OVERLOAD_MAX_S = 600.0
 COOLDOWN_HTTP_429_RETRY_AFTER_MAX_S = 7 * 86400.0
 COOLDOWN_APINEX_402_S = 18 * 3600.0
-COOLDOWN_ZEN_GO_ACTIVE_S = 12 * 3600.0
+COOLDOWN_ZEN_GO_ACTIVE_FALLBACK_S = 75 * 60.0
 COOLDOWN_CONCURRENCY_429_S = 10.0
 COOLDOWN_PROVIDER_429_S = 60.0
 COOLDOWN_PAYLOAD_S = 15.0
@@ -1144,11 +1144,14 @@ def _classify_failure(
     text = (error_text or "").lower()
     if kind == "payload_too_large" or status_code == 413 or re.search(r"http\s+413\b", text):
         return "http_413", COOLDOWN_PAYLOAD_S, False
+    is_go_active_zen = any(tok in text for tok in ("freelimitgoactiveerror", "provider.go-active"))
+    if is_go_active_zen:
+        retry_after = _parse_retry_after_seconds_raw(text, now=ts_ref)
+        cd_go = float(retry_after) if retry_after is not None and retry_after > 0 else COOLDOWN_ZEN_GO_ACTIVE_FALLBACK_S
+        return "http_429_zen_go_active", cd_go, False
     is_zen_free_limit = any(
         tok in text
         for tok in (
-            "freelimitgoactiveerror",
-            "provider.go-active",
             "free usage limit reached",
             "daily token limit reached",
         )
@@ -1285,7 +1288,7 @@ def record_failure(
         total_err = int(stats.get("err", 0)) + 1
         total_ok = int(stats.get("ok", 0))
 
-        if reason in ("http_429_daily", "http_429_5h"):
+        if reason in ("http_429_daily", "http_429_5h", "http_429_zen_go_active"):
             cd_s = base_cd
         elif reason == "http_429_overloaded":
             cd_s = _overload_cooldown_s(streak, retry_after)
@@ -1306,7 +1309,6 @@ def record_failure(
                 cd_s = min(COOLDOWN_TRANSIENT_MAX_S, max(cd_s, chronic_cd))
 
         text_low = (error_text or "").lower()
-        is_go_active = any(tok in text_low for tok in ("provider.go-active", "freelimitgoactiveerror", "free usage limit reached"))
         has_retry_after = retry_after is not None and retry_after > 0 and reason != "http_429_overloaded"
         if has_retry_after:
             clamped_ra = max(COOLDOWN_CONCURRENCY_429_S, min(COOLDOWN_DAILY_429_MAX_S, float(retry_after)))
@@ -1314,16 +1316,16 @@ def record_failure(
                 cd_s = max(cd_s, clamped_ra)
             elif reason in ("http_429_daily", "http_429_5h"):
                 cd_s = max(COOLDOWN_RATE_LIMIT_S, clamped_ra)
+            elif reason == "http_429_zen_go_active":
+                cd_s = float(retry_after)
             else:
                 cd_s = clamped_ra
-        if known_until > ts and reason not in ("http_429_overloaded", "http_429_concurrency"):
+        if known_until > ts and reason not in ("http_429_overloaded", "http_429_concurrency", "http_429_zen_go_active"):
             known_cd = max(COOLDOWN_CONCURRENCY_429_S, min(COOLDOWN_DAILY_429_MAX_S, known_until - ts))
             if not has_retry_after and reason in ("http_429_daily", "http_429_5h"):
                 cd_s = known_cd
             else:
                 cd_s = max(cd_s, known_cd)
-        if is_go_active and quota_tracker.is_opencode_go_subscription_active(snap, now=ts):
-            cd_s = max(cd_s, COOLDOWN_ZEN_GO_ACTIVE_S)
         if reason == "http_402" and (prov == "apinex" or "top up" in text_low or "top-up" in text_low):
             cd_s = max(cd_s, COOLDOWN_APINEX_402_S)
 

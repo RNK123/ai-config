@@ -342,8 +342,15 @@ def _env_has_go_subscription(src: Path, sanitized_text: str) -> bool:
 
 
 def _guard_opencode_head_while_go_active(text: str, src: Path) -> str:
-    """Never export a Zen *-free model at the OpenCode agent head while Go is configured."""
+    """Never export a Zen free model at the OpenCode agent head while Go is configured."""
     if not _env_has_go_subscription(src, text):
+        return text
+    try:
+        fr_src = str(REPO_DIR / "free-router" / "src")
+        if fr_src not in sys.path:
+            sys.path.insert(0, fr_src)
+        import go_sync  # noqa: E402
+    except Exception:
         return text
     preferred = "opencode-go/beam-contributor"
     out: list[str] = []
@@ -351,12 +358,12 @@ def _guard_opencode_head_while_go_active(text: str, src: Path) -> str:
         stripped = raw.strip()
         if stripped.startswith("OPENCODE_MODEL="):
             val = stripped.split("=", 1)[1].strip()
-            if val.startswith("opencode/") and val.endswith("-free"):
+            if go_sync.is_zen_free_label(val):
                 out.append(f"OPENCODE_MODEL={preferred}")
                 continue
         if stripped.startswith("OPENCODE_PRIMARY_MODELS="):
             items = [x.strip() for x in stripped.split("=", 1)[1].split(",") if x.strip()]
-            zen = [x for x in items if x.startswith("opencode/") and x.endswith("-free")]
+            zen = [x for x in items if go_sync.is_zen_free_label(x)]
             rest = [x for x in items if x not in zen]
             if preferred not in rest:
                 rest = [preferred, *rest]
