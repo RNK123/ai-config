@@ -220,9 +220,6 @@
         },
         "free/qwen4-35B-A3B": {
           "name": "Qwen4 35B A3B (Free 262K)"
-        },
-        "free/deepseek-v4.1-flash-1214": {
-          "name": "Deepseek V4.1 Flash 1214 (Free 262K)"
         }
       }
     },
@@ -280,9 +277,6 @@
         },
         "Qwen3.8-27B": {
           "name": "Qwen 3.8 27B (Free 262K Vision)"
-        },
-        "DeepSeek-V4-Flash": {
-          "name": "DeepSeek V4 Flash (1M)"
         }
       }
     },

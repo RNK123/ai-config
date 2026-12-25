@@ -21,6 +21,7 @@ from policy import provider_cost_bucket
 _UNHEALTHY_STATUSES = frozenset(
     {"degraded", "degraded_temp", "unhealthy", "hard_dead", "failing", "dead", "rejected"}
 )
+_DURABLE_DOWN_STATUSES = frozenset({"hard_dead", "unhealthy", "failing", "dead", "rejected"})
 _ROUTING_SUFFIXES = (":free", ":batch", ":tee", ":exacto", ":extended", ":thinking", ":nitro", ":floor")
 _SIZE_RE = re.compile(r"^(?:\d+(?:\.\d+)?[bmk]|a\d+b)$", re.IGNORECASE)
 _DATE_RE = re.compile(r"^(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])$")
@@ -203,6 +204,32 @@ def is_model_healthy(
     return True
 
 
+def is_durably_down(
+    label: str,
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
+    health: Mapping[str, bool] | None = None,
+) -> bool:
+    """True only for hard_dead / unhealthy across 2+ consecutive failures.
+
+    Transient ``degraded_temp`` (a single blip) is not durable downtime, so it
+    must not re-open qualification or primary promotion of an older sibling.
+    """
+    del health  # boolean health maps cannot distinguish transient vs durable
+    if not profiles:
+        return False
+    prof = profiles.get(label)
+    if not isinstance(prof, Mapping):
+        return False
+    status = str(prof.get("status") or "").strip().lower()
+    consec = int(prof.get("consecutive_failures") or 0)
+    hard = int(prof.get("consecutive_hard_dead") or 0)
+    if status == "hard_dead" or hard >= 2:
+        return True
+    if consec >= 2 and (status in _DURABLE_DOWN_STATUSES or status in ("", "unhealthy")):
+        return True
+    return False
+
+
 def _meta_for(label: str, metadata: Mapping[str, Mapping[str, Any]] | None) -> dict[str, Any]:
     if not metadata:
         return {}
@@ -361,6 +388,74 @@ def is_superseded_version(
     health: Mapping[str, bool] | None = None,
 ) -> bool:
     kept = drop_superseded_versions(
+        [label],
+        profiles=profiles,
+        metadata=metadata,
+        health=health,
+        peers=peers,
+    )
+    return label not in kept
+
+
+def drop_superseded_for_add(
+    labels: Iterable[str],
+    *,
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
+    metadata: Mapping[str, Mapping[str, Any]] | None = None,
+    health: Mapping[str, bool] | None = None,
+    peers: Iterable[str] | None = None,
+) -> list[str]:
+    """Drop older versions unless the newer peer is missing or durably down.
+
+    Unlike ``drop_superseded_versions`` (used for already-configured fallback
+    chains), a transient ``degraded_temp`` newer sibling still blocks adding,
+    re-qualifying, or promoting the older version.
+    """
+    items = [lbl for lbl in labels if lbl]
+    universe = list(dict.fromkeys([*(peers or []), *items]))
+    parsed = {lbl: parse_model_family(lbl) for lbl in universe}
+
+    groups: dict[tuple[str, str], list[str]] = {}
+    for lbl, info in parsed.items():
+        if (info.version is None and info.snapshot is None) or not info.provider or not info.family_key:
+            continue
+        groups.setdefault((info.provider, info.family_key), []).append(lbl)
+
+    drop: set[str] = set()
+    item_set = set(items)
+    peer_set = set(universe)
+    for members in groups.values():
+        ranked = sorted(
+            members,
+            key=lambda lbl: family_rank(parsed[lbl]),
+            reverse=True,
+        )
+        for idx, older in enumerate(ranked):
+            if older not in item_set:
+                continue
+            for newer in ranked[:idx]:
+                if newer not in peer_set:
+                    continue
+                if not family_newer(parsed[newer], parsed[older]):
+                    continue
+                if is_durably_down(newer, profiles, health):
+                    continue
+                if not newer_equal_or_better(newer, older, metadata):
+                    continue
+                drop.add(older)
+                break
+    return [lbl for lbl in items if lbl not in drop]
+
+
+def is_superseded_for_add(
+    label: str,
+    peers: Iterable[str],
+    *,
+    profiles: Mapping[str, Mapping[str, Any]] | None = None,
+    metadata: Mapping[str, Mapping[str, Any]] | None = None,
+    health: Mapping[str, bool] | None = None,
+) -> bool:
+    kept = drop_superseded_for_add(
         [label],
         profiles=profiles,
         metadata=metadata,

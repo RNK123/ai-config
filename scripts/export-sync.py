@@ -261,7 +261,69 @@ def sanitize_free_router_env(src: Path) -> str:
             out_lines.append(f"{key_clean}={normalize_home(v)}")
         else:
             out_lines.append(normalize_home(raw))
-    return _guard_opencode_head_while_go_active("\n".join(out_lines) + "\n", src)
+    sanitized = _drop_superseded_env_chains("\n".join(out_lines) + "\n")
+    return _guard_opencode_head_while_go_active(sanitized, src)
+
+
+def _free_router_versions():
+    fr_src = str(REPO_DIR / "free-router" / "src")
+    if fr_src not in sys.path:
+        sys.path.insert(0, fr_src)
+    import versions  # noqa: E402
+
+    return versions
+
+
+def _drop_superseded_env_chains(text: str) -> str:
+    """Drop older same-family versions so auto-sync cannot re-export them."""
+    try:
+        versions = _free_router_versions()
+        import go_sync  # noqa: E402
+    except Exception:
+        return text
+    env_keys = {
+        "DEEPSEEK_ASK_PRIMARY",
+        "DEEPSEEK_ASK_MODELS",
+        "DEEPSEEK_DRAFT_PRIMARY",
+        "DEEPSEEK_DRAFT_MODELS",
+        "DEEPSEEK_ANALYZE_PRIMARY",
+        "DEEPSEEK_ANALYZE_MODELS",
+        "DEEPSEEK_ANALYZE_MEGA_PRIMARY",
+        "DEEPSEEK_ANALYZE_MEGA_MODELS",
+        "DEEPSEEK_FALLBACKS",
+        "OPENCODE_MODEL",
+        "OPENCODE_PRIMARY_MODELS",
+        "OPENCODE_FALLBACK_MODELS",
+    }
+    parsed: dict[str, list[str]] = {}
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#") and "=" in raw:
+            key, val = raw.split("=", 1)
+            key = key.strip()
+            if key in env_keys:
+                parsed[key] = [x.strip() for x in val.split(",") if x.strip()]
+    peers = [lbl for items in parsed.values() for lbl in items]
+    metadata, bundle_peers = versions.build_supersede_bundle(extra_labels=peers)
+    universe = list(dict.fromkeys([*bundle_peers, *peers]))
+    out: list[str] = []
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if stripped and not stripped.startswith("#") and "=" in raw:
+            key, val = raw.split("=", 1)
+            key_clean = key.strip()
+            if key_clean in env_keys:
+                items = [x.strip() for x in val.split(",") if x.strip()]
+                drop_fn = (
+                    versions.drop_superseded_for_add
+                    if go_sync.is_primary_key(key_clean) or key_clean == "OPENCODE_MODEL"
+                    else versions.drop_superseded_versions
+                )
+                kept = drop_fn(items, metadata=metadata, peers=universe)
+                out.append(f"{key_clean}={','.join(kept)}")
+                continue
+        out.append(raw)
+    return "\n".join(out) + "\n"
 
 
 def _env_has_go_subscription(src: Path, sanitized_text: str) -> bool:
@@ -300,7 +362,10 @@ def _guard_opencode_head_while_go_active(text: str, src: Path) -> str:
                 rest = [preferred, *rest]
             else:
                 rest = [preferred, *[x for x in rest if x != preferred]]
-            out.append("OPENCODE_PRIMARY_MODELS=" + ",".join([*rest, *zen]))
+            # Keep Zen *-free off primary slots while Go is active; they may
+            # remain in OPENCODE_FALLBACK_MODELS.
+            primary = rest if rest else zen
+            out.append("OPENCODE_PRIMARY_MODELS=" + ",".join(primary))
             continue
         out.append(raw)
     return "\n".join(out) + "\n"
@@ -333,9 +398,37 @@ def _scrub_json(obj: Any, parent_key: str = "", *, preserve_env_refs: bool = Fal
     return obj
 
 
+def _purge_superseded_opencode_models(data: Any) -> Any:
+    """Remove older same-family provider models when a newer sibling is configured."""
+    if not isinstance(data, dict):
+        return data
+    try:
+        versions = _free_router_versions()
+    except Exception:
+        return data
+    labels = versions.labels_from_opencode_data(data)
+    metadata, peers = versions.build_supersede_bundle(opencode_data=data, extra_labels=labels)
+    kept = set(versions.drop_superseded_versions(labels, metadata=metadata, peers=peers))
+    providers = data.get("provider") or {}
+    if not isinstance(providers, dict):
+        return data
+    for pname, pdata in providers.items():
+        if not isinstance(pdata, dict):
+            continue
+        models = pdata.get("models")
+        if not isinstance(models, dict):
+            continue
+        for mid in list(models):
+            lbl = f"{pname}/{mid}"
+            if lbl in labels and lbl not in kept:
+                models.pop(mid, None)
+    return data
+
+
 def sanitize_opencode_json(src: Path) -> str:
     data = json.loads(src.read_text(encoding="utf-8"))
     cleaned = _scrub_json(data, preserve_env_refs=False)
+    cleaned = _purge_superseded_opencode_models(cleaned)
     return json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n"
 
 

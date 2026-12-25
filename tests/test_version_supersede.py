@@ -416,6 +416,232 @@ class VersionSupersedeTests(unittest.TestCase):
         )
         self.assertEqual(kept_tokenlab, ["tokenlab/DeepSeek-V4.1-Flash"])
 
+    def test_transient_degraded_temp_does_not_requalify_older_version(self) -> None:
+        profiles = {
+            "tokenlab/DeepSeek-V4.1-Flash": {
+                "status": "degraded_temp",
+                "consecutive_failures": 1,
+                "latest_ok": False,
+                "runtime_degraded": True,
+            }
+        }
+        peers = ["tokenlab/DeepSeek-V4.1-Flash"]
+        self.assertTrue(
+            versions.is_superseded_for_add(
+                "tokenlab/DeepSeek-V4-Flash",
+                peers,
+                profiles=profiles,
+            )
+        )
+        kept_fallback = versions.drop_superseded_versions(
+            ["tokenlab/DeepSeek-V4-Flash", "tokenlab/DeepSeek-V4.1-Flash"],
+            profiles=profiles,
+        )
+        self.assertIn("tokenlab/DeepSeek-V4-Flash", kept_fallback)
+
+        durable = {
+            "tokenlab/DeepSeek-V4.1-Flash": {
+                "status": "hard_dead",
+                "consecutive_failures": 2,
+                "consecutive_hard_dead": 2,
+                "latest_ok": False,
+            }
+        }
+        self.assertFalse(
+            versions.is_superseded_for_add(
+                "tokenlab/DeepSeek-V4-Flash",
+                peers,
+                profiles=durable,
+            )
+        )
+
+    def test_primary_promotion_skips_older_while_newer_not_durably_down(self) -> None:
+        import optimize
+
+        profiles = {
+            "tokenlab/DeepSeek-V4.1-Flash": {
+                "status": "degraded_temp",
+                "consecutive_failures": 1,
+                "latest_ok": False,
+                "runtime_degraded": True,
+            },
+            "tokenlab/DeepSeek-V4-Flash": {
+                "status": "healthy",
+                "consecutive_failures": 0,
+                "latest_ok": True,
+            },
+        }
+        promoted = versions.drop_superseded_for_add(
+            ["tokenlab/DeepSeek-V4-Flash", "tokenlab/MiniCPM-V-4.7-35B-A3B"],
+            profiles=profiles,
+            peers=["tokenlab/DeepSeek-V4.1-Flash", "tokenlab/DeepSeek-V4-Flash"],
+        )
+        self.assertNotIn("tokenlab/DeepSeek-V4-Flash", promoted)
+        self.assertIn("tokenlab/MiniCPM-V-4.7-35B-A3B", promoted)
+        self.assertTrue(hasattr(optimize, "optimize_configs"))
+
+    def test_go_active_excludes_zen_free_from_primary_slots(self) -> None:
+        primary = go_sync.prefer_go_head_when_go_active(
+            "OPENCODE_PRIMARY_MODELS",
+            [
+                "opencode/nemotron-3.5-super-vl-free",
+                "opencode-go/beam-contributor",
+                "tokenlab/DeepSeek-V4.1-Flash",
+            ],
+            go_active=True,
+        )
+        self.assertEqual(
+            primary,
+            ["opencode-go/beam-contributor", "tokenlab/DeepSeek-V4.1-Flash"],
+        )
+        self.assertNotIn("opencode/nemotron-3.5-super-vl-free", primary)
+        model = go_sync.prefer_go_head_when_go_active(
+            "OPENCODE_MODEL",
+            ["opencode/nemotron-3.5-super-vl-free", "tokenlab/DeepSeek-V4.1-Flash"],
+            go_active=True,
+        )
+        self.assertEqual(model, ["opencode-go/beam-contributor"])
+        fallback = go_sync.prefer_go_head_when_go_active(
+            "OPENCODE_FALLBACK_MODELS",
+            ["opencode/nemotron-3.5-super-vl-free", "tokenlab/DeepSeek-V4.1-Flash"],
+            go_active=True,
+        )
+        self.assertIn("opencode/nemotron-3.5-super-vl-free", fallback)
+
+    def test_templates_omit_regressed_older_and_zen_primary(self) -> None:
+        repo = Path(__file__).resolve().parents[1]
+        env_text = (repo / "free-router" / "free-router.env.template").read_text(encoding="utf-8")
+        oc_text = (repo / "opencode" / "opencode.json.template").read_text(encoding="utf-8")
+        self.assertNotIn("tokenlab/DeepSeek-V4-Flash", env_text)
+        self.assertNotIn("apinex/free/deepseek-v4.1-flash-1214", env_text)
+        primary = [
+            line.split("=", 1)[1]
+            for line in env_text.splitlines()
+            if line.startswith("OPENCODE_PRIMARY_MODELS=")
+        ][0]
+        self.assertNotIn("opencode/nemotron-3.5-super-vl-free", primary)
+        self.assertNotIn("DeepSeek-V4-Flash", oc_text)
+        self.assertNotIn("free/deepseek-v4.1-flash-1214", oc_text)
+
+
+class VersionSupersedeCatalogPurgeTests(unittest.TestCase):
+    def test_sync_purges_superseded_versions_from_opencode_and_cordis(self) -> None:
+        import json
+        import catalog
+        import optimize
+
+        opencode_data = {
+            "model": "opencode-go/beam-contributor",
+            "provider": {
+                "tokenlab": {
+                    "models": {
+                        "DeepSeek-V4-Flash": {"name": "V4"},
+                        "DeepSeek-V4.1-Flash": {"name": "V4.1"},
+                    }
+                },
+                "apinex": {
+                    "models": {
+                        "free/deepseek-v4.1-flash": {"name": "rolling"},
+                        "free/deepseek-v4.1-flash-1214": {"name": "1214"},
+                    }
+                },
+            },
+        }
+        cordis_docs = [
+            {
+                "id": "llm-pi-ai",
+                "config": {
+                    "providers": {
+                        "tokenlab": {
+                            "models": [
+                                {"id": "DeepSeek-V4-Flash"},
+                                {"id": "DeepSeek-V4.1-Flash"},
+                            ]
+                        },
+                        "apinex": {
+                            "models": [
+                                {"id": "free/deepseek-v4.1-flash"},
+                                {"id": "free/deepseek-v4.1-flash-1214"},
+                            ]
+                        },
+                    }
+                },
+            },
+            {
+                "id": "subagent-model-selection-settings",
+                "config": {
+                    "allowedModels": [
+                        {"provider": "tokenlab", "model": "DeepSeek-V4-Flash"},
+                        {"provider": "tokenlab", "model": "DeepSeek-V4.1-Flash"},
+                        {"provider": "apinex", "model": "free/deepseek-v4.1-flash"},
+                        {"provider": "apinex", "model": "free/deepseek-v4.1-flash-1214"},
+                    ]
+                },
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_path = tmp_path / "free-router.env"
+            oc_path = tmp_path / "opencode.json"
+            cp_path = tmp_path / "cordis.patch.yml"
+            env_path.write_text(
+                "DEEPSEEK_ASK_MODELS=tokenlab/DeepSeek-V4-Flash,tokenlab/DeepSeek-V4.1-Flash\n",
+                encoding="utf-8",
+            )
+            oc_path.write_text(json.dumps(opencode_data), encoding="utf-8")
+            cp_path.write_text("[]\n", encoding="utf-8")
+            catalogs = {
+                "tokenlab": {
+                    "DeepSeek-V4-Flash": {"id": "DeepSeek-V4-Flash"},
+                    "DeepSeek-V4.1-Flash": {"id": "DeepSeek-V4.1-Flash"},
+                },
+                "apinex": {
+                    "free/deepseek-v4.1-flash": {"id": "free/deepseek-v4.1-flash"},
+                    "free/deepseek-v4.1-flash-1214": {"id": "free/deepseek-v4.1-flash-1214"},
+                },
+            }
+            with (
+                mock.patch.object(catalog, "ENV_FILE", env_path),
+                mock.patch.object(catalog, "OPENCODE_JSON", oc_path),
+                mock.patch.object(catalog, "CORDIS_YML", cp_path),
+                mock.patch.object(catalog, "ROUTES_TS", tmp_path / "routes.ts"),
+                mock.patch.object(catalog, "DYNAMIC_ROUTES_JSON", tmp_path / "dynamic-routes.json"),
+                mock.patch.object(catalog, "_load_go_models_for_sync", return_value={}),
+                mock.patch.object(optimize, "load_history", return_value={"runs": []}),
+            ):
+                changes = catalog._sync_free_configs(
+                    opencode_data=opencode_data,
+                    cordis_docs=cordis_docs,
+                    cordis_header="",
+                    catalogs=catalogs,
+                    errors={},
+                    zen_live=[],
+                    env_models=catalog._parse_env_models(env_path),
+                    dry_run=False,
+                )
+            written_oc = json.loads(oc_path.read_text(encoding="utf-8"))
+            self.assertNotIn("DeepSeek-V4-Flash", written_oc["provider"]["tokenlab"]["models"])
+            self.assertIn("DeepSeek-V4.1-Flash", written_oc["provider"]["tokenlab"]["models"])
+            self.assertNotIn("free/deepseek-v4.1-flash-1214", written_oc["provider"]["apinex"]["models"])
+            self.assertIn("free/deepseek-v4.1-flash", written_oc["provider"]["apinex"]["models"])
+            tokenlab_ids = [
+                item["id"]
+                for item in cordis_docs[0]["config"]["providers"]["tokenlab"]["models"]
+            ]
+            apinex_ids = [
+                item["id"]
+                for item in cordis_docs[0]["config"]["providers"]["apinex"]["models"]
+            ]
+            allowed = [
+                f"{row['provider']}/{row['model']}"
+                for row in cordis_docs[1]["config"]["allowedModels"]
+            ]
+            self.assertNotIn("DeepSeek-V4-Flash", tokenlab_ids)
+            self.assertNotIn("free/deepseek-v4.1-flash-1214", apinex_ids)
+            self.assertNotIn("tokenlab/DeepSeek-V4-Flash", allowed)
+            self.assertNotIn("apinex/free/deepseek-v4.1-flash-1214", allowed)
+            self.assertTrue(any("PURGE superseded tokenlab/DeepSeek-V4-Flash" in c for c in changes))
+
 
 if __name__ == "__main__":
     unittest.main()

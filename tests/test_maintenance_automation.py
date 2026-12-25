@@ -476,7 +476,7 @@ class VersionSupersedeSyncGuardTests(unittest.TestCase):
         catalog_map["subq-savant-1.5"]["monthly_go_usd"] = 180
         return catalog_map
 
-    def test_qualify_queues_healthy_older_when_newer_peer_is_degraded(self) -> None:
+    def test_qualify_skips_older_when_newer_peer_is_transiently_degraded(self) -> None:
         profiles = {
             "infron/demo-savant-1.5:free": {
                 "status": "degraded_temp",
@@ -520,7 +520,35 @@ class VersionSupersedeSyncGuardTests(unittest.TestCase):
                     max_qualify=6,
                 )
         joined = "\n".join(notes)
-        self.assertIn("infron/demo-savant-1.4:free", joined)
+        self.assertNotIn("infron/demo-savant-1.4:free", joined)
+
+        durable = {
+            "infron/demo-savant-1.5:free": {
+                "status": "unhealthy",
+                "consecutive_failures": 2,
+                "latest_ok": False,
+            }
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "candidate-cache.json"
+            with (
+                mock.patch.object(qualify, "CACHE_PATH", cache_path),
+                mock.patch.object(qualify, "load_candidate_cache", return_value={}),
+                mock.patch.object(versions, "load_go_supersede_metadata", return_value={}),
+                mock.patch.object(opencode_catalog, "load_opencode_catalog", return_value={}),
+                mock.patch.object(opencode_catalog, "get_go_models", return_value={}),
+            ):
+                _http, _zen, notes_durable = catalog._qualify_new_candidates(
+                    opencode_data=opencode_data,
+                    catalogs=catalogs,
+                    errors={},
+                    zen_live=[],
+                    env_models={},
+                    bench_profiles=durable,
+                    dry_run=True,
+                    max_qualify=6,
+                )
+        self.assertIn("infron/demo-savant-1.4:free", "\n".join(notes_durable))
 
         healthy_newer = {
             "infron/demo-savant-1.5:free": {

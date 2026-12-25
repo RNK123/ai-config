@@ -330,6 +330,7 @@ class QuotaResetCooldownTests(unittest.TestCase):
             go_active=True,
         )
         self.assertEqual(guarded[0], "opencode-go/beam-contributor")
+        self.assertNotIn("opencode/nemotron-3.5-super-vl-free", guarded)
         self.assertNotEqual(guarded[0], "opencode/nemotron-3.5-super-vl-free")
         model = go_sync.prefer_go_head_when_go_active(
             "OPENCODE_MODEL",

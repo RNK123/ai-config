@@ -953,7 +953,12 @@ def optimize_configs(
             profiles=profiles,
         )
 
-        new_items = versions.drop_superseded_versions(
+        drop_fn = (
+            versions.drop_superseded_for_add
+            if go_sync.is_primary_key(key) or key == "OPENCODE_MODEL"
+            else versions.drop_superseded_versions
+        )
+        new_items = drop_fn(
             new_items,
             profiles=profiles,
             metadata=supersede_meta,

@@ -410,9 +410,10 @@ class ApplyConfigTests(unittest.TestCase):
             sanitized = export_sync.sanitize_free_router_env(env_path)
             self.assertIn("OPENCODE_MODEL=opencode-go/beam-contributor", sanitized)
             self.assertIn(
-                "OPENCODE_PRIMARY_MODELS=opencode-go/beam-contributor,tokenlab/DeepSeek-V4-Flash,opencode/nemotron-3.5-super-vl-free",
+                "OPENCODE_PRIMARY_MODELS=opencode-go/beam-contributor,tokenlab/DeepSeek-V4-Flash",
                 sanitized,
             )
+            self.assertNotIn("opencode/nemotron-3.5-super-vl-free", sanitized.split("OPENCODE_PRIMARY_MODELS=", 1)[1].splitlines()[0])
             self.assertNotIn(fake_key, sanitized)
 
     def test_dashboard_app_html_nan_guards_and_server_traceback(self):
