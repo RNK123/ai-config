@@ -39,7 +39,7 @@ STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
 HISTORY_PATH = STATE_DIR / "bench-history.json"
 BENCH_RESULTS_PATH = STATE_DIR / "bench-results.json"
 BENCH_ZEN_RESULTS_PATH = STATE_DIR / "bench-zen-results.json"
-MAINT_LOCK_PATH = STATE_DIR / "maintenance.lock"
+MAINT_LOCK_PATH = STATE_DIR / ".maintenance.lock"
 MAINT_STATE_PATH = STATE_DIR / "maintenance-state.json"
 OPENCODE_JSON = Path.home() / ".config" / "opencode" / "opencode.json"
 CORDIS_YML = Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
@@ -66,29 +66,9 @@ ZEN_META_HINTS: dict[str, dict[str, Any]] = {
 
 @contextmanager
 def maintenance_lock(timeout_s: float = 15.0) -> Iterator[bool]:
-    """Acquire non-overlapping exclusive flock across timers & runtime triggers."""
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(MAINT_LOCK_PATH), os.O_CREAT | os.O_RDWR, 0o600)
-    acquired = False
-    deadline = time.monotonic() + timeout_s
-    try:
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                acquired = True
-                break
-            except BlockingIOError:
-                if time.monotonic() >= deadline:
-                    break
-                time.sleep(0.5)
+    """Acquire non-overlapping re-entrant exclusive flock shared with autoconfig/apply/export-sync."""
+    with common.try_maintenance_lock(lock_path=MAINT_LOCK_PATH, shared=False, timeout_s=timeout_s) as acquired:
         yield acquired
-    finally:
-        if acquired:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        os.close(fd)
 
 
 def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600, backup: bool = True) -> Path | None:
@@ -997,11 +977,6 @@ def optimize_configs(
         oc_changes.extend(refusal_changes)
     changes.extend(oc_changes)
 
-    side_changes: list[str] = []
-    if ds_symbiosis is not None:
-        side_changes.extend(ds_symbiosis.heal_cordis_defaults(CORDIS_YML, meta, profiles, dry_run=dry_run))
-        side_changes.extend(ds_symbiosis.generate_dynamic_routes(opencode_data, meta, profiles, oc_cat, dry_run=dry_run))
-        side_changes.extend(ds_symbiosis.regenerate_budget_models_skill(oc_cat, env_cfg, dry_run=dry_run))
     retired_for_routes = set()
     go_models_meta = oc_cat.get("go_models") if isinstance(oc_cat, dict) else None
     if go_sync.catalog_is_trustworthy(go_models_meta if isinstance(go_models_meta, dict) else None):
@@ -1010,41 +985,52 @@ def optimize_configs(
             lbl for lbl in go_sync.collect_referenced_go_labels(opencode_data=opencode_data)
             if lbl not in live_go_labels
         }
-    side_changes.extend(
-        routes_sync.align_routes_with_opencode(
-            opencode_data,
-            routes_paths=[ROUTES_TS],
-            retired=retired_for_routes,
-            dry_run=dry_run,
-        )
-    )
-    changes.extend(side_changes)
 
-    if (not env_changed and not oc_changes) or dry_run:
+    def _run_side_syncs(*, is_dry_run: bool) -> list[str]:
+        side: list[str] = []
+        if ds_symbiosis is not None:
+            side.extend(ds_symbiosis.heal_cordis_defaults(CORDIS_YML, meta, profiles, dry_run=is_dry_run))
+            side.extend(ds_symbiosis.generate_dynamic_routes(opencode_data, meta, profiles, oc_cat, dry_run=is_dry_run))
+            side.extend(ds_symbiosis.regenerate_budget_models_skill(oc_cat, env_cfg, dry_run=is_dry_run))
+        side.extend(
+            routes_sync.align_routes_with_opencode(
+                opencode_data,
+                routes_paths=[ROUTES_TS],
+                retired=retired_for_routes,
+                dry_run=is_dry_run,
+            )
+        )
+        return side
+
+    if dry_run:
+        changes.extend(_run_side_syncs(is_dry_run=True))
         return changes
 
-    # Persist atomically with backup + live validation + automatic rollback
-    env_bak: Path | None = None
-    oc_bak: Path | None = None
-    try:
-        if env_changed:
-            env_bak = _atomic_write_text(ENV_FILE, "\n".join(new_env_lines) + "\n", mode=0o600, backup=True)
-        if oc_changes:
-            oc_text = json.dumps(opencode_data, indent=2, ensure_ascii=False) + "\n"
-            json.loads(oc_text)
-            oc_bak = _atomic_write_text(OPENCODE_JSON, oc_text, mode=0o600, backup=True)
-            ok_cli, msg = _validate_opencode_cli()
-            if not ok_cli:
-                raise RuntimeError(f"opencode debug config failed: {msg}")
-    except Exception as exc:
-        if env_bak and env_bak.exists():
-            shutil.copy2(env_bak, ENV_FILE)
-            os.chmod(ENV_FILE, 0o600)
-        if oc_bak and oc_bak.exists():
-            shutil.copy2(oc_bak, OPENCODE_JSON)
-            os.chmod(OPENCODE_JSON, 0o600)
-        raise RuntimeError(f"Optimization validation failed; rolled back cleanly ({exc})") from exc
+    if env_changed or oc_changes:
+        # Persist atomically with backup + live validation + automatic rollback BEFORE
+        # mutating derived files (routes.ts, dynamic-routes.json, SKILL.md, cordis.patch.yml).
+        env_bak: Path | None = None
+        oc_bak: Path | None = None
+        try:
+            if env_changed:
+                env_bak = _atomic_write_text(ENV_FILE, "\n".join(new_env_lines) + "\n", mode=0o600, backup=True)
+            if oc_changes:
+                oc_text = json.dumps(opencode_data, indent=2, ensure_ascii=False) + "\n"
+                json.loads(oc_text)
+                oc_bak = _atomic_write_text(OPENCODE_JSON, oc_text, mode=0o600, backup=True)
+                ok_cli, msg = _validate_opencode_cli()
+                if not ok_cli:
+                    raise RuntimeError(f"opencode debug config failed: {msg}")
+        except Exception as exc:
+            if env_bak and env_bak.exists():
+                shutil.copy2(env_bak, ENV_FILE)
+                os.chmod(ENV_FILE, 0o600)
+            if oc_bak and oc_bak.exists():
+                shutil.copy2(oc_bak, OPENCODE_JSON)
+                os.chmod(OPENCODE_JSON, 0o600)
+            raise RuntimeError(f"Optimization validation failed; rolled back cleanly ({exc})") from exc
 
+    changes.extend(_run_side_syncs(is_dry_run=False))
     return changes
 
 

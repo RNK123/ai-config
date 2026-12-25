@@ -8,9 +8,35 @@ agent models, and each default must appear in that agent's allowed route list.
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 from typing import Any, Iterable
+
+try:
+    import common as _common
+except ImportError:  # pragma: no cover
+    _common = None
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int = 0o644) -> None:
+    if _common is not None:
+        _common.atomic_write_text(path, text, mode=mode, backup=False)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 ROLE_ROUTE_ARRAYS: dict[str, str] = {
     "worker": "CODING_WORKER_ROUTES",
@@ -220,11 +246,7 @@ def align_routes_file(
     if not changes or updated == original:
         return []
     if not dry_run:
-        routes_path.write_text(updated, encoding="utf-8")
-        try:
-            routes_path.chmod(mode)
-        except OSError:
-            pass
+        _atomic_write_text(routes_path, updated, mode=mode)
     return changes
 
 

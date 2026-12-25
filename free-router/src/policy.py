@@ -118,6 +118,8 @@ def is_free_provider_model(provider: str, model_id: str) -> bool:
         return mid.endswith(":free") and mid != "openrouter/free" and not mid.startswith("~")
     if prov == "apinex":
         return mid.startswith("free/")
+    if prov == "opencode":
+        return mid.endswith("-free")
     if prov in FREE_ALLOWLIST_PROVIDERS:
         return mid in FREE_ALLOWLIST_PROVIDERS[prov]
     return prov in ALL_FREE_PROVIDERS

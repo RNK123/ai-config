@@ -621,6 +621,11 @@ def _atomic_replace_dir(src_dir: Path, dst_dir: Path) -> None:
     finally:
         if staging.exists():
             shutil.rmtree(staging, ignore_errors=True)
+        if dst_dir.exists() and (backup.exists() or backup.is_symlink()):
+            if backup.is_dir() and not backup.is_symlink():
+                shutil.rmtree(backup, ignore_errors=True)
+            else:
+                backup.unlink(missing_ok=True)
 
 
 def _atomic_symlink(target: Path, link: Path) -> None:
@@ -935,7 +940,7 @@ def apply_antigravity(tr: Tracker) -> None:
         existing["mcpServers"] = existing_servers
 
         content = json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
-        tr.write(dst, content)
+        tr.write(dst, content, mode=0o600)
 
 
 # ---------------------------------------------------------------------------
@@ -1392,10 +1397,17 @@ def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
         if tr.dry_run:
             print(f"{tr.prefix}[SYSTEMD] would run daemon-reload and enable --now: {', '.join(installed_timers)}")
             return
-        subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-        for timer in installed_timers:
-            subprocess.run(["systemctl", "--user", "enable", "--now", timer], check=True)
-            print(f"[SYSTEMD] enabled & started {timer}")
+        try:
+            subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
+            for timer in installed_timers:
+                subprocess.run(["systemctl", "--user", "enable", "--now", timer], check=True)
+                print(f"[SYSTEMD] enabled & started {timer}")
+        except (FileNotFoundError, subprocess.CalledProcessError, OSError) as exc:
+            print(
+                f"[WARN] systemd --user unavailable or failed ({exc}); units were written to {dst_dir} "
+                "but timers were not enabled.",
+                file=sys.stderr,
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1413,6 +1425,24 @@ def parse_components(raw: str | None) -> list[str]:
             f"Unknown component(s): {', '.join(invalid)}. Valid: {', '.join(ALL_COMPONENTS)}"
         )
     return requested
+
+
+def _maintenance_lock_cm(dry_run: bool):
+    import contextlib
+
+    if dry_run:
+        return contextlib.nullcontext()
+    fr_src = str(REPO_DIR / "free-router" / "src")
+    if fr_src not in sys.path:
+        sys.path.insert(0, fr_src)
+    try:
+        import common as fr_common  # noqa: E402
+        return fr_common.maintenance_lock(
+            lock_path=HOME / ".gemini" / "config" / "free-router" / ".maintenance.lock",
+            shared=False,
+        )
+    except Exception:
+        return contextlib.nullcontext()
 
 
 def main() -> int:
@@ -1469,49 +1499,50 @@ def main() -> int:
     )
 
     rtk_already = "rtk" in components
-    for comp in components:
-        if comp == "codegraph":
-            apply_codegraph(tr)
-        elif comp == "rtk":
-            apply_rtk(tr)
-        elif comp == "devtools":
-            apply_devtools(tr, include_rtk=not rtk_already)
-        elif comp == "git-hooks":
-            apply_git_hooks(tr)
-        elif comp == "antigravity":
-            apply_antigravity(tr)
-        elif comp == "free-router":
-            apply_free_router(tr, force_templates=args.force_templates)
-        elif comp == "opencode":
-            apply_opencode(tr, force_templates=args.force_templates)
-        elif comp == "dsh":
-            apply_dsh(tr)
-        elif comp == "bin":
-            apply_bin(tr)
-        elif comp == "systemd":
-            apply_systemd(tr, enable=args.enable_systemd)
+    with _maintenance_lock_cm(args.dry_run):
+        for comp in components:
+            if comp == "codegraph":
+                apply_codegraph(tr)
+            elif comp == "rtk":
+                apply_rtk(tr)
+            elif comp == "devtools":
+                apply_devtools(tr, include_rtk=not rtk_already)
+            elif comp == "git-hooks":
+                apply_git_hooks(tr)
+            elif comp == "antigravity":
+                apply_antigravity(tr)
+            elif comp == "free-router":
+                apply_free_router(tr, force_templates=args.force_templates)
+            elif comp == "opencode":
+                apply_opencode(tr, force_templates=args.force_templates)
+            elif comp == "dsh":
+                apply_dsh(tr)
+            elif comp == "bin":
+                apply_bin(tr)
+            elif comp == "systemd":
+                apply_systemd(tr, enable=args.enable_systemd)
 
-    if "free-router" in components or "opencode" in components:
-        try:
-            ds_autoconfig = _load_autoconfig()
-        except Exception as exc:
-            tr.record_error(f"failed to import free-router/src/autoconfig.py: {exc}")
-        else:
-            ac = ds_autoconfig.run_autoconfig(
-                home=HOME,
-                dry_run=tr.dry_run,
-                probe_live=not args.no_probe,
-                probe_local=not args.no_probe,
-                include_paid_fallback=args.include_paid_fallback,
-            )
-            provs = ac.get("discovered_providers") or {}
-            changes = ac.get("changes") or []
-            print(
-                f"{tr.prefix}autoconfig: {len(provs)} provider(s), "
-                f"{ac.get('models_count', 0)} model(s), {len(changes)} change(s)"
-            )
-            for ch in changes:
-                print(f"{tr.prefix}  * {ch}")
+        if "free-router" in components or "opencode" in components:
+            try:
+                ds_autoconfig = _load_autoconfig()
+            except Exception as exc:
+                tr.record_error(f"failed to import free-router/src/autoconfig.py: {exc}")
+            else:
+                ac = ds_autoconfig.run_autoconfig(
+                    home=HOME,
+                    dry_run=tr.dry_run,
+                    probe_live=not args.no_probe,
+                    probe_local=not args.no_probe,
+                    include_paid_fallback=args.include_paid_fallback,
+                )
+                provs = ac.get("discovered_providers") or {}
+                changes = ac.get("changes") or []
+                print(
+                    f"{tr.prefix}autoconfig: {len(provs)} provider(s), "
+                    f"{ac.get('models_count', 0)} model(s), {len(changes)} change(s)"
+                )
+                for ch in changes:
+                    print(f"{tr.prefix}  * {ch}")
 
     tr.summary()
     return 1 if tr.errors else 0

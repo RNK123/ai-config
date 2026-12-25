@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Deterministic, non-bypassable rule-enforcement hook for Antigravity
-// (PreInvocation + PreToolUse + PostToolUse). Strictly fail-open (< 30 ms).
+// (PreInvocation + PreToolUse + PostToolUse). Fail-open on unexpected hook errors (< 30 ms);
+// fail-closed (deny) on secret protections and contended session-lock safety boundaries.
 // Enforces:
 //   1. PreToolUse(call_mcp_tool): validates & records free-router (analyze/draft/agent) & codegraph usage.
 //   2. PostToolUse(call_mcp_tool|run_command): tracks genuine free-router errors to unlock safe fallback.
@@ -185,25 +186,42 @@ function acquireLock(convId) {
             sleepMs(10 + Math.floor(Math.random() * 10));
             continue;
           }
-          // Verify inode + token, rename to unique tombstone, and restore if a fresh lock slipped in.
-          const st2 = fs.statSync(lockPath);
-          const raw2 = fs.readFileSync(lockPath, 'utf8').trim();
-          if (st2.ino === st.ino && raw2 === raw) {
-            const tombstone = `${lockPath}.stale.${process.pid}.${crypto.randomBytes(4).toString('hex')}`;
-            fs.renameSync(lockPath, tombstone);
-            try {
-              const tst = fs.statSync(tombstone);
-              const traw = fs.readFileSync(tombstone, 'utf8').trim();
-              if (tst.ino !== st.ino || traw !== raw) {
-                try {
-                  fs.linkSync(tombstone, lockPath);
-                } catch {
-                  // another process already created a new lock
-                }
+          // Serialize stale-lock reclaim across concurrent waiters via a dedicated O_EXCL mutex
+          // so two reclaimers can never race on renameSync/linkSync or unlink a freshly acquired lock.
+          const reclaimPath = `${lockPath}.reclaim`;
+          let reclaimFd = null;
+          try {
+            reclaimFd = fs.openSync(reclaimPath, 'wx', 0o600);
+          } catch (rErr) {
+            if (rErr?.code === 'EEXIST') {
+              try {
+                const rst = fs.statSync(reclaimPath);
+                if (Date.now() - rst.mtimeMs > LOCK_STALE_MS) fs.unlinkSync(reclaimPath);
+              } catch {
+                // ignore
               }
+            }
+          }
+          if (reclaimFd !== null) {
+            try {
+              fs.closeSync(reclaimFd);
+              const st2 = fs.statSync(lockPath);
+              const raw2 = fs.readFileSync(lockPath, 'utf8').trim();
+              const age2 = Date.now() - st2.mtimeMs;
+              const pid2 = Number(raw2.split(':')[0]);
+              const stillStale =
+                st2.ino === st.ino &&
+                raw2 === raw &&
+                age2 > LOCK_STALE_MS &&
+                (age2 > LOCK_STALE_MS * 2 || !(Number.isInteger(pid2) && pid2 > 0 && isPidAlive(pid2)));
+              if (stillStale) {
+                fs.unlinkSync(lockPath);
+              }
+            } catch {
+              // lock already gone or replaced
             } finally {
               try {
-                fs.unlinkSync(tombstone);
+                fs.unlinkSync(reclaimPath);
               } catch {
                 // ignore
               }

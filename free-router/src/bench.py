@@ -825,6 +825,15 @@ def run_bench(
 
     out_path = Path(output).expanduser() if output else DEFAULT_OUTPUT
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not results:
+        if out_path.exists():
+            print(
+                f"[bench] WARN: 0 models benchmarked; preserving existing {out_path} instead of overwriting with empty results.",
+                file=sys.stderr,
+            )
+        else:
+            print("[bench] WARN: 0 models benchmarked; skipping empty bench-results.json write.", file=sys.stderr)
+        return 1
     payload = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "quick": quick,

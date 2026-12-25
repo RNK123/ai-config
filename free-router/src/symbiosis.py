@@ -1,12 +1,15 @@
 """Cross-component feedback loops for free-router."""
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
+import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 try:
     import common as common
@@ -17,13 +20,48 @@ except Exception:  # pragma: no cover
         from .common import atomic_write_json, atomic_write_text
     except Exception:  # pragma: no cover
         common = None  # type: ignore[assignment]
+
+        def _fallback_atomic_write(path, text: str, *, mode: int = 0o600) -> None:
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+            tmp_path = Path(tmp_name)
+            try:
+                os.fchmod(fd, mode)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, p)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
+
         def atomic_write_json(path, data, *, mode=0o600, sort_keys=False, backup=False):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data, indent=2) + "\n")
+            text = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=sort_keys) + "\n"
+            _fallback_atomic_write(path, text, mode=mode)
 
         def atomic_write_text(path, text, *, mode=0o644):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(text)
+            _fallback_atomic_write(path, text, mode=mode)
+
+
+@contextlib.contextmanager
+def _state_file_lock(target: Path, *, shared: bool = False) -> Iterator[None]:
+    lock_path = Path(target).parent / f".{Path(target).name}.lock"
+    if common is not None and hasattr(common, "maintenance_lock"):
+        with common.maintenance_lock(lock_path=lock_path, shared=shared):
+            yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 try:
     import versions as versions
@@ -105,27 +143,64 @@ def _model_score(label: str, profiles: dict[str, Any] | None, pub_scores: dict[s
     return max(vals)
 
 
-def _read_demotion_payload(path: Path | str | None = None) -> dict[str, Any]:
-    target = Path(path) if path else DEMOTION_STATE_PATH
+_DEMOTION_RECORD_FIELDS = frozenset({"demoted_at", "reason", "score", "name", "metadata_hash", "samples"})
+
+
+def _read_demotion_payload_unlocked(target: Path) -> dict[str, Any]:
+    if not target.is_file():
+        return {"models": {}, "reprobe": {}}
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        if common is not None and hasattr(common, "backup_corrupt_file"):
+            common.backup_corrupt_file(target, exc, label="model-demotions")
         return {"models": {}, "reprobe": {}}
     if not isinstance(raw, dict):
+        if common is not None and hasattr(common, "backup_corrupt_file"):
+            common.backup_corrupt_file(target, "top-level JSON is not an object", label="model-demotions")
         return {"models": {}, "reprobe": {}}
-    models = raw.get("models") if isinstance(raw.get("models"), dict) else raw
+
+    if "models" in raw:
+        if not isinstance(raw.get("models"), dict):
+            if common is not None and hasattr(common, "backup_corrupt_file"):
+                common.backup_corrupt_file(target, "'models' field is not an object", label="model-demotions")
+            return {"models": {}, "reprobe": {}}
+        models = raw["models"]
+    else:
+        # Legacy flat format: accept only entries that look like model labels (`provider/model`)
+        # carrying at least one known demotion metadata field; reject arbitrary malformed dicts.
+        models = {
+            k: v
+            for k, v in raw.items()
+            if isinstance(v, dict)
+            and "/" in str(k)
+            and bool(_DEMOTION_RECORD_FIELDS.intersection(v.keys()))
+        }
+        if raw and not models and "reprobe" not in raw:
+            if common is not None and hasattr(common, "backup_corrupt_file"):
+                common.backup_corrupt_file(target, "unrecognized demotion-state schema", label="model-demotions")
+            return {"models": {}, "reprobe": {}}
+
     reprobe = raw.get("reprobe") if isinstance(raw.get("reprobe"), dict) else {}
     out_models: dict[str, dict[str, Any]] = {}
-    if isinstance(models, dict):
-        for label, rec in models.items():
-            if isinstance(rec, dict) and str(label).strip() and str(label) not in {"version", "reprobe"}:
-                out_models[str(label).strip()] = dict(rec)
+    for label, rec in models.items():
+        lbl = str(label).strip()
+        if isinstance(rec, dict) and lbl and lbl not in {"version", "reprobe"}:
+            out_models[lbl] = dict(rec)
     out_reprobe: dict[str, dict[str, Any]] = {}
-    if isinstance(reprobe, dict):
-        for label, rec in reprobe.items():
-            if isinstance(rec, dict) and str(label).strip():
-                out_reprobe[str(label).strip()] = dict(rec)
+    for label, rec in reprobe.items():
+        lbl = str(label).strip()
+        if isinstance(rec, dict) and lbl:
+            out_reprobe[lbl] = dict(rec)
     return {"models": out_models, "reprobe": out_reprobe}
+
+
+def _read_demotion_payload(path: Path | str | None = None) -> dict[str, Any]:
+    target = Path(path) if path else DEMOTION_STATE_PATH
+    if not target.is_file():
+        return {"models": {}, "reprobe": {}}
+    with _state_file_lock(target, shared=True):
+        return _read_demotion_payload_unlocked(target)
 
 
 def load_demotion_state(path: Path | str | None = None) -> dict[str, dict[str, Any]]:
@@ -139,12 +214,13 @@ def save_demotion_state(
     reprobe: dict[str, dict[str, Any]] | None = None,
 ) -> None:
     target = Path(path) if path else DEMOTION_STATE_PATH
-    payload: dict[str, Any] = {"version": 1, "models": state}
-    if reprobe is None:
-        reprobe = dict(_read_demotion_payload(path).get("reprobe") or {})
-    if reprobe:
-        payload["reprobe"] = reprobe
-    atomic_write_json(target, payload, mode=0o600, sort_keys=True)
+    with _state_file_lock(target, shared=False):
+        payload: dict[str, Any] = {"version": 1, "models": state}
+        if reprobe is None:
+            reprobe = dict(_read_demotion_payload_unlocked(target).get("reprobe") or {})
+        if reprobe:
+            payload["reprobe"] = reprobe
+        atomic_write_json(target, payload, mode=0o600, sort_keys=True)
 
 
 def record_model_demotion(
@@ -158,9 +234,8 @@ def record_model_demotion(
     state: dict[str, dict[str, Any]] | None = None,
     samples: int | None = None,
 ) -> dict[str, dict[str, Any]]:
-    current = state if state is not None else load_demotion_state(state_path)
     ts = time.time() if now is None else float(now)
-    current[label] = {
+    record = {
         "name": catalog_display_name(label, catalog),
         "metadata_hash": catalog_metadata_hash(label, catalog),
         "demoted_at": ts,
@@ -168,9 +243,16 @@ def record_model_demotion(
         "reason": reason,
         "samples": samples,
     }
-    if state is None:
-        save_demotion_state(current, state_path)
-    return current
+    if state is not None:
+        state[label] = record
+        return state
+    target = Path(state_path) if state_path else DEMOTION_STATE_PATH
+    with _state_file_lock(target, shared=False):
+        payload = _read_demotion_payload_unlocked(target)
+        current = dict(payload.get("models") or {})
+        current[label] = record
+        save_demotion_state(current, target, reprobe=dict(payload.get("reprobe") or {}))
+        return current
 
 
 def invalidate_stale_demotions(
@@ -943,14 +1025,18 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
         if not pool:
             pool = _diversify(all_candidates, limit=8, max_per_prov=3)
         suggestion_pools[ag] = pool[:8]
-    # builtin agent defaults
-    builtin = {}
-    builtin["default"] = opencode_data.get("model")
+    # builtin agent defaults (never emit null / empty strings)
+    builtin: dict[str, str] = {}
+    default_model = opencode_data.get("model")
+    if isinstance(default_model, str) and default_model.strip():
+        builtin["default"] = default_model.strip()
     agents_map = opencode_data.get("agents") or opencode_data.get("agent") or {}
     if isinstance(agents_map, dict):
         for k, v in agents_map.items():
             if isinstance(v, dict):
-                builtin[k] = v.get("model")
+                m = v.get("model")
+                if isinstance(m, str) and m.strip():
+                    builtin[k] = m.strip()
     payload = {
         "version": 1,
         "generated_at": round(time.time(), 1),
@@ -980,7 +1066,8 @@ def generate_dynamic_routes(opencode_data, meta, profiles, catalog, *, output_pa
         return changes
     changes.append("dynamic routes regenerated")
     if not dry_run:
-        atomic_write_json(output_path, payload, mode=0o600)
+        with _state_file_lock(Path(output_path), shared=False):
+            atomic_write_json(output_path, payload, mode=0o600)
     return changes
 
 

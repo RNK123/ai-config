@@ -228,7 +228,7 @@ const READ_BINS = new Set([
 ]);
 
 const SCRIPT_BINS = new Set(['python', 'python3', 'node', 'perl', 'ruby']);
-const WRAPPER_BINS = new Set(['env', 'command', 'time', 'nice', 'ionice', 'nohup']);
+const WRAPPER_BINS = new Set(['env', 'command', 'time', 'nice', 'ionice', 'nohup', 'rtk']);
 const SEARCH_BINS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack']);
 
 export function extractHeredocs(cmd) {
@@ -591,6 +591,15 @@ function unwrapCommandTokens(tokens) {
       // Keep bare `env` (or `env -0`) as the command itself so env-dump blocking catches it
       if (base === 'env' && probe >= tokens.length) {
         break;
+      }
+      if (base === 'rtk') {
+        if (probe >= tokens.length) break;
+        if (tokens[probe] === 'read') {
+          return { bin: 'cat', rawBin: 'rtk read', rest: tokens.slice(probe + 1) };
+        }
+        if (tokens[probe] === 'proxy' && probe + 1 < tokens.length) {
+          probe += 1;
+        }
       }
       idx = probe;
       continue;
@@ -1255,6 +1264,14 @@ function capUnquotedSpan(span) {
   out = out.replace(/(--test-threads)([=\s]+)(?:[5-9]|\d{2,})\b/gi, (_, flag, sep) => `${flag}${sep}4`);
   out = out.replace(/(CARGO_BUILD_JOBS=)(?:[5-9]|\d{2,})\b/g, (_, prefix) => `${prefix}4`);
   out = out.replace(/(CMAKE_BUILD_PARALLEL_LEVEL=)(?:[5-9]|\d{2,})\b/g, (_, prefix) => `${prefix}4`);
+  // Cap pytest-xdist `-n` / `--numprocesses` only on pytest command segments (never `head -n` / `git log -n`).
+  out = out.replace(
+    /(\bpytest\b[^\n;&|]*?\s(?:-n|--numprocesses))((?:[=\s]+)(?:auto|logical|\$\(nproc[^)]*\)|(?:[5-9]|\d{2,})\b)|(?:[5-9]|\d{2,})\b)/g,
+    (_, head, tail) => {
+      const sepMatch = tail.match(/^[=\s]+/);
+      return `${head}${sepMatch ? sepMatch[0] : ''}4`;
+    },
+  );
   return out;
 }
 

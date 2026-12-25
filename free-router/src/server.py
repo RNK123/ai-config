@@ -7,6 +7,7 @@ Supports:
   - DEEPSEEK_BACKEND=opencode: runs autonomous tasks via local `opencode run`.
 """
 
+import atexit
 import hashlib
 import json
 import os
@@ -16,6 +17,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -82,7 +84,77 @@ OPENROUTER_DEFAULT_PAID_ALLOWLIST = common.OPENROUTER_DEFAULT_PAID_ALLOWLIST
 OPENCODE_GO_DEFAULT_ALLOWLIST = common.OPENCODE_GO_DEFAULT_ALLOWLIST
 
 
+_SRC_DIR = Path(__file__).resolve().parent
+_STARTUP_SRC_MTIMES: dict[str, float] = {}
+for _py_file in _SRC_DIR.glob("*.py"):
+    try:
+        _STARTUP_SRC_MTIMES[_py_file.name] = _py_file.stat().st_mtime
+    except OSError:
+        pass
+_WARNED_SRC_DRIFT: dict[str, float] = {}
+
+_ACTIVE_CHILD_PROCS: set[subprocess.Popen] = set()
+_ACTIVE_CHILD_LOCK = threading.Lock()
+
+_HEADLESS_SAFE_ENV_KEYS = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM",
+    "TMPDIR", "TMP", "TEMP", "TZ", "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+    "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
+    "COLORTERM", "NO_COLOR", "FORCE_COLOR", "EDITOR", "VISUAL", "CI",
+    "OPENROUTER_API_KEY", "INFRON_API_KEY", "INFERAFT_API_KEY", "GROQ_API_KEY",
+    "APINEX_API_KEY", "TOKENLAB_API_KEY", "ROUTEWAY_API_KEY", "CHEAPLLM_API_KEY",
+})
+_HEADLESS_SAFE_ENV_PREFIXES = ("LC_", "SSL_", "OPENCODE_", "DEEPSEEK_", "FREE_ROUTER_", "RTK_")
+
+
+def _check_source_drift() -> None:
+    """Warn once per updated source file when on-disk code is newer than MCP process startup."""
+    for name, start_mtime in list(_STARTUP_SRC_MTIMES.items()):
+        try:
+            cur_mtime = (_SRC_DIR / name).stat().st_mtime
+        except OSError:
+            continue
+        if cur_mtime > start_mtime + 0.01 and _WARNED_SRC_DRIFT.get(name) != cur_mtime:
+            _WARNED_SRC_DRIFT[name] = cur_mtime
+            sys.stderr.write(
+                f"[free-router] WARN: {_SRC_DIR / name} changed on disk since MCP server startup; "
+                "restart free-router MCP to load updated code.\n"
+            )
+            sys.stderr.flush()
+
+
+def _build_headless_opencode_env(cfg: dict | None, iso_data: str, iso_state: str) -> dict[str, str]:
+    """Build a minimal allowlisted environment for headless OpenCode workers (no unrelated host secrets)."""
+    child_env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _HEADLESS_SAFE_ENV_KEYS or k.startswith(_HEADLESS_SAFE_ENV_PREFIXES):
+            child_env[k] = v
+    child_env["OPENCODE_HEADLESS_WORKER"] = "1"
+    child_env["XDG_DATA_HOME"] = iso_data
+    child_env["XDG_STATE_HOME"] = iso_state
+    go_key = str((cfg or {}).get("OPENCODE_GO_API_KEY") or "").strip()
+    if go_key and not _is_placeholder_key(go_key) and not child_env.get("OPENCODE_API_KEY"):
+        child_env["OPENCODE_API_KEY"] = go_key
+    return child_env
+
+
+def _terminate_all_active_children() -> None:
+    with _ACTIVE_CHILD_LOCK:
+        procs = list(_ACTIVE_CHILD_PROCS)
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                _terminate_process_group(proc)
+        except Exception:
+            pass
+
+
+atexit.register(_terminate_all_active_children)
+
+
 def load_config() -> dict:
+    _check_source_drift()
     cfg = {
         "DEEPSEEK_BACKEND": os.environ.get("DEEPSEEK_BACKEND", "openai"),
         "OPENCODE_BIN": os.environ.get("OPENCODE_BIN", str(Path.home() / ".local" / "bin" / "opencode")),
@@ -241,9 +313,12 @@ def _is_zero_cost_allowed(prov_or_base: str, model_id: str, cfg: dict | None = N
 
 
 def _is_opencode_model_allowed(model_spec: str, cfg: dict | None = None) -> bool:
-    if "/" not in model_spec:
-        return True
-    prov, model_id = model_spec.split("/", 1)
+    spec = (model_spec or "").strip()
+    if "/" not in spec:
+        return False
+    prov, model_id = spec.split("/", 1)
+    if not prov.strip() or not model_id.strip():
+        return False
     return _is_zero_cost_allowed(prov, model_id, cfg=cfg)
 
 
@@ -321,13 +396,7 @@ def _run_opencode_once(
         iso_state = os.path.join(iso_root, "state")
         os.makedirs(iso_data, mode=0o700, exist_ok=True)
         os.makedirs(iso_state, mode=0o700, exist_ok=True)
-        child_env = os.environ.copy()
-        child_env["OPENCODE_HEADLESS_WORKER"] = "1"
-        child_env["XDG_DATA_HOME"] = iso_data
-        child_env["XDG_STATE_HOME"] = iso_state
-        go_key = str((cfg or {}).get("OPENCODE_GO_API_KEY") or "").strip()
-        if go_key and not _is_placeholder_key(go_key) and not child_env.get("OPENCODE_API_KEY"):
-            child_env["OPENCODE_API_KEY"] = go_key
+        child_env = _build_headless_opencode_env(cfg, iso_data, iso_state)
         proc: subprocess.Popen | None = None
         try:
             proc = subprocess.Popen(
@@ -340,6 +409,8 @@ def _run_opencode_once(
                 env=child_env,
                 start_new_session=True,
             )
+            with _ACTIVE_CHILD_LOCK:
+                _ACTIVE_CHILD_PROCS.add(proc)
             stdout, stderr = proc.communicate(input=prompt, timeout=timeout)
             returncode = proc.returncode
         except subprocess.TimeoutExpired as exc:
@@ -361,8 +432,11 @@ def _run_opencode_once(
                 raise RuntimeError(f"Erreur lancement opencode: {exc}") from exc
             raise
         finally:
-            if proc is not None and proc.poll() is None:
-                _terminate_process_group(proc)
+            if proc is not None:
+                if proc.poll() is None:
+                    _terminate_process_group(proc)
+                with _ACTIVE_CHILD_LOCK:
+                    _ACTIVE_CHILD_PROCS.discard(proc)
 
     texts = []
     errors = []
@@ -1459,32 +1533,33 @@ def call_openai_http(
     smart = str(cfg.get("DEEPSEEK_SMART_ROUTING", "1")).strip().lower() not in ("0", "false", "no", "off")
     use_smart = smart and bool(primary_key) and bool(cfg.get(primary_key))
     if use_smart:
-        plan, _claimed = smart_router.plan_and_claim_first(
+        plan, claimed_first = smart_router.plan_and_claim_first(
             [item[3] for item in primaries],
             [item[3] for item in fallbacks],
             cfg,
         )
     else:
         plan = [(item[3], False, True) for item in primaries + fallbacks]
+        claimed_first = None
 
     oc_providers = load_opencode_providers()
     errors = []
     for idx, (label, is_primary_slot, is_deferred_slot) in enumerate(plan):
+        pre_claimed = bool(use_smart and idx == 0 and claimed_first == label)
         target = by_label.get(label)
         if not target:
+            if pre_claimed:
+                smart_router.refund_claim(label)
             continue
         remaining = deadline - time.monotonic()
         min_needed = 8 if idx == 0 else min_remaining
         if remaining < min_needed:
+            if pre_claimed:
+                smart_router.refund_claim(label)
             errors.append(
                 f"Budget global ({total_timeout}s) atteint avant {label} ({int(max(0, remaining))}s restantes < {min_needed}s)"
             )
             break
-        if use_smart and idx > 0:
-            if not smart_router.try_claim_candidate(
-                label, is_primary_slot, cfg, allow_deferred=is_deferred_slot
-            ):
-                continue
         base, api_key, model, _lbl = target
         attempt_timeout = min(per_attempt_timeout, max(8, int(remaining)))
         attempt_ttft = min(ttft_timeout, attempt_timeout)
@@ -1498,6 +1573,8 @@ def call_openai_http(
         if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
             fits, tw_reason = quota_tracker.can_fit_token_window(eff_prov_name, est_input_tokens, cfg=cfg)
             if not fits:
+                if pre_claimed:
+                    smart_router.refund_claim(label)
                 errors.append(f"Token-window cap ({label}): {tw_reason}")
                 continue
         caller = _call_anthropic_once if _is_anthropic_target(base, prov_name, oc_providers) else _call_openai_once
@@ -1506,8 +1583,15 @@ def call_openai_http(
         try:
             with smart_router.acquire_provider_slot(eff_prov_name, wait_s=0.25) as got_slot:
                 if not got_slot:
+                    if pre_claimed:
+                        smart_router.refund_claim(label)
                     errors.append(f"Concurrency cap reached ({eff_prov_name}) for {label}")
                     continue
+                if use_smart and not pre_claimed:
+                    if not smart_router.try_claim_candidate(
+                        label, is_primary_slot, cfg, allow_deferred=is_deferred_slot
+                    ):
+                        continue
                 text = caller(
                     base,
                     api_key,
@@ -1692,6 +1776,7 @@ TOOLS = [
                 "prompt": {"type": "string", "description": "The prompt or task for the free-model router."},
                 "system": {"type": "string", "description": "Optional system instruction."},
                 "max_tokens": {"type": "integer", "description": "Max output tokens (default 4096)."},
+                "allow_paid": {"type": "boolean", "description": "Allow fallback to paid OpenRouter models (default false)."},
             },
             "required": ["prompt"],
         },
@@ -1737,6 +1822,7 @@ TOOLS = [
                     "description": "Optional absolute paths of reference files.",
                 },
                 "max_tokens": {"type": "integer", "description": "Max output tokens (default 4096)."},
+                "allow_paid": {"type": "boolean", "description": "Allow fallback to paid OpenRouter models (default false)."},
             },
             "required": ["output_path", "instruction"],
         },
@@ -1782,6 +1868,10 @@ def handle_tool_call(name: str, args: dict) -> dict:
             messages.append({"role": "user", "content": str(args["prompt"])})
             ask_effort_raw = (cfg.get("DEEPSEEK_ASK_REASONING_EFFORT", "low") or "low").strip().lower()
             ask_effort = None if ask_effort_raw in ("", "off") else ask_effort_raw
+            allow_paid_ask = bool(args.get("allow_paid", False)) or (
+                str(cfg.get("DEEPSEEK_ALLOW_PAID_ASK", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
+                in ("1", "true", "yes", "on")
+            )
             reply, model_used = call_llm(
                 messages,
                 max_tokens=max(2048, int(args.get("max_tokens") or 4096)),
@@ -1789,6 +1879,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 primary_key="DEEPSEEK_ASK_PRIMARY",
                 allow_reasoning_fallback=False,
                 reasoning_effort=ask_effort,
+                allow_paid=allow_paid_ask,
             )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
@@ -1821,7 +1912,8 @@ def handle_tool_call(name: str, args: dict) -> dict:
             analyze_effort_raw = (cfg.get("DEEPSEEK_ANALYZE_REASONING_EFFORT", "low") or "low").strip().lower()
             analyze_effort = None if analyze_effort_raw in ("", "off") else analyze_effort_raw
             allow_paid_analyze = bool(args.get("allow_paid", False)) or (
-                str(cfg.get("DEEPSEEK_ALLOW_PAID_ANALYZE", "0")).strip().lower() in ("1", "true", "yes", "on")
+                str(cfg.get("DEEPSEEK_ALLOW_PAID_ANALYZE", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
+                in ("1", "true", "yes", "on")
             )
             reply, model_used = call_llm(
                 messages,
@@ -1860,6 +1952,10 @@ def handle_tool_call(name: str, args: dict) -> dict:
             draft_max_tokens = max(4096, int(args.get("max_tokens") or 8192))
             draft_effort_raw = (cfg.get("DEEPSEEK_DRAFT_REASONING_EFFORT", "low") or "low").strip().lower()
             draft_effort = None if draft_effort_raw in ("", "off") else draft_effort_raw
+            allow_paid_draft = bool(args.get("allow_paid", False)) or (
+                str(cfg.get("DEEPSEEK_ALLOW_PAID_DRAFT", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
+                in ("1", "true", "yes", "on")
+            )
             raw_content, model_used = call_llm(
                 messages,
                 max_tokens=draft_max_tokens,
@@ -1867,6 +1963,7 @@ def handle_tool_call(name: str, args: dict) -> dict:
                 primary_key="DEEPSEEK_DRAFT_PRIMARY",
                 allow_reasoning_fallback=False,
                 reasoning_effort=draft_effort,
+                allow_paid=allow_paid_draft,
             )
             clean_content = strip_outer_code_fence(raw_content)
             common.atomic_write_text(
@@ -1916,51 +2013,61 @@ def send(obj: dict) -> None:
     sys.stdout.flush()
 
 
+def _handle_shutdown_signal(signum: int, _frame: object) -> None:
+    _terminate_all_active_children()
+    raise SystemExit(128 + signum)
+
+
 def main() -> None:
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
+    signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+    signal.signal(signal.SIGINT, _handle_shutdown_signal)
+    try:
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
 
-        req_id = msg.get("id")
-        method = msg.get("method")
-        params = msg.get("params") or {}
+            req_id = msg.get("id")
+            method = msg.get("method")
+            params = msg.get("params") or {}
 
-        if req_id is None:
-            continue
+            if req_id is None:
+                continue
 
-        if method == "initialize":
-            proto = params.get("protocolVersion") or "2024-11-05"
-            send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {
-                        "protocolVersion": proto,
-                        "capabilities": {"tools": {}},
-                        "serverInfo": {"name": "free-router", "version": "1.2.0"},
-                    },
-                }
-            )
-        elif method == "ping":
-            send({"jsonrpc": "2.0", "id": req_id, "result": {}})
-        elif method == "tools/list":
-            send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
-        elif method == "tools/call":
-            result = handle_tool_call(params.get("name", ""), params.get("arguments") or {})
-            send({"jsonrpc": "2.0", "id": req_id, "result": result})
-        else:
-            send(
-                {
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "error": {"code": -32601, "message": f"Method not found: {method}"},
-                }
-            )
+            if method == "initialize":
+                proto = params.get("protocolVersion") or "2024-11-05"
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": proto,
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "free-router", "version": "1.2.0"},
+                        },
+                    }
+                )
+            elif method == "ping":
+                send({"jsonrpc": "2.0", "id": req_id, "result": {}})
+            elif method == "tools/list":
+                send({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+            elif method == "tools/call":
+                result = handle_tool_call(params.get("name", ""), params.get("arguments") or {})
+                send({"jsonrpc": "2.0", "id": req_id, "result": result})
+            else:
+                send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32601, "message": f"Method not found: {method}"},
+                    }
+                )
+    finally:
+        _terminate_all_active_children()
 
 
 if __name__ == "__main__":

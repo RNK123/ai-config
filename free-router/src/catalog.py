@@ -16,6 +16,7 @@ with a persistent TTL cache, adds qualified winners across all configs with full
 
 from __future__ import annotations
 
+import contextlib
 import itertools
 import json
 import re
@@ -301,7 +302,14 @@ def _load_cordis_with_header(path: Path) -> tuple[str, list[dict[str, Any]]]:
             break
     if yaml is None:
         raise RuntimeError("PyYAML is required to inspect/sync cordis.patch.yml")
-    docs = yaml.safe_load(raw_text) or []
+    try:
+        docs = yaml.safe_load(raw_text) or []
+    except Exception as exc:
+        common.backup_corrupt_file(path, exc, label="cordis.patch.yml")
+        return "".join(header_lines), []
+    if not isinstance(docs, list):
+        common.backup_corrupt_file(path, "top-level YAML is not a list", label="cordis.patch.yml")
+        return "".join(header_lines), []
     return "".join(header_lines), docs
 
 
@@ -1053,18 +1061,20 @@ def run_check(
     return_changes: bool = False,
 ) -> int | list[str]:
     snapshot = _snapshot_opencode_json() if dry_run else None
+    lock_cm = common.maintenance_lock(shared=False) if (sync_free and not dry_run) else contextlib.nullcontext()
     try:
-        return _run_check_impl(
-            days=days,
-            max_in=max_in,
-            max_out=max_out,
-            sync_free=sync_free,
-            dry_run=dry_run,
-            qualify_new=qualify_new,
-            recheck_rejected=recheck_rejected,
-            max_qualify=max_qualify,
-            return_changes=return_changes,
-        )
+        with lock_cm:
+            return _run_check_impl(
+                days=days,
+                max_in=max_in,
+                max_out=max_out,
+                sync_free=sync_free,
+                dry_run=dry_run,
+                qualify_new=qualify_new,
+                recheck_rejected=recheck_rejected,
+                max_qualify=max_qualify,
+                return_changes=return_changes,
+            )
     finally:
         if dry_run:
             _restore_opencode_json(snapshot)
@@ -1088,7 +1098,14 @@ def _run_check_impl(
         print(f"ERROR: missing {OPENCODE_JSON}")
         return [] if return_changes else 1
 
-    opencode_data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+    try:
+        opencode_data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+        if not isinstance(opencode_data, dict):
+            raise ValueError("top-level JSON is not an object")
+    except Exception as exc:
+        common.backup_corrupt_file(OPENCODE_JSON, exc, label="opencode.json")
+        print(f"ERROR: corrupt {OPENCODE_JSON}: {exc}")
+        return [] if return_changes else 1
     cordis_header, cordis_docs = _load_cordis_with_header(CORDIS_YML) if CORDIS_YML.exists() else ("", [])
     env_models = _parse_env_models(ENV_FILE)
 

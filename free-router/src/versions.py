@@ -149,9 +149,18 @@ def version_greater(left: tuple[int, ...], right: tuple[int, ...]) -> bool:
     return lp > rp
 
 
+def _normalize_version_tuple(version: tuple[int, ...] | None) -> tuple[int, ...]:
+    if not version:
+        return ()
+    end = len(version)
+    while end > 0 and version[end - 1] == 0:
+        end -= 1
+    return version[:end]
+
+
 def family_rank(info: ModelFamily) -> tuple[tuple[int, ...], int]:
-    """Sort key: model version first, then snapshot (undated rolling alias wins)."""
-    version = info.version or ()
+    """Sort key: model version first (trailing-zero normalized), then snapshot (undated rolling alias wins)."""
+    version = _normalize_version_tuple(info.version)
     snapshot = _UNDATED_SNAPSHOT if info.snapshot is None else int(info.snapshot)
     return (version, snapshot)
 
@@ -238,14 +247,27 @@ def _numeric_cost(meta: Mapping[str, Any]) -> float | None:
     return None
 
 
-def _numeric_quota(meta: Mapping[str, Any]) -> float | None:
-    """Higher values mean a looser quota / larger allowance."""
-    for key in ("quota", "turns_5h", "allowance", "monthly_go_usd"):
+_QUOTA_KEYS = ("quota", "turns_5h", "allowance", "monthly_go_usd")
+
+
+def _numeric_quota_by_unit(meta: Mapping[str, Any]) -> dict[str, float]:
+    """Extract numeric quota metrics keyed by unit so disparate units are never compared."""
+    out: dict[str, float] = {}
+    for key in _QUOTA_KEYS:
         if meta.get(key) is not None:
             try:
-                return float(meta[key])
+                out[key] = float(meta[key])
             except (TypeError, ValueError):
                 continue
+    return out
+
+
+def _numeric_quota(meta: Mapping[str, Any]) -> float | None:
+    """Higher values mean a looser quota / larger allowance."""
+    by_unit = _numeric_quota_by_unit(meta)
+    for key in _QUOTA_KEYS:
+        if key in by_unit:
+            return by_unit[key]
     return None
 
 
@@ -273,10 +295,11 @@ def newer_equal_or_better(
     older_cost = _numeric_cost(older_meta)
     if newer_cost is not None and older_cost is not None and newer_cost > older_cost + 1e-9:
         return False
-    newer_quota = _numeric_quota(newer_meta)
-    older_quota = _numeric_quota(older_meta)
-    if newer_quota is not None and older_quota is not None and newer_quota + 1e-9 < older_quota:
-        return False
+    newer_quotas = _numeric_quota_by_unit(newer_meta)
+    older_quotas = _numeric_quota_by_unit(older_meta)
+    for qkey in _QUOTA_KEYS:
+        if qkey in newer_quotas and qkey in older_quotas and newer_quotas[qkey] + 1e-9 < older_quotas[qkey]:
+            return False
     newer_tier = str(newer_meta.get("tier") or "").strip().lower()
     older_tier = str(older_meta.get("tier") or "").strip().lower()
     if newer_tier and older_tier and newer_tier != older_tier:

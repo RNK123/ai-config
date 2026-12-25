@@ -1589,6 +1589,42 @@ def run_autoconfig(
 ) -> dict[str, Any]:
     """End-to-end automatic provider & model configuration for `opencode.json` and `free-router.env`."""
     h = home if home is not None else Path.home()
+    if not dry_run:
+        lock_path = h / ".gemini" / "config" / "free-router" / ".maintenance.lock"
+        with common.maintenance_lock(lock_path=lock_path, shared=False):
+            return _run_autoconfig_impl(
+                h,
+                dry_run=False,
+                probe_live=probe_live,
+                probe_local=probe_local,
+                include_paid_fallback=include_paid_fallback,
+                force_rewire=force_rewire,
+                env=env,
+                timeout=timeout,
+            )
+    return _run_autoconfig_impl(
+        h,
+        dry_run=True,
+        probe_live=probe_live,
+        probe_local=probe_local,
+        include_paid_fallback=include_paid_fallback,
+        force_rewire=force_rewire,
+        env=env,
+        timeout=timeout,
+    )
+
+
+def _run_autoconfig_impl(
+    h: Path,
+    *,
+    dry_run: bool = False,
+    probe_live: bool = True,
+    probe_local: bool = True,
+    include_paid_fallback: bool = False,
+    force_rewire: bool = False,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 7.0,
+) -> dict[str, Any]:
     env_map = os.environ if env is None else env
     include_paid = include_paid_fallback or str(env_map.get("FREE_ROUTER_INCLUDE_PAID_FALLBACK", "")).strip().lower() in ("1", "true", "yes")
     bench_profiles = _load_bench_profiles(h)
@@ -2001,7 +2037,7 @@ def run_autoconfig(
                     env_kv.get("OPENCODE_GO_API_KEY", "")
                 )
                 merged = go_sync.prefer_go_head_when_go_active(key, merged, go_active=go_active)
-                if (merged or (key == "OPENCODE_FALLBACK_MODELS" and not rec_items)) and merged != cur_items:
+                if merged and merged != cur_items:
                     new_lines.append(f"{key}={','.join(merged)}")
                     env_changed = True
                     top_lbl = merged[0] if merged else "(empty)"

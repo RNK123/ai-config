@@ -10,13 +10,15 @@ Provides:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import bench as ds_bench
 import common
@@ -48,15 +50,27 @@ TRANSIENT_ERR_PREFIXES = ("http_429", "http_5", "timeout", "URLError", "OSError"
 _atomic_write_json = common.atomic_write_json
 
 
+@contextlib.contextmanager
+def candidate_cache_lock(path: Path = CACHE_PATH, *, shared: bool = False) -> Iterator[None]:
+    """Cross-process advisory lock for `candidate-cache.json` read-modify-write."""
+    lock_path = Path(path).parent / ".candidate-cache.lock"
+    with common.maintenance_lock(lock_path=lock_path, shared=shared):
+        yield
+
+
 def load_candidate_cache(path: Path = CACHE_PATH) -> dict[str, dict[str, Any]]:
     if not path.exists():
         return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("candidates"), dict):
-            return data["candidates"]
-    except Exception:
-        pass
+    with candidate_cache_lock(path, shared=True):
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("candidates"), dict):
+                return data["candidates"]
+            common.backup_corrupt_file(path, "missing or invalid 'candidates' object", label="candidate-cache")
+        except Exception as exc:
+            common.backup_corrupt_file(path, exc, label="candidate-cache")
     return {}
 
 
@@ -65,7 +79,8 @@ def save_candidate_cache(candidates: dict[str, dict[str, Any]], path: Path = CAC
         "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "candidates": dict(sorted(candidates.items())),
     }
-    _atomic_write_json(path, payload, mode=0o600)
+    with candidate_cache_lock(path, shared=False):
+        _atomic_write_json(path, payload, mode=0o600)
 
 
 def is_cache_fresh(entry: dict[str, Any] | None, now: float | None = None) -> bool:
@@ -117,12 +132,24 @@ def should_skip_candidate(
 
 
 _OPENCODE_MODELS_CACHE: tuple[list[str], list[str]] | None = None
+_OPENCODE_MODELS_LAST_ERROR: str | None = None
 _OPENCODE_MODELS_LOCK = threading.Lock()
 
 
-def list_opencode_models(timeout: int = 15, *, force: bool = False) -> tuple[list[str], list[str]]:
+def last_opencode_models_error() -> str | None:
+    """Return the last CLI error from `list_opencode_models()`, or None when the last call succeeded."""
+    with _OPENCODE_MODELS_LOCK:
+        return _OPENCODE_MODELS_LAST_ERROR
+
+
+def list_opencode_models(
+    timeout: int = 15,
+    *,
+    force: bool = False,
+    raise_on_error: bool = False,
+) -> tuple[list[str], list[str]]:
     """Discover live `opencode/*-free` and `opencode-go/*` models via a single cached `opencode models` call."""
-    global _OPENCODE_MODELS_CACHE
+    global _OPENCODE_MODELS_CACHE, _OPENCODE_MODELS_LAST_ERROR
     with _OPENCODE_MODELS_LOCK:
         if _OPENCODE_MODELS_CACHE is not None and not force:
             return list(_OPENCODE_MODELS_CACHE[0]), list(_OPENCODE_MODELS_CACHE[1])
@@ -136,13 +163,23 @@ def list_opencode_models(timeout: int = 15, *, force: bool = False) -> tuple[lis
                 check=False,
             )
             if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:200]
+                _OPENCODE_MODELS_LAST_ERROR = f"opencode models exited {proc.returncode}: {detail}"
+                print(f"[qualify] WARN: {_OPENCODE_MODELS_LAST_ERROR}", file=sys.stderr)
+                if raise_on_error:
+                    raise RuntimeError(_OPENCODE_MODELS_LAST_ERROR)
                 return [], []
             lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
             zen_free = sorted({line for line in lines if line.startswith("opencode/") and line.endswith("-free")})
             go_models = sorted({line for line in lines if line.startswith("opencode-go/")})
+            _OPENCODE_MODELS_LAST_ERROR = None
             _OPENCODE_MODELS_CACHE = (zen_free, go_models)
             return list(zen_free), list(go_models)
-        except Exception:
+        except Exception as exc:
+            _OPENCODE_MODELS_LAST_ERROR = f"opencode models failed: {exc}"
+            print(f"[qualify] WARN: {_OPENCODE_MODELS_LAST_ERROR}", file=sys.stderr)
+            if raise_on_error:
+                raise
             return [], []
 
 

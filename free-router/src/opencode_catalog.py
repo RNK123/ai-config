@@ -11,6 +11,7 @@ try:
         OPENCODE_GO_DEFAULT_ALLOWLIST,
         OPENCODE_GO_OFF_QUOTA_DEFAULT,
         atomic_write_json,
+        maintenance_lock,
     )
 except Exception:  # pragma: no cover
     try:
@@ -18,14 +19,31 @@ except Exception:  # pragma: no cover
             OPENCODE_GO_DEFAULT_ALLOWLIST,
             OPENCODE_GO_OFF_QUOTA_DEFAULT,
             atomic_write_json,
+            maintenance_lock,
         )
     except Exception:  # pragma: no cover
         OPENCODE_GO_DEFAULT_ALLOWLIST = frozenset()
         OPENCODE_GO_OFF_QUOTA_DEFAULT = frozenset()
+        maintenance_lock = None  # type: ignore[assignment]
 
         def atomic_write_json(path, data, *, mode=0o600, sort_keys=False, backup=False):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(data, indent=2) + "\n")
+            import tempfile
+
+            p = Path(path)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            text = json.dumps(data, indent=2, ensure_ascii=False, sort_keys=sort_keys) + "\n"
+            fd, tmp_name = tempfile.mkstemp(dir=str(p.parent), prefix=f".{p.name}.", suffix=".tmp")
+            tmp_path = Path(tmp_name)
+            try:
+                os.fchmod(fd, mode)
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp_path, p)
+            except Exception:
+                tmp_path.unlink(missing_ok=True)
+                raise
 
 OPENCODE_CATALOG_PATH = Path.home() / ".gemini/config/free-router/opencode-catalog.json"
 GO_MODELS_URL = "https://opencode.ai/zen/go/v1/models"
@@ -297,7 +315,11 @@ def refresh_opencode_catalog(*, force: bool = False, timeout: int = 12, cache_pa
         "zen_free_models": zen_models,
     }
     if any_ok:
-        atomic_write_json(cache_path, payload, mode=0o600)
+        if maintenance_lock is not None:
+            with maintenance_lock(lock_path=cache_path.parent / ".opencode-catalog.lock", shared=False):
+                atomic_write_json(cache_path, payload, mode=0o600)
+        else:
+            atomic_write_json(cache_path, payload, mode=0o600)
         _MTIME_CACHE.pop(str(cache_path), None)
     return payload
 
