@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "free-router/src"))
 
@@ -359,6 +360,115 @@ class QuotaResetCooldownTests(unittest.TestCase):
             error_text='provider.go-active {"error":{"type":"FreeLimitGoActiveError"}}',
         )
         self.assertEqual(known, 0.0)
+
+    def test_catalog_off_quota_go_success_keeps_metered_provider_cooldown(self) -> None:
+        now_ts = datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+        label = "opencode-go/catalog-added-off-quota"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_path = root / "router-state.json"
+            lock_path = root / ".router.lock"
+            oc_path = root / "opencode-cooldowns.json"
+            state = {
+                "version": 1,
+                "provider_rpm": {},
+                "provider_daily": {},
+                "provider_history": {},
+                "model_history": {},
+                "provider_cooldowns": {"opencode-go": {"until": now_ts + 3600, "reason": "http_429"}},
+                "model_cooldowns": {label: {"until": now_ts + 3600, "reason": "http_429"}},
+                "provider_402_models": {},
+                "model_failures": {},
+                "last_used": {},
+                "stats": {},
+            }
+            state_path.write_text(json.dumps(state), encoding="utf-8")
+            oc_path.write_text(
+                json.dumps(
+                    {
+                        "model_cooldowns": {label: {"until": now_ts + 3600, "reason": "x"}},
+                        "provider_cooldowns": {"opencode-go": {"until": now_ts + 3600, "reason": "x"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(router.quota_tracker, "is_opencode_go_off_quota", return_value=True):
+                router.record_success(
+                    label, 1.5, state_path=state_path, lock_path=lock_path, now=now_ts
+                )
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            oc = json.loads(oc_path.read_text(encoding="utf-8"))
+            self.assertNotIn(label, st["model_cooldowns"])
+            self.assertIn("opencode-go", st["provider_cooldowns"])
+            self.assertNotIn(label, oc["model_cooldowns"])
+            self.assertIn("opencode-go", oc["provider_cooldowns"])
+
+    def test_record_success_tracks_model_history_tokens_without_losing_ok_err_sum_s(self) -> None:
+        now_ts = datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+        label = "infron/z-ai/glm-5.3-flash-abliterated:free"
+        day = router._today_str(now_ts)
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "router-state.json"
+            lock_path = Path(td) / ".router.lock"
+            router.record_success(
+                label,
+                2.5,
+                input_tokens=120,
+                output_tokens=45,
+                state_path=state_path,
+                lock_path=lock_path,
+                now=now_ts,
+            )
+            row = json.loads(state_path.read_text(encoding="utf-8"))["model_history"][day][label]
+            self.assertEqual(row["in_tok"], 120)
+            self.assertEqual(row["out_tok"], 45)
+            self.assertEqual(row["ok"], 1)
+            self.assertEqual(row["err"], 0)
+            self.assertEqual(row["sum_s"], 2.5)
+
+            router.record_success(label, 1.5, state_path=state_path, lock_path=lock_path, now=now_ts + 1)
+            row = json.loads(state_path.read_text(encoding="utf-8"))["model_history"][day][label]
+            self.assertEqual(row["in_tok"], 120)
+            self.assertEqual(row["out_tok"], 45)
+            self.assertEqual(row["ok"], 2)
+            self.assertEqual(row["err"], 0)
+            self.assertEqual(row["sum_s"], 4.0)
+
+    def test_clear_opencode_cooldown_on_success_prunes_expired_entries(self) -> None:
+        now_ts = datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_path = root / "router-state.json"
+            oc_path = root / "opencode-cooldowns.json"
+            oc_path.write_text(
+                json.dumps(
+                    {
+                        "model_cooldowns": {
+                            "infron/expired": {"until": now_ts - 10, "reason": "x"},
+                            "infron/expired-ms": {"until_ms": (now_ts - 10) * 1000, "reason": "x"},
+                            "infron/other-live": {"until": now_ts + 3600, "reason": "x"},
+                        },
+                        "provider_cooldowns": {
+                            "infron": {"until": now_ts + 3600, "reason": "x"},
+                            "groq": {"until": now_ts - 5, "reason": "x"},
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            router._clear_opencode_cooldown_on_success(
+                state_path, "infron/succeeded", "infron", clear_provider=False, now=now_ts
+            )
+            oc = json.loads(oc_path.read_text(encoding="utf-8"))
+            self.assertEqual(oc["model_cooldowns"], {"infron/other-live": {"until": now_ts + 3600, "reason": "x"}})
+            self.assertEqual(oc["provider_cooldowns"], {"infron": {"until": now_ts + 3600, "reason": "x"}})
+            self.assertEqual(oct(oc_path.stat().st_mode & 0o777), oct(0o600))
+
+            router._clear_opencode_cooldown_on_success(
+                state_path, "infron/succeeded", "infron", clear_provider=True, now=now_ts
+            )
+            oc = json.loads(oc_path.read_text(encoding="utf-8"))
+            self.assertEqual(oc["provider_cooldowns"], {})
 
 
 if __name__ == "__main__":

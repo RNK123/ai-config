@@ -548,6 +548,48 @@ def _tail_text_file(path: Path, max_lines: int = AGENT_JOB_LOG_TAIL_LINES) -> st
     return "\n".join(lines[-max_lines:])
 
 
+def _proc_starttime(pid: int | None) -> str | None:
+    if not pid or int(pid) <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{int(pid)}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 2 :].split()
+    if len(fields) > 19:
+        return fields[19]
+    return None
+
+
+def _proc_matches_agent_job(pid: int | None, job_id: str, expected_starttime: str | None = None) -> bool:
+    if not _pid_alive(pid):
+        return False
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return False
+    proc_dir = Path(f"/proc/{pid_int}")
+    if not proc_dir.is_dir():
+        return True
+    if expected_starttime:
+        actual_start = _proc_starttime(pid_int)
+        if actual_start is not None and actual_start != str(expected_starttime):
+            return False
+    if job_id:
+        try:
+            raw_cmd = (proc_dir / "cmdline").read_bytes()
+        except OSError:
+            raw_cmd = b""
+        if raw_cmd:
+            tokens = [t.decode("utf-8", errors="replace") for t in raw_cmd.split(b"\x00") if t]
+            if "--agent-job" not in tokens or job_id not in tokens:
+                return False
+    return True
+
+
 def _refresh_agent_job_liveness(job: dict) -> dict:
     status = str(job.get("status") or "")
     if status not in ("queued", "running"):
@@ -555,15 +597,15 @@ def _refresh_agent_job_liveness(job: dict) -> dict:
     started = float(job.get("started_at") or job.get("created_at") or 0)
     if started and (time.time() - started) < AGENT_JOB_STALE_GRACE_S:
         return job
-    if _pid_alive(job.get("pid")):
+    if _proc_matches_agent_job(job.get("pid"), str(job.get("job_id") or ""), job.get("pid_starttime")):
         return job
     job["status"] = "failed"
     job["finished_at"] = time.time()
     job["error"] = job.get("error") or "background agent worker exited before writing a result"
     try:
         _write_agent_job(job)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[free-router] WARN: failed to persist agent job {job.get('job_id')}: {exc}", file=sys.stderr)
     return job
 
 
@@ -654,6 +696,9 @@ def start_background_agent_job(args: dict) -> dict:
     finally:
         log_fh.close()
     job["pid"] = proc.pid
+    pid_start = _proc_starttime(proc.pid)
+    if pid_start is not None:
+        job["pid_starttime"] = pid_start
     job["status"] = "running"
     job["started_at"] = time.time()
     _write_agent_job(job)
@@ -841,8 +886,8 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
                         completion_tokens=est_out,
                         cfg=cfg,
                     )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[free-router] WARN: failed to record token usage for {oc_prov}: {exc}", file=sys.stderr)
             return text, model
         except LLMCallError as exc:
             if smart:
@@ -866,8 +911,8 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
                             is_rolling_5h=any(t in low_err for t in ("5-hour", "5 hour", "5h", "2m tokens")),
                             cfg=cfg,
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[free-router] WARN: failed to record 429 window for {oc_prov}: {exc}", file=sys.stderr)
             errors.append(str(exc))
         except RuntimeError as exc:
             if smart:
@@ -1196,8 +1241,15 @@ def _set_resp_socket_timeout(resp, seconds: float) -> None:
         pass
 
 
-def _read_http_json_with_deadline(resp, req_deadline: float, timeout: int) -> dict:
+def _read_http_json_with_deadline(
+    resp,
+    req_deadline: float,
+    timeout: int,
+    *,
+    max_bytes: int = 16 * 1024 * 1024,
+) -> dict:
     chunks: list[bytes] = []
+    total_bytes = 0
     while True:
         rem = req_deadline - time.monotonic()
         if rem <= 0:
@@ -1206,6 +1258,12 @@ def _read_http_json_with_deadline(resp, req_deadline: float, timeout: int) -> di
         chunk = resp.read(65536)
         if not chunk:
             break
+        total_bytes += len(chunk)
+        if max_bytes > 0 and total_bytes > max_bytes:
+            raise LLMCallError(
+                f"HTTP JSON response exceeded {max_bytes} byte cap",
+                kind="response_too_large",
+            )
         chunks.append(chunk)
     return json.loads(b"".join(chunks).decode("utf-8", errors="replace"))
 
@@ -1937,8 +1995,8 @@ def call_openai_http(
                             is_rolling_5h=any(t in low_err for t in ("5-hour", "5 hour", "5h", "2m tokens")),
                             cfg=cfg,
                         )
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[free-router] WARN: failed to record 429 window for {oc_prov}: {exc}", file=sys.stderr)
             errors.append(str(exc))
         except RuntimeError as exc:
             if use_smart:
@@ -2340,7 +2398,8 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
 
         return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
     except Exception as exc:
-        return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
+        exc_type = type(exc).__name__
+        return {"content": [{"type": "text", "text": f"{exc_type}: {exc}"}], "isError": True}
 
 
 def send(obj: dict) -> None:

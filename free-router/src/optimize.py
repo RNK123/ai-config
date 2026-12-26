@@ -924,9 +924,11 @@ def optimize_configs(
                     runtime_degraded=runtime_degraded,
                 )
             else:
+                import quota as quota_tracker
+
                 selected_go = [
                     g for g in orig_go
-                    if g not in excluded_go_primaries and common.is_go_off_quota(g)
+                    if g not in excluded_go_primaries and quota_tracker.is_opencode_go_off_quota(g)
                 ]
             new_items = _merge_primary_go_models(
                 key,
@@ -975,7 +977,8 @@ def optimize_configs(
             env_changed = True
             head_old = ",".join(orig_items[:3])
             head_new = ",".join(new_items[:3])
-            changes.append(f"REORDER free-router.env {key} (top3: {head_old} -> {head_new})")
+            if head_old != head_new:
+                changes.append(f"REORDER free-router.env {key} (top3: {head_old} -> {head_new})")
             new_env_lines.append(f"{key}={','.join(new_items)}")
         else:
             new_env_lines.append(raw_line)
@@ -1048,7 +1051,20 @@ def optimize_configs(
                 os.chmod(OPENCODE_JSON, 0o600)
             raise RuntimeError(f"Optimization validation failed; rolled back cleanly ({exc})") from exc
 
-    changes.extend(_run_side_syncs(is_dry_run=False))
+    side_backups: list[tuple[Path, Path]] = []
+    dyn_routes_path = getattr(ds_symbiosis, "DYNAMIC_ROUTES_PATH", None) if ds_symbiosis is not None else None
+    for derived_path in (ROUTES_TS, dyn_routes_path):
+        if derived_path is not None and Path(derived_path).is_file():
+            bak_path = Path(derived_path).with_name(f"{Path(derived_path).name}.bak")
+            shutil.copy2(derived_path, bak_path)
+            side_backups.append((Path(derived_path), bak_path))
+    try:
+        changes.extend(_run_side_syncs(is_dry_run=False))
+    except Exception as exc:
+        for orig_path, bak_path in side_backups:
+            if bak_path.exists():
+                shutil.copy2(bak_path, orig_path)
+        raise RuntimeError(f"Side-sync failed; restored derived files ({exc})") from exc
     return changes
 
 

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -245,6 +247,9 @@ def classify_zen_free_model(raw: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
+_MTIME_CACHE_LOCK = threading.Lock()
+
+
 def load_opencode_catalog(cache_path: Path | None = None) -> dict[str, Any]:
     cache_path = _resolve_catalog_path(cache_path)
     key = str(cache_path)
@@ -252,7 +257,8 @@ def load_opencode_catalog(cache_path: Path | None = None) -> dict[str, Any]:
         mtime = cache_path.stat().st_mtime
     except OSError:
         return {}
-    cached = _MTIME_CACHE.get(key)
+    with _MTIME_CACHE_LOCK:
+        cached = _MTIME_CACHE.get(key)
     if cached and cached[0] == mtime:
         return cached[1]
     try:
@@ -261,7 +267,8 @@ def load_opencode_catalog(cache_path: Path | None = None) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         return {}
-    _MTIME_CACHE[key] = (mtime, data)
+    with _MTIME_CACHE_LOCK:
+        _MTIME_CACHE[key] = (mtime, data)
     return data
 
 
@@ -289,8 +296,8 @@ def refresh_opencode_catalog(*, force: bool = False, timeout: int = 12, cache_pa
             if new_go:
                 go_models = new_go
                 any_ok = True
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[free-router] WARN: failed to fetch opencode-go catalog: {exc}", file=sys.stderr)
     # zen
     try:
         zen_raw = fetch(ZEN_MODELS_URL, timeout)
@@ -304,8 +311,8 @@ def refresh_opencode_catalog(*, force: bool = False, timeout: int = 12, cache_pa
             if new_zen:
                 zen_models = new_zen
                 any_ok = True
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[free-router] WARN: failed to fetch opencode zen catalog: {exc}", file=sys.stderr)
     if not any_ok and existing:
         return existing
     payload = {

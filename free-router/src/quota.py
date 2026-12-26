@@ -1067,14 +1067,20 @@ def collect_opencode_token_buckets(
             bucket = out.setdefault(prov, {})
             bucket[minute_key] = int(bucket.get(minute_key, 0) or 0) + used
 
+        cutoff_ms = int(cutoff * 1000)
+        cutoff_s = int(cutoff)
         if "session_message" in tables:
             cols = _sqlite_table_columns(conn, "session_message")
             if {"type", "time_created", "data"} <= cols:
                 id_expr = "id" if "id" in cols else "NULL"
                 try:
                     cur = conn.execute(
-                        f"SELECT {id_expr}, type, time_created, data FROM session_message WHERE type = ?",
-                        ("assistant",),
+                        f"SELECT {id_expr}, type, time_created, data FROM session_message "
+                        "WHERE type = ? AND ("
+                        "time_created >= ? OR (time_created >= ? AND time_created < 1000000000000) "
+                        "OR time_created IS NULL OR time_created <= 0"
+                        ")",
+                        ("assistant", cutoff_ms, cutoff_s),
                     )
                     for msg_id, msg_type, time_created, data_raw in cur:
                         _ingest(str(msg_id or ""), str(msg_type or ""), time_created, data_raw)
@@ -1086,7 +1092,14 @@ def collect_opencode_token_buckets(
                 id_expr = "id" if "id" in cols else "NULL"
                 type_expr = "type" if "type" in cols else "NULL"
                 try:
-                    cur = conn.execute(f"SELECT {id_expr}, {type_expr}, time_created, data FROM message")
+                    cur = conn.execute(
+                        f"SELECT {id_expr}, {type_expr}, time_created, data FROM message "
+                        "WHERE ("
+                        "time_created >= ? OR (time_created >= ? AND time_created < 1000000000000) "
+                        "OR time_created IS NULL OR time_created <= 0"
+                        ")",
+                        (cutoff_ms, cutoff_s),
+                    )
                     for msg_id, msg_type, time_created, data_raw in cur:
                         _ingest(str(msg_id or ""), str(msg_type or ""), time_created, data_raw)
                 except Exception:
@@ -1470,8 +1483,8 @@ def _trigger_async_refresh(
         global _REFRESH_IN_FLIGHT
         try:
             refresh_quota_sync(cfg, force=False, state_path=state_path, lock_path=lock_path, timeout=5.0)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[free-router] WARN: async quota refresh failed: {exc}", file=sys.stderr)
         finally:
             with _REFRESH_LOCK:
                 _REFRESH_IN_FLIGHT = False

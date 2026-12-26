@@ -92,8 +92,45 @@ def _array_span(routes_text: str, array_name: str) -> tuple[int, int] | None:
         return None
     idx = start + len(marker)
     depth = 1
-    while idx < len(routes_text) and depth:
+    in_quote: str | None = None
+    in_line_comment = False
+    in_block_comment = False
+    n = len(routes_text)
+    while idx < n and depth:
         ch = routes_text[idx]
+        nxt = routes_text[idx + 1] if idx + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            idx += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if in_quote is not None:
+            if ch == "\\" and idx + 1 < n:
+                idx += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            idx += 1
+            continue
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            idx += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            idx += 2
+            continue
+        if ch in ("'", '"', "`"):
+            in_quote = ch
+            idx += 1
+            continue
         if ch == "[":
             depth += 1
         elif ch == "]":

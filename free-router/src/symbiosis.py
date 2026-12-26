@@ -734,8 +734,14 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
             if m.get("paid"):
                 continue
             prov = m.get("provider") or (lbl.split("/", 1)[0] if "/" in lbl else "")
-            if prov == "opencode-go" and not (common and common.is_go_off_quota(lbl)):
-                continue
+            if prov == "opencode-go":
+                try:
+                    import quota as quota_tracker
+                    is_off_quota = quota_tracker.is_opencode_go_off_quota(lbl)
+                except Exception:
+                    is_off_quota = bool(common and common.is_go_off_quota(lbl))
+                if not is_off_quota:
+                    continue
             if prov in ("groq", "routeway", "cheapllm"):
                 continue
             if m.get("uncensored"):

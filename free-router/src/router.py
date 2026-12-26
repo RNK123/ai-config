@@ -174,6 +174,8 @@ def _bump_model_history(
     ok: int = 0,
     err: int = 0,
     latency_s: float = 0.0,
+    in_tok: int = 0,
+    out_tok: int = 0,
 ) -> None:
     if not day or not label:
         return
@@ -186,6 +188,10 @@ def _bump_model_history(
         row["err"] = int(row.get("err", 0)) + int(err)
     if latency_s > 0.0:
         row["sum_s"] = round(float(row.get("sum_s", 0.0)) + float(latency_s), 2)
+    if in_tok > 0:
+        row["in_tok"] = int(row.get("in_tok", 0)) + int(in_tok)
+    if out_tok > 0:
+        row["out_tok"] = int(row.get("out_tok", 0)) + int(out_tok)
 
 
 def _bump_history(
@@ -533,8 +539,8 @@ def _opencode_cooldowns_wlock(state_path: Path, timeout_s: float = 0.5, stale_s:
                     pid = int(raw.split(":", 1)[0])
                     if pid > 0 and not _pid_alive(pid):
                         owner_dead = True
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print(f"[free-router] WARN: failed to parse lock PID from {lock_path}: {exc}", file=sys.stderr)
                 if owner_dead or age_s > stale_s:
                     stale_path = lock_path.with_name(f"{lock_path.name}.stale.{os.getpid()}.{time.time_ns()}")
                     try:
@@ -578,17 +584,33 @@ def _clear_opencode_cooldown_on_success(
             data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(data, dict):
                 return
+            def _is_expired_cd(entry: Any) -> bool:
+                if isinstance(entry, (int, float)):
+                    val = float(entry)
+                    return (val / 1000.0 if val > 1e11 else val) <= now
+                if isinstance(entry, dict):
+                    raw_until = entry.get("until")
+                    if raw_until is None:
+                        raw_until = entry.get("until_ms")
+                    if isinstance(raw_until, (int, float)):
+                        val = float(raw_until)
+                        return (val / 1000.0 if val > 1e11 else val) <= now
+                return False
+
             changed = False
             m_cd = data.get("model_cooldowns")
             if isinstance(m_cd, dict):
                 lbl_low = label.strip().lower()
-                for k in [k for k in m_cd if str(k).strip().lower() == lbl_low]:
+                for k in [k for k, v in m_cd.items() if str(k).strip().lower() == lbl_low or _is_expired_cd(v)]:
                     m_cd.pop(k, None)
                     changed = True
             p_cd = data.get("provider_cooldowns")
-            if clear_provider and isinstance(p_cd, dict):
+            if isinstance(p_cd, dict):
                 prov_low = prov.strip().lower()
-                for k in [k for k in p_cd if str(k).strip().lower() == prov_low]:
+                for k in [
+                    k for k, v in p_cd.items()
+                    if (clear_provider and str(k).strip().lower() == prov_low) or _is_expired_cd(v)
+                ]:
                     p_cd.pop(k, None)
                     changed = True
             if changed:
@@ -946,6 +968,7 @@ def try_claim_candidate(
 def refund_claim(
     label: str,
     *,
+    claimed_ts: float | None = None,
     state_path: Path = STATE_PATH,
     lock_path: Path = LOCK_PATH,
     now: float | None = None,
@@ -957,13 +980,23 @@ def refund_claim(
         today = _today_str(ts)
         rpm_list = (state.get("provider_rpm") or {}).get(prov)
         if isinstance(rpm_list, list) and rpm_list:
-            rpm_list.pop()
+            if claimed_ts is not None:
+                target_ts = float(claimed_ts)
+                for idx in range(len(rpm_list) - 1, -1, -1):
+                    try:
+                        if abs(float(rpm_list[idx]) - target_ts) < 1e-6:
+                            rpm_list.pop(idx)
+                            break
+                    except (TypeError, ValueError):
+                        continue
+            else:
+                rpm_list.pop()
         daily = state.get("provider_daily")
         if isinstance(daily, dict):
             entry = daily.get(daily_key)
             if isinstance(entry, dict) and entry.get("day") == today and int(entry.get("count", 0)) > 0:
                 entry["count"] = int(entry.get("count", 0)) - 1
-        hist = state.get("history")
+        hist = state.get("provider_history")
         if isinstance(hist, dict):
             day_rec = hist.get(today)
             if isinstance(day_rec, dict):
@@ -985,7 +1018,7 @@ def record_success(
     in_tok = max(0, int(input_tokens or 0))
     out_tok = max(0, int(output_tokens or 0))
     prov = provider_from_label(label)
-    off_quota_go = common.is_go_off_quota(label)
+    off_quota_go = quota_tracker.is_opencode_go_off_quota(label)
     cleared_prov = False
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         state.setdefault("model_cooldowns", {}).pop(label, None)
@@ -1015,7 +1048,7 @@ def record_success(
         if out_tok:
             stats["out_tok"] = int(stats.get("out_tok", 0)) + out_tok
         _bump_history(state, _today_str(ts), provider_from_label(label), ok=1, in_tok=in_tok, out_tok=out_tok)
-        _bump_model_history(state, _today_str(ts), label, ok=1, latency_s=latency_s)
+        _bump_model_history(state, _today_str(ts), label, ok=1, latency_s=latency_s, in_tok=in_tok, out_tok=out_tok)
     _clear_opencode_cooldown_on_success(
         state_path,
         label,

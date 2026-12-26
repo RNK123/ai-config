@@ -1006,6 +1006,14 @@ class CatalogParityTests(unittest.TestCase):
 
 
 class AgentAndCliAskTests(unittest.TestCase):
+    def test_handle_tool_call_returns_exception_type_and_message(self) -> None:
+        with mock.patch.object(server, "load_config", return_value={"DEEPSEEK_BACKEND": "http"}), mock.patch.object(
+            server, "call_llm", side_effect=ValueError("boom")
+        ):
+            res = server.handle_tool_call("free_ask", {"prompt": "hi"})
+        self.assertTrue(res["isError"])
+        self.assertEqual(res["content"][0]["text"], "ValueError: boom")
+
     def test_free_agent_task_includes_model_footer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             with mock.patch.object(server, "call_opencode", return_value=("Applied fix", "opencode-go/glm-5.3")):

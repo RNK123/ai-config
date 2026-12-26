@@ -287,7 +287,9 @@ def prefer_go_head_when_go_active(
     if not go_active or key not in ("OPENCODE_MODEL", "OPENCODE_PRIMARY_MODELS"):
         return list(items)
     cleaned = [lbl for lbl in items if lbl]
-    go_off = [lbl for lbl in cleaned if lbl.startswith("opencode-go/") and common.is_go_off_quota(lbl)]
+    import quota as quota_tracker
+
+    go_off = [lbl for lbl in cleaned if lbl.startswith("opencode-go/") and quota_tracker.is_opencode_go_off_quota(lbl)]
     zen = [lbl for lbl in cleaned if is_zen_free_label(lbl)]
     others = [lbl for lbl in cleaned if lbl not in go_off and lbl not in zen]
     if PREFERRED_GO_OPENCODE_HEAD not in go_off:

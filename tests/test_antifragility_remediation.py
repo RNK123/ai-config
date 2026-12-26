@@ -159,11 +159,80 @@ class TestAntiFragilityRemediation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             state_path = Path(td) / "router-state.json"
             lock_path = Path(td) / ".router.lock"
+            today = router._today_str(1000.0)
             router.plan_and_claim_first(["groq/test-model"], [], state_path=state_path, lock_path=lock_path, now=1000.0)
             router.refund_claim("groq/test-model", state_path=state_path, lock_path=lock_path, now=1000.0)
             state = router._read_state_unlocked(state_path, 1000.0)
             self.assertEqual(router._provider_rpm_count(state, "groq"), 0)
-            self.assertEqual(router._provider_daily_count(state, "groq", router._today_str(1000.0)), 0)
+            self.assertEqual(router._provider_daily_count(state, "groq", today), 0)
+            self.assertEqual(state["provider_history"][today]["groq"]["req"], 0)
+
+    def test_router_refund_claim_with_claimed_ts_removes_only_that_claim(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "router-state.json"
+            lock_path = Path(td) / ".router.lock"
+            t1, t2 = 1000.0, 1000.5
+            router.plan_and_claim_first(["groq/test-model"], [], state_path=state_path, lock_path=lock_path, now=t1)
+            router.plan_and_claim_first(["groq/test-model"], [], state_path=state_path, lock_path=lock_path, now=t2)
+            state = router._read_state_unlocked(state_path, t2)
+            self.assertEqual(state["provider_rpm"]["groq"], [t1, t2])
+
+            router.refund_claim("groq/test-model", claimed_ts=t1, state_path=state_path, lock_path=lock_path, now=t2)
+            state = router._read_state_unlocked(state_path, t2)
+            self.assertEqual(state["provider_rpm"]["groq"], [t2])
+            self.assertEqual(router._provider_daily_count(state, "groq", router._today_str(t2)), 1)
+            self.assertEqual(state["provider_history"][router._today_str(t2)]["groq"]["req"], 1)
+
+            router.refund_claim("groq/test-model", claimed_ts=t2, state_path=state_path, lock_path=lock_path, now=t2)
+            state = router._read_state_unlocked(state_path, t2)
+            self.assertEqual(state["provider_rpm"].get("groq"), None)
+            self.assertEqual(state["provider_history"][router._today_str(t2)]["groq"]["req"], 0)
+
+    def test_server_read_http_json_with_deadline_enforces_max_bytes(self):
+        import time
+
+        class OversizedResp:
+            def __init__(self, size: int):
+                self._remaining = size
+                self.fp = None
+
+            def read(self, n: int = -1) -> bytes:
+                want = self._remaining if n is None or n < 0 else min(n, self._remaining)
+                chunk = b"x" * want
+                self._remaining -= want
+                return chunk
+
+        with self.assertRaises(server.LLMCallError) as ctx:
+            server._read_http_json_with_deadline(
+                OversizedResp(4096), time.monotonic() + 30.0, 30, max_bytes=1024
+            )
+        self.assertEqual(ctx.exception.kind, "response_too_large")
+        self.assertIn("1024", str(ctx.exception))
+
+    def test_routes_sync_array_span_ignores_brackets_in_strings_and_comments(self):
+        import routes_sync
+
+        routes_text = (
+            'export const TEST_ARR = [\n'
+            '  "double ] bracket",\n'
+            "  'single ] bracket',\n"
+            '  `backtick ] bracket`,\n'
+            '  // ] line comment\n'
+            '  /* ] block\n'
+            '     ] comment */\n'
+            '  "tail // not a comment /* nor this",\n'
+            '];\n'
+            'const AFTER = "keep";\n'
+        )
+        span = routes_sync._array_span(routes_text, "TEST_ARR")
+        self.assertIsNotNone(span)
+        body = routes_text[span[0] : span[1]]
+        self.assertIn('"double ] bracket"', body)
+        self.assertIn("'single ] bracket'", body)
+        self.assertIn("`backtick ] bracket`", body)
+        self.assertIn('"tail // not a comment /* nor this"', body)
+        self.assertTrue(routes_text[span[1] :].startswith("];"))
+        self.assertIn('const AFTER = "keep";', routes_text[span[1] + 2 :])
 
     def test_server_is_opencode_model_allowed_fail_closed_and_headless_env_strips_secrets(self):
         self.assertFalse(server._is_opencode_model_allowed("bare-model"))
@@ -471,6 +540,7 @@ class TestAntiFragilityRemediation(unittest.TestCase):
     def test_verify_stack_catches_empty_dynamic_routes(self):
         spec = importlib.util.spec_from_file_location("verify_stack", REPO_ROOT / "scripts" / "verify-stack.py")
         vs = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = vs
         spec.loader.exec_module(vs)
         with tempfile.TemporaryDirectory() as td:
             fake_home = Path(td)

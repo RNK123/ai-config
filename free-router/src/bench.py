@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fcntl
 import json
 import re
 import subprocess
@@ -517,10 +518,11 @@ class ProviderClient:
     def _pace(self) -> None:
         with self._lock:
             now = time.monotonic()
-            wait = self.pacing_s - (now - self._last_ts)
-            if wait > 0:
-                time.sleep(wait)
-            self._last_ts = time.monotonic()
+            next_ts = max(now, self._last_ts + self.pacing_s) if self._last_ts > 0.0 else now
+            wait = next_ts - now
+            self._last_ts = next_ts
+        if wait > 0:
+            time.sleep(wait)
 
     def call(
         self,
@@ -841,7 +843,13 @@ def run_bench(
         "count": len(results),
         "results": sorted(results, key=lambda r: (r["overall"], r["coding"], -r["avg_latency_s"]), reverse=True),
     }
-    common.atomic_write_json(out_path, payload, mode=0o600)
+    lock_path = out_path.with_name(f".{out_path.name}.lock")
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        try:
+            common.atomic_write_json(out_path, payload, mode=0o600)
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
     print_leaderboard(results)
     print(f"\nSaved full results -> {out_path}")
     return 0
