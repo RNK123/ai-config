@@ -261,12 +261,18 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.db_path = self.tmp / "opencode.db"
         dash._OPENCODE_USAGE_CACHE = None
+        dash._OPENCODE_USAGE_FAIL_CACHE = None
+        dash._TIMERS_CACHE = None
+        dash._LAST_OPENCODE_WARNING = None
         self._env = mock.patch.dict(os.environ, {"OPENCODE_DB_PATH": str(self.db_path)}, clear=False)
         self._env.start()
 
     def tearDown(self) -> None:
         self._env.stop()
         dash._OPENCODE_USAGE_CACHE = None
+        dash._OPENCODE_USAGE_FAIL_CACHE = None
+        dash._TIMERS_CACHE = None
+        dash._LAST_OPENCODE_WARNING = None
 
     def _snapshot(self, *, stats=None, history=None, providers=None, today=None, discovered=None):
         today = today or _utc_today()
@@ -648,6 +654,11 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
             snap = self._snapshot(providers={"infron": {"today": 0}}, discovered={"infron": "present"})
         self.assertIn("summary", snap)
         self.assertEqual(snap["summary"]["requests_today"], 0)
+        self.assertTrue(any("OpenCode" in w for w in snap["system"]["warnings"]))
+        # Backoff cache prevents immediate reparse while locked error TTL is active.
+        cached_fail = dash.load_opencode_usage(db_path=self.db_path)
+        self.assertEqual(cached_fail["models"], {})
+        dash._OPENCODE_USAGE_FAIL_CACHE = None
         recovered = dash.load_opencode_usage(db_path=self.db_path)
         self.assertEqual(recovered["models"]["infron/locked"]["ok"], 1)
 
@@ -1258,6 +1269,303 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
         self.assertEqual(oc_only["sources"], ["opencode"])
         self.assertEqual(oc_only["by_source"]["antigravity"]["req"], 0)
         self.assertEqual(oc_only["by_source"]["opencode"]["ok"], 1)
+
+
+class DashboardHardeningTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.db_path = self.tmp / "opencode.db"
+        dash._OPENCODE_USAGE_CACHE = None
+        dash._OPENCODE_USAGE_FAIL_CACHE = None
+        dash._TIMERS_CACHE = None
+        dash._LAST_OPENCODE_WARNING = None
+        dash._SDK_CACHE = None
+        self._env = mock.patch.dict(os.environ, {"OPENCODE_DB_PATH": str(self.db_path)}, clear=False)
+        self._env.start()
+
+    def tearDown(self) -> None:
+        self._env.stop()
+        dash._OPENCODE_USAGE_CACHE = None
+        dash._OPENCODE_USAGE_FAIL_CACHE = None
+        dash._TIMERS_CACHE = None
+        dash._LAST_OPENCODE_WARNING = None
+        dash._SDK_CACHE = None
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _snapshot(self, *, stats=None, history=None, providers=None, today=None, discovered=None,
+                  optimize=None, router_override=None, catalog=None):
+        today = today or _utc_today()
+        fake_router = router_override or _FakeRouter(
+            today=today,
+            stats=stats or {},
+            history=history or {},
+            providers=providers or {},
+        )
+        with mock.patch.object(
+            dash,
+            "_load_modules",
+            return_value=(
+                _FakeServer(discovered=discovered),
+                fake_router,
+                _FakeQuota(),
+                optimize or _FakeOptimize(),
+                catalog,
+                _FakeCommon(),
+            ),
+        ), mock.patch.object(dash, "_systemd_timers", return_value=[]), mock.patch.object(
+            dash, "FREE_ROUTER_DIR", self.tmp / "free-router"
+        ):
+            return dash.build_dashboard_snapshot(refresh_quota=False)
+
+    def test_opencode_recent_model_health_uses_paris_cutoff(self):
+        # 2026-12-24T23:30Z is 2026-12-25T00:30 CET (Europe/Paris).
+        now = dt.datetime(2026, 12, 24, 23, 30, tzinfo=dt.timezone.utc).timestamp()
+        hist = {
+            "2026-12-22": {"infron/m": {"ok": 10, "err": 0, "sum_s": 5.0}},
+            "2026-12-23": {"infron/m": {"ok": 2, "err": 1, "sum_s": 2.0}},
+            "2026-12-25": {"infron/m": {"ok": 3, "err": 0, "sum_s": 3.0}},
+        }
+        health = dash.opencode_recent_model_health(hist, now=now, window_days=3)
+        # 3-day Paris window ending 2026-12-25 is 2026-12-23..2026-12-25.
+        self.assertEqual(health["infron/m"]["ok"], 5)
+        self.assertEqual(health["infron/m"]["err"], 1)
+
+    def test_paris_utc_boundary_does_not_stitch_two_days(self):
+        ts = dt.datetime(2026, 12, 24, 23, 30, tzinfo=dt.timezone.utc).timestamp()
+        created = int(ts * 1000)
+        _write_opencode_db(
+            self.db_path,
+            [
+                (
+                    "assistant",
+                    created,
+                    _assistant_payload(
+                        provider_id="infron",
+                        model_id="oc-paris",
+                        created_ms=created,
+                        input_tokens=40,
+                        output_tokens=5,
+                    ),
+                )
+            ],
+        )
+        with mock.patch.object(dash.time, "time", return_value=ts):
+            snap = self._snapshot(
+                today="2026-12-24",
+                history={
+                    "2026-12-24": {
+                        "infron": {"req": 2, "ok": 2, "err": 0, "in_tok": 100, "out_tok": 10}
+                    }
+                },
+                providers={"infron": {"today": 2, "rpm_60s": 0}},
+                discovered={"infron": "present"},
+            )
+        self.assertEqual(snap["today"], "2026-12-25")
+        self.assertEqual(snap["summary"]["requests_today"], 1)
+        self.assertEqual(snap["summary"]["today_in_tok"], 40)
+        infron = next(p for p in snap["providers"] if p["id"] == "infron")
+        self.assertEqual(infron["today"], 1)
+        self.assertEqual(infron["today_in_tok"], 40)
+        by_day = {d["day"]: d for d in snap["history"]}
+        self.assertEqual(by_day["2026-12-24"]["by_source"]["antigravity"]["req"], 2)
+        self.assertEqual(by_day["2026-12-24"]["by_source"]["opencode"]["req"], 0)
+        self.assertEqual(by_day["2026-12-25"]["by_source"]["antigravity"]["req"], 0)
+        self.assertEqual(by_day["2026-12-25"]["by_source"]["opencode"]["req"], 1)
+
+    def test_today_unaccounted_exposed_when_req_exceeds_ok_plus_err(self):
+        today = _utc_today()
+        snap = self._snapshot(
+            today=today,
+            history={today: {"infron": {"req": 5, "ok": 3, "err": 0, "in_tok": 10, "out_tok": 2}}},
+            providers={"infron": {"today": 5, "rpm_60s": 0}},
+            discovered={"infron": "present"},
+        )
+        self.assertEqual(snap["summary"]["requests_today"], 5)
+        self.assertEqual(snap["summary"]["today_unaccounted"], 2)
+
+    def test_validate_env_file_path_rules(self):
+        db_file = self.tmp / "ok.db"
+        html_file = self.tmp / "ok.html"
+        txt_file = self.tmp / "bad.txt"
+        db_file.write_text("", encoding="utf-8")
+        html_file.write_text("<html></html>", encoding="utf-8")
+        txt_file.write_text("nope", encoding="utf-8")
+        self.assertEqual(
+            dash._validate_env_file_path(str(db_file), env_name="OPENCODE_DB_PATH", allowed_suffixes=(".db",)),
+            db_file.resolve(),
+        )
+        self.assertEqual(
+            dash._validate_env_file_path(str(html_file), env_name="FREE_ROUTER_DASHBOARD_HTML", allowed_suffixes=(".html",)),
+            html_file.resolve(),
+        )
+        for bad in (
+            str(self.tmp / ".." / "ok.db"),
+            str(self.tmp),
+            "/etc/passwd",
+            str(txt_file),
+        ):
+            with self.assertRaises(ValueError):
+                dash._validate_env_file_path(bad, env_name="TEST", allowed_suffixes=(".db", ".html"))
+
+    def test_load_app_html_missing_sdk_is_sanitized(self):
+        missing = self.tmp / "does-not-exist.js"
+        with mock.patch("sys.stderr"):
+            with self.assertRaises(RuntimeError) as ctx:
+                dash._load_inlined_sdk(missing)
+        self.assertEqual(str(ctx.exception), "Dashboard SDK bundle unavailable")
+        self.assertNotIn(str(self.tmp), str(ctx.exception))
+
+    def test_mcp_stdio_id_null_notification_and_sanitized_errors(self):
+        import io
+        lines = [
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            json.dumps({"jsonrpc": "2.0", "id": None, "method": "ping"}),
+            "{not valid json",
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "resources/read", "params": {"uri": "ui://nope"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": dash.APP_URI}}),
+        ]
+        stdin_buf = io.StringIO("\n".join(lines) + "\n")
+        stdout_buf = io.StringIO()
+        bad_html = str(self.tmp / "missing.html")
+        with mock.patch.dict(os.environ, {"FREE_ROUTER_DASHBOARD_HTML": bad_html}, clear=False), \
+             mock.patch("sys.stdin", stdin_buf), \
+             mock.patch("sys.stdout", stdout_buf), \
+             mock.patch("sys.stderr", io.StringIO()):
+            dash.main()
+        replies = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+        # Notification receives no response -> 4 replies total.
+        self.assertEqual(len(replies), 4)
+        self.assertEqual(replies[0]["error"]["code"], -32600)
+        self.assertEqual(replies[1]["error"]["code"], -32700)
+        self.assertEqual(replies[2]["id"], 1)
+        self.assertEqual(replies[2]["error"]["code"], -32002)
+        self.assertNotIn("ui://nope", replies[2]["error"]["message"])
+        self.assertEqual(replies[3]["id"], 2)
+        self.assertEqual(replies[3]["error"]["code"], -32603)
+        self.assertEqual(replies[3]["error"]["message"], "Failed to load dashboard UI")
+        self.assertNotIn(str(self.tmp), replies[3]["error"]["message"])
+
+    def test_opencode_sql_window_filters_old_rows_and_keeps_ms_and_s(self):
+        now = time.time()
+        old_ms = int((now - 45 * 86400) * 1000)
+        old_s = int(now - 45 * 86400)
+        recent_ms = int((now - 2 * 86400) * 1000)
+        recent_s = int(now - 1 * 86400)
+        _write_opencode_db(
+            self.db_path,
+            [
+                ("assistant", old_ms, _assistant_payload(provider_id="infron", model_id="old-ms", created_ms=old_ms)),
+                ("assistant", old_s, _assistant_payload(provider_id="infron", model_id="old-s", created_ms=old_ms)),
+                ("assistant", recent_ms, _assistant_payload(provider_id="infron", model_id="rec-ms", created_ms=recent_ms)),
+                ("assistant", recent_s, _assistant_payload(provider_id="infron", model_id="rec-s", created_ms=recent_ms)),
+            ],
+        )
+        usage, ok = dash._parse_opencode_db(self.db_path, since_ts=now - 30 * 86400)
+        self.assertTrue(ok)
+        self.assertEqual(sorted(usage["models"].keys()), ["infron/rec-ms", "infron/rec-s"])
+
+    def test_systemd_timers_ttl_cache_and_failure_warning(self):
+        fake_ok = mock.Mock(
+            returncode=0,
+            stdout="Wed 2026-12-23 11:40:24 CET 3h 18min Wed 2026-12-23 05:33:03 CET 2h 48min ago free-router-sync.timer free-router-sync.service\n",
+        )
+        fake_err = mock.Mock(returncode=1, stdout="", stderr="failed")
+        with mock.patch.object(dash.subprocess, "run", return_value=fake_ok) as run_mock, \
+             mock.patch.object(dash.time, "monotonic", side_effect=[100.0, 105.0, 130.0]):
+            w1: list[str] = []
+            t1 = dash._systemd_timers(w1)
+            t2 = dash._systemd_timers(w1)
+            self.assertEqual(run_mock.call_count, 1)
+            self.assertEqual(len(t1), 1)
+            self.assertEqual(t1, t2)
+            dash._systemd_timers(w1)
+            self.assertEqual(run_mock.call_count, 2)
+            self.assertEqual(w1, [])
+
+        dash._TIMERS_CACHE = None
+        with mock.patch.object(dash.subprocess, "run", return_value=fake_err), \
+             mock.patch.object(dash.time, "monotonic", return_value=200.0):
+            w2: list[str] = []
+            self.assertEqual(dash._systemd_timers(w2), [])
+            self.assertEqual(len(w2), 1)
+
+    def test_degraded_warnings_surface_in_snapshot(self):
+        class _BrokenOptimize:
+            def load_history(self):
+                raise RuntimeError("bench broken")
+
+        class _BrokenRouter(_FakeRouter):
+            def get_runtime_health(self, window_days=3, now=None):
+                raise RuntimeError("health broken")
+
+        class _BrokenCatalog:
+            def get_go_models(self):
+                raise RuntimeError("catalog broken")
+
+        def _warn_opencode(**_kw):
+            dash._LAST_OPENCODE_WARNING = "OpenCode database unavailable or locked"
+            return dash._empty_opencode_usage()
+
+        with mock.patch.object(dash, "load_opencode_usage", side_effect=_warn_opencode), \
+             mock.patch("sys.stderr"):
+            snap = self._snapshot(
+                optimize=_BrokenOptimize(),
+                router_override=_BrokenRouter(today=_utc_today(), stats={}, history={}),
+                catalog=_BrokenCatalog(),
+            )
+        warnings = snap["system"]["warnings"]
+        self.assertIn("OpenCode database unavailable or locked", warnings)
+        self.assertIn("Benchmark history unavailable", warnings)
+        self.assertIn("Runtime health unavailable", warnings)
+        self.assertIn("OpenCode Go catalog unavailable", warnings)
+
+    def test_model_source_counts_and_ag_tokens(self):
+        self.assertEqual(
+            dash._model_source_counts({"req": 5, "ok": 3, "err": 1, "in_tok": 10, "out_tok": 2})["req"],
+            5,
+        )
+        ag = dash._ag_model_counts({"ok": 2, "err": 0, "in_tok": 77, "out_tok": 11})
+        self.assertEqual(ag["req"], 2)
+        self.assertEqual(ag["in_tok"], 77)
+        self.assertEqual(ag["out_tok"], 11)
+
+    def test_ui_safe_css_color_aria_pressed_and_timers(self):
+        html_path = REPO_ROOT / "antigravity/plugins/free-router-dashboard/ui/app.html"
+        html = html_path.read_text(encoding="utf-8")
+        self.assertIn("function safeCssColor(", html)
+        self.assertNotIn('style="background:${esc(', html)
+        self.assertIn("--src-ag:", html)
+        self.assertIn("--src-oc:", html)
+        light_block = html.split('[data-theme="light"]', 1)[1].split("}", 1)[0]
+        self.assertIn("--src-ag:", light_block)
+        self.assertIn("--src-oc:", light_block)
+        self.assertIn('aria-pressed="${focused ? "true" : "false"}"', html)
+        self.assertIn("if (pollTimerId !== null) clearInterval(pollTimerId);", html)
+        self.assertIn("if (tickTimerId !== null) clearInterval(tickTimerId);", html)
+        self.assertIn("lastSyncError", html)
+        self.assertIn("sync-stale-badge", html)
+        self.assertIn("pendingBlurFlushTimer = setTimeout(", html)
+        m = re.search(r"(function safeCssColor\([^\n]*\n[\s\S]*?\n\})", html)
+        self.assertIsNotNone(m)
+        assert m is not None
+        js = (
+            m.group(1)
+            + "\nconsole.log(JSON.stringify(["
+            + "safeCssColor('#fff'),"
+            + "safeCssColor('#38bdf8'),"
+            + "safeCssColor('rgba(1, 2, 3, 0.5)'),"
+            + "safeCssColor('var(--src-ag)'),"
+            + "safeCssColor('red; background:url(x)', '#fallback'),"
+            + "safeCssColor('javascript:alert(1)', '#fallback'),"
+            + "safeCssColor('url(evil)', '#fallback')"
+            + "]));"
+        )
+        out = subprocess.check_output(["node", "-e", js], text=True).strip()
+        self.assertEqual(
+            json.loads(out),
+            ["#fff", "#38bdf8", "rgba(1, 2, 3, 0.5)", "var(--src-ag)", "#fallback", "#fallback", "#fallback"],
+        )
 
 
 if __name__ == "__main__":

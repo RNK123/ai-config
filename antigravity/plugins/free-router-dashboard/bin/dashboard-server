@@ -41,6 +41,12 @@ APP_MIME = "text/html;profile=mcp-app"
 
 _SDK_CACHE: tuple[tuple[int, int], str] | None = None
 _OPENCODE_USAGE_CACHE: tuple[tuple[Any, ...], dict[str, Any]] | None = None
+_OPENCODE_USAGE_FAIL_CACHE: tuple[tuple[Any, ...], float, str] | None = None
+_OPENCODE_FAIL_BACKOFF_S = 10.0
+_OPENCODE_WINDOW_DAYS = 35
+_TIMERS_CACHE: tuple[float, list[dict[str, Any]], str | None] | None = None
+_TIMERS_CACHE_TTL_S = 20.0
+_LAST_OPENCODE_WARNING: str | None = None
 _OPENCODE_MSG_TYPES = ("assistant", "compaction")
 
 if str(FREE_ROUTER_DIR) not in sys.path:
@@ -266,7 +272,7 @@ def _model_id_from_label(label: str) -> str:
 
 
 def _ag_model_counts(row: Any) -> dict[str, int]:
-    """Antigravity `model_history` rows store ok/err (tokens are not tracked per day)."""
+    """Antigravity `model_history` rows store ok/err and optional in_tok/out_tok (default 0)."""
     if not isinstance(row, dict):
         return _empty_usage_counts()
     ok = int(row.get("ok", 0) or 0)
@@ -429,8 +435,11 @@ def _model_source_counts(row: Any) -> dict[str, int]:
         return _empty_usage_counts()
     ok = int(row.get("ok", 0) or 0)
     err = int(row.get("err", 0) or 0)
+    req = int(row.get("req", 0) or 0)
+    if req <= 0:
+        req = ok + err
     return {
-        "req": ok + err,
+        "req": req,
         "ok": ok,
         "err": err,
         "in_tok": int(row.get("in_tok", 0) or 0),
@@ -438,10 +447,45 @@ def _model_source_counts(row: Any) -> dict[str, int]:
     }
 
 
+_FORBIDDEN_ENV_PREFIXES = ("/etc", "/proc", "/sys", "/dev")
+
+
+def _validate_env_file_path(
+    raw: str,
+    *,
+    env_name: str,
+    allowed_suffixes: tuple[str, ...],
+    must_exist: bool = True,
+) -> Path:
+    """Validate an env-var file path override: block traversal, system dirs, and invalid types."""
+    if not raw or "\x00" in raw:
+        raise ValueError(f"Invalid {env_name} override")
+    raw_path = Path(raw).expanduser()
+    if ".." in raw_path.parts:
+        raise ValueError(f"Invalid {env_name} override: path traversal rejected")
+    resolved = raw_path.resolve(strict=False)
+    resolved_str = str(resolved)
+    for prefix in _FORBIDDEN_ENV_PREFIXES:
+        if resolved_str == prefix or resolved_str.startswith(prefix + "/"):
+            raise ValueError(f"Invalid {env_name} override: forbidden location")
+    if allowed_suffixes and resolved.suffix.lower() not in allowed_suffixes:
+        raise ValueError(f"Invalid {env_name} override: unsupported file extension")
+    if resolved.exists() and not resolved.is_file():
+        raise ValueError(f"Invalid {env_name} override: not a regular file")
+    if must_exist and not resolved.is_file():
+        raise ValueError(f"Invalid {env_name} override: file not found")
+    return resolved
+
+
 def _opencode_db_path() -> Path:
     override = os.environ.get("OPENCODE_DB_PATH", "").strip()
     if override:
-        return Path(override).expanduser()
+        return _validate_env_file_path(
+            override,
+            env_name="OPENCODE_DB_PATH",
+            allowed_suffixes=(".db", ".sqlite", ".sqlite3"),
+            must_exist=False,
+        )
     return Path.home() / ".local" / "share" / "opencode" / "opencode.db"
 
 
@@ -829,11 +873,25 @@ def _opencode_row_type(msg_type: str, data_raw: Any) -> str:
     return role
 
 
-def _iter_opencode_usage_rows(conn: sqlite3.Connection) -> list[tuple[str, str, Any, Any]]:
+def _iter_opencode_usage_rows(
+    conn: sqlite3.Connection,
+    *,
+    since_ts: float | None = None,
+    errors: list[str] | None = None,
+) -> list[tuple[str, str, Any, Any]]:
     """Return (msg_id, type, time_created, data) from whichever OpenCode tables exist."""
     tables = _sqlite_table_names(conn)
     rows: list[tuple[str, str, Any, Any]] = []
     seen_ids: set[str] = set()
+    has_window = since_ts is not None and since_ts > 0
+    cutoff_ms = int(since_ts * 1000) if has_window and since_ts is not None else 0
+    cutoff_s = int(since_ts) if has_window and since_ts is not None else 0
+    time_clause = (
+        " AND (time_created >= ? OR (time_created < 1000000000000 AND time_created >= ?))"
+        if has_window
+        else ""
+    )
+    time_params: tuple[Any, ...] = (cutoff_ms, cutoff_s) if has_window else ()
 
     def _remember(msg_id: str) -> bool:
         if not msg_id:
@@ -849,16 +907,19 @@ def _iter_opencode_usage_rows(conn: sqlite3.Connection) -> list[tuple[str, str, 
             id_expr = "id" if "id" in cols else "NULL"
             try:
                 cur = conn.execute(
-                    f"SELECT {id_expr}, type, time_created, data FROM session_message WHERE type IN (?, ?)",
-                    _OPENCODE_MSG_TYPES,
+                    f"SELECT {id_expr}, type, time_created, data FROM session_message "
+                    f"WHERE type IN (?, ?){time_clause}",
+                    (*_OPENCODE_MSG_TYPES, *time_params),
                 )
                 for msg_id, msg_type, time_created, data_raw in cur:
                     mid = str(msg_id or "").strip()
                     if not _remember(mid):
                         continue
                     rows.append((mid, str(msg_type or ""), time_created, data_raw))
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[dashboard] opencode session_message query failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                if errors is not None:
+                    errors.append("OpenCode session_message query failed")
 
     if "message" in tables:
         cols = _sqlite_table_columns(conn, "message")
@@ -866,7 +927,11 @@ def _iter_opencode_usage_rows(conn: sqlite3.Connection) -> list[tuple[str, str, 
             id_expr = "id" if "id" in cols else "NULL"
             type_expr = "type" if "type" in cols else "NULL"
             try:
-                cur = conn.execute(f"SELECT {id_expr}, {type_expr}, time_created, data FROM message")
+                msg_where = f"WHERE 1=1{time_clause}" if has_window else ""
+                cur = conn.execute(
+                    f"SELECT {id_expr}, {type_expr}, time_created, data FROM message {msg_where}",
+                    time_params,
+                )
                 for msg_id, msg_type, time_created, data_raw in cur:
                     derived = _opencode_row_type(str(msg_type or ""), data_raw)
                     if derived not in _OPENCODE_MSG_TYPES:
@@ -875,17 +940,26 @@ def _iter_opencode_usage_rows(conn: sqlite3.Connection) -> list[tuple[str, str, 
                     if not _remember(mid):
                         continue
                     rows.append((mid, derived, time_created, data_raw))
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[dashboard] opencode message query failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                if errors is not None:
+                    errors.append("OpenCode message query failed")
     return rows
 
 
-def _parse_opencode_db(path: Path) -> tuple[dict[str, Any], bool]:
+def _parse_opencode_db(
+    path: Path,
+    *,
+    since_ts: float | None = None,
+    errors: list[str] | None = None,
+) -> tuple[dict[str, Any], bool]:
     usage = _empty_opencode_usage()
     conn: sqlite3.Connection | None = None
     try:
         conn = _connect_opencode_db_ro(path)
-        for _msg_id, msg_type, time_created, data_raw in _iter_opencode_usage_rows(conn):
+        for _msg_id, msg_type, time_created, data_raw in _iter_opencode_usage_rows(
+            conn, since_ts=since_ts, errors=errors
+        ):
             try:
                 event = _parse_opencode_message(str(msg_type or ""), time_created, data_raw)
             except Exception:
@@ -893,7 +967,10 @@ def _parse_opencode_db(path: Path) -> tuple[dict[str, Any], bool]:
             if event:
                 _accumulate_opencode_event(usage, event)
         return usage, True
-    except Exception:
+    except Exception as exc:
+        print(f"[dashboard] opencode db parse failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        if errors is not None:
+            errors.append("OpenCode database unavailable or locked")
         return _empty_opencode_usage(), False
     finally:
         if conn is not None:
@@ -901,23 +978,55 @@ def _parse_opencode_db(path: Path) -> tuple[dict[str, Any], bool]:
                 conn.close()
 
 
-def load_opencode_usage(*, db_path: Path | None = None) -> dict[str, Any]:
+def load_opencode_usage(
+    *,
+    db_path: Path | None = None,
+    now: float | None = None,
+    since_ts: float | None = None,
+) -> dict[str, Any]:
     """Return cached OpenCode usage aggregates. Never raises; never writes the DB."""
-    global _OPENCODE_USAGE_CACHE
-    path = Path(db_path) if db_path is not None else _opencode_db_path()
+    global _OPENCODE_USAGE_CACHE, _OPENCODE_USAGE_FAIL_CACHE, _LAST_OPENCODE_WARNING
+    try:
+        path = Path(db_path) if db_path is not None else _opencode_db_path()
+    except ValueError as exc:
+        print(f"[dashboard] invalid OPENCODE_DB_PATH: {exc}", file=sys.stderr)
+        _LAST_OPENCODE_WARNING = "OPENCODE_DB_PATH override rejected"
+        return _empty_opencode_usage()
     try:
         key = _opencode_cache_key(path)
         if _OPENCODE_USAGE_CACHE is not None and _OPENCODE_USAGE_CACHE[0] == key:
+            _LAST_OPENCODE_WARNING = None
             return _OPENCODE_USAGE_CACHE[1]
+        mono_now = time.monotonic()
+        if (
+            _OPENCODE_USAGE_FAIL_CACHE is not None
+            and _OPENCODE_USAGE_FAIL_CACHE[0] == key
+            and mono_now < _OPENCODE_USAGE_FAIL_CACHE[1]
+        ):
+            _LAST_OPENCODE_WARNING = _OPENCODE_USAGE_FAIL_CACHE[2]
+            return _empty_opencode_usage()
         if not path.is_file():
             usage = _empty_opencode_usage()
             _OPENCODE_USAGE_CACHE = (key, usage)
+            _OPENCODE_USAGE_FAIL_CACHE = None
+            _LAST_OPENCODE_WARNING = None
             return usage
-        usage, parsed_ok = _parse_opencode_db(path)
+        ref_now = time.time() if now is None else float(now)
+        window_since = (ref_now - (_OPENCODE_WINDOW_DAYS * 86400.0)) if since_ts is None else since_ts
+        parse_errors: list[str] = []
+        usage, parsed_ok = _parse_opencode_db(path, since_ts=window_since, errors=parse_errors)
         if parsed_ok:
             _OPENCODE_USAGE_CACHE = (key, usage)
+            _OPENCODE_USAGE_FAIL_CACHE = None
+            _LAST_OPENCODE_WARNING = "; ".join(parse_errors) if parse_errors else None
+        else:
+            warn_msg = parse_errors[0] if parse_errors else "OpenCode database parse failed"
+            _OPENCODE_USAGE_FAIL_CACHE = (key, mono_now + _OPENCODE_FAIL_BACKOFF_S, warn_msg)
+            _LAST_OPENCODE_WARNING = warn_msg
         return usage
-    except Exception:
+    except Exception as exc:
+        print(f"[dashboard] load_opencode_usage failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        _LAST_OPENCODE_WARNING = "OpenCode usage load failed"
         return _empty_opencode_usage()
 
 
@@ -1013,7 +1122,7 @@ def opencode_recent_model_health(
     window_days: int = 3,
 ) -> dict[str, dict[str, Any]]:
     days = max(1, int(window_days))
-    cutoff_day = _utc_day_str(now - ((days - 1) * 86400.0))
+    cutoff_day = _paris_day_str(now - ((days - 1) * 86400.0))
     agg: dict[str, dict[str, float]] = {}
     for day_key, bucket in (oc_model_history or {}).items():
         if not isinstance(day_key, str) or day_key < cutoff_day or not isinstance(bucket, dict):
@@ -1070,7 +1179,13 @@ def _provider_meta(prov: str) -> dict[str, str]:
     }
 
 
-def _systemd_timers() -> list[dict[str, Any]]:
+def _systemd_timers(warnings: list[str] | None = None) -> list[dict[str, Any]]:
+    global _TIMERS_CACHE
+    mono_now = time.monotonic()
+    if _TIMERS_CACHE is not None and mono_now < _TIMERS_CACHE[0]:
+        if warnings is not None and _TIMERS_CACHE[2]:
+            warnings.append(_TIMERS_CACHE[2])
+        return [dict(item) for item in _TIMERS_CACHE[1]]
     try:
         proc = subprocess.run(
             ["systemctl", "--user", "list-timers", "--all", "--no-pager", "--no-legend"],
@@ -1079,6 +1194,10 @@ def _systemd_timers() -> list[dict[str, Any]]:
             timeout=2.0,
         )
         if proc.returncode != 0:
+            warn_msg = "systemctl timer query returned non-zero status"
+            _TIMERS_CACHE = (mono_now + _TIMERS_CACHE_TTL_S, [], warn_msg)
+            if warnings is not None:
+                warnings.append(warn_msg)
             return []
         timers: list[dict[str, Any]] = []
         for line in proc.stdout.splitlines():
@@ -1129,8 +1248,14 @@ def _systemd_timers() -> list[dict[str, Any]]:
                     "raw": raw,
                 }
             )
-        return timers
-    except Exception:
+        _TIMERS_CACHE = (mono_now + _TIMERS_CACHE_TTL_S, timers, None)
+        return [dict(item) for item in timers]
+    except Exception as exc:
+        print(f"[dashboard] systemctl timers failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        warn_msg = "systemctl timer query failed"
+        _TIMERS_CACHE = (mono_now + _TIMERS_CACHE_TTL_S, [], warn_msg)
+        if warnings is not None:
+            warnings.append(warn_msg)
         return []
 
 
@@ -1152,6 +1277,7 @@ def _load_modules() -> tuple[Any, Any, Any, Any, Any, Any]:
 def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     """Assemble a complete, secret-free dashboard snapshot from free-router."""
     now = time.time()
+    warnings: list[str] = []
     ds_server, ds_router, ds_quota, ds_optimize, ds_oc_catalog, ds_common = _load_modules()
 
     cfg = ds_server.load_config()
@@ -1174,8 +1300,12 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     }
 
     try:
-        oc_usage = load_opencode_usage()
-    except Exception:
+        oc_usage = load_opencode_usage(now=now)
+        if _LAST_OPENCODE_WARNING:
+            warnings.append(_LAST_OPENCODE_WARNING)
+    except Exception as exc:
+        print(f"[dashboard] opencode usage error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        warnings.append("OpenCode usage unavailable")
         oc_usage = _empty_opencode_usage()
     oc_models = oc_usage.get("models") or {}
     raw_stats = merge_opencode_model_stats(raw_stats, oc_models)
@@ -1189,7 +1319,9 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
         bench_history = ds_optimize.load_history()
         rolling_profiles = ds_optimize.compute_rolling_profiles(bench_history)
         history_runs = len(bench_history.get("runs") or [])
-    except Exception:
+    except Exception as exc:
+        print(f"[dashboard] benchmark history load failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        warnings.append("Benchmark history unavailable")
         rolling_profiles = {}
         history_runs = 0
 
@@ -1202,21 +1334,26 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     try:
         if hasattr(ds_router, "get_runtime_health"):
             runtime_health = ds_router.get_runtime_health(window_days=3, now=now) or {}
-    except Exception:
+    except Exception as exc:
+        print(f"[dashboard] runtime health load failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        warnings.append("Runtime health unavailable")
         runtime_health = {}
     try:
         runtime_health = merge_runtime_health(
             runtime_health,
-            opencode_recent_model_health(oc_usage.get("model_history") or {}, now=now, window_days=3),
+            opencode_recent_model_health(oc_paris_model_history, now=now, window_days=3),
         )
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[dashboard] opencode recent health merge failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        warnings.append("OpenCode recent health merge failed")
 
     go_catalog_models: dict[str, dict[str, Any]] = {}
     try:
         if ds_oc_catalog is not None and hasattr(ds_oc_catalog, "get_go_models"):
             go_catalog_models = ds_oc_catalog.get_go_models() or {}
-    except Exception:
+    except Exception as exc:
+        print(f"[dashboard] opencode go catalog load failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        warnings.append("OpenCode Go catalog unavailable")
         go_catalog_models = {}
 
     # Parse chains & map models/providers to their chains
@@ -1418,8 +1555,10 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     tw_snap = (q_snap or {}).get("token_windows") or {}
     today_str = str(status_snap.get("today") or _dt.datetime.fromtimestamp(now, tz=_dt.timezone.utc).strftime("%Y-%m-%d"))
     paris_today = _paris_day_str(now)
-    _, today_hist = _aggregate_history_bucket(raw_history.get(today_str) or {})
-    _, oc_today_hist = _aggregate_history_bucket(oc_history.get(paris_today) or {})
+    canonical_today = max(today_str, paris_today)
+    same_calendar_day = today_str == canonical_today
+    _, today_hist = _aggregate_history_bucket(raw_history.get(canonical_today) or {})
+    _, oc_today_hist = _aggregate_history_bucket(oc_history.get(canonical_today) or {})
 
     providers_out: list[dict[str, Any]] = []
     for prov in sorted(all_prov_ids):
@@ -1538,7 +1677,11 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
                 "has_key": has_key,
                 "rpm_60s": int(p_info.get("rpm_60s", 0) or 0),
                 "rpm_cap": p_info.get("rpm_cap"),
-                "today": max(int(p_info.get("today", 0) or 0), int(t_hist.get("req", 0) or 0))
+                "today": (
+                    max(int(p_info.get("today", 0) or 0), int(t_hist.get("req", 0) or 0))
+                    if same_calendar_day
+                    else int(t_hist.get("req", 0) or 0)
+                )
                 + int((oc_today_hist.get(prov) or {}).get("req", 0) or 0),
                 "today_in_tok": int(t_hist.get("in_tok", 0) or 0) + int(oc_t_hist.get("in_tok", 0) or 0),
                 "today_out_tok": int(t_hist.get("out_tok", 0) or 0) + int(oc_t_hist.get("out_tok", 0) or 0),
@@ -1630,15 +1773,16 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     # Compute summary KPIs
     cfg_provs = [p for p in providers_out if p["configured"]]
     cfg_prov_ids = {p["id"] for p in cfg_provs}
-    ag_today_tot, _ag_today_prov = _aggregate_history_bucket(raw_history.get(today_str) or {})
-    oc_today_tot, _oc_today_prov = _aggregate_history_bucket(oc_history.get(paris_today) or {})
+    ag_today_tot, _ag_today_prov = _aggregate_history_bucket(raw_history.get(canonical_today) or {})
+    oc_today_tot, _oc_today_prov = _aggregate_history_bucket(oc_history.get(canonical_today) or {})
     ag_daily_req = 0
-    for prov, p_info in (raw_providers or {}).items():
-        if _is_synthetic_provider_key(prov) or prov in NON_LLM_PROVIDERS:
-            continue
-        if configured_provs and prov not in configured_provs:
-            continue
-        ag_daily_req += int((p_info or {}).get("today", 0) or 0)
+    if same_calendar_day:
+        for prov, p_info in (raw_providers or {}).items():
+            if _is_synthetic_provider_key(prov) or prov in NON_LLM_PROVIDERS:
+                continue
+            if configured_provs and prov not in configured_provs:
+                continue
+            ag_daily_req += int((p_info or {}).get("today", 0) or 0)
     ag_today_req = max(int(ag_today_tot.get("req", 0) or 0), ag_daily_req)
     today_by_source = {
         "antigravity": _source_usage_payload({**ag_today_tot, "req": ag_today_req}),
@@ -1649,9 +1793,10 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     today_out_tok = int(today_by_source["antigravity"]["out_tok"]) + int(today_by_source["opencode"]["out_tok"])
     today_ok = int(today_by_source["antigravity"]["ok"]) + int(today_by_source["opencode"]["ok"])
     today_err = int(today_by_source["antigravity"]["err"]) + int(today_by_source["opencode"]["err"])
+    today_unaccounted = max(0, total_today - (today_ok + today_err))
     today_sr = round((today_ok / (today_ok + today_err)) * 100.0, 1) if (today_ok + today_err) > 0 else None
 
-    compare_today = max(today_str, paris_today)
+    compare_today = canonical_today
     yesterday_str = _shift_day(compare_today, -1)
     yesterday_row = next((d for d in history_days if d.get("day") == yesterday_str), None)
     if yesterday_row is None:
@@ -1745,7 +1890,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
 
     return {
         "snapshot_ts": round(now, 1),
-        "today": today_str,
+        "today": canonical_today,
         "summary": {
             "configured_providers": len(cfg_provs),
             "active_today_providers": sum(1 for p in cfg_provs if p["today"] > 0),
@@ -1753,6 +1898,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
             "requests_today": total_today,
             "today_ok": today_ok,
             "today_err": today_err,
+            "today_unaccounted": today_unaccounted,
             "today_success_rate": today_sr,
             "today_in_tok": today_in_tok,
             "today_out_tok": today_out_tok,
@@ -1788,7 +1934,8 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
                 **bench_counts,
             },
             "artificial_analysis_configured": "artificial-analysis" in discovered_keys,
-            "timers": _systemd_timers(),
+            "timers": _systemd_timers(warnings),
+            "warnings": warnings,
         },
     }
 
@@ -1851,11 +1998,19 @@ def _inline_sdk_module(sdk_js: str) -> str:
 
 def _load_inlined_sdk(sdk_path: Path) -> str:
     global _SDK_CACHE
-    st = sdk_path.stat()
+    try:
+        st = sdk_path.stat()
+    except OSError as exc:
+        print(f"[dashboard] missing SDK bundle: {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise RuntimeError("Dashboard SDK bundle unavailable") from exc
     sig = (st.st_mtime_ns, st.st_size)
     if _SDK_CACHE is not None and _SDK_CACHE[0] == sig:
         return _SDK_CACHE[1]
-    sdk_inlined = _inline_sdk_module(sdk_path.read_text(encoding="utf-8"))
+    try:
+        sdk_inlined = _inline_sdk_module(sdk_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        print(f"[dashboard] unreadable SDK bundle: {type(exc).__name__}: {exc}", file=sys.stderr)
+        raise RuntimeError("Dashboard SDK bundle unavailable") from exc
     _SDK_CACHE = (sig, sdk_inlined)
     return sdk_inlined
 
@@ -1863,13 +2018,21 @@ def _load_inlined_sdk(sdk_path: Path) -> str:
 def load_app_html() -> str:
     """Read ui/app.html and inline ui/vendor/app-with-deps.js into one self-contained HTML doc."""
     override = os.environ.get("FREE_ROUTER_DASHBOARD_HTML", "").strip()
-    html_path = Path(override).expanduser() if override else (PLUGIN_ROOT / "ui" / "app.html")
+    if override:
+        html_path = _validate_env_file_path(
+            override,
+            env_name="FREE_ROUTER_DASHBOARD_HTML",
+            allowed_suffixes=(".html", ".htm"),
+            must_exist=True,
+        )
+    else:
+        html_path = PLUGIN_ROOT / "ui" / "app.html"
     sdk_path = PLUGIN_ROOT / "ui" / "vendor" / "app-with-deps.js"
     html = html_path.read_text(encoding="utf-8")
     sdk_inlined = _load_inlined_sdk(sdk_path)
     placeholder = "/*__MCP_EXT_APPS_SDK__*/"
     if placeholder not in html:
-        raise RuntimeError(f"Missing {placeholder} marker in {html_path}")
+        raise RuntimeError("Dashboard template missing SDK placeholder")
     return html.replace(placeholder, sdk_inlined, 1)
 
 
@@ -1976,7 +2139,8 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
             }
         return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
     except Exception as exc:
-        return {"content": [{"type": "text", "text": f"Error: {exc}"}], "isError": True}
+        print(f"[dashboard] tool call '{name}' failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return {"content": [{"type": "text", "text": "Error: tool execution failed"}], "isError": True}
 
 
 def _send(obj: dict[str, Any]) -> None:
@@ -1998,16 +2162,22 @@ def main() -> None:
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
         if not isinstance(msg, dict):
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
             continue
 
+        if "id" not in msg:
+            # JSON-RPC notification: no response expected.
+            continue
         req_id = msg.get("id")
+        if req_id is None or isinstance(req_id, bool) or not isinstance(req_id, (str, int)):
+            _send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}})
+            continue
+
         method = msg.get("method")
         params = msg.get("params")
-
-        if req_id is None:
-            continue
 
         if params is None:
             params = {}
@@ -2077,7 +2247,7 @@ def main() -> None:
                         {
                             "jsonrpc": "2.0",
                             "id": req_id,
-                            "error": {"code": -32002, "message": f"Resource not found: {uri}"},
+                            "error": {"code": -32002, "message": "Resource not found"},
                         }
                     )
                 else:
@@ -2100,11 +2270,12 @@ def main() -> None:
                             }
                         )
                     except Exception as exc:
+                        print(f"[dashboard] resources/read failed: {type(exc).__name__}: {exc}", file=sys.stderr)
                         _send(
                             {
                                 "jsonrpc": "2.0",
                                 "id": req_id,
-                                "error": {"code": -32603, "message": f"Failed to load dashboard UI: {exc}"},
+                                "error": {"code": -32603, "message": "Failed to load dashboard UI"},
                             }
                         )
             else:
@@ -2125,7 +2296,7 @@ def main() -> None:
                 {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {"code": -32603, "message": f"Internal server error: {exc}"},
+                    "error": {"code": -32603, "message": "Internal server error"},
                 }
             )
 
