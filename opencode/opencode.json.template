@@ -9,7 +9,9 @@
       "options": {
         "chain": [
           "routeway/gemma-4-26b-a4b-it-chimerax:free",
-          "routeway/gemma-4-26b-a4b-it-darksoul:free"
+          "routeway/gemma-4-26b-a4b-it-darksoul:free",
+          "infron/qwen/qwen4-35b-a3b-uncensored:free",
+          "infron/z-ai/glm-5.3-flash-abliterated:free"
         ]
       }
     },
@@ -406,6 +408,100 @@
           "tool_call": true
         }
       }
+    },
+    "nvidia": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "NVIDIA NIM",
+      "options": {
+        "baseURL": "https://integrate.api.nvidia.com/v1",
+        "apiKey": "__YOUR_NVIDIA_API_KEY__"
+      },
+      "models": {
+        "qwen/qwen4-35b-a3b": {
+          "name": "Qwen4 35B A3B (NVIDIA NIM Free)"
+        }
+      }
+    },
+    "gemini": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Google AI Studio",
+      "options": {
+        "baseURL": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "apiKey": "__YOUR_GEMINI_API_KEY__"
+      },
+      "models": {
+        "gemini-3.6-flash": {
+          "name": "Gemini 3.6 Flash (AI Studio Free 1M)"
+        },
+        "gemini-3.5-flash-lite": {
+          "name": "Gemini 3.5 Flash Lite (AI Studio Free 1M)"
+        }
+      }
+    },
+    "requesty": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Requesty (EU Free)",
+      "options": {
+        "baseURL": "https://router.eu.requesty.ai/v1",
+        "apiKey": "__YOUR_REQUESTY_API_KEY__"
+      },
+      "models": {
+        "nvidia/nemotron-3.5-lightning-30b-a3b": {
+          "name": "Nemotron 3.5 Lightning 30B (Requesty Free 1M)",
+          "cost": {
+            "input": 0,
+            "output": 0
+          }
+        },
+        "nvidia/nemotron-3-ultra-550b-a55b": {
+          "name": "Nemotron 3 Ultra 550B (Requesty Free 1M)",
+          "cost": {
+            "input": 0,
+            "output": 0
+          }
+        },
+        "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {
+          "name": "Nemotron 3 Nano Omni 30B (Requesty Free 131K)",
+          "cost": {
+            "input": 0,
+            "output": 0
+          }
+        },
+        "google/gemma-4-31b-it": {
+          "name": "Gemma 4 31B IT (Requesty Free 262K)",
+          "cost": {
+            "input": 0,
+            "output": 0
+          }
+        }
+      }
+    },
+    "mistral": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Mistral AI",
+      "options": {
+        "baseURL": "https://api.mistral.ai/v1",
+        "apiKey": "__YOUR_MISTRAL_API_KEY__"
+      },
+      "models": {}
+    },
+    "vercel": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Vercel AI Gateway",
+      "options": {
+        "baseURL": "https://ai-gateway.vercel.sh/v1",
+        "apiKey": "__YOUR_VERCEL_API_KEY__"
+      },
+      "models": {}
+    },
+    "ollama-cloud": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ollama Cloud",
+      "options": {
+        "baseURL": "https://ollama.com/v1",
+        "apiKey": "__YOUR_OLLAMA_CLOUD_API_KEY__"
+      },
+      "models": {}
     }
   },
   "policies": [
