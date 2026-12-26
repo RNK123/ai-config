@@ -275,10 +275,10 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         id="gemini",
         name="Google Gemini",
         base_url="https://generativelanguage.googleapis.com/v1beta/openai",
-        env_vars=("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENERATIVE_AI_API_KEY"),
+        env_vars=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
         aliases=("gemini", "google-ai", "google", "generativelanguage.googleapis.com"),
         cost_tier=TIER_FREE_TIER,
-        default_rpm=10,
+        default_rpm=12,
         max_registered_models=6,
         fallback_models=(
             {"id": "gemini-2.5-flash", "name": "Gemini 2.5 Flash", "ctx": 1_000_000, "vision": True},
@@ -305,10 +305,10 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         id="nvidia",
         name="NVIDIA NIM",
         base_url="https://integrate.api.nvidia.com/v1",
-        env_vars=("NVIDIA_API_KEY", "NVIDIA_NIM_API_KEY"),
+        env_vars=("NVIDIA_API_KEY", "NVAPI_KEY"),
         aliases=("nvidia", "nvidia-nim", "integrate.api.nvidia.com"),
         cost_tier=TIER_FREE_TIER,
-        default_rpm=15,
+        default_rpm=30,
         max_registered_models=8,
         fallback_models=(
             {"id": "deepseek-ai/deepseek-v3.2", "name": "DeepSeek V3.2 (NVIDIA)", "ctx": 131_072, "vision": False},
@@ -344,6 +344,36 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
             {"id": "mistral-large-latest", "name": "Mistral Large", "ctx": 131_072, "vision": False},
             {"id": "mistral-small-latest", "name": "Mistral Small", "ctx": 131_072, "vision": True},
         ),
+    ),
+    "requesty": ProviderSpec(
+        id="requesty",
+        name="Requesty",
+        base_url="https://router.eu.requesty.ai/v1",
+        env_vars=("REQUESTY_API_KEY",),
+        aliases=("requesty", "router.eu.requesty.ai"),
+        cost_tier=TIER_FREE,
+        default_rpm=15,
+        max_registered_models=8,
+    ),
+    "vercel": ProviderSpec(
+        id="vercel",
+        name="Vercel AI Gateway",
+        base_url="https://ai-gateway.vercel.sh/v1",
+        env_vars=("AI_GATEWAY_API_KEY", "VERCEL_AI_GATEWAY_API_KEY"),
+        aliases=("vercel", "ai-gateway.vercel.sh"),
+        cost_tier=TIER_FREE,
+        default_rpm=10,
+        max_registered_models=8,
+    ),
+    "ollama-cloud": ProviderSpec(
+        id="ollama-cloud",
+        name="Ollama Cloud",
+        base_url="https://ollama.com/v1",
+        env_vars=("OLLAMA_API_KEY", "OLLAMA_CLOUD_API_KEY"),
+        aliases=("ollama-cloud", "ollama.com"),
+        cost_tier=TIER_FREE_TIER,
+        default_rpm=10,
+        max_registered_models=8,
     ),
     "huggingface": ProviderSpec(
         id="huggingface",
@@ -597,12 +627,20 @@ def match_provider_alias(hint: str) -> str | None:
         return "tokenlab"
     if "opencode-go" in low or "opencode_go" in low or "opencode.ai/zen/go" in low:
         return "opencode-go"
+    if "ollama-cloud" in low or "ollama_cloud" in low or "ollama cloud" in low or "ollama.com" in low:
+        return "ollama-cloud"
     if low == "opencode":
         return "opencode-go"
-    for pid, spec in KNOWN_PROVIDERS.items():
-        for alias in spec.aliases:
-            if len(alias) >= 4 and alias in low:
-                return pid
+    # Match longest alias first so compound aliases (e.g. ollama-cloud) beat shorter prefixes (ollama).
+    candidates = [
+        (len(alias), pid, alias)
+        for pid, spec in KNOWN_PROVIDERS.items()
+        for alias in spec.aliases
+        if len(alias) >= 4
+    ]
+    for _ln, pid, alias in sorted(candidates, key=lambda x: x[0], reverse=True):
+        if alias in low:
+            return pid
     return None
 
 
@@ -995,6 +1033,10 @@ def _normalize_model_id(provider_id: str, raw_id: str) -> str:
     mid = (raw_id or "").strip()
     if provider_id == "gemini" and mid.startswith("models/"):
         mid = mid[len("models/"):]
+    try:
+        mid = common.normalize_catalog_model_id(provider_id, mid)
+    except Exception:
+        pass
     return mid
 
 
@@ -1291,6 +1333,23 @@ def discover_all_models(
                     continue
                 if not _is_chat_model(p.id, mid, item):
                     continue
+                # Respect free/zero-price/custom provider filtering so paid models
+                # on requesty/vercel (and custom free providers) are never picked up.
+                try:
+                    pol = common.get_provider_policy(p.id, None)
+                    free_mode = str(pol.get("free_mode") or "").strip().lower()
+                except Exception:
+                    free_mode = ""
+                if (
+                    free_mode == "zero_price"
+                    or p.id in getattr(common, "ZERO_PRICE_FREE_PROVIDERS", ())
+                    or common.is_custom_free_provider(p.id, None)
+                ):
+                    try:
+                        if not common.is_catalog_entry_free(p.id, mid, item):
+                            continue
+                    except Exception:
+                        pass
                 seen_ids.add(mid)
                 prelim.append((p, mid, item, True))
         # Fall back to existing models in opencode.json, or curated defaults, if live probe yielded nothing
@@ -1298,9 +1357,25 @@ def discover_all_models(
             for mid, mcfg in p.existing_models.items():
                 if not isinstance(mcfg, dict) or mcfg.get("status") == "deprecated":
                     continue
-                if _is_chat_model(p.id, mid, mcfg):
-                    seen_ids.add(mid)
-                    prelim.append((p, mid, mcfg, False))
+                if not _is_chat_model(p.id, mid, mcfg):
+                    continue
+                try:
+                    pol = common.get_provider_policy(p.id, None)
+                    free_mode = str(pol.get("free_mode") or "").strip().lower()
+                except Exception:
+                    free_mode = ""
+                if (
+                    free_mode == "zero_price"
+                    or p.id in getattr(common, "ZERO_PRICE_FREE_PROVIDERS", ())
+                    or common.is_custom_free_provider(p.id, None)
+                ):
+                    try:
+                        if not common.is_catalog_entry_free(p.id, mid, mcfg):
+                            continue
+                    except Exception:
+                        pass
+                seen_ids.add(mid)
+                prelim.append((p, mid, mcfg, False))
         if not seen_ids:
             spec = KNOWN_PROVIDERS.get(p.id)
             if spec and spec.fallback_models:

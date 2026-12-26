@@ -128,6 +128,17 @@ def fetch_provider_models(
     )
     try:
         payload = _http_get_json(url, api_key=api_key, timeout=timeout, anthropic_auth=anthropic_auth)
+    except urllib.error.HTTPError as exc:
+        try:
+            import quota as quota_tracker
+            quota_tracker.record_response_headers(provider_name, exc.headers, status_code=exc.code)
+        except Exception:
+            pass
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            body = str(exc)
+        return {}, f"http_{exc.code}: {body[:120]}"
     except Exception as exc:
         return {}, f"{type(exc).__name__}: {str(exc)[:100]}"
     items = (
@@ -140,7 +151,63 @@ def fetch_provider_models(
     by_id: dict[str, dict[str, Any]] = {}
     for item in items:
         if isinstance(item, dict) and item.get("id"):
-            by_id[str(item["id"])] = item
+            raw_id = str(item["id"])
+            norm_id = common.normalize_catalog_model_id(provider_name, raw_id)
+            try:
+                item["id"] = norm_id
+            except Exception:
+                pass
+            by_id[norm_id] = item
+    # Mistral: deduplicate alias duplicates from /v1/models.
+    if provider_name.lower() == "mistral":
+        ids = list(by_id)
+        parent = {i: i for i in ids}
+
+        def _find(x: str) -> str:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        def _union(a: str, b: str) -> None:
+            ra, rb = _find(a), _find(b)
+            if ra != rb:
+                parent[ra] = rb
+
+        for mid in ids:
+            raw = by_id.get(mid) or {}
+            for alias in (raw.get("aliases") or []):
+                alias_norm = common.normalize_catalog_model_id(provider_name, str(alias))
+                if alias_norm in by_id:
+                    _union(mid, alias_norm)
+        for a in ids:
+            if a.endswith("-latest"):
+                base = a[: -len("-latest")]
+                for b in ids:
+                    if b == a:
+                        continue
+                    if b.startswith(base + "-"):
+                        suffix = b[len(base) + 1:]
+                        if suffix.isdigit() and len(suffix) == 4:
+                            _union(a, b)
+        groups: dict[str, list[str]] = {}
+        for mid in ids:
+            groups.setdefault(_find(mid), []).append(mid)
+        new_by_id: dict[str, dict[str, Any]] = {}
+        for group in groups.values():
+            non_latest = [m for m in group if not m.endswith("-latest")]
+            if non_latest:
+                canonical = max(
+                    non_latest,
+                    key=lambda m: (
+                        int(m.rsplit("-", 1)[-1]) if (m.rsplit("-", 1)[-1].isdigit() and len(m.rsplit("-", 1)[-1]) == 4) else -1,
+                        m,
+                    ),
+                )
+            else:
+                canonical = max(group)
+            new_by_id[canonical] = by_id[canonical]
+        by_id = new_by_id
     return by_id, None
 
 
@@ -237,9 +304,31 @@ def _extract_model_meta(raw: dict[str, Any], provider: str) -> dict[str, Any]:
     vision = "image" in in_mods or any(tok in mid.lower() for tok in ("-vl", "vision", "omni"))
 
     pricing = raw.get("pricing") or {}
+    ip_raw = None
+    op_raw = None
+    if isinstance(raw, dict):
+        if "input_price" in raw:
+            ip_raw = raw.get("input_price")
+        if "output_price" in raw:
+            op_raw = raw.get("output_price")
+    if isinstance(pricing, list) and pricing:
+        p0 = pricing[0] if isinstance(pricing[0], dict) else {}
+        if ip_raw is None:
+            ip_raw = p0.get("input_price", p0.get("prompt", p0.get("input")))
+        if op_raw is None:
+            op_raw = p0.get("output_price", p0.get("completion", p0.get("output")))
+    if isinstance(pricing, dict):
+        if ip_raw is None and "prompt" in pricing:
+            ip_raw = pricing.get("prompt")
+        if op_raw is None and "completion" in pricing:
+            op_raw = pricing.get("completion")
+        if ip_raw is None and "input" in pricing:
+            ip_raw = pricing.get("input")
+        if op_raw is None and "output" in pricing:
+            op_raw = pricing.get("output")
     try:
-        pin = float(pricing.get("prompt", 0) or 0) * 1e6
-        pout = float(pricing.get("completion", 0) or 0) * 1e6
+        pin = float(ip_raw if ip_raw is not None else 0) * 1e6
+        pout = float(op_raw if op_raw is not None else 0) * 1e6
     except Exception:
         pin, pout = 0.0, 0.0
 
@@ -357,17 +446,8 @@ def _is_allowed_subagent_pair(pname: str, mid: str) -> bool:
     return common.is_free_provider_model(pname, mid)
 
 
-def _is_free_entry(pname: str, mid: str, raw: dict[str, Any]) -> bool:
-    if pname in FREE_TAG_PROVIDERS:
-        if not mid.endswith(":free") or mid == "openrouter/free" or mid.startswith("~"):
-            return False
-        meta = _extract_model_meta(raw, pname)
-        return meta["pin"] == 0.0 and meta["pout"] == 0.0
-    if pname == "apinex":
-        return mid.startswith("free/")
-    if pname in FREE_ALLOWLIST_PROVIDERS:
-        return mid.lower() in FREE_ALLOWLIST_PROVIDERS[pname]
-    return pname in ALL_FREE_PROVIDERS
+def _is_free_entry(pname: str, mid: str, raw: dict[str, Any], oc_provider: Any = None) -> bool:
+    return common.is_catalog_entry_free(pname, mid, raw, oc_provider=oc_provider)
 
 
 def _qualify_new_candidates(
@@ -381,6 +461,7 @@ def _qualify_new_candidates(
     recheck_rejected: bool = False,
     max_qualify: int = 6,
     dry_run: bool = False,
+    providers_filter: set[str] | None = None,
 ) -> tuple[list[tuple[str, str, dict[str, Any], dict[str, Any]]], list[tuple[str, dict[str, Any]]], list[str]]:
     """Live-qualify newly discovered (or cache-TTL-expired) free candidates across all 8 pools."""
     import bench as ds_bench
@@ -415,9 +496,15 @@ def _qualify_new_candidates(
     zen_unbenched: list[str] = []
     zen_new: list[str] = []
 
-    # Priority order: Infron -> Inferaft -> OpenRouter :free -> TokenLab -> APInex free/ -> Groq -> Routeway -> CheapLLM
-    for pname in ("infron", "inferaft", "openrouter", "tokenlab", "apinex", "groq", "routeway", "cheapllm"):
+    managed_providers = common.get_managed_free_providers(opencode_data)
+    pf_lower = {x.lower() for x in providers_filter} if providers_filter else None
+    if pf_lower is not None:
+        managed_providers = [p for p in managed_providers if p.lower() in pf_lower]
+    blocked_providers: set[str] = set()
+    for pname in managed_providers:
         if pname in errors or pname not in catalogs:
+            continue
+        if pname in blocked_providers:
             continue
         pdata = oc_providers.get(pname) or {}
         configured = set((pdata.get("models") or {}).keys())
@@ -426,7 +513,9 @@ def _qualify_new_candidates(
             if not (isinstance(md, dict) and md.get("status") == "deprecated")
         }
         for mid, raw in sorted(catalogs[pname].items()):
-            if not _is_free_entry(pname, mid, raw):
+            if pname in blocked_providers:
+                break
+            if not _is_free_entry(pname, mid, raw, oc_provider=pdata):
                 continue
             lbl = f"{pname}/{mid}"
             if mid in configured:
@@ -436,7 +525,7 @@ def _qualify_new_candidates(
                     continue
             else:
                 if ds_qualify.should_skip_candidate(
-                    pname, mid, active_configured, profiles=bench_profiles
+                    pname, mid, active_configured, profiles=bench_profiles, oc_provider=pdata
                 ):
                     continue
             if not recheck_rejected and ds_qualify.is_cache_fresh(cache.get(lbl), now):
@@ -450,7 +539,7 @@ def _qualify_new_candidates(
 
     http_queue = http_unbenched + http_new
 
-    for lbl in zen_live:
+    for lbl in (zen_live if (pf_lower is None or "opencode" in pf_lower) else ()):
         if lbl in configured_zen and lbl in known_bench:
             continue
         if lbl not in configured_zen and ds_qualify.should_skip_candidate(
@@ -469,6 +558,8 @@ def _qualify_new_candidates(
     # Also auto-qualify newly discovered OR configured-but-unbenchmarked OpenCode Go off_quota/eco/pro models
     # (never reviewer/heavy; skip eco/pro when quota pacing is in conserve mode).
     try:
+        if pf_lower is not None and "opencode-go" not in pf_lower:
+            raise StopIteration
         import opencode_catalog as _oc_cat
         import quota as _quota_mod
         import symbiosis as _symbiosis
@@ -587,7 +678,7 @@ def _qualify_new_candidates(
             lbl = zen_item
             tested += 1
             verdict, reason, res = ds_qualify.qualify_opencode_candidate(lbl, timeout=55)
-            ttl = ds_qualify.cache_ttl_for_verdict(verdict)
+            ttl = ds_qualify.cache_ttl_for_verdict(verdict, reason)
             cache[lbl] = {
                 "status": verdict,
                 "reason": reason,
@@ -604,6 +695,8 @@ def _qualify_new_candidates(
             if tested >= max_qualify:
                 break
             pname, mid, raw = http_item
+            if pname in blocked_providers:
+                continue
             opts = (oc_providers.get(pname) or {}).get("options") or {}
             base_url = str(opts.get("baseURL") or "")
             api_key = str(opts.get("apiKey") or "")
@@ -614,7 +707,7 @@ def _qualify_new_candidates(
             tested += 1
             lbl = f"{pname}/{mid}"
             verdict, reason, res = ds_qualify.qualify_http_candidate(clients[pname], mid)
-            ttl = ds_qualify.cache_ttl_for_verdict(verdict)
+            ttl = ds_qualify.cache_ttl_for_verdict(verdict, reason)
             cache[lbl] = {
                 "status": verdict,
                 "reason": reason,
@@ -626,6 +719,12 @@ def _qualify_new_candidates(
             if verdict == "qualified" and res is not None:
                 qualified_http.append((pname, mid, raw, res))
                 notes.append(f"QUALIFIED new HTTP model {lbl} ({reason})")
+            if reason.startswith(("http_401", "http_402", "http_403")) or verdict == "rejected_provider_blocked":
+                blocked_providers.add(pname)
+                notes.append(f"provider {pname} returned {reason} — short-circuiting remaining candidates")
+                # skip remaining candidates for pname
+                # remove subsequent http_queue items for pname? handled by blocked check
+
 
     ds_qualify.save_candidate_cache(cache)
     return qualified_http, qualified_zen, notes
@@ -657,6 +756,7 @@ def _sync_free_configs(
     qualify_new: bool = False,
     recheck_rejected: bool = False,
     max_qualify: int = 6,
+    providers_filter: set[str] | None = None,
 ) -> list[str]:
     """Safely synchronize retired, hard-dead, and newly qualified free models across ALL 8 pools."""
     import optimize as ds_opt
@@ -678,8 +778,11 @@ def _sync_free_configs(
         if prof.get("status") == "hard_dead" and not (lbl.startswith("openrouter/") and not lbl.endswith(":free")):
             hard_dead_labels.add(lbl)
 
+    managed_sync_providers = common.get_managed_free_providers(opencode_data)
+    if providers_filter:
+        managed_sync_providers = [p for p in managed_sync_providers if p in providers_filter or p.lower() in {x.lower() for x in providers_filter}]
     # 1) Detect & remove retired models across ALL free HTTP providers (never touches paid models)
-    for pname in sorted(FREE_TAG_PROVIDERS | ALL_FREE_PROVIDERS | set(FREE_ALLOWLIST_PROVIDERS)):
+    for pname in managed_sync_providers:
         if pname in errors or pname not in catalogs:
             continue
         live_all = catalogs[pname]
@@ -815,6 +918,7 @@ def _sync_free_configs(
             recheck_rejected=recheck_rejected,
             max_qualify=max_qualify,
             dry_run=dry_run,
+            providers_filter=providers_filter,
         )
         changes.extend(qual_notes)
 
@@ -836,7 +940,15 @@ def _sync_free_configs(
         if mid not in oc_models or (isinstance(oc_models.get(mid), dict) and oc_models[mid].get("status") == "deprecated"):
             changes.append(f"ADD qualified {lbl} -> opencode.json")
             if not dry_run:
-                oc_models[mid] = {"name": meta["name"]}
+                entry = {"name": meta["name"]}
+                oc_pdata = oc_providers.get(pname) or {}
+                if (
+                    pname in common.ZERO_PRICE_FREE_PROVIDERS
+                    or common.is_custom_free_provider(pname, oc_pdata)
+                    or common.is_raw_entry_zero_price(raw)
+                ):
+                    entry["cost"] = {"input": 0, "output": 0}
+                oc_models[mid] = entry
         existing_cp = {str(x.get("id") or "") for x in (c_providers.get(pname, {}).get("models") or [])}
         if mid not in existing_cp and pname in c_providers:
             changes.append(f"ADD qualified {lbl} -> cordis.patch.yml")
@@ -1138,6 +1250,7 @@ def run_check(
     recheck_rejected: bool = False,
     max_qualify: int = 6,
     return_changes: bool = False,
+    providers_filter: set[str] | None = None,
 ) -> int | list[str]:
     snapshot = _snapshot_opencode_json() if dry_run else None
     lock_cm = common.maintenance_lock(shared=False) if (sync_free and not dry_run) else contextlib.nullcontext()
@@ -1153,6 +1266,7 @@ def run_check(
                 recheck_rejected=recheck_rejected,
                 max_qualify=max_qualify,
                 return_changes=return_changes,
+                providers_filter=providers_filter,
             )
     finally:
         if dry_run:
@@ -1170,6 +1284,7 @@ def _run_check_impl(
     recheck_rejected: bool = False,
     max_qualify: int = 6,
     return_changes: bool = False,
+    providers_filter: set[str] | None = None,
 ) -> int | list[str]:
     import qualify as ds_qualify
 
@@ -1290,7 +1405,10 @@ def _run_check_impl(
 
     # 3. New :free models on FREE_TAG_PROVIDERS + Zen
     new_free_rows: list[str] = []
-    for pname in ("infron", "openrouter", "routeway"):
+    _managed_rc = common.get_managed_free_providers(opencode_data)
+    if providers_filter:
+        _managed_rc = [p for p in _managed_rc if p in providers_filter or p.lower() in {x.lower() for x in providers_filter}]
+    for pname in [p for p in _managed_rc if p in common.FREE_TAG_PROVIDERS]:
         live = catalogs.get(pname) or {}
         configured = set(((opencode_data.get("provider") or {}).get(pname) or {}).get("models") or {})
         for mid, raw in sorted(live.items()):
@@ -1320,7 +1438,7 @@ def _run_check_impl(
 
     # 4. New models on ALL_FREE_PROVIDERS + FREE_ALLOWLIST_PROVIDERS
     new_other_rows: list[str] = []
-    for pname in ("groq", "tokenlab", "cheapllm", "apinex", "inferaft"):
+    for pname in [p for p in _managed_rc if p not in common.FREE_TAG_PROVIDERS]:
         live = catalogs.get(pname) or {}
         configured = set(((opencode_data.get("provider") or {}).get(pname) or {}).get("models") or {})
         for mid in sorted(live):
@@ -1378,6 +1496,7 @@ def _run_check_impl(
             qualify_new=qualify_new,
             recheck_rejected=recheck_rejected,
             max_qualify=max_qualify,
+            providers_filter=providers_filter,
         )
         print(f"\nSync :free ({mode_lbl}):")
         if changes:

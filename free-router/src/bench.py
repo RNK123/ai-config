@@ -44,6 +44,12 @@ PROVIDER_PACING_S: dict[str, float] = {
     "inferaft": 3.0,   # 5M tok/day, 2M tok/5h
     "tokenlab": 2.5,
     "cheapllm": 3.0,
+    "nvidia": 2.5,
+    "gemini": 5.5,
+    "requesty": 4.5,
+    "mistral": 6.5,
+    "vercel": 6.0,
+    "ollama-cloud": 6.5,
 }
 
 UPSTREAM_BANNER_RE = common.UPSTREAM_BANNER_RE
@@ -511,7 +517,19 @@ class ProviderClient:
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.api_key = api_key
         self.timeout = timeout
-        self.pacing_s = PROVIDER_PACING_S.get(name, 3.0)
+        if name in PROVIDER_PACING_S:
+            self.pacing_s = PROVIDER_PACING_S[name]
+        else:
+            pol = common.get_provider_policy(name)
+            rpm = pol.get("rpm")
+            try:
+                rpm_val = float(rpm)
+            except (TypeError, ValueError):
+                rpm_val = 0.0
+            if rpm_val > 0:
+                self.pacing_s = max(1.5, round(60.0 / rpm_val, 1))
+            else:
+                self.pacing_s = 3.0
         self._last_ts = 0.0
         self._lock = threading.Lock()
 
@@ -531,6 +549,15 @@ class ProviderClient:
         max_tokens: int,
         tools: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
+        pol = common.get_provider_policy(self.name)
+        max_tpm = pol.get("max_tpm")
+        if max_tpm:
+            try:
+                cap = int(max_tpm) // 5
+                if cap > 0:
+                    max_tokens = min(max_tokens, cap)
+            except (TypeError, ValueError):
+                pass
         if self.name == "groq":
             max_tokens = min(max_tokens, 1536)
         payload: dict[str, Any] = {
@@ -556,6 +583,11 @@ class ProviderClient:
             )
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    try:
+                        import quota as quota_tracker
+                        quota_tracker.record_response_headers(self.name, resp.headers, status_code=getattr(resp, "status", 200))
+                    except Exception:
+                        pass
                     body = json.loads(resp.read().decode("utf-8", errors="replace"))
                     dt = round(time.monotonic() - t0, 2)
                     choices = body.get("choices") or []
@@ -566,6 +598,11 @@ class ProviderClient:
                     return {"ok": True, "latency_s": dt, "err": "", "msg": msg, "usage": body.get("usage")}
             except urllib.error.HTTPError as e:
                 dt = round(time.monotonic() - t0, 2)
+                try:
+                    import quota as quota_tracker
+                    quota_tracker.record_response_headers(self.name, e.headers, status_code=e.code)
+                except Exception:
+                    pass
                 err_body = e.read().decode("utf-8", errors="replace")[:220]
                 if e.code == 429 and attempt == 0:
                     m = re.search(r"retry\s+in\s+(\d+(?:\.\d+)?)s", err_body, re.IGNORECASE)
@@ -684,10 +721,14 @@ def load_free_targets(
     data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
     clients: dict[str, ProviderClient] = {}
     targets: dict[str, list[str]] = {}
-    for pname, pdata in (data.get("provider") or {}).items():
-        if providers_filter and pname not in providers_filter:
+    managed = common.get_managed_free_providers(data)
+    if providers_filter:
+        managed = [p for p in managed if p in providers_filter or p.lower() in {x.lower() for x in providers_filter}]
+    for pname in managed:
+        pdata = (data.get("provider") or {}).get(pname)
+        if not isinstance(pdata, dict):
             continue
-        if pname not in ALL_FREE_PROVIDERS and pname not in FREE_TAG_PROVIDERS and pname not in common.FREE_ALLOWLIST_PROVIDERS:
+        if providers_filter and pname not in providers_filter:
             continue
         opts = pdata.get("options") or {}
         base_url = opts.get("baseURL") or ""
@@ -698,9 +739,8 @@ def load_free_targets(
         for mid, mdata in (pdata.get("models") or {}).items():
             if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
                 continue
-            if pname in FREE_TAG_PROVIDERS and not mid.endswith(":free"):
-                continue
-            if pname in common.FREE_ALLOWLIST_PROVIDERS and mid.lower() not in common.FREE_ALLOWLIST_PROVIDERS[pname]:
+            mm = mdata if isinstance(mdata, dict) else {}
+            if not common.is_free_provider_model(pname, mid, oc_provider=pdata, model_meta=mm):
                 continue
             lbl = f"{pname}/{mid}"
             if models_filter and lbl not in models_filter and mid not in models_filter:
@@ -778,7 +818,10 @@ def run_bench(
 
     def _run_provider(pname: str) -> None:
         client = clients[pname]
+        blocked = False
         for mid in targets[pname]:
+            if blocked:
+                break
             res = bench_model(client, mid, quick=quick)
             with res_lock:
                 results.append(res)
@@ -793,6 +836,10 @@ def run_bench(
                     f"lat={res['avg_latency_s']:4.1f}s{err_str}",
                     flush=True,
                 )
+            task_errs = [str(v.get("err") or "") for v in (res.get("tasks") or {}).values() if isinstance(v, dict)]
+            if any(e.startswith(("http_402", "http_403")) for e in task_errs):
+                blocked = True
+                print(f"  provider {pname} returned http_402/http_403 — skipping remaining models", flush=True)
 
     def _run_opencode() -> None:
         import qualify as ds_qualify  # lazy import to avoid circularity

@@ -354,12 +354,29 @@ def _build_model_metadata(
 
     # Ensure every active non-deprecated free model in opencode.json is represented
     for pname, pdata in (opencode_data.get("provider") or {}).items():
+        if not isinstance(pdata, dict):
+            pdata = {}
         for mid, mdata in (pdata.get("models") or {}).items():
-            if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
+            if not isinstance(mdata, dict):
+                mdata = {}
+            if mdata.get("status") == "deprecated":
                 continue
             lbl = f"{pname}/{mid}"
-            if _is_paid_label(lbl, local_providers=local_providers):
+            is_free = False
+            try:
+                is_free = common.is_free_provider_model(
+                    str(pname), str(mid), oc_provider=pdata, model_meta=mdata
+                )
+            except Exception:
+                is_free = False
+            if _is_paid_label(lbl, local_providers=local_providers) and not is_free:
                 continue
+            # Only managed free providers' free models are guaranteed inclusion.
+            managed = set(common.get_managed_free_providers(opencode_data) or [])
+            if managed and str(pname) not in managed and not is_free:
+                # still allow if not paid
+                if _is_paid_label(lbl, local_providers=local_providers):
+                    continue
             if lbl not in meta:
                 low = mid.lower()
                 ctx = 1000000 if any(t in low for t in ("deepseek-v4", "nemotron-3", "glm-5.3", "qwen4-35b")) else 262144
@@ -375,6 +392,8 @@ def _build_model_metadata(
                     "uncensored": _is_uncensored_label(lbl),
                     "paid": False,
                 }
+            elif is_free:
+                meta[lbl]["paid"] = False
 
     # Add only configured or qualified OpenCode Zen free models (never untested/rejected ones)
     try:
@@ -403,8 +422,12 @@ def _build_model_metadata(
     return meta
 
 
-HIGH_RPM_PROVIDERS = {"opencode", "opencode-go", "infron", "inferaft", "tokenlab", "groq", "openrouter"}
-CAPPED_RPM_PROVIDERS = {"apinex", "routeway", "cheapllm"}
+_CAPPED_RPM_EXPLICIT = {"apinex", "routeway", "cheapllm", "gemini", "requesty", "mistral", "vercel", "ollama-cloud"}
+CAPPED_RPM_PROVIDERS = set(common.CAPPED_RPM_PROVIDERS) | _CAPPED_RPM_EXPLICIT
+# Derive high-RPM set from all known providers excluding capped ones (backward compatible).
+HIGH_RPM_PROVIDERS = set(getattr(common, "PROVIDER_POLICIES", {}).keys()) - CAPPED_RPM_PROVIDERS
+HIGH_RPM_PROVIDERS |= {"opencode", "opencode-go"}
+HIGH_RPM_PROVIDERS |= set(getattr(common, "LOCAL_FREE_PROVIDERS", ()))
 
 
 def _rank_candidates(
@@ -835,6 +858,39 @@ def optimize_configs(
         go_models=go_models_meta if isinstance(go_models_meta, dict) else None,
         extra_labels=list(meta.keys()),
     )
+    # Ensure all non-paid, non-deprecated free models from managed providers are included.
+    managed_providers = set(common.get_managed_free_providers(opencode_data) or [])
+    for prov in managed_providers:
+        pdata = (opencode_data.get("provider") or {}).get(prov, {})
+        if not isinstance(pdata, dict):
+            pdata = {}
+        for mid, mdata in (pdata.get("models") or {}).items():
+            if not isinstance(mdata, dict) or mdata.get("status") == "deprecated":
+                continue
+            try:
+                if not common.is_free_provider_model(prov, str(mid), oc_provider=pdata, model_meta=mdata):
+                    continue
+            except Exception:
+                continue
+            lbl = f"{prov}/{mid}"
+            if lbl in meta:
+                meta[lbl]["paid"] = False
+            else:
+                low = str(mid).lower()
+                ctx = 1000000 if any(t in low for t in ("deepseek-v4", "nemotron-3", "glm-5.3", "qwen4-35b")) else 262144
+                if prov == "groq":
+                    ctx = 131072
+                elif prov == "routeway":
+                    ctx = 62000
+                meta[lbl] = {
+                    "provider": prov,
+                    "id": str(mid),
+                    "ctx": ctx,
+                    "vision": any(t in low for t in ("-vl", "vision", "omni", "gemma-4-31b", "minicpm")),
+                    "uncensored": _is_uncensored_label(lbl),
+                    "paid": False,
+                }
+
     http_free = versions.drop_superseded_versions(
         [lbl for lbl, m in meta.items() if not m["paid"] and m["provider"] != "opencode"],
         profiles=profiles,
@@ -842,10 +898,31 @@ def optimize_configs(
         peers=supersede_peers,
     )
     mega_free = [lbl for lbl in http_free if meta[lbl]["ctx"] >= 900_000]
+
+    def _provider_max_tpm(prov: str) -> int:
+        pdata = (opencode_data.get("provider") or {}).get(prov, {})
+        if not isinstance(pdata, dict):
+            pdata = {}
+        pol = common.get_provider_policy(prov, pdata)
+        val = pol.get("max_tpm")
+        if val is None:
+            custom = {}
+            try:
+                custom = common._extract_custom_policy(pdata) if hasattr(common, "_extract_custom_policy") else {}
+            except Exception:
+                custom = {}
+            val = custom.get("max_tpm")
+        try:
+            return int(val) if val is not None else 0
+        except (TypeError, ValueError):
+            return 0
+
     oc_agent_pool = versions.drop_superseded_versions(
         [
             lbl for lbl, m in meta.items()
-            if not m["paid"] and m["provider"] not in ("groq", "routeway")
+            if not m["paid"]
+            and m["provider"] not in ("groq", "routeway")
+            and not (0 < _provider_max_tpm(m["provider"]) <= 10000)
         ],
         profiles=profiles,
         metadata=supersede_meta,
@@ -1118,6 +1195,17 @@ def optimize_configs(
     return changes
 
 
+def _load_maint_state(path: Path | None = None) -> dict[str, Any]:
+    target = path if path is not None else MAINT_STATE_PATH
+    if not target.exists():
+        return {}
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _save_maint_state(patch: dict[str, Any]) -> None:
     cur: dict[str, Any] = {}
     if MAINT_STATE_PATH.exists():
@@ -1125,8 +1213,77 @@ def _save_maint_state(patch: dict[str, Any]) -> None:
             cur = json.loads(MAINT_STATE_PATH.read_text(encoding="utf-8"))
         except Exception:
             cur = {}
+    if not isinstance(cur, dict):
+        cur = {}
     cur.update(patch)
     _atomic_write_text(MAINT_STATE_PATH, json.dumps(cur, indent=2) + "\n", mode=0o600, backup=False)
+
+
+def _compute_onboard_fingerprint(opencode_data: dict[str, Any]) -> tuple[str, str, dict[str, str]]:
+    """Compute (full_fp, provider_fp, per_provider_hashes) without storing raw API keys."""
+    import hashlib
+
+    providers = (opencode_data or {}).get("provider") if isinstance(opencode_data, dict) else {}
+    if not isinstance(providers, dict):
+        providers = {}
+
+    per_provider_hashes: dict[str, str] = {}
+    provider_rows: list[tuple[str, str]] = []
+    full_rows: list[list[Any]] = []
+
+    for pname, pdata in providers.items():
+        if not isinstance(pdata, dict):
+            pdata = {}
+        prov = str(pname).strip()
+        if not prov:
+            continue
+        opts = pdata.get("options") if isinstance(pdata.get("options"), dict) else {}
+        opts = opts or {}
+        base = ""
+        for key in ("baseURL", "baseUrl", "apiBase"):
+            val = opts.get(key)
+            if isinstance(val, str) and val.strip():
+                base = val.strip()
+                break
+        api_key = ""
+        for key in ("apiKey", "api_key", "key", "token", "access", "secret"):
+            val = opts.get(key)
+            if isinstance(val, str) and val.strip():
+                api_key = val.strip()
+                break
+        key_hash = hashlib.sha256(api_key.encode("utf-8", errors="replace")).hexdigest()[:12] if api_key else ""
+        override = opts.get("freeRouter")
+        if override is None:
+            override = opts.get("free_router")
+        if override is None:
+            override = pdata.get("freeRouter")
+        try:
+            override_json = json.dumps(override, sort_keys=True, default=str) if override is not None else ""
+        except Exception:
+            override_json = str(override)
+        prov_hash = hashlib.sha256(
+            json.dumps([base, key_hash, override_json], sort_keys=True).encode("utf-8", errors="replace")
+        ).hexdigest()[:12]
+        per_provider_hashes[prov] = prov_hash
+
+        model_ids = sorted(
+            str(mid) for mid, md in (pdata.get("models") or {}).items()
+            if isinstance(md, dict) and md.get("status") != "deprecated"
+        )
+        provider_rows.append((prov, prov_hash))
+        full_rows.append([prov, prov_hash, model_ids])
+
+    provider_rows.sort(key=lambda x: (x[0], x[1]))
+    provider_fp = hashlib.sha256(
+        json.dumps(provider_rows, sort_keys=True).encode("utf-8", errors="replace")
+    ).hexdigest()
+
+    full_rows.sort(key=lambda x: (str(x[0]), str(x[1])))
+    full_fp = hashlib.sha256(
+        json.dumps(full_rows, sort_keys=True).encode("utf-8", errors="replace")
+    ).hexdigest()
+
+    return full_fp, provider_fp, per_provider_hashes
 
 
 def _send_desktop_notification(title: str, body: str) -> None:
@@ -1159,6 +1316,8 @@ def run_maintain(
     recheck_rejected: bool = False,
     max_qualify: int = 6,
     notify: bool = False,
+    providers: set[str] | None = None,
+    force: bool = False,
 ) -> int:
     """Unified safe maintenance pipeline: sync + qualify + public benchmarks + (optional full bench) + optimize."""
     import bench as ds_bench
@@ -1175,6 +1334,158 @@ def run_maintain(
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         print(f"=== free-router maintain ({mode}{', dry-run' if dry_run else ''}) @ {now_iso} ===")
         all_changes: list[str] = []
+
+        if mode == "onboard":
+            # 1. Read opencode.json and maint state.
+            try:
+                opencode_data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+            except Exception:
+                opencode_data = {}
+            if not isinstance(opencode_data, dict):
+                opencode_data = {}
+            maint_state = _load_maint_state()
+
+            # 2. Compute fingerprints.
+            full_fp, prov_fp, prov_hashes = _compute_onboard_fingerprint(opencode_data)
+
+            # 3. Anti-loop check.
+            if not force and not providers and full_fp == maint_state.get("last_onboard_fp"):
+                print("[onboard] opencode.json unchanged since last onboard — skipping (anti-loop)")
+                return 0
+
+            # 4. Refresh public benchmarks if stale (same logic as sync mode).
+            prev_pub_ts = ""
+            if ds_benchmarks.CACHE_PATH.exists():
+                try:
+                    prev_pub_ts = str(json.loads(ds_benchmarks.CACHE_PATH.read_text(encoding="utf-8")).get("fetched_at") or "")
+                except Exception:
+                    pass
+            pub_cache = ds_benchmarks.refresh_public_benchmarks(force=False)
+            pub_refreshed = str(pub_cache.get("fetched_at") or "") != prev_pub_ts
+
+            # 5. Refresh OpenCode Go/Zen catalog if needed (same logic as sync mode).
+            try:
+                import opencode_catalog as ds_oc_cat
+                prev_oc_ts = float((ds_oc_cat.load_opencode_catalog().get("fetched_at") or 0.0))
+                oc_cat_now = ds_oc_cat.refresh_opencode_catalog(force=False)
+                oc_cat_refreshed = float(oc_cat_now.get("fetched_at") or 0.0) != prev_oc_ts
+                print(
+                    f"OpenCode live catalog: Go ({len(oc_cat_now.get('go_models') or {})} chat), "
+                    f"Zen free ({len(oc_cat_now.get('zen_free_models') or {})})"
+                    + (" [refreshed]" if oc_cat_refreshed else " [cached]")
+                )
+            except Exception as exc:
+                print(f"OpenCode live catalog refresh skipped: {exc}")
+
+            # 6. Run catalog check.
+            sync_changes = ds_catalog.run_check(
+                sync_free=True,
+                dry_run=dry_run,
+                qualify_new=True,
+                recheck_rejected=recheck_rejected,
+                max_qualify=max(max_qualify, 12),
+                return_changes=True,
+                providers_filter=providers,
+            )
+            if isinstance(sync_changes, list):
+                all_changes.extend(sync_changes)
+
+            zen_live = ds_qualify.list_opencode_free_models()
+
+            # 7. Re-read opencode.json to find managed free providers to live-benchmark.
+            try:
+                opencode_data2 = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+            except Exception:
+                opencode_data2 = opencode_data
+            if not isinstance(opencode_data2, dict):
+                opencode_data2 = opencode_data
+            managed = common.get_managed_free_providers(opencode_data2)
+            if providers:
+                managed = [p for p in managed if p in providers]
+            try:
+                history = load_history()
+                profiles = compute_rolling_profiles(history)
+            except Exception:
+                profiles = {}
+            prev_hashes = maint_state.get("last_onboard_provider_hashes")
+            has_prev_hashes = isinstance(prev_hashes, dict) and bool(prev_hashes)
+            bench_providers: set[str] = set()
+            for p in managed:
+                pdata = (opencode_data2.get("provider") or {}).get(p, {})
+                if not isinstance(pdata, dict):
+                    pdata = {}
+                free_models = [
+                    mid for mid, md in (pdata.get("models") or {}).items()
+                    if isinstance(md, dict)
+                    and md.get("status") != "deprecated"
+                    and common.is_free_provider_model(p, str(mid), oc_provider=pdata, model_meta=md)
+                ]
+                if not free_models:
+                    continue
+                need = (
+                    force
+                    or (bool(providers) and p in providers)
+                    or (has_prev_hashes and prov_hashes.get(p) != prev_hashes.get(p))
+                    or any(f"{p}/{mid}" not in profiles for mid in free_models)
+                )
+                if need:
+                    bench_providers.add(p)
+
+            # 8. Run targeted quick live bench (write to dedicated file so bench-results.json is never clobbered).
+            if not dry_run and bench_providers:
+                onboard_bench_path = STATE_DIR / "bench-onboard-results.json"
+                ds_bench.run_bench(
+                    providers=",".join(sorted(bench_providers)),
+                    timeout=55,
+                    output=str(onboard_bench_path),
+                    quick=True,
+                    include_opencode=False,
+                )
+                if onboard_bench_path.exists():
+                    try:
+                        raw = json.loads(onboard_bench_path.read_text(encoding="utf-8"))
+                        record_bench_run(raw.get("results") or [], raw.get("timestamp"))
+                    except Exception:
+                        pass
+
+            # 9. Optimize configs.
+            opt_changes = optimize_configs(dry_run=dry_run, zen_models=zen_live)
+            if isinstance(opt_changes, list):
+                all_changes.extend(opt_changes)
+                print(f"\nDynamic hybrid optimizer ({'DRY-RUN' if dry_run else 'APPLIED'}):")
+                if opt_changes:
+                    for c in opt_changes:
+                        print(f"  * {c}")
+                else:
+                    print("  (chains & OpenCode agents already optimal)")
+
+            # 10. Save maint state.
+            if not dry_run:
+                try:
+                    opencode_data_post = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+                except Exception:
+                    opencode_data_post = opencode_data
+                if not isinstance(opencode_data_post, dict):
+                    opencode_data_post = opencode_data
+                post_full_fp, post_prov_fp, post_prov_hashes = _compute_onboard_fingerprint(opencode_data_post)
+                _save_maint_state({
+                    "last_onboard_fp": post_full_fp,
+                    "last_onboard_provider_fp": post_prov_fp,
+                    "last_onboard_provider_hashes": post_prov_hashes,
+                    "last_onboard_at": round(time.time(), 1),
+                })
+
+            # 11. Optional notification.
+            if not dry_run and notify and all_changes:
+                summary = "\n".join(all_changes[:6])
+                if len(all_changes) > 6:
+                    summary += f"\n... (+{len(all_changes) - 6} more)"
+                _send_desktop_notification(
+                    f"free-router updated ({len(all_changes)} changes)",
+                    summary,
+                )
+
+            return 0
 
         # 0. Refresh public benchmarks cache (24h TTL on sync, forced on full)
         prev_pub_ts = ""

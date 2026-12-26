@@ -67,6 +67,13 @@ _REDACT_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"Bearer\s+[A-Za-z0-9._~+/\-]{8,}", re.I), "Bearer [REDACTED]"),
     (re.compile(r"\bsk-(?:or-v1-|ant-|proj-|svcacct-)?[A-Za-z0-9_\-]{8,}", re.I), "[REDACTED]"),
     (re.compile(r"\bgsk_[A-Za-z0-9_]{8,}"), "[REDACTED]"),
+    (re.compile(r"\bnvapi-[A-Za-z0-9_\-]{16,}"), "[REDACTED]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_\-]{24,}"), "[REDACTED]"),
+    (re.compile(r"\bAQ\.[A-Za-z0-9_\-]{20,}"), "[REDACTED]"),
+    (re.compile(r"\bvck_[A-Za-z0-9_\-]{20,}"), "[REDACTED]"),
+    (re.compile(r"\brqsty-sk-[A-Za-z0-9_\-]{16,}"), "[REDACTED]"),
+    (re.compile(r"\bmstrl_[A-Za-z0-9_\-]{16,}"), "[REDACTED]"),
+    (re.compile(r"\b[0-9a-f]{32}\.[A-Za-z0-9_\-]{16,}\b"), "[REDACTED]"),
     (re.compile(r"\bghp_[A-Za-z0-9_]{8,}"), "[REDACTED]"),
     (re.compile(r"\bgho_[A-Za-z0-9_]{8,}"), "[REDACTED]"),
     (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{8,}"), "[REDACTED]"),
@@ -802,7 +809,7 @@ def check_parity() -> CheckResult:
             problems.append(f"missing repo dir: {src_dir_rel}")
             continue
         for unit in sorted(sdir.glob(pattern)):
-            if unit.suffix in (".service", ".timer") and unit.is_file():
+            if unit.suffix in (".service", ".timer", ".path") and unit.is_file():
                 compare_text(str(unit.relative_to(REPO_DIR)), HOME / ".config/systemd/user" / unit.name)
 
     compare_text("rtk/config.toml", HOME / ".config/rtk/config.toml")
@@ -963,6 +970,7 @@ def check_security_and_timers() -> CheckResult:
         HOME / ".gemini" / "config" / "free-router" / "bench-zen-results.json",
         HOME / ".gemini" / "config" / "free-router" / "sync.log",
         HOME / ".gemini" / "config" / "free-router" / "bench.log",
+        HOME / ".gemini" / "config" / "free-router" / "onboard.log",
     ]
     checked_files = 0
     for path in sensitive_files:
@@ -973,7 +981,12 @@ def check_security_and_timers() -> CheckResult:
         if mode not in (0o600, 0o400):
             errors.append(f"overly permissive mode {oct(mode)} on {path} (expected 0o600 or 0o400)")
 
-    timers = ("free-router-sync.timer", "free-router-bench.timer", "ai-config-sync.timer")
+    timers = (
+        "free-router-sync.timer",
+        "free-router-bench.timer",
+        "free-router-onboard.path",
+        "ai-config-sync.timer",
+    )
     timer_note = "timers skipped (no systemd user bus)"
     systemctl = shutil.which("systemctl")
     if systemctl:

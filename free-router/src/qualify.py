@@ -22,6 +22,7 @@ from typing import Any, Iterator
 
 import bench as ds_bench
 import common
+import policy
 import versions
 
 STATE_DIR = Path.home() / ".gemini" / "config" / "free-router"
@@ -43,7 +44,8 @@ SKIP_NOISE_RE = re.compile(
     re.IGNORECASE,
 )
 
-HARD_HTTP_ERRS = ("http_400", "http_401", "http_402", "http_404", "http_422", "upstream_banner")
+PROVIDER_WIDE_HTTP_ERRS = ("http_401", "http_402", "http_403")
+HARD_HTTP_ERRS = ("http_400", "http_401", "http_402", "http_403", "http_404", "http_422", "upstream_banner")
 TRANSIENT_ERR_PREFIXES = ("http_429", "http_5", "timeout", "URLError", "OSError", "retry_exhausted", "empty_response")
 
 
@@ -97,6 +99,7 @@ def should_skip_candidate(
     configured_provider_models: set[str] | None = None,
     *,
     profiles: dict[str, Any] | None = None,
+    oc_provider: dict[str, Any] | None = None,
 ) -> str | None:
     """Return a skip reason if candidate is obvious noise/redundant, else None."""
     mid_leaf = model_id.split("/")[-1]
@@ -120,6 +123,17 @@ def should_skip_candidate(
             profiles=profiles,
         ):
             return "superseded_older_version"
+    # Provider-specific non-free filtering using declarative policy.
+    pol = common.get_provider_policy(provider, oc_provider)
+    if provider == "gemini" or str(pol.get("free_mode") or "").lower() == "gemini_free":
+        if policy.GEMINI_NON_CHAT_RE.search(model_id) or policy.GEMINI_NON_CHAT_RE.search(model_id.split("/")[-1]):
+            return "non_chat_gemini"
+    if policy.NON_CHAT_MODEL_RE.search(model_id) or policy.NON_CHAT_MODEL_RE.search(model_id.split("/")[-1]):
+        return "non_chat_model"
+    # For zero-price free providers, do not skip solely because not in default free models.
+    if provider not in common.ZERO_PRICE_FREE_PROVIDERS:
+        if not common.is_free_provider_model(provider, model_id, oc_provider=oc_provider):
+            return f"non_free_{provider}"
     # Routeway hosts many identical 62K uncensored Gemma-4-26B RP clones; avoid clutter once >=2 exist.
     if (
         provider == "routeway"
@@ -499,8 +513,10 @@ def qualify_opencode_candidate(
     return "rejected_quality", f"coding={coding*100:.0f}%", res
 
 
-def cache_ttl_for_verdict(verdict: str) -> float:
+def cache_ttl_for_verdict(verdict: str, reason: str = "") -> float:
     if verdict == "rejected_http":
+        if str(reason or "").startswith(("http_402", "http_403")):
+            return 6 * 3600
         return TTL_REJECTED_HTTP_S
     if verdict == "rejected_quality":
         return TTL_REJECTED_QUALITY_S

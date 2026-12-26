@@ -1520,7 +1520,7 @@ def apply_bin(tr: Tracker) -> None:
 
 def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
     dst_dir = HOME / ".config/systemd/user"
-    installed_timers: list[str] = []
+    installed_activators: list[str] = []
     sources = (
         (REPO_DIR / "free-router" / "systemd", "free-router-*"),
         (REPO_DIR / "systemd", "ai-config-sync.*"),
@@ -1529,7 +1529,7 @@ def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
         if not src_dir.is_dir():
             continue
         for unit in sorted(src_dir.glob(pattern)):
-            if unit.suffix in (".service", ".timer") and unit.is_file() and not unit.is_symlink():
+            if unit.suffix in (".service", ".timer", ".path") and unit.is_file() and not unit.is_symlink():
                 # Preserve %h systemd specifier; expand $HOME if present
                 raw = read_text_safe(unit)
                 if raw is None:
@@ -1537,22 +1537,22 @@ def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
                     continue
                 content = expand_home(raw)
                 tr.write(dst_dir / unit.name, content)
-                if unit.suffix == ".timer":
-                    installed_timers.append(unit.name)
+                if unit.suffix in (".timer", ".path"):
+                    installed_activators.append(unit.name)
 
-    if enable and installed_timers:
+    if enable and installed_activators:
         if tr.dry_run:
-            print(f"{tr.prefix}[SYSTEMD] would run daemon-reload and enable --now: {', '.join(installed_timers)}")
+            print(f"{tr.prefix}[SYSTEMD] would run daemon-reload and enable --now: {', '.join(installed_activators)}")
             return
         try:
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
-            for timer in installed_timers:
-                subprocess.run(["systemctl", "--user", "enable", "--now", timer], check=True)
-                print(f"[SYSTEMD] enabled & started {timer}")
+            for unit_name in installed_activators:
+                subprocess.run(["systemctl", "--user", "enable", "--now", unit_name], check=True)
+                print(f"[SYSTEMD] enabled & started {unit_name}")
         except (FileNotFoundError, subprocess.CalledProcessError, OSError) as exc:
             print(
                 f"[WARN] systemd --user unavailable or failed ({exc}); units were written to {dst_dir} "
-                "but timers were not enabled.",
+                "but timers/paths were not enabled.",
                 file=sys.stderr,
             )
 

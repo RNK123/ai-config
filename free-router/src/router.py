@@ -411,14 +411,15 @@ def acquire_provider_slot(
     max_slots: int | None = None,
     wait_s: float = 0.25,
     lock_dir: Path | None = None,
+    cfg: dict[str, Any] | None = None,
 ) -> Iterator[bool]:
     """Acquire a cross-process advisory flock slot for providers with concurrency caps."""
     prov = (provider or "").strip().lower()
-    cap = (
-        int(max_slots)
-        if max_slots is not None
-        else int(common.DEFAULT_PROVIDER_CONCURRENCY_CAPS.get(prov, 0))
-    )
+    if max_slots is not None:
+        cap = int(max_slots)
+    else:
+        conc_caps = common.get_effective_provider_caps(cfg).get("concurrency", {})
+        cap = int(conc_caps.get(prov, common.DEFAULT_PROVIDER_CONCURRENCY_CAPS.get(prov, 0)))
     if not prov or cap <= 0:
         yield True
         return
@@ -454,56 +455,97 @@ def acquire_provider_slot(
             acquired_fh.close()
 
 
-def _rpm_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
-    caps = dict(DEFAULT_PROVIDER_RPM_CAPS)
-    if not cfg:
-        return caps
-    for prov, key in (
-        ("apinex", "DEEPSEEK_APINEX_RPM"),
-        ("groq", "DEEPSEEK_GROQ_RPM"),
-        ("inferaft", "DEEPSEEK_INFERAFT_RPM"),
-        ("infron", "DEEPSEEK_INFRON_RPM"),
-        ("opencode", "DEEPSEEK_OPENCODE_RPM"),
-        ("opencode-go", "DEEPSEEK_OPENCODE_GO_RPM"),
-        ("openrouter", "DEEPSEEK_OPENROUTER_RPM"),
-        ("openrouter_paid", "DEEPSEEK_OPENROUTER_PAID_RPM"),
-        ("routeway", "DEEPSEEK_ROUTEWAY_RPM"),
-        ("tokenlab", "DEEPSEEK_TOKENLAB_RPM"),
-    ):
-        raw = str(cfg.get(key) or "").strip()
-        if raw.isdigit():
-            caps[prov] = max(0, int(raw))
+def _quota_path_for(state_path: Path) -> Path:
+    return Path(state_path).with_name("quota-state.json")
+
+
+def _norm_prov_env_token(prov: Any) -> str:
+    return str(prov or "").strip().upper().replace("-", "_")
+
+
+def _rpm_caps(cfg: dict[str, Any] | None = None, *, quota_path: Path | None = None) -> dict[str, int]:
+    eff = common.get_effective_provider_caps(cfg)
+    caps = dict(eff.get("rpm") or {})
+    learned = quota_tracker.get_learned_provider_caps(
+        state_path=quota_path or quota_tracker.QUOTA_STATE_PATH
+    )
+    for prov, learned_val in (learned.get("rpm") or {}).items():
+        try:
+            learned_val = int(learned_val)
+        except (TypeError, ValueError):
+            continue
+        if learned_val <= 0:
+            continue
+        norm = _norm_prov_env_token(prov)
+        explicit = False
+        if isinstance(cfg, dict):
+            raw = cfg.get(f"DEEPSEEK_{norm}_RPM")
+            if raw is not None and str(raw).strip().isdigit():
+                explicit = True
+        if explicit:
+            continue
+        if caps.get(prov, 0) > 0:
+            caps[prov] = min(caps.get(prov, 0), learned_val)
+        else:
+            caps[prov] = learned_val
     return caps
 
 
-def _primary_rpd_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
-    caps = dict(DEFAULT_PROVIDER_PRIMARY_RPD_CAPS)
-    if not cfg:
-        return caps
-    for prov, key in (
-        ("groq", "DEEPSEEK_GROQ_PRIMARY_RPD"),
-        ("infron", "DEEPSEEK_INFRON_PRIMARY_RPD"),
-        ("opencode-go", "DEEPSEEK_OPENCODE_GO_PRIMARY_RPD"),
-        ("openrouter", "DEEPSEEK_OPENROUTER_PRIMARY_RPD"),
-        ("routeway", "DEEPSEEK_ROUTEWAY_PRIMARY_RPD"),
-    ):
-        raw = str(cfg.get(key) or "").strip()
-        if raw.isdigit():
-            caps[prov] = max(0, int(raw))
+def _primary_rpd_caps(cfg: dict[str, Any] | None = None, *, quota_path: Path | None = None) -> dict[str, int]:
+    eff = common.get_effective_provider_caps(cfg)
+    caps = dict(eff.get("primary_rpd") or {})
+    learned = quota_tracker.get_learned_provider_caps(
+        state_path=quota_path or quota_tracker.QUOTA_STATE_PATH
+    )
+    for prov, learned_val in (learned.get("primary_rpd") or {}).items():
+        try:
+            learned_val = int(learned_val)
+        except (TypeError, ValueError):
+            continue
+        if learned_val <= 0:
+            continue
+        norm = _norm_prov_env_token(prov)
+        explicit = False
+        if isinstance(cfg, dict):
+            raw = cfg.get(f"DEEPSEEK_{norm}_PRIMARY_RPD")
+            if raw is not None and str(raw).strip().isdigit():
+                explicit = True
+        if explicit:
+            continue
+        if caps.get(prov, 0) > 0:
+            caps[prov] = min(caps.get(prov, 0), learned_val)
+        else:
+            caps[prov] = learned_val
     return caps
 
 
-def _hard_rpd_caps(cfg: dict[str, Any] | None) -> dict[str, int]:
-    caps = dict(DEFAULT_PROVIDER_HARD_RPD_CAPS)
-    if not cfg:
-        return caps
-    for prov, key in (
-        ("opencode-go", "DEEPSEEK_OPENCODE_GO_RPD"),
-        ("openrouter_paid", "DEEPSEEK_OPENROUTER_PAID_RPD"),
-    ):
-        raw = str(cfg.get(key) or "").strip()
-        if raw.isdigit():
-            caps[prov] = max(0, int(raw))
+def _hard_rpd_caps(cfg: dict[str, Any] | None = None, *, quota_path: Path | None = None) -> dict[str, int]:
+    eff = common.get_effective_provider_caps(cfg)
+    caps = dict(eff.get("hard_rpd") or {})
+    learned = quota_tracker.get_learned_provider_caps(
+        state_path=quota_path or quota_tracker.QUOTA_STATE_PATH
+    )
+    for prov, learned_val in (learned.get("hard_rpd") or {}).items():
+        try:
+            learned_val = int(learned_val)
+        except (TypeError, ValueError):
+            continue
+        if learned_val <= 0:
+            continue
+        norm = _norm_prov_env_token(prov)
+        explicit = False
+        if isinstance(cfg, dict):
+            for key in (f"DEEPSEEK_{norm}_RPD", f"DEEPSEEK_{norm}_HARD_RPD"):
+                raw = cfg.get(key)
+                if raw is not None and str(raw).strip().isdigit():
+                    explicit = True
+                    break
+        if explicit:
+            continue
+        if caps.get(prov, 0) > 0:
+            caps[prov] = min(caps.get(prov, 0), learned_val)
+        else:
+            caps[prov] = learned_val
     return caps
 
 
@@ -822,9 +864,9 @@ def plan_and_claim_first(
     if not primaries and not fallbacks:
         return [], None
 
-    rpm_caps = _rpm_caps(cfg)
-    rpd_caps = _primary_rpd_caps(cfg)
-    hard_rpd_caps = _hard_rpd_caps(cfg)
+    rpm_caps = _rpm_caps(cfg, quota_path=_quota_path_for(state_path))
+    rpd_caps = _primary_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
+    hard_rpd_caps = _hard_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
     if quota_snapshot is None and state_path == STATE_PATH:
         q_snap = quota_tracker.get_quota_snapshot(cfg, refresh_async=True)
     else:
@@ -950,9 +992,9 @@ def try_claim_candidate(
     quota_snapshot: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically verify eligibility (unless allow_deferred) and claim a subsequent attempt."""
-    rpm_caps = _rpm_caps(cfg)
-    rpd_caps = _primary_rpd_caps(cfg)
-    hard_rpd_caps = _hard_rpd_caps(cfg)
+    rpm_caps = _rpm_caps(cfg, quota_path=_quota_path_for(state_path))
+    rpd_caps = _primary_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
+    hard_rpd_caps = _hard_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
     prov = provider_from_label(label)
     if quota_snapshot is None and state_path == STATE_PATH:
         q_snap = quota_tracker.get_quota_snapshot(cfg, refresh_async=True)
@@ -1444,7 +1486,7 @@ def record_failure(
         should_auto_sync = False
         if (
             (reason == "http_404" or (reason == "http_402" and prov != "openrouter_paid"))
-            and prov in ("infron", "inferaft", "openrouter", "routeway", "apinex", "groq", "tokenlab", "cheapllm", "opencode", "opencode-go")
+            and common.is_auto_managed_provider(prov)
             and state_path == STATE_PATH
             and AUTO_SYNC_BIN.exists()
         ):
@@ -1579,9 +1621,9 @@ def get_status_snapshot(
 ) -> dict[str, Any]:
     with _locked_state(state_path=state_path, lock_path=lock_path) as (state, ts):
         today = _today_str(ts)
-        rpm_caps = _rpm_caps(cfg)
-        rpd_caps = _primary_rpd_caps(cfg)
-        hard_rpd_caps = _hard_rpd_caps(cfg)
+        rpm_caps = _rpm_caps(cfg, quota_path=_quota_path_for(state_path))
+        rpd_caps = _primary_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
+        hard_rpd_caps = _hard_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
         providers: dict[str, Any] = {}
         all_provs = (
             set(state.get("provider_rpm", {}).keys())

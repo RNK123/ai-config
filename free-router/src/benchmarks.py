@@ -229,7 +229,8 @@ def canonicalize_slug(text: str) -> str:
     s = (text or "").strip().lower()
     # Strip known provider/wrapper prefixes if slash-delimited
     parts = [p for p in s.split("/") if p]
-    if parts and parts[0] in ("apinex", "groq", "cheapllm", "tokenlab", "routeway", "openrouter", "infron", "inferaft", "opencode", "opencode-go"):
+    _provider_prefixes = set(common.PROVIDER_POLICIES.keys()) | {"google", "opencode-go", "openrouter_paid", "opencode"}
+    if parts and parts[0] in _provider_prefixes:
         parts = parts[1:]
     if parts and parts[0] == "free":
         parts = parts[1:]

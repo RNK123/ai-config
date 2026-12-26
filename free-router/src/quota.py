@@ -106,6 +106,27 @@ def _next_utc_midnight_ts(ts: float) -> float:
     return nxt.timestamp()
 
 
+def _next_pacific_midnight_ts(now_ts: float) -> float:
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("America/Los_Angeles")
+    except Exception:
+        tz = _dt.timezone(_dt.timedelta(hours=-8))
+    dt = _dt.datetime.fromtimestamp(now_ts, tz=tz)
+    nxt = (dt + _dt.timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return nxt.timestamp()
+
+
+def _next_month_start_ts(now_ts: float) -> float:
+    dt = _dt.datetime.fromtimestamp(now_ts, tz=_dt.timezone.utc)
+    if dt.month == 12:
+        nxt = _dt.datetime(dt.year + 1, 1, 1, tzinfo=_dt.timezone.utc)
+    else:
+        nxt = _dt.datetime(dt.year, dt.month + 1, 1, tzinfo=_dt.timezone.utc)
+    return nxt.timestamp()
+
+
 def _format_compact_tokens(n: int) -> str:
     val = max(0, int(n))
     if val >= 1_000_000:
@@ -771,21 +792,34 @@ def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
     updated = float(entry.get("updated_at") or 0.0)
     if updated <= 0.0 or (now - updated) > HEADER_STALE_S:
         return {**base, "reason": "stale"}
+    prov = str(entry.get("provider") or "").strip().lower()
 
-    if int(entry.get("status_code") or 0) == 402:
-        prov = str(entry.get("provider") or "").strip().lower()
-        if prov in ("apinex", "openrouter_paid", "opencode-go"):
-            defer_until = 0.0
-            if prov == "apinex":
-                defer_until = updated + APINEX_402_BACKOFF_S
-            return {
-                **base,
-                "mode": "conserve",
-                "hard_block": True,
-                "demote_primary": True,
-                "defer_until": defer_until if defer_until > now else 0.0,
-                "reason": "http 402 payment required",
-            }
+    status_code = int(entry.get("status_code") or 0)
+    prov = str(entry.get("provider") or "").strip().lower()
+    handled_402_403 = (
+        (status_code == 402 and prov in ("apinex", "openrouter_paid", "opencode-go", "mistral", "ollama-cloud", "vercel"))
+        or (status_code == 403 and prov == "vercel")
+    )
+    if handled_402_403:
+        defer_until = 0.0
+        if prov == "apinex":
+            defer_until = updated + APINEX_402_BACKOFF_S
+        elif prov in ("mistral", "ollama-cloud", "vercel"):
+            defer_until = updated + APINEX_402_BACKOFF_S
+        if status_code == 403:
+            reason = "http 403 card/activation required"
+        elif prov in ("mistral", "ollama-cloud", "vercel"):
+            reason = "http 402 payment/activation required"
+        else:
+            reason = "http 402 payment required"
+        return {
+            **base,
+            "mode": "conserve",
+            "hard_block": True,
+            "demote_primary": True,
+            "defer_until": defer_until if defer_until > now else 0.0,
+            "reason": reason,
+        }
 
     # 1. Monthly/user USD budget headers (e.g. AMD TokenLab $5/month user cap)
     budget_lim = entry.get("budget_limit_usd")
@@ -821,7 +855,11 @@ def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
         rem_day = None
     if rem_day is not None and lim_day and lim_day > 0:
         if rem_day <= 0:
-            daily_until = reset_day_at if reset_day_at > now else _next_utc_midnight_ts(now)
+            if common.get_provider_reset_policy(prov) == "pacific_midnight":
+                _fallback = _next_pacific_midnight_ts(now)
+            else:
+                _fallback = _next_utc_midnight_ts(now)
+            daily_until = reset_day_at if reset_day_at > now else _fallback
             return {
                 **base,
                 "mode": "conserve",
@@ -1187,6 +1225,7 @@ def resolve_known_reset_ts(
         snapshot = {}
     ts = time.time() if now is None else now
     p = (prov or "").strip().lower()
+    reset_pol = common.get_provider_reset_policy(p)
     reason_norm = (reason or "").strip().lower()
     if reason_norm and reason_norm not in QUOTA_RESET_REASONS:
         return 0.0
@@ -1331,6 +1370,19 @@ def resolve_known_reset_ts(
             if rem_key == "remaining_requests" and rem_val is not None and float(rem_val) > 0.0 and (val - ts) > 300.0:
                 continue
             candidates.append(val)
+
+    # Generalized reset-policy-driven daily fallback.
+    if daily_like and not short_like:
+        if reset_pol == "pacific_midnight":
+            candidates.append(_next_pacific_midnight_ts(ts))
+        elif reset_pol == "utc_midnight" or p in ("openrouter", "infron", "routeway", "groq"):
+            reset_day = float((hdrs or {}).get("reset_day_at") or 0.0) if isinstance(hdrs, dict) else 0.0
+            candidates.append(reset_day if reset_day > ts else _next_utc_midnight_ts(ts))
+        elif reset_pol == "rolling_24h" and not candidates:
+            candidates.append(ts + 86400.0)
+
+    if reset_pol == "monthly" and (budget_like or "month" in text or (daily_like and not short_like)):
+        candidates.append(_next_month_start_ts(ts))
 
     future = [c for c in candidates if c > ts]
     if not future:
@@ -1657,6 +1709,8 @@ def record_response_headers(
         "x-ratelimit-limit-rpm",
         "x-ratelimit-limit-user-rpm",
         "x-ratelimit-limit-minute",
+        "x-ratelimit-limit-req-minute",
+        "x-ratelimit-limit-requests-per-minute",
         "x-ratelimit-limit",
         "ratelimit-limit",
     )
@@ -1665,14 +1719,39 @@ def record_response_headers(
         "x-ratelimit-remaining-rpm",
         "x-ratelimit-remaining-user-rpm",
         "x-ratelimit-remaining-minute",
+        "x-ratelimit-remaining-req-minute",
+        "x-ratelimit-remaining-requests-per-minute",
         "x-ratelimit-remaining",
         "ratelimit-remaining",
     )
-    lim_day = _int_hdr("x-ratelimit-limit-day")
-    rem_day = _int_hdr("x-ratelimit-remaining-day")
+    lim_day = _int_hdr(
+        "x-ratelimit-limit-day",
+        "x-ratelimit-limit-rpd",
+        "x-ratelimit-limit-requests-per-day",
+    )
+    rem_day = _int_hdr(
+        "x-ratelimit-remaining-day",
+        "x-ratelimit-remaining-rpd",
+        "x-ratelimit-remaining-requests-per-day",
+    )
     raw_reset_day = low.get("x-ratelimit-reset-day")
-    lim_tok = _int_hdr("x-ratelimit-limit-tokens", "x-ratelimit-limit-tpm")
-    rem_tok = _int_hdr("x-ratelimit-remaining-tokens")
+    lim_tok_month = _int_hdr("x-ratelimit-limit-tokens-month")
+    lim_tok = _int_hdr(
+        "x-ratelimit-limit-tokens",
+        "x-ratelimit-limit-tpm",
+        "x-ratelimit-limit-tokens-minute",
+    )
+    is_monthly_tokens = False
+    if lim_tok is None and lim_tok_month is not None:
+        lim_tok = lim_tok_month
+        is_monthly_tokens = True
+    rem_tok_month = _int_hdr("x-ratelimit-remaining-tokens-month")
+    rem_tok = _int_hdr(
+        "x-ratelimit-remaining-tokens",
+        "x-ratelimit-remaining-tokens-minute",
+    )
+    if rem_tok is None and rem_tok_month is not None:
+        rem_tok = rem_tok_month
     raw_reset_req = (
         low.get("x-ratelimit-reset-requests")
         or low.get("x-ratelimit-reset-rpm")
@@ -1704,15 +1783,18 @@ def record_response_headers(
             budget_rem,
         )
     )
-    account_wide_402 = int(status_code) == 402 and prov in ("apinex", "openrouter_paid", "opencode-go")
+    account_wide_402 = (
+        (int(status_code) == 402 and prov in ("apinex", "openrouter_paid", "opencode-go", "mistral", "ollama-cloud", "vercel"))
+        or (int(status_code) == 403 and prov == "vercel")
+    )
     if not has_rate_headers and not account_wide_402:
         if 200 <= int(status_code) < 300:
             existing = (_read_quota_unlocked(state_path).get("headers") or {}).get(prov)
-            if isinstance(existing, dict) and int(existing.get("status_code") or 0) == 402:
+            if isinstance(existing, dict) and int(existing.get("status_code") or 0) in (402, 403):
                 ts_clear = time.time() if now is None else now
                 with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
                     cur = (data.get("headers") or {}).get(prov)
-                    if isinstance(cur, dict) and int(cur.get("status_code") or 0) == 402:
+                    if isinstance(cur, dict) and int(cur.get("status_code") or 0) in (402, 403):
                         cur["status_code"] = int(status_code)
                         cur["updated_at"] = round(ts_clear, 1)
                         pacing_clear = compute_header_pacing(cur, ts_clear)
@@ -1734,6 +1816,8 @@ def record_response_headers(
             "x-ratelimit-limit-rpm",
             "x-ratelimit-limit-user-rpm",
             "x-ratelimit-limit-minute",
+            "x-ratelimit-limit-req-minute",
+            "x-ratelimit-limit-requests-per-minute",
         )
     ) or (reset_req_s is not None and reset_req_s <= 300.0)
 
@@ -1760,6 +1844,8 @@ def record_response_headers(
         entry["reset_day_at"] = round(ts + reset_day_s, 1)
     if lim_tok is not None:
         entry["limit_tokens"] = lim_tok
+    if is_monthly_tokens:
+        entry["is_monthly_tokens"] = True
     if rem_tok is not None:
         entry["remaining_tokens"] = rem_tok
     if reset_tok_s is not None:
@@ -1784,6 +1870,101 @@ def record_response_headers(
     with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
         data.setdefault("headers", {})[prov] = entry
         data["updated_at"] = round(ts, 1)
+
+
+def get_learned_provider_caps(
+    *,
+    state_path: Path = QUOTA_STATE_PATH,
+    now: float | None = None,
+    max_age_s: float = 86400.0,
+) -> dict[str, dict[str, int]]:
+    """Learn conservative provider caps from recently recorded x-ratelimit headers."""
+    ts = time.time() if now is None else float(now)
+    rpm: dict[str, int] = {}
+    primary_rpd: dict[str, int] = {}
+    hard_rpd: dict[str, int] = {}
+    max_tpm: dict[str, int] = {}
+
+    def _as_int(v: Any) -> int | None:
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, int):
+            return v
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
+        return None
+
+    try:
+        headers = (_read_quota_unlocked(state_path).get("headers") or {})
+    except Exception:
+        headers = {}
+    if not isinstance(headers, dict):
+        headers = {}
+
+    for prov, entry in headers.items():
+        if not isinstance(entry, dict):
+            continue
+        updated_at = float(entry.get("updated_at") or 0.0)
+        if updated_at <= 0.0:
+            continue
+        if (ts - updated_at) > float(max_age_s):
+            continue
+        p = str(prov).strip().lower()
+        if not p:
+            continue
+
+        is_rpm_bucket = bool(entry.get("is_rpm_bucket"))
+        reset_requests_s = entry.get("reset_requests_s")
+        reset_tokens_s = entry.get("reset_tokens_s")
+        limit_requests = _as_int(entry.get("limit_requests"))
+        limit_day = _as_int(entry.get("limit_day"))
+        limit_tokens = _as_int(entry.get("limit_tokens"))
+        is_monthly = bool(entry.get("is_monthly_tokens"))
+
+        # rpm
+        if limit_requests is not None and limit_requests > 0:
+            rpm_ok = is_rpm_bucket
+            if not rpm_ok and reset_requests_s is not None:
+                try:
+                    if float(reset_requests_s) <= 300.0:
+                        rpm_ok = True
+                except (TypeError, ValueError):
+                    pass
+            if rpm_ok:
+                rpm[p] = max(1, int(limit_requests * 0.85)) if limit_requests >= 2 else 1
+
+        # hard_rpd / primary_rpd
+        lim_day_val: int | None = None
+        if limit_day is not None and limit_day > 0:
+            lim_day_val = limit_day
+        elif (
+            limit_requests is not None
+            and limit_requests > 0
+            and not is_rpm_bucket
+            and reset_requests_s is not None
+        ):
+            try:
+                if float(reset_requests_s) >= 3600.0:
+                    lim_day_val = limit_requests
+            except (TypeError, ValueError):
+                pass
+        if lim_day_val is not None:
+            hard_rpd[p] = max(1, int(lim_day_val * 0.95))
+            primary_rpd[p] = max(1, int(lim_day_val * 0.85))
+
+        # max_tpm
+        if limit_tokens is not None and limit_tokens > 0 and not is_monthly:
+            tok_ok = True
+            if reset_tokens_s is not None:
+                try:
+                    if float(reset_tokens_s) > 300.0:
+                        tok_ok = False
+                except (TypeError, ValueError):
+                    pass
+            if tok_ok:
+                max_tpm[p] = max(1000, int(limit_tokens * 0.85))
+
+    return {"rpm": rpm, "primary_rpd": primary_rpd, "hard_rpd": hard_rpd, "max_tpm": max_tpm}
 
 
 def is_opencode_go_off_quota(label: str) -> bool:

@@ -297,9 +297,43 @@ def _is_zero_cost_allowed(prov_or_base: str, model_id: str, cfg: dict | None = N
       (<= $0.10/$0.75 per M tokens) so expensive flagships ($2-$40/M) can never burn the $5 key budget
       in automatic routing (they remain available on-demand in opencode / dsh).
     - OpenCode Go: Eco/Pro allowlist only so heavy $2-$4/M flagships never drain the 20%/5 h Go window.
+    - Zero-price providers (requesty, vercel, ...): strict $0 guard.
     """
     target = (prov_or_base or "").strip().lower()
     mid = (model_id or "").strip().lower()
+
+    # Zero-price providers / hosts (requesty, vercel, ...): strict $0 guard.
+    zero_prov = None
+    if target in common.ZERO_PRICE_FREE_PROVIDERS:
+        zero_prov = target
+    else:
+        for zp, hosts in common.ZERO_PRICE_FREE_HOSTS.items():
+            if isinstance(hosts, str):
+                hosts = (hosts,)
+            if any(isinstance(h, str) and h in target for h in (hosts or ())):
+                zero_prov = zp
+                break
+    if zero_prov is not None:
+        if mid.endswith(":free"):
+            return True
+        env_key = f"DEEPSEEK_{str(zero_prov).strip().upper().replace('-', '_')}_FREE_MODELS"
+        raw = (cfg or {}).get(env_key)
+        if raw is not None:
+            allowed = {m.strip().lower() for m in str(raw).split(",") if m.strip()}
+            if mid in allowed:
+                return True
+        if mid in common.ZERO_PRICE_DEFAULT_FREE_MODELS.get(zero_prov, frozenset()):
+            return True
+        oc = load_opencode_providers()
+        zp_data = oc.get(zero_prov) if isinstance(oc, dict) else None
+        if isinstance(zp_data, dict):
+            models = zp_data.get("models")
+            if isinstance(models, dict):
+                for mname, mmeta in models.items():
+                    if str(mname).strip().lower() == mid and common.is_model_marked_free(mmeta):
+                        return True
+        return False
+
     if target in ZERO_COST_FREE_ONLY_PROVIDERS or any(h in target for h in ZERO_COST_FREE_ONLY_HOSTS):
         return mid.endswith(":free")
     if target == "inferaft" or any(h in target for h in common.INFERAFT_HOSTS):
@@ -1955,13 +1989,48 @@ def call_openai_http(
         primaries = [item for item in primaries if smart_router.provider_from_label(item[3]) != "openrouter_paid"]
         fallbacks = [item for item in fallbacks if smart_router.provider_from_label(item[3]) != "openrouter_paid"]
     est_input_tokens = _estimate_messages_tokens(messages)
-    groq_max_tpm = max(0, int(cfg.get("DEEPSEEK_GROQ_MAX_TPM", "7500") or "7500"))
-    groq_min_out = 2048 if chain_key == "DEEPSEEK_DRAFT_MODELS" else 1024
-    if groq_max_tpm > 0 and (est_input_tokens + groq_min_out) > groq_max_tpm:
-        non_groq_p = [item for item in primaries if smart_router.provider_from_label(item[3]) != "groq"]
-        non_groq_f = [item for item in fallbacks if smart_router.provider_from_label(item[3]) != "groq"]
-        if non_groq_p or non_groq_f:
-            primaries, fallbacks = non_groq_p, non_groq_f
+    min_out = 2048 if chain_key == "DEEPSEEK_DRAFT_MODELS" else 1024
+
+    # Generalized max_tpm caps across all providers.
+    max_tpm_caps = dict(common.get_effective_provider_caps(cfg).get("max_tpm") or {})
+    learned_caps = quota_tracker.get_learned_provider_caps()
+    for prov, learned_val in (learned_caps.get("max_tpm") or {}).items():
+        try:
+            learned_val = int(learned_val)
+        except (TypeError, ValueError):
+            continue
+        if learned_val <= 0:
+            continue
+        norm = str(prov or "").strip().upper().replace("-", "_")
+        key = f"DEEPSEEK_{norm}_MAX_TPM"
+        explicit = False
+        if isinstance(cfg, dict):
+            raw = cfg.get(key)
+            if raw is not None and str(raw).strip().isdigit():
+                explicit = True
+        if explicit:
+            continue
+        if max_tpm_caps.get(prov, 0) > 0:
+            max_tpm_caps[prov] = min(max_tpm_caps.get(prov, 0), learned_val)
+        else:
+            max_tpm_caps[prov] = learned_val
+
+    def _prov_max_tpm(prov: str) -> int:
+        return int(max_tpm_caps.get(prov, 0) or 0)
+
+    # Pre-filter: drop candidates whose provider max_tpm is exceeded (if any remain).
+    filtered_p = [
+        item for item in primaries
+        if not (_prov_max_tpm(smart_router.provider_from_label(item[3])) > 0
+                and (est_input_tokens + min_out) > _prov_max_tpm(smart_router.provider_from_label(item[3])))
+    ]
+    filtered_f = [
+        item for item in fallbacks
+        if not (_prov_max_tpm(smart_router.provider_from_label(item[3])) > 0
+                and (est_input_tokens + min_out) > _prov_max_tpm(smart_router.provider_from_label(item[3])))
+    ]
+    if filtered_p or filtered_f:
+        primaries, fallbacks = filtered_p, filtered_f
     by_label = {item[3]: item for item in primaries + fallbacks}
 
     smart = str(cfg.get("DEEPSEEK_SMART_ROUTING", "1")).strip().lower() not in ("0", "false", "no", "off")
@@ -2005,8 +2074,10 @@ def call_openai_http(
         attempt_ttft = min(ttft_timeout, attempt_timeout)
         attempt_content_ttft = min(content_ttft_timeout, attempt_timeout)
         attempt_max_tokens = int(max_tokens)
-        if smart_router.provider_from_label(label) == "groq" and groq_max_tpm > 0:
-            avail = max(groq_min_out, groq_max_tpm - est_input_tokens)
+        _eff_prov_for_clamp = smart_router.provider_from_label(label)
+        _prov_cap = _prov_max_tpm(_eff_prov_for_clamp)
+        if _prov_cap > 0:
+            avail = max(min_out, _prov_cap - est_input_tokens)
             attempt_max_tokens = min(attempt_max_tokens, avail)
         prov_name = label.split("/", 1)[0] if "/" in label else None
         eff_prov_name = smart_router.provider_from_label(label)
@@ -2021,7 +2092,7 @@ def call_openai_http(
         t0 = time.monotonic()
         usage_out: dict[str, int] = {}
         try:
-            with smart_router.acquire_provider_slot(eff_prov_name, wait_s=0.25) as got_slot:
+            with smart_router.acquire_provider_slot(eff_prov_name, wait_s=0.25, cfg=cfg) as got_slot:
                 if not got_slot:
                     if pre_claimed:
                         smart_router.refund_claim(label)

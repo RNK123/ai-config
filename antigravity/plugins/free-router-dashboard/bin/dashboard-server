@@ -69,11 +69,20 @@ PROVIDER_META: dict[str, dict[str, str]] = {
     "cheapllm": {"name": "CheapLLM", "tier": "free", "tier_label": "$0 Free", "accent": "#14B8A6"},
     "routeway": {"name": "Routeway", "tier": "free", "tier_label": "$0 Free", "accent": "#EC4899"},
     "opencode": {"name": "OpenCode Zen", "tier": "free", "tier_label": "$0 Zen", "accent": "#3B82F6"},
-    "gemini": {"name": "Google Gemini", "tier": "free", "tier_label": "API", "accent": "#4285F4"},
+    "gemini": {"name": "Google AI Studio", "tier": "free", "tier_label": "$0 Free", "accent": "#4285F4"},
     "cerebras": {"name": "Cerebras", "tier": "free", "tier_label": "$0 Free", "accent": "#A855F7"},
     "sambanova": {"name": "SambaNova", "tier": "free", "tier_label": "$0 Free", "accent": "#22C55E"},
     "nvidia": {"name": "NVIDIA NIM", "tier": "free", "tier_label": "$0 Free", "accent": "#84CC16"},
-    "mistral": {"name": "Mistral", "tier": "paid", "tier_label": "API", "accent": "#FB923C"},
+    "requesty": {"name": "Requesty", "tier": "free", "tier_label": "$0 Free", "accent": "#10B981"},
+    "mistral": {"name": "Mistral AI", "tier": "free", "tier_label": "$0 Free", "accent": "#FB923C"},
+    "vercel": {"name": "Vercel AI Gateway", "tier": "free", "tier_label": "$0 · $5/mo", "accent": "#71717A"},
+    "ollama-cloud": {"name": "Ollama Cloud", "tier": "free", "tier_label": "$0 Free", "accent": "#06B6D4"},
+    "modelscope": {"name": "ModelScope", "tier": "free", "tier_label": "$0 Free", "accent": "#6366F1"},
+    "amd-radeon": {"name": "AMD Radeon Cloud", "tier": "free", "tier_label": "$0 · $10/j", "accent": "#EF4444"},
+    "llm7": {"name": "LLM7.io", "tier": "free", "tier_label": "$0 Free", "accent": "#8B5CF6"},
+    "cloudflare": {"name": "Cloudflare Workers AI", "tier": "free", "tier_label": "$0 Free", "accent": "#F97316"},
+    "cohere": {"name": "Cohere", "tier": "free", "tier_label": "$0 Free", "accent": "#14B8A6"},
+    "ovhcloud": {"name": "OVHcloud AI", "tier": "free", "tier_label": "$0 Free", "accent": "#2563EB"},
     "deepseek": {"name": "DeepSeek", "tier": "paid", "tier_label": "API", "accent": "#2563EB"},
     "openai": {"name": "OpenAI", "tier": "paid", "tier_label": "API", "accent": "#10A37F"},
     "anthropic": {"name": "Anthropic", "tier": "paid", "tier_label": "API", "accent": "#D97757"},
@@ -1176,13 +1185,17 @@ def merge_runtime_health(
     return merged
 
 
-def _provider_meta(prov: str) -> dict[str, str]:
+def _provider_meta(prov: str, ds_common: Any = None) -> dict[str, str]:
     if prov in PROVIDER_META:
         return PROVIDER_META[prov]
+    pol = ds_common.get_provider_policy(prov) if ds_common and hasattr(ds_common, "get_provider_policy") else {}
+    fmode = str(pol.get("free_mode") or "").lower()
+    tier = "local" if fmode == "local" else ("paid" if fmode == "paid" else "free")
+    tier_label = "Local" if tier == "local" else ("$0 Free" if fmode in ("all", "tag", "zero_price", "gemini_free", "prefix_free", "suffix_free", "allowlist") else "API")
     return {
-        "name": prov.replace("-", " ").replace("_", " ").title(),
-        "tier": "free",
-        "tier_label": "API",
+        "name": str(pol.get("display_name") or prov.replace("-", " ").replace("_", " ").title()),
+        "tier": tier,
+        "tier_label": tier_label,
         "accent": "#64748B",
     }
 
@@ -1580,7 +1593,8 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     providers_out: list[dict[str, Any]] = []
     for prov in sorted(all_prov_ids):
         p_info = raw_providers.get(prov) or {}
-        meta = _provider_meta(prov)
+        meta = _provider_meta(prov, ds_common)
+        prov_pol = ds_common.get_provider_policy(prov) if hasattr(ds_common, "get_provider_policy") else {}
         agg = prov_agg.get(prov) or {}
         t_hist = today_hist.get(prov) or {}
         oc_t_hist = oc_today_hist.get(prov) or {}
@@ -1664,12 +1678,18 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
                 rate_headers = {
                     "mode": hp.get("mode", "normal"),
                     "reason": hp.get("reason", ""),
+                    "hard_block": bool(hp.get("hard_block")),
+                    "status_code": hdr_entry.get("status_code"),
                     "limit_requests": hdr_entry.get("limit_requests"),
                     "remaining_requests": hdr_entry.get("remaining_requests"),
                     "reset_requests_at": hdr_entry.get("reset_requests_at"),
+                    "limit_day": hdr_entry.get("limit_day"),
+                    "remaining_day": hdr_entry.get("remaining_day"),
+                    "reset_day_at": hdr_entry.get("reset_day_at"),
                     "limit_tokens": hdr_entry.get("limit_tokens"),
                     "remaining_tokens": hdr_entry.get("remaining_tokens"),
                     "reset_tokens_at": hdr_entry.get("reset_tokens_at"),
+                    "is_monthly_tokens": bool(hdr_entry.get("is_monthly_tokens")),
                     "retry_after_at": hdr_entry.get("retry_after_at"),
                     "updated_at": hdr_entry.get("updated_at"),
                 }
@@ -1715,6 +1735,8 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
                 },
                 "live_quota": live_quota,
                 "rate_headers": rate_headers,
+                "budget_note": str(prov_pol.get("budget_note") or ""),
+                "reset_policy": str(prov_pol.get("reset_policy") or ""),
                 "ok": ok,
                 "err": err,
                 "success_rate": sr,

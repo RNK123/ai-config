@@ -898,10 +898,27 @@ def generate_dynamic_routes(
     for lbl, m in (meta or {}).items():
         if not isinstance(m, dict):
             continue
-        if m.get("paid"):
-            continue
+        prov = str(m.get("provider") or (lbl.split("/", 1)[0] if "/" in lbl else "")).strip().lower()
+        mid = str(m.get("id") or (lbl.split("/", 1)[-1] if "/" in lbl else lbl)).strip()
         if m.get("deprecated"):
             continue
+        # Universal free-provider inclusion: trust common helpers rather than a
+        # stale/missing `paid` flag so nvidia/gemini/requesty/mistral/vercel/
+        # ollama-cloud/custom free providers are never dropped.
+        try:
+            is_free = bool(common.is_free_provider_model(prov, mid, model_meta=m))
+        except Exception:
+            is_free = False
+        try:
+            bucket = common.provider_cost_bucket(lbl, model_meta=m)
+        except Exception:
+            bucket = getattr(common, "BUCKET_PAID", 4)
+        if m.get("paid") is True:
+            continue
+        if m.get("paid") is not False:
+            if not is_free and bucket == getattr(common, "BUCKET_PAID", 4):
+                continue
+        # If meta explicitly says free, keep it even when helpers lack context.
         prof = profiles.get(lbl) or {}
         if lbl in degraded_set or prof.get("hard_dead") or prof.get("runtime_degraded"):
             continue

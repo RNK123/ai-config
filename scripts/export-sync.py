@@ -71,6 +71,11 @@ HARD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("Slack token", re.compile(r"xox[baprs]-[0-9A-Za-z-]{16,}")),
     ("Slack xoxe token", re.compile(r"xoxe-[0-9A-Za-z-]{16,}")),
     ("NVIDIA NIM key", re.compile(r"nvapi-[A-Za-z0-9_-]{20,}")),
+    ("Vercel AI key", re.compile(r"\bvck_[A-Za-z0-9_-]{20,}")),
+    ("Google AQ key", re.compile(r"\bAQ\.[A-Za-z0-9_-]{20,}")),
+    ("Requesty key", re.compile(r"\brqsty-sk-[A-Za-z0-9_-]{16,}")),
+    ("Mistral key", re.compile(r"\bmstrl_[A-Za-z0-9_-]{16,}")),
+    ("Ollama Cloud key", re.compile(r"\b[0-9a-f]{32}\.[A-Za-z0-9_-]{16,}\b")),
     ("HuggingFace token", re.compile(r"hf_[A-Za-z0-9]{20,}")),
     ("Cerebras key", re.compile(r"csk-[A-Za-z0-9]{20,}")),
     ("JWT token", re.compile(r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")),
@@ -649,6 +654,8 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
         "free-router-sync.timer",
         "free-router-bench.service",
         "free-router-bench.timer",
+        "free-router-onboard.service",
+        "free-router-onboard.path",
     ):
         unit_src = systemd_dir / unit_name
         if unit_src.is_file() and not unit_src.is_symlink():
