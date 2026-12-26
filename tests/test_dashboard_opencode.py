@@ -1270,6 +1270,158 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
         self.assertEqual(oc_only["by_source"]["antigravity"]["req"], 0)
         self.assertEqual(oc_only["by_source"]["opencode"]["ok"], 1)
 
+    def test_tz_mismatch_utc_and_paris_winter_boundary(self):
+        import datetime as dt
+        epoch = dt.datetime(2026, 12, 26, 23, 30, tzinfo=dt.timezone.utc).timestamp()
+        with mock.patch.object(dash.time, "time", return_value=epoch):
+            snap = self._snapshot(
+                today="2026-12-26",
+                stats={},
+                history={},
+                providers={},
+                discovered={"groq": "present"},
+            )
+        summary = snap["summary"]
+        self.assertEqual(summary["today_utc"], "2026-12-26")
+        self.assertEqual(summary["today_paris"], "2026-12-27")
+        self.assertTrue(summary["tz_mismatch"])
+        self.assertEqual(snap["today"], summary["today_paris"])
+        self.assertEqual(summary["yesterday"]["day"], dash._shift_day(summary["today_paris"], -1))
+
+    def test_tz_mismatch_utc_and_paris_dst_boundary(self):
+        import datetime as dt
+        epoch = dt.datetime(2026, 6, 26, 22, 30, tzinfo=dt.timezone.utc).timestamp()
+        with mock.patch.object(dash.time, "time", return_value=epoch):
+            snap = self._snapshot(
+                today="2026-06-26",
+                stats={},
+                history={},
+                providers={},
+                discovered={"groq": "present"},
+            )
+        summary = snap["summary"]
+        self.assertTrue(summary["tz_mismatch"])
+        self.assertEqual(summary["today_utc"], "2026-06-26")
+        self.assertEqual(summary["today_paris"], "2026-06-27")
+        self.assertEqual(snap["today"], summary["today_paris"])
+        self.assertEqual(summary["yesterday"]["day"], dash._shift_day(summary["today_paris"], -1))
+
+    def test_sqlite_ro_uri_handles_hash_and_space_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "dir with # hash"
+            base.mkdir(parents=True, exist_ok=True)
+            db_path = base / "opencode #1.db"
+            conn = sqlite3.connect(str(db_path))
+            try:
+                conn.execute("CREATE TABLE t (x INTEGER)")
+                conn.execute("INSERT INTO t VALUES (1)")
+                conn.commit()
+            finally:
+                conn.close()
+            ro = dash._connect_opencode_db_ro(db_path)
+            try:
+                self.assertEqual(ro.execute("SELECT x FROM t").fetchall(), [(1,)])
+                with self.assertRaises(sqlite3.OperationalError):
+                    ro.execute("INSERT INTO t VALUES (2)")
+            finally:
+                ro.close()
+
+    def test_systemd_timers_ttl_cache(self):
+        import subprocess
+        old_cache = dash._TIMERS_CACHE
+        dash._TIMERS_CACHE = None
+        try:
+            completed = subprocess.CompletedProcess(
+                args=[],
+                returncode=0,
+                stdout=(
+                    "Wed 2026-12-23 11:40:24 CET 3h 18min "
+                    "Wed 2026-12-23 05:33:03 CET 2h 48min ago "
+                    "free-router-sync.timer free-router-sync.service\n"
+                ),
+            )
+            with mock.patch.object(dash.subprocess, "run", return_value=completed) as run_mock:
+                first = dash._systemd_timers()
+                second = dash._systemd_timers()
+                self.assertEqual(run_mock.call_count, 1)
+                first[0]["label"] = "MUTATED"
+                self.assertNotEqual(second[0]["label"], "MUTATED")
+        finally:
+            dash._TIMERS_CACHE = None
+            # Restore prior cache state is not required; keep cleared.
+
+    def test_handle_tool_call_initial_provider_validation_and_error_sanitization(self):
+        snapshot = {
+            "providers": [{"id": "groq"}],
+            "summary": {},
+            "cooldowns": [],
+            "models": [],
+            "chains": [],
+            "history": [],
+            "system": {},
+        }
+        with mock.patch.object(dash, "build_dashboard_snapshot", return_value=dict(snapshot)), mock.patch.object(
+            dash, "_summarize_snapshot_text", return_value="ok"
+        ):
+            result = dash.handle_tool_call("open_free_router_dashboard", {"provider": "Groq"})
+            self.assertEqual(result["structuredContent"].get("initial_provider"), "groq")
+            result = dash.handle_tool_call("open_free_router_dashboard", {"provider": "bogus-provider"})
+            self.assertEqual(result["structuredContent"].get("initial_provider"), "")
+        with mock.patch.object(
+            dash,
+            "build_dashboard_snapshot",
+            side_effect=RuntimeError("boom at /home/alice/secret/file.db"),
+        ):
+            result = dash.handle_tool_call("open_free_router_dashboard", {})
+            self.assertTrue(result.get("isError"))
+            text = result["content"][0]["text"]
+            self.assertNotIn("/home/alice", text)
+        sanitized = dash._sanitize_error_message(RuntimeError("boom /home/alice/secret.env"))
+        self.assertIn("RuntimeError", sanitized)
+        self.assertIn("<path>", sanitized)
+        self.assertNotIn("/home/alice", sanitized)
+
+    def test_dashboard_ui_phase2_markers(self):
+        html_path = REPO_ROOT / "antigravity/plugins/free-router-dashboard/ui/app.html"
+        html = html_path.read_text(encoding="utf-8")
+        for marker in [
+            "pending-render-hint",
+            "sync-stale-badge",
+            "isSnapshotStale",
+            "weekly_pace_cap",
+            "monthly_pace_cap",
+            "pace_limited",
+            "hard_block",
+            'tabindex="0" role="button"',
+            ":focus-visible",
+            "visibilitychange",
+            "tz_mismatch",
+        ]:
+            self.assertIn(marker, html)
+
+    def test_ui_esc_escapes_xss_payload_via_node(self):
+        import json
+        import re
+        import subprocess
+        html_path = REPO_ROOT / "antigravity/plugins/free-router-dashboard/ui/app.html"
+        html = html_path.read_text(encoding="utf-8")
+        match = re.search(r"function esc\(v\)\s*\{.*?\n\}", html, re.S)
+        self.assertIsNotNone(match)
+        assert match is not None
+        func = match.group(0)
+        cases = [
+            ("<img src=x onerror=alert(1)>", "&lt;img src=x onerror=alert(1)&gt;"),
+            ('a"b\'c&d', "a&quot;b&#39;c&amp;d"),
+        ]
+        for payload, expected in cases:
+            proc = subprocess.run(
+                ["node", "-e", func + "\nconsole.log(esc(" + json.dumps(payload) + "));"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            self.assertEqual(proc.stdout.strip(), expected)
+
 
 class DashboardHardeningTests(unittest.TestCase):
     def setUp(self) -> None:
