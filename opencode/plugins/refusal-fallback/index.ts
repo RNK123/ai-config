@@ -429,9 +429,13 @@ export default {
         void (async () => {
           try {
             for await (const event of iterable) {
-              const data = unwrapData(event?.data ?? event)
-              const sid = data?.sessionID ?? data?.sessionId ?? data?.session?.id ?? data?.id
-              if (typeof sid === "string" && sid) state.pending.delete(sid)
+              try {
+                const data = unwrapData(event?.data ?? event)
+                const sid = data?.sessionID ?? data?.sessionId ?? data?.session?.id ?? data?.id
+                if (typeof sid === "string" && sid) state.pending.delete(sid)
+              } catch (eventError) {
+                logWarn("event.subscribe malformed event ignored", errorMessage(eventError))
+              }
             }
           } catch (error) {
             if (!controller.signal.aborted) {

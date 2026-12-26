@@ -1614,6 +1614,45 @@ export default {
       }
     }
 
+    function rollbackUnboundActive(parentSession: string, routeKeyHint = "") {
+      if (!parentSession) return
+      let idx = -1
+      for (let i = active.length - 1; i >= 0; i--) {
+        const e = active[i]
+        if (e.parentSession !== parentSession || e.childSession) continue
+        if (routeKeyHint && e.routeKey !== routeKeyHint) continue
+        idx = i
+        break
+      }
+      if (idx < 0 && routeKeyHint) {
+        for (let i = active.length - 1; i >= 0; i--) {
+          const e = active[i]
+          if (e.parentSession === parentSession && !e.childSession) {
+            idx = i
+            break
+          }
+        }
+      }
+      if (idx < 0) return
+      const entry = active[idx]
+      removeActive(entry.id, "tool-error-rollback")
+      const hist = spawnHistory[entry.provider]
+      if (hist) {
+        const hIdx = hist.lastIndexOf(entry.startedAt)
+        if (hIdx >= 0) hist.splice(hIdx, 1)
+      }
+      const bucket = sessions.get(entry.parentSession)
+      if (bucket && bucket.tourKey === entry.tourKey) {
+        bucket.routes.delete(entry.routeKey)
+        const providers = new Set<string>()
+        for (const r of bucket.routes.values()) {
+          const parsed = parseRoute(r)
+          if (parsed) providers.add(parsed.provider)
+        }
+        bucket.providers = providers
+      }
+    }
+
     function refreshFollowUp(parentSession: string, route: ParsedRoute | undefined, sessionID: string, now: number) {
       const key = route?.key
       // Same reason as before: first match of the same route on this parent,
@@ -2473,7 +2512,19 @@ export default {
           return
         }
         if (event?.status === "error" || Boolean(event?.error)) {
-          if (callID) rollbackFailedSpawn(callID)
+          if (callID) {
+            rollbackFailedSpawn(callID)
+          } else {
+            const parentSession = sessionIDOf(event)
+            const modelArg =
+              typeof event?.args?.model === "string"
+                ? event.args.model
+                : typeof event?.input?.model === "string"
+                  ? event.input.model
+                  : ""
+            const routeHint = modelArg ? parseRoute(modelArg)?.key ?? "" : ""
+            rollbackUnboundActive(parentSession, routeHint)
+          }
           return
         }
         const childSessionID = extractChildSessionIDFromResult(event?.result)
@@ -2719,6 +2770,9 @@ export default {
       if (reg.zenCooldownUntil > 0 && reg.zenCooldownUntil <= now) {
         reg.zenCooldownUntil = 0
         reg.zenCooldownReason = ""
+      }
+      for (const [sid, ts] of recentFailedSessions) {
+        if (now - ts > 60_000) recentFailedSessions.delete(sid)
       }
     }, Math.max(1000, Math.min(windowMs, activeTtlMs)))
     ;(timer as any)?.unref?.()

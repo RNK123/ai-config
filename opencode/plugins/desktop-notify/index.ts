@@ -66,12 +66,22 @@ export default {
     }
 
     // Drop duplicate events for the same key inside a short window.
+    const RECENT_MAX = 200
     function once(key: string, window = 3000) {
       const now = Date.now()
-      if (now - (recent.get(key) ?? 0) < window) return false
+      const prev = recent.get(key)
+      if (prev !== undefined && now - prev < window) return false
+      recent.delete(key)
       recent.set(key, now)
-      if (recent.size > 200) {
-        for (const [k, t] of recent) if (now - t > 60_000) recent.delete(k)
+      if (recent.size > RECENT_MAX) {
+        for (const [k, t] of recent) {
+          if (now - t > 60_000) recent.delete(k)
+        }
+        while (recent.size > RECENT_MAX) {
+          const oldest = recent.keys().next().value
+          if (oldest === undefined) break
+          recent.delete(oldest)
+        }
       }
       return true
     }
@@ -84,42 +94,58 @@ export default {
           types: ["session.idle", "permission.asked", "session.execution.failed"],
           signal: controller.signal,
         })) {
-          // One plugin instance runs per location; ignore other locations' sessions.
-          if (dir && event.location?.directory && event.location.directory !== dir) continue
+          try {
+            if (!event || typeof event !== "object") continue
+            // One plugin instance runs per location; ignore other locations' sessions.
+            if (dir && event.location?.directory && event.location.directory !== dir) continue
+            const data = event.data
+            if (!data || typeof data !== "object") continue
 
-          if (event.type === "session.idle") {
-            const session = await sessionInfo(event.data.sessionID)
-            if (!session || session.parentID) continue
-            if (!once(`idle:${event.data.sessionID}`)) continue
-            await notify(
-              "OpenCode — tâche terminée",
-              clip(`${session.title ?? event.data.sessionID}${dir ? ` · ${basename(dir)}` : ""}`),
-            )
+            if (event.type === "session.idle") {
+              const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
+              if (!sessionID) continue
+              const session = await sessionInfo(sessionID)
+              if (!session || session.parentID) continue
+              if (!once(`idle:${sessionID}`)) continue
+              await notify(
+                "OpenCode — tâche terminée",
+                clip(`${session.title ?? sessionID}${dir ? ` · ${basename(dir)}` : ""}`),
+              )
+              continue
+            }
+
+            if (event.type === "permission.asked") {
+              const reqID = typeof data.id === "string" ? data.id : ""
+              if (!reqID) continue
+              const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
+              const session = sessionID ? await sessionInfo(sessionID) : undefined
+              if (!once(`ask:${reqID}`)) continue
+              const resources = Array.isArray(data.resources) ? data.resources : []
+              const what = [data.action, ...resources].filter(Boolean).join(" ")
+              await notify(
+                "OpenCode — approbation requise",
+                clip(`${session?.title ?? "Session"} : ${what || "action en attente"}`),
+                "critical",
+                0,
+              )
+              continue
+            }
+
+            if (event.type === "session.execution.failed") {
+              const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
+              if (!sessionID) continue
+              const session = await sessionInfo(sessionID)
+              if (session?.parentID) continue
+              if (!once(`fail:${sessionID}`)) continue
+              await notify(
+                "OpenCode — échec",
+                clip(`${session?.title ?? sessionID} : ${data.error?.message ?? "erreur"}`),
+                "critical",
+              )
+            }
+          } catch (eventError) {
+            console.warn("[desktop-notify] malformed event ignored:", eventError)
             continue
-          }
-
-          if (event.type === "permission.asked") {
-            const session = await sessionInfo(event.data.sessionID)
-            if (!once(`ask:${event.data.id}`)) continue
-            const what = [event.data.action, ...(event.data.resources ?? [])].filter(Boolean).join(" ")
-            await notify(
-              "OpenCode — approbation requise",
-              clip(`${session?.title ?? "Session"} : ${what || "action en attente"}`),
-              "critical",
-              0,
-            )
-            continue
-          }
-
-          if (event.type === "session.execution.failed") {
-            const session = await sessionInfo(event.data.sessionID)
-            if (session?.parentID) continue
-            if (!once(`fail:${event.data.sessionID}`)) continue
-            await notify(
-              "OpenCode — échec",
-              clip(`${session?.title ?? event.data.sessionID} : ${event.data.error?.message ?? "erreur"}`),
-              "critical",
-            )
           }
         }
       } catch (error) {

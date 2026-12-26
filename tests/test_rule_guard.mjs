@@ -1475,3 +1475,77 @@ test('test-file edit 1-repeat override keys exact edit payload not file path onl
   const repeat = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: editA } });
   assert.equal(repeat.decision, 'allow', 'exact repeat of denied edit overrides once');
 });
+
+test('rule-guard-shell: backtick secret boundary, chain/pipe backticks, read_text, write-bypass & multi-heredoc', async () => {
+  const shellMod = await import('../antigravity/hooks/rule-guard-shell.mjs');
+  assert.ok(shellMod.checkSecretCommand('echo `cat ~/.ssh/id_rsa`', tmpDir), 'backtick secret read blocked');
+  assert.deepEqual(shellMod.splitShellChains('echo `a; b` && echo ok'), ['echo `a; b`', 'echo ok']);
+  assert.deepEqual(shellMod.splitShellPipes('echo `a | b` | cat'), ['echo `a | b`', 'cat']);
+
+  const bigPy = path.join(tmpDir, 'big_read_text.txt');
+  writeFile(bigPy, 200);
+  const reads = shellMod.inspectShellReadBypass(`python3 -c "from pathlib import Path; print(Path('${bigPy}').read_text())"`, tmpDir);
+  assert.ok(reads.some((r) => r.resolved === fs.realpathSync(bigPy)), 'read_text detected');
+
+  const writeOut = path.join(tmpDir, 'target_out.txt');
+  const scriptWrites = shellMod.inspectShellWriteBypass(
+    `python3 -c "mode='utf-8'; open('${writeOut}', 'w').write('x\\n'*50)"`,
+    tmpDir
+  );
+  assert.equal(scriptWrites[0]?.resolved, path.resolve(writeOut));
+
+  for (const [cmd, expected] of [
+    [`dd if=/dev/zero of=${writeOut} bs=1 count=1`, writeOut],
+    [`echo hi | tee -a ${writeOut}`, writeOut],
+    [`cp ${bigPy} ${writeOut}`, writeOut],
+    [`curl -s -o ${writeOut} https://example.com`, writeOut],
+    [`wget -q -O ${writeOut} https://example.com`, writeOut],
+  ]) {
+    const w = shellMod.inspectShellWriteBypass(cmd, tmpDir);
+    assert.ok(w.some((e) => e.resolved === path.resolve(expected)), `write bypass detected for: ${cmd}`);
+  }
+
+  const hd = shellMod.extractHeredocs('cat <<EOF1 > a.txt; cat <<EOF2 > b.txt\nhello\nEOF1\nworld\nEOF2\n');
+  assert.equal(hd.blocks.length, 2);
+  assert.equal(hd.blocks[0].body, 'hello');
+  assert.equal(hd.blocks[1].body, 'world');
+});
+
+test('rule-guard: handlePreInvocationGuard caches transcript context by (path, size, mtimeMs)', () => {
+  const tr = path.join(tmpDir, 'ctx_cache_transcript.jsonl');
+  fs.writeFileSync(tr, JSON.stringify({ input_tokens: 175000, cache_read_tokens: 0 }) + '\n', 'utf8');
+  const cid = convId();
+  const r1 = handlePreInvocationGuard({ conversationId: cid, transcriptPath: tr, cwd: tmpDir });
+  assert.match(JSON.stringify(r1), /175/);
+  const r2 = handlePreInvocationGuard({ conversationId: cid, transcriptPath: tr, cwd: tmpDir });
+  assert.deepEqual(r2, {}, 'unchanged transcript hits cache without re-emitting same bucket');
+  fs.appendFileSync(tr, JSON.stringify({ input_tokens: 205000, cache_read_tokens: 0 }) + '\n', 'utf8');
+  const r3 = handlePreInvocationGuard({ conversationId: cid, transcriptPath: tr, cwd: tmpDir });
+  assert.match(JSON.stringify(r3), /205/);
+});
+
+test('fast-syntax-check: JSON/JS/bash syntax checks, file_path fallback, and malformed stdin fail-open', async () => {
+  const { execFileSync } = await import('node:child_process');
+  const hookPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../antigravity/hooks/fast-syntax-check.mjs');
+  const runHook = (stdinStr) => {
+    const res = execFileSync(process.execPath, [hookPath], { input: stdinStr, encoding: 'utf8' });
+    return JSON.parse(res);
+  };
+  assert.deepEqual(runHook('{bad json'), {});
+
+  const badJson = path.join(tmpDir, 'bad.json');
+  fs.writeFileSync(badJson, '{"a": }', 'utf8');
+  assert.match(runHook(JSON.stringify({ toolCall: { args: { file_path: badJson } } })).overwriteResult || '', /fast syntax check failed/);
+
+  const goodJson = path.join(tmpDir, 'good.json');
+  fs.writeFileSync(goodJson, '{"a": 1}', 'utf8');
+  assert.deepEqual(runHook(JSON.stringify({ toolCall: { args: { file_path: goodJson } } })), {});
+
+  const badJs = path.join(tmpDir, 'bad.mjs');
+  fs.writeFileSync(badJs, 'function ( {', 'utf8');
+  assert.match(runHook(JSON.stringify({ toolCall: { args: { Path: badJs } } })).overwriteResult || '', /fast syntax check failed/);
+
+  const badSh = path.join(tmpDir, 'bad.sh');
+  fs.writeFileSync(badSh, 'if true; then\n', 'utf8');
+  assert.match(runHook(JSON.stringify({ toolCall: { args: { Path: badSh } } })).overwriteResult || '', /fast syntax check failed/);
+});

@@ -1,6 +1,6 @@
 import { test, describe } from "node:test"
 import assert from "node:assert/strict"
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -18,10 +18,21 @@ import {
 } from "../opencode/plugins/subagent-model-guard/adaptive-routes.ts"
 import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
 import * as rtk from "../opencode/plugins/rtk/index.ts"
+import desktopNotify from "../opencode/plugins/desktop-notify/index.ts"
+import { readDynamicRoutes } from "../opencode/plugins/subagent-model-guard/dynamic-routes.ts"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = join(__dirname, "..")
 const TEMPLATE_PATH = join(REPO_ROOT, "opencode", "opencode.json.template")
+
+async function waitUntil(cond, timeoutMs = 2000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (cond()) return true
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  return Boolean(cond())
+}
 
 // ---------------------------------------------------------------------------
 // refusal-fallback/detector.ts
@@ -1220,9 +1231,7 @@ describe("subagent-model-guard Zen free cooldown", () => {
     t.after(() => dispose())
     // Let the background event loop consume the queued events (onSessionEvent
     // runs synchronously in a microtask after each next()).
-    for (let i = 0; i < 20 && queue.length > 0; i += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 5))
-    }
+    await waitUntil(() => queue.length === 0, 2000)
     assert.equal(queue.length, 0, "queued session events must be consumed before spawning")
     return { beforeHook }
   }
@@ -2465,5 +2474,322 @@ describe("subagent-model-guard silent reroute and worker diversity", () => {
     }
     await assert.doesNotReject(() => beforeHook(fallback))
     assert.equal(fallback.input.model, "opencode-go/deepseek-v4.1-flash")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// desktop-notify behavioral tests
+// ---------------------------------------------------------------------------
+describe("desktop-notify behavioral", () => {
+  function makeEventQueue(events) {
+    const q = [...events]
+    let waiter = null
+    return {
+      push(e) {
+        if (waiter) {
+          const resolve = waiter
+          waiter = null
+          resolve({ value: e, done: false })
+        } else {
+          q.push(e)
+        }
+      },
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            if (q.length > 0) return Promise.resolve({ value: q.shift(), done: false })
+            return new Promise((resolve) => {
+              waiter = resolve
+            })
+          },
+        }
+      },
+    }
+  }
+
+  test("malformed events do not stop subsequent valid session.idle processing", async (t) => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-dn-"))
+    t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
+    const fakeBin = join(tmpDir, "bin")
+    mkdirSync(fakeBin)
+    const notifyLog = join(tmpDir, "notify.log")
+    const fakeNotify = join(fakeBin, "notify-send")
+    writeFileSync(fakeNotify, `#!/bin/sh\necho "$@" >> "${notifyLog}"\nexit 0\n`, "utf8")
+    chmodSync(fakeNotify, 0o755)
+    const origPath = process.env.PATH
+    process.env.PATH = `${fakeBin}:${origPath ?? ""}`
+    t.after(() => { process.env.PATH = origPath })
+
+    const getCallIds = []
+    const q = makeEventQueue([])
+    const ctx = {
+      location: { directory: tmpDir },
+      session: {
+        async get({ sessionID }) {
+          getCallIds.push(sessionID)
+          return { data: { parentID: null, title: "My Session" } }
+        },
+      },
+      event: {
+        subscribe() {
+          return q
+        },
+      },
+    }
+    const dispose = desktopNotify.setup(ctx)
+    t.after(() => dispose())
+
+    // malformed events
+    const malformedGetter = {}
+    Object.defineProperty(malformedGetter, "data", { get() { throw new Error("boom data") } })
+    q.push(null)
+    q.push(malformedGetter)
+    q.push({ type: "session.idle" }) // missing data
+    q.push({ type: "session.idle", data: { sessionID: "" } }) // empty sessionID
+    // valid event
+    q.push({ type: "session.idle", data: { sessionID: "sess_valid" } })
+
+    await waitUntil(() => getCallIds.includes("sess_valid"), 2000)
+    assert.ok(getCallIds.includes("sess_valid"), "valid session.idle should be processed")
+  })
+
+  test("once() LRU caps at 200 entries so evicted first sessionID is not suppressed", async (t) => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-dn2-"))
+    t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
+    const fakeBin = join(tmpDir, "bin")
+    mkdirSync(fakeBin)
+    const notifyLog = join(tmpDir, "notify.log")
+    const fakeNotify = join(fakeBin, "notify-send")
+    writeFileSync(fakeNotify, `#!/bin/sh\necho "$@" >> "${notifyLog}"\nexit 0\n`, "utf8")
+    chmodSync(fakeNotify, 0o755)
+    const origPath = process.env.PATH
+    process.env.PATH = `${fakeBin}:${origPath ?? ""}`
+    t.after(() => { process.env.PATH = origPath })
+
+    const q = makeEventQueue([])
+    const ctx = {
+      location: { directory: tmpDir },
+      session: {
+        async get({ sessionID }) {
+          return { data: { parentID: null, title: sessionID } }
+        },
+      },
+      event: {
+        subscribe() {
+          return q
+        },
+      },
+    }
+    const dispose = desktopNotify.setup(ctx)
+    t.after(() => dispose())
+
+    // emit 205 unique session.idle events
+    for (let i = 0; i < 205; i++) {
+      q.push({ type: "session.idle", data: { sessionID: `s_${i}` } })
+    }
+    await waitUntil(() => {
+      try {
+        const c = readFileSync(notifyLog, "utf8").trim().split("\n").filter(Boolean).length
+        return c >= 205
+      } catch {
+        return false
+      }
+    }, 5000)
+
+    // re-emit first; should NOT be suppressed (evicted)
+    const before = readFileSync(notifyLog, "utf8").trim().split("\n").filter(Boolean).length
+    q.push({ type: "session.idle", data: { sessionID: "s_0" } })
+    await waitUntil(() => {
+      try {
+        const c = readFileSync(notifyLog, "utf8").trim().split("\n").filter(Boolean).length
+        return c > before
+      } catch {
+        return false
+      }
+    }, 2000)
+    const after = readFileSync(notifyLog, "utf8").trim().split("\n").filter(Boolean).length
+    assert.ok(after > before, "evicted first sessionID should trigger a new notification")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// refusal-fallback malformed event stream test
+// ---------------------------------------------------------------------------
+describe("refusal-fallback event stream resilience", () => {
+  test("malformed event in subscribe stream does not stop session.deleted cleanup", async (t) => {
+    const { sharedState } = await import("../opencode/plugins/refusal-fallback/runtime.mjs")
+    const state = sharedState()
+    state.pending.set("sess_del", { originalModel: { providerID: "opencode", id: "m" }, createdAt: Date.now() })
+
+    const q = []
+    let waiter = null
+    const pushEvent = (e) => {
+      if (waiter) {
+        const resolve = waiter
+        waiter = null
+        resolve({ value: e, done: false })
+      } else {
+        q.push(e)
+      }
+    }
+    const iterable = {
+      [Symbol.asyncIterator]() {
+        return {
+          next() {
+            if (q.length > 0) return Promise.resolve({ value: q.shift(), done: false })
+            return new Promise((resolve) => {
+              waiter = resolve
+            })
+          },
+        }
+      },
+    }
+    const ctx = {
+      options: { enabled: true, chain: [] },
+      session: {
+        hook() { return { dispose() {} } },
+        async get() { return { model: { providerID: "opencode", id: "m" } } },
+        async context() { return { data: [] } },
+        async switchModel() {},
+        async synthetic() {},
+      },
+      event: {
+        subscribe() { return iterable },
+      },
+    }
+    const dispose = refusalFallback.setup(ctx)
+    t.after(() => dispose())
+
+    const malformed = {}
+    Object.defineProperty(malformed, "data", { get() { throw new Error("boom data") } })
+    pushEvent(malformed)
+    pushEvent({ type: "session.deleted", data: { sessionID: "sess_del" } })
+
+    await waitUntil(() => !state.pending.has("sess_del"), 2000)
+    assert.equal(state.pending.has("sess_del"), false, "session.deleted should clean pending")
+  })
+})
+
+// ---------------------------------------------------------------------------
+// subagent-model-guard missing-callID rollback + cache invalidation + poolAgents
+// ---------------------------------------------------------------------------
+describe("subagent-model-guard extra behavioral", () => {
+  test("afterTool error without callID rolls back unbound active entry", async (t) => {
+    let beforeHook = null
+    let afterHook = null
+    const dispose = await subagentModelGuard.setup({
+      options: { enabled: true, configPath: TEMPLATE_PATH, dynamicRoutes: false, dynamicQuota: false, useSharedState: false },
+      session: {
+        get: async () => ({ parentID: null }),
+        hook: async () => ({ dispose() {} }),
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook = fn
+          if (name === "execute.after") afterHook = fn
+          return { dispose() {} }
+        },
+      },
+    })
+    t.after(() => dispose())
+
+    const first = {
+      tool: "subagent",
+      sessionID: "sess_rb",
+      messageID: "m_rb1",
+      input: { agent: "worker", model: "opencode-go/beam-contributor" },
+    }
+    await assert.doesNotReject(() => beforeHook(first))
+
+    // failed spawn with no callID
+    afterHook({ tool: "subagent", sessionID: "sess_rb", status: "error", input: { agent: "worker", model: "opencode-go/beam-contributor" } })
+
+    const second = {
+      tool: "subagent",
+      sessionID: "sess_rb",
+      messageID: "m_rb2",
+      input: { agent: "worker", model: "opencode-go/beam-contributor" },
+    }
+    await assert.doesNotReject(() => beforeHook(second))
+  })
+
+  test("quota.ts cache invalidates on same mtimeMs but different size/content", (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-quota-cache-"))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const nowSec = Math.floor(Date.now() / 1000)
+    const p = join(dir, "quota.json")
+    const mtime = new Date(nowSec * 1000)
+    writeFileSync(p, JSON.stringify({ opencode_go: { mode: "burn", fetched_at: nowSec - 10 } }))
+    utimesSync(p, mtime, mtime)
+    const first = readQuotaPacing(p, nowSec * 1000)
+    assert.equal(first.mode, "burn")
+
+    // rewrite with different content/size but same mtime
+    writeFileSync(p, JSON.stringify({ opencode_go: { mode: "conserve", fetched_at: nowSec - 10, pace_limited: true } }))
+    utimesSync(p, mtime, mtime)
+    const second = readQuotaPacing(p, nowSec * 1000)
+    assert.equal(second.mode, "conserve")
+  })
+
+  test("dynamic-routes.ts cache invalidates on same mtimeMs but different size/content", (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-dyn-cache-"))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const nowSec = Math.floor(Date.now() / 1000)
+    const p = join(dir, "dynamic-routes.json")
+    const mtime = new Date(nowSec * 1000)
+    const v1 = {
+      version: 1,
+      generated_at: nowSec,
+      free_routes: ["inferaft/deepseek-v4.1-flash"],
+      go_off_quota: [],
+      go_eco: [],
+      go_pro: [],
+      suggestion_pools: { worker: ["inferaft/deepseek-v4.1-flash"] },
+    }
+    writeFileSync(p, JSON.stringify(v1))
+    utimesSync(p, mtime, mtime)
+    const first = readDynamicRoutes(p, nowSec * 1000)
+    assert.deepEqual(first.suggestionPools.worker, ["inferaft/deepseek-v4.1-flash"])
+
+    const v2 = {
+      version: 1,
+      generated_at: nowSec,
+      free_routes: ["opencode-go/beam-contributor"],
+      go_off_quota: [],
+      go_eco: [],
+      go_pro: [],
+      suggestion_pools: { worker: ["opencode-go/beam-contributor"] },
+      note: "padding-to-change-size",
+    }
+    writeFileSync(p, JSON.stringify(v2))
+    utimesSync(p, mtime, mtime)
+    const second = readDynamicRoutes(p, nowSec * 1000)
+    assert.deepEqual(second.suggestionPools.worker, ["opencode-go/beam-contributor"])
+  })
+
+  test("dynamic-routes ignores invalid poolAgents keys, keeps valid", (t) => {
+    const dir = mkdtempSync(join(tmpdir(), "oc-dyn-poolkeys-"))
+    t.after(() => rmSync(dir, { recursive: true, force: true }))
+    const nowSec = Math.floor(Date.now() / 1000)
+    const p = join(dir, "dynamic-routes.json")
+    writeFileSync(
+      p,
+      JSON.stringify({
+        version: 1,
+        generated_at: nowSec,
+        free_routes: ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor"],
+        go_off_quota: [],
+        go_eco: [],
+        go_pro: [],
+        suggestion_pools: {
+          __proto__: ["inferaft/deepseek-v4.1-flash"],
+          "Bad Key!": ["inferaft/deepseek-v4.1-flash"],
+          worker: ["opencode-go/beam-contributor"],
+        },
+      }),
+    )
+    const overlay = readDynamicRoutes(p, nowSec * 1000)
+    assert.deepEqual(overlay.suggestionPools.worker, ["opencode-go/beam-contributor"])
+    assert.equal(Object.prototype.hasOwnProperty.call(overlay.suggestionPools, "__proto__"), false)
   })
 })

@@ -18,7 +18,7 @@ function readStdin() {
 }
 
 function resolveTarget(args, cwd) {
-  const raw = args?.Path ?? args?.TargetFile ?? args?.AbsolutePath ?? args?.path ?? '';
+  const raw = args?.Path ?? args?.TargetFile ?? args?.AbsolutePath ?? args?.path ?? args?.file_path ?? '';
   if (typeof raw !== 'string' || !raw.trim()) return '';
   return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(cwd || process.cwd(), raw);
 }

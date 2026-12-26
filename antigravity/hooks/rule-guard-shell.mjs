@@ -171,7 +171,7 @@ export function buildProtectedSecretCmdRe(relPaths = PROTECTED_SECRET_REL_PATHS,
       `${homePrefix}\\/(?:${homeBranches.join('|')})|` +
       `${relativeBranches.join('|')}|` +
       `\\/proc\\/(?:self|\\d+|\\*)\\/environ` +
-      `)(?=$|[\\s"'\\);|&>])`
+      `)(?=$|[\\s"'\\);|&>\`])`
   );
 }
 
@@ -191,7 +191,7 @@ const SAFE_SINGLE_ENV_READ_RE = new RegExp(
   'g'
 );
 const INLINE_READ_PATH_ARG_RE =
-  /\b(?:open|Path|readFileSync|readFile|File\.read|IO\.read)\s*\(\s*[rRuUbBfF]?(['"])([^'"\n]+)\1/g;
+  /\b(?:open|Path|readFileSync|readFile|read_text|readlines|File\.read|IO\.read)\s*\(\s*[rRuUbBfF]?(['"])([^'"\n]+)\1/g;
 
 function hasUnsafeInlineEnvAccess(code) {
   if (!code) return false;
@@ -242,43 +242,44 @@ export function extractHeredocs(cmd) {
   while (i < lines.length) {
     const line = lines[i];
     headerLines.push(line);
-    // Match heredoc opener outside quotes (simple scan)
-    const m = line.match(/<<(-?)\s*(?:'([^']+)'|"([^"]+)"|\\?([^\s;&|<>'"()]+))/);
-    if (m && !line.includes('<<<')) {
-      const stripTabs = m[1] === '-';
-      const delim = m[2] || m[3] || m[4];
-      const { tokens, redirects } = tokenizeShellSegment(stripLineComment(line));
-      let target = null;
-      let append = false;
-      for (const r of redirects) {
-        if (r.op === '>' || r.op === '>>') {
-          target = r.target;
-          append = r.op === '>>';
-        }
-      }
-      if (!target) {
+    // Match all heredoc openers on this line (excluding <<< here-strings)
+    const openers = [...line.matchAll(/(?<!<)<<(?!<)(-?)\s*(?:'([^']+)'|"([^"]+)"|\\?([^\s;&|<>'"()]+))/g)];
+    if (openers.length > 0) {
+      const { redirects } = tokenizeShellSegment(stripLineComment(line));
+      const outRedirects = redirects.filter((r) => r.op === '>' || r.op === '>>');
+      let teeTarget = null;
+      let teeAppend = false;
+      if (outRedirects.length === 0) {
         for (const pipeSeg of splitShellPipes(stripLineComment(line))) {
           const parsed = tokenizeShellSegment(pipeSeg);
           const { bin, rest } = unwrapCommandTokens(parsed.tokens);
           if (bin === 'tee') {
-            append = rest.some((t) => t === '-a' || t === '--append');
+            teeAppend = rest.some((t) => t === '-a' || t === '--append');
             const dest = rest.find((t) => t && !t.startsWith('-'));
-            if (dest) target = dest;
+            if (dest) teeTarget = dest;
           }
         }
       }
-      const body = [];
       i += 1;
-      while (i < lines.length) {
-        const cur = stripTabs ? lines[i].replace(/^\t+/, '') : lines[i];
-        if (cur === delim) {
+      for (let oi = 0; oi < openers.length; oi += 1) {
+        const m = openers[oi];
+        const stripTabs = m[1] === '-';
+        const delim = m[2] || m[3] || m[4];
+        const redir = outRedirects[oi] || (openers.length === 1 ? outRedirects[0] : null);
+        const target = redir ? redir.target : oi === 0 ? teeTarget : null;
+        const append = redir ? redir.op === '>>' : oi === 0 ? teeAppend : false;
+        const body = [];
+        while (i < lines.length) {
+          const cur = stripTabs ? lines[i].replace(/^\t+/, '') : lines[i];
+          if (cur === delim) {
+            i += 1;
+            break;
+          }
+          body.push(lines[i]);
           i += 1;
-          break;
         }
-        body.push(lines[i]);
-        i += 1;
+        blocks.push({ delimiter: delim, target, append, lineCount: body.length, body: body.join('\n') });
       }
-      blocks.push({ delimiter: delim, target, append, lineCount: body.length, body: body.join('\n') });
     } else {
       i += 1;
     }
@@ -331,6 +332,7 @@ export function splitShellChains(cmd) {
   let cur = '';
   let quote = '';
   let parenDepth = 0;
+  let inBacktick = false;
   for (let i = 0; i < cleaned.length; i += 1) {
     const ch = cleaned[i];
     if (quote) {
@@ -353,6 +355,11 @@ export function splitShellChains(cmd) {
       cur += ch;
       continue;
     }
+    if (ch === '`') {
+      inBacktick = !inBacktick;
+      cur += ch;
+      continue;
+    }
     if (ch === '(') {
       parenDepth += 1;
       cur += ch;
@@ -363,7 +370,7 @@ export function splitShellChains(cmd) {
       cur += ch;
       continue;
     }
-    if (parenDepth === 0) {
+    if (parenDepth === 0 && !inBacktick) {
       if ((ch === '&' && cleaned[i + 1] === '&') || (ch === '|' && cleaned[i + 1] === '|')) {
         if (cur.trim()) out.push(cur.trim());
         cur = '';
@@ -398,6 +405,7 @@ export function splitShellPipes(chain) {
   let cur = '';
   let quote = '';
   let parenDepth = 0;
+  let inBacktick = false;
   for (let i = 0; i < chain.length; i += 1) {
     const ch = chain[i];
     if (quote) {
@@ -420,6 +428,11 @@ export function splitShellPipes(chain) {
       cur += ch;
       continue;
     }
+    if (ch === '`') {
+      inBacktick = !inBacktick;
+      cur += ch;
+      continue;
+    }
     if (ch === '(') {
       parenDepth += 1;
       cur += ch;
@@ -430,7 +443,7 @@ export function splitShellPipes(chain) {
       cur += ch;
       continue;
     }
-    if (parenDepth === 0 && ch === '|' && chain[i + 1] !== '|') {
+    if (parenDepth === 0 && !inBacktick && ch === '|' && chain[i + 1] !== '|') {
       if (cur.trim()) out.push(cur.trim());
       cur = '';
       if (chain[i + 1] === '&') i += 1;
@@ -977,10 +990,17 @@ export function inspectShellWriteBypass(cmdLine, cwd = process.cwd()) {
             code
           )
         ) {
-          const literals = extractQuotedLiterals(code);
-          const target = literals.find(
-            (l) => !l.includes('\n') && /[/.a-zA-Z0-9_-]/.test(l) && !/^[rwa+bt]+$/.test(l)
-          );
+          const writePathMatch =
+            code.match(/\b(?:writeFileSync|writeFile|appendFileSync|appendFile|open)\s*\(\s*[rRuUbBfF]?(['"])([^'"\n]+)\1/) ||
+            code.match(/\bPath\s*\(\s*[rRuUbBfF]?(['"])([^'"\n]+)\1\s*\)\s*\.\s*write_(?:text|bytes)\s*\(/);
+          let target = writePathMatch ? writePathMatch[2] : '';
+          if (!target) {
+            const literals = extractQuotedLiterals(code);
+            target =
+              literals.find(
+                (l) => !l.includes('\n') && /[/.a-zA-Z0-9_-]/.test(l) && !/^[rwa+bt]+$/.test(l)
+              ) || '';
+          }
           if (target) {
             const newlineCount = code.split('\n').length;
             const escapedNewlines = (code.match(/\\n/g) || []).length + 1;
@@ -995,6 +1015,69 @@ export function inspectShellWriteBypass(cmdLine, cwd = process.cwd()) {
                 append: /open\s*\([^)]*,\s*['"]a|appendFile/i.test(code),
               });
             }
+          }
+        }
+      }
+
+      // Common copy/write binaries (dd of=, tee, cp, curl -o, wget -O)
+      const pushBinWrite = (rawTarget, append = false) => {
+        if (!rawTarget || rawTarget === '-' || rawTarget === '/dev/null') return;
+        const resolved = resolveCanonicalPath(rawTarget, effectiveCwd);
+        if (resolved) {
+          out.push({ resolved, base: path.basename(resolved), lineCount: 0, append });
+        }
+      };
+      if (bin === 'dd') {
+        for (const tok of rest) {
+          if (tok.startsWith('of=')) pushBinWrite(tok.slice(3), false);
+        }
+      } else if (bin === 'tee' && blocks.length === 0) {
+        const append = rest.some((t) => t === '-a' || t === '--append');
+        for (const tok of rest) {
+          if (tok && !tok.startsWith('-')) pushBinWrite(tok, append);
+        }
+      } else if (bin === 'cp') {
+        const positional = [];
+        for (let ti = 0; ti < rest.length; ti += 1) {
+          const tok = rest[ti];
+          if (tok === '--') {
+            positional.push(...rest.slice(ti + 1));
+            break;
+          }
+          if (tok === '-t' || tok === '--target-directory') {
+            if (rest[ti + 1]) pushBinWrite(rest[ti + 1], false);
+            ti += 1;
+            continue;
+          }
+          if (tok.startsWith('--target-directory=')) {
+            pushBinWrite(tok.slice('--target-directory='.length), false);
+            continue;
+          }
+          if (!tok.startsWith('-')) positional.push(tok);
+        }
+        if (positional.length >= 2) pushBinWrite(positional[positional.length - 1], false);
+      } else if (bin === 'curl') {
+        for (let ti = 0; ti < rest.length; ti += 1) {
+          const tok = rest[ti];
+          if ((tok === '-o' || tok === '--output') && rest[ti + 1]) {
+            pushBinWrite(rest[ti + 1], false);
+            ti += 1;
+          } else if (tok.startsWith('--output=')) {
+            pushBinWrite(tok.slice('--output='.length), false);
+          } else if (tok.startsWith('-o') && tok.length > 2) {
+            pushBinWrite(tok.slice(2), false);
+          }
+        }
+      } else if (bin === 'wget') {
+        for (let ti = 0; ti < rest.length; ti += 1) {
+          const tok = rest[ti];
+          if ((tok === '-O' || tok === '--output-document') && rest[ti + 1]) {
+            pushBinWrite(rest[ti + 1], false);
+            ti += 1;
+          } else if (tok.startsWith('--output-document=')) {
+            pushBinWrite(tok.slice('--output-document='.length), false);
+          } else if (tok.startsWith('-O') && tok.length > 2) {
+            pushBinWrite(tok.slice(2), false);
           }
         }
       }

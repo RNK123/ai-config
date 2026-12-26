@@ -230,17 +230,27 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
 
 let cachePath = ""
 let cacheMtimeMs = -1
+let cacheSize = -1
+let cacheIno = -1
 let cacheRaw: any = null
 
 function loadQuotaJson(filePath: string): any {
   try {
     const st = statSync(filePath)
-    if (filePath === cachePath && st.mtimeMs === cacheMtimeMs && cacheRaw !== null) {
+    if (
+      filePath === cachePath &&
+      st.mtimeMs === cacheMtimeMs &&
+      st.size === cacheSize &&
+      st.ino === cacheIno &&
+      cacheRaw !== null
+    ) {
       return cacheRaw
     }
     const parsed = JSON.parse(readFileSync(filePath, "utf8"))
     cachePath = filePath
     cacheMtimeMs = st.mtimeMs
+    cacheSize = st.size
+    cacheIno = st.ino
     cacheRaw = parsed
     return parsed
   } catch {

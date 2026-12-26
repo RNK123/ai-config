@@ -1740,13 +1740,26 @@ const COMPACTION_TYPES = new Set([
   'CORTEX_STEP_TYPE_COMPACTION',
 ]);
 
-export function readLatestContextInfo(transcriptPath) {
+function readLatestContextInfoWithCache(transcriptPath, cache = null) {
   if (!transcriptPath || typeof transcriptPath !== 'string') {
-    return { tokens: null, compacted: false };
+    return { tokens: null, compacted: false, cached: false };
   }
   try {
     const st = fs.statSync(transcriptPath);
-    if (!st.isFile() || st.size === 0) return { tokens: null, compacted: false };
+    if (!st.isFile() || st.size === 0) return { tokens: null, compacted: false, cached: false };
+    if (
+      cache &&
+      cache.path === transcriptPath &&
+      cache.size === st.size &&
+      cache.mtimeMs === st.mtimeMs
+    ) {
+      return {
+        tokens: cache.tokens ?? null,
+        compacted: Boolean(cache.compacted),
+        cached: true,
+      };
+    }
+    const statMeta = { path: transcriptPath, size: st.size, mtimeMs: st.mtimeMs };
     const readSize = Math.min(st.size, 131072);
     const fd = fs.openSync(transcriptPath, 'r');
     try {
@@ -1762,11 +1775,15 @@ export function readLatestContextInfo(transcriptPath) {
         try {
           const obj = JSON.parse(line);
           const rawType = String(obj.type ?? obj.stepType ?? obj.step_type ?? '').toUpperCase();
-          if (COMPACTION_TYPES.has(rawType)) return { tokens: 0, compacted: true };
+          if (COMPACTION_TYPES.has(rawType)) {
+            return { tokens: 0, compacted: true, cached: false, stat: statMeta };
+          }
           if (!hasTokens) continue;
           const inp = Number(obj.input_tokens || 0);
           const cr = Number(obj.cache_read_tokens || 0);
-          if (inp + cr > 0) return { tokens: inp + cr, compacted: false };
+          if (inp + cr > 0) {
+            return { tokens: inp + cr, compacted: false, cached: false, stat: statMeta };
+          }
         } catch {
           // ignore partial leading line
         }
@@ -1774,10 +1791,15 @@ export function readLatestContextInfo(transcriptPath) {
     } finally {
       fs.closeSync(fd);
     }
+    return { tokens: null, compacted: false, cached: false, stat: statMeta };
   } catch {
-    return { tokens: null, compacted: false };
+    return { tokens: null, compacted: false, cached: false };
   }
-  return { tokens: null, compacted: false };
+}
+
+export function readLatestContextInfo(transcriptPath) {
+  const { tokens, compacted } = readLatestContextInfoWithCache(transcriptPath, null);
+  return { tokens, compacted };
 }
 
 export function handlePreInvocationGuard(payload) {
@@ -1785,12 +1807,23 @@ export function handlePreInvocationGuard(payload) {
   if (/^\/compact\b/i.test(rawUserInput)) return {};
 
   const transcriptPath = payload?.transcriptPath || '';
-  const { tokens: totalCtx, compacted } = readLatestContextInfo(transcriptPath);
   const convId = payload?.conversationId || transcriptPath || 'default';
 
   return withSessionLock(convId, () => {
     const state = loadState(convId);
     let stateDirty = resolveSwarmWorker(state, payload, convId).dirty;
+    const ctxInfo = readLatestContextInfoWithCache(transcriptPath, state.ctxCache || null);
+    const { tokens: totalCtx, compacted } = ctxInfo;
+    if (!ctxInfo.cached && ctxInfo.stat) {
+      state.ctxCache = {
+        path: ctxInfo.stat.path,
+        size: ctxInfo.stat.size,
+        mtimeMs: ctxInfo.stat.mtimeMs,
+        tokens: totalCtx,
+        compacted,
+      };
+      stateDirty = true;
+    }
 
     if (compacted) {
       if ((state.lastCtxTokens || 0) !== 0 || (state.lastCtxBucket || 0) !== 0 || stateDirty) {

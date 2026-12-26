@@ -120,15 +120,27 @@ export function getGoPeakMultiplier(routeKey: string, overlay: DynamicRouteOverl
 
 let cachePath = ""
 let cacheMtimeMs = -1
+let cacheSize = -1
+let cacheIno = -1
 let cacheRaw: any = null
 
 function loadJson(filePath: string): any {
   try {
     const st = statSync(filePath)
-    if (filePath === cachePath && st.mtimeMs === cacheMtimeMs && cacheRaw !== null) return cacheRaw
+    if (
+      filePath === cachePath &&
+      st.mtimeMs === cacheMtimeMs &&
+      st.size === cacheSize &&
+      st.ino === cacheIno &&
+      cacheRaw !== null
+    ) {
+      return cacheRaw
+    }
     const parsed = JSON.parse(readFileSync(filePath, "utf8"))
     cachePath = filePath
     cacheMtimeMs = st.mtimeMs
+    cacheSize = st.size
+    cacheIno = st.ino
     cacheRaw = parsed
     return parsed
   } catch {
@@ -205,7 +217,8 @@ export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now())
     raw.suggestion_pools && typeof raw.suggestion_pools === "object" && !Array.isArray(raw.suggestion_pools)
       ? raw.suggestion_pools
       : null
-  const poolAgents = new Set<string>([...Object.keys(SUGGESTION_POOLS), ...Object.keys(rawPools ?? {})])
+  const safePoolKeys = Object.keys(rawPools ?? {}).filter((k) => /^[a-z0-9][a-z0-9_-]*$/.test(k))
+  const poolAgents = new Set<string>([...Object.keys(SUGGESTION_POOLS), ...safePoolKeys])
   const suggestionPools: Record<string, string[]> = {}
   for (const agent of poolAgents) {
     const staticPool = SUGGESTION_POOLS[agent] ?? []
