@@ -656,5 +656,28 @@ class VersionSupersedeSyncGuardTests(unittest.TestCase):
             self.assertNotIn("$schema", json.loads(oc_path.read_text(encoding="utf-8")))
 
 
+class SystemdAndHookHardeningTests(unittest.TestCase):
+    def test_systemd_services_guard_log_rotation_with_flock(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        for unit_name, lock_name in (
+            ("free-router-bench.service", ".bench.log.lock"),
+            ("free-router-sync.service", ".sync.log.lock"),
+        ):
+            text = (repo_root / "free-router" / "systemd" / unit_name).read_text(encoding="utf-8")
+            self.assertIn("flock -x", text, unit_name)
+            self.assertIn(lock_name, text, unit_name)
+
+    def test_codegraph_auto_sync_has_mkdir_lock_fallback_and_valid_syntax(self) -> None:
+        import subprocess
+
+        repo_root = Path(__file__).resolve().parent.parent
+        hook = repo_root / "git-hooks" / "codegraph-auto-sync.sh"
+        text = hook.read_text(encoding="utf-8")
+        self.assertIn('mkdir "$lock_dir"', text)
+        self.assertIn("rmdir", text)
+        res = subprocess.run(["bash", "-n", str(hook)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

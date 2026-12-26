@@ -431,5 +431,165 @@ class ApplyConfigTests(unittest.TestCase):
         self.assertIn("Number.isFinite(rawUsed) ? rawUsed : 0", app_src)
 
 
+class InfraHardeningBehaviorTests(unittest.TestCase):
+    def test_apply_systemd_read_failure_records_error_and_preserves_live_unit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_systemd = root / "repo" / "systemd"
+            repo_systemd.mkdir(parents=True)
+            unit = repo_systemd / "ai-config-sync.service"
+            unit.write_text("[Unit]\nDescription=ok\n", encoding="utf-8")
+            live_dir = root / "home" / ".config" / "systemd" / "user"
+            live_dir.mkdir(parents=True)
+            live_unit = live_dir / "ai-config-sync.service"
+            live_unit.write_text("[Unit]\nDescription=existing\n", encoding="utf-8")
+            tr = apply_config.Tracker(dry_run=False, no_backup=True)
+            with (
+                mock.patch.object(apply_config, "REPO_DIR", root / "repo"),
+                mock.patch.object(apply_config, "HOME", root / "home"),
+                mock.patch.object(apply_config, "read_text_safe", return_value=None),
+            ):
+                apply_config.apply_systemd(tr, enable=False)
+            self.assertTrue(tr.errors)
+            self.assertEqual(live_unit.read_text(encoding="utf-8"), "[Unit]\nDescription=existing\n")
+
+    def test_apply_opencode_error_branches_record_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo_oc = root / "repo" / "opencode"
+            repo_oc.mkdir(parents=True)
+            (repo_oc / "opencode.json.template").write_text('{"model": "opencode-go/beam-contributor"}\n', encoding="utf-8")
+            live_oc = root / "home" / ".config" / "opencode"
+            live_oc.mkdir(parents=True)
+            dst_json = live_oc / "opencode.json"
+
+            # 1) unreadable destination
+            dst_json.write_bytes(b"\xff\xfe")
+            tr_read = apply_config.Tracker(dry_run=False, no_backup=True)
+            with mock.patch.object(apply_config, "REPO_DIR", root / "repo"), mock.patch.object(apply_config, "HOME", root / "home"):
+                apply_config.apply_opencode(tr_read)
+            self.assertTrue(tr_read.errors)
+
+            # 2) malformed JSON
+            dst_json.write_text("{not valid json", encoding="utf-8")
+            tr_json = apply_config.Tracker(dry_run=False, no_backup=True)
+            with mock.patch.object(apply_config, "REPO_DIR", root / "repo"), mock.patch.object(apply_config, "HOME", root / "home"):
+                apply_config.apply_opencode(tr_json)
+            self.assertTrue(tr_json.errors)
+
+            # 3) non-dict top-level JSON
+            dst_json.write_text("[1, 2, 3]", encoding="utf-8")
+            tr_list = apply_config.Tracker(dry_run=False, no_backup=True)
+            with mock.patch.object(apply_config, "REPO_DIR", root / "repo"), mock.patch.object(apply_config, "HOME", root / "home"):
+                apply_config.apply_opencode(tr_list)
+            self.assertTrue(tr_list.errors)
+
+    def test_backup_once_atomic_and_refuses_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "cfg.txt"
+            target.write_text("v1", encoding="utf-8")
+            apply_config.backup_once(target, enabled=True)
+            bak = root / "cfg.txt.bak"
+            self.assertTrue(bak.is_file())
+            self.assertEqual(bak.read_text(encoding="utf-8"), "v1")
+
+            target.write_text("v2", encoding="utf-8")
+            apply_config.backup_once(target, enabled=True)
+            self.assertEqual(bak.read_text(encoding="utf-8"), "v1")
+
+            link = root / "link.txt"
+            link.symlink_to(target)
+            apply_config.backup_once(link, enabled=True)
+            self.assertFalse((root / "link.txt.bak").exists())
+
+    def test_atomic_replace_dir_restores_broken_symlink_on_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "a.txt").write_text("hi", encoding="utf-8")
+            dst = root / "dst"
+            dst.symlink_to(root / "nonexistent-target")
+            orig_replace = os.replace
+            calls = {"n": 0}
+
+            def flaky_replace(a, b):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise OSError("boom")
+                return orig_replace(a, b)
+
+            with mock.patch.object(os, "replace", side_effect=flaky_replace):
+                with self.assertRaises(OSError):
+                    apply_config._atomic_replace_dir(src, dst)
+            self.assertTrue(dst.is_symlink())
+            self.assertEqual(os.readlink(dst), str(root / "nonexistent-target"))
+
+    def test_tracker_write_refuses_unreadable_and_symlink_destinations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad = root / "binary.txt"
+            bad.write_bytes(b"\x80\x81\x82")
+            tr1 = apply_config.Tracker(dry_run=False, no_backup=True)
+            tr1.write(bad, "replacement")
+            self.assertTrue(tr1.errors)
+            self.assertEqual(bad.read_bytes(), b"\x80\x81\x82")
+
+            real = root / "real.txt"
+            real.write_text("orig", encoding="utf-8")
+            sym = root / "sym.txt"
+            sym.symlink_to(real)
+            tr2 = apply_config.Tracker(dry_run=False, no_backup=True)
+            tr2.write(sym, "new")
+            self.assertTrue(tr2.errors)
+            self.assertEqual(real.read_text(encoding="utf-8"), "orig")
+
+    def test_export_sync_new_secret_patterns_and_home_detection(self):
+        samples = {
+            "Stripe key": "sk_" + "live_" + "A" * 24,
+            "SendGrid key": "SG." + "a" * 22 + "." + "b" * 22,
+            "Slack webhook": "https://hooks." + "slack.com/services/T123456/B123456/abcdef123456",
+            "Discord webhook": "https://discord" + ".com/api/webhooks/123456789012345678/abcdef_123456",
+            "Telegram bot token": "123456789:" + "A" * 35,
+        }
+        for label, value in samples.items():
+            hits = export_sync.scan_text("sample.txt", value, set())
+            self.assertTrue(any(label in h for h in hits), (label, hits))
+
+        fake_home = Path("/home/alice")
+        with (
+            mock.patch.object(export_sync, "HOME", fake_home),
+            mock.patch.object(export_sync, "HOME_STR", "/home/alice"),
+        ):
+            self.assertTrue(export_sync.scan_text("a.json", '{"p": "\\/home\\/alice\\/x"}', set()))
+            self.assertTrue(export_sync.scan_text("b.txt", "see /home/alice/notes", set()))
+            self.assertEqual(export_sync.scan_text("c.txt", "see /home/alice2/notes", set()), [])
+
+    def test_export_sync_dry_run_flags_non_exec_file_left_0755(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "notes.txt"
+            target.write_text("hello\n", encoding="utf-8")
+            target.chmod(0o755)
+            with (
+                mock.patch.object(export_sync, "REPO_DIR", root),
+                mock.patch.object(export_sync, "MIRRORED_DIRS", ()),
+            ):
+                changes = export_sync.compute_dry_run_changes({"notes.txt": ("hello\n", False)})
+            self.assertEqual(changes, ["M  notes.txt"])
+
+    def test_bin_wrappers_smoke(self):
+        repo_root = Path(__file__).resolve().parent.parent
+        for name in ("bg-build", "bench-run"):
+            script = repo_root / "bin" / name
+            self.assertTrue(script.is_file(), f"missing {script}")
+            self.assertTrue(os.access(script, os.X_OK), f"not executable: {script}")
+            syntax = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True, check=False)
+            self.assertEqual(syntax.returncode, 0, syntax.stderr)
+            empty = subprocess.run([str(script)], capture_output=True, text=True, check=False)
+            self.assertNotEqual(empty.returncode, 0, f"{name} should fail on empty args")
+
+
 if __name__ == "__main__":
     unittest.main()

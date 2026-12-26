@@ -25,6 +25,12 @@ if command -v flock >/dev/null 2>&1; then
         "$cg_bin" sync --quiet "$repo_root" >/dev/null 2>&1 || true
     ) 9>"$lock_file" </dev/null >/dev/null 2>&1 &
 else
-    nohup "$cg_bin" sync --quiet "$repo_root" </dev/null >/dev/null 2>&1 &
+    lock_dir="${lock_file}.d"
+    if mkdir "$lock_dir" 2>/dev/null; then
+        (
+            trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
+            "$cg_bin" sync --quiet "$repo_root" >/dev/null 2>&1 || true
+        ) </dev/null >/dev/null 2>&1 &
+    fi
 fi
 exit 0

@@ -91,6 +91,57 @@ class VerifyStackOpencodeModelInvariantTests(unittest.TestCase):
         for role in ("fast", "explore", "compaction", "summarizer", "vision", "uncensored"):
             self.assertFalse(any(f"agents.{role}.model=" in err for err in errors), errors)
 
+    def test_unknown_agent_role_rejects_metered_and_allows_renewing_free(self) -> None:
+        oc = _base_config()
+        oc["agents"]["custom_role"] = {"model": "openrouter/anthropic/claude-haiku-5.5"}
+        errors = verify_stack.opencode_model_invariant_errors(policy, oc)
+        self.assertTrue(any("agents.custom_role.model=" in err for err in errors), errors)
+
+        oc["agents"]["custom_role"] = {"model": "opencode-go/beam-contributor"}
+        self.assertEqual(verify_stack.opencode_model_invariant_errors(policy, oc), [])
+
+    def test_empty_dynamic_routes_json_fails_live_config_check(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            fr_dir = fake_home / ".gemini" / "config" / "free-router"
+            fr_dir.mkdir(parents=True)
+            (fake_home / ".gemini" / "config" / "free-router.env").write_text(
+                "OPENCODE_PRIMARY_MODELS=opencode-go/beam-contributor\n",
+                encoding="utf-8",
+            )
+            (fr_dir / "dynamic-routes.json").write_text("{}", encoding="utf-8")
+            with mock.patch.object(verify_stack, "HOME", fake_home):
+                result = verify_stack.check_live_config(policy, None)
+            self.assertEqual(result.status, "FAIL")
+            self.assertTrue(any("free_routes missing or empty" in e for e in result.errors), result.errors)
+            self.assertTrue(
+                any("builtin_agent_defaults missing or empty" in e for e in result.errors),
+                result.errors,
+            )
+
+    def test_systemctl_timeout_is_caught_into_errors(self) -> None:
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            with (
+                mock.patch.object(verify_stack, "HOME", fake_home),
+                mock.patch.object(verify_stack.shutil, "which", return_value="/usr/bin/systemctl"),
+                mock.patch.object(
+                    verify_stack.subprocess,
+                    "run",
+                    side_effect=subprocess.TimeoutExpired(cmd=["systemctl"], timeout=10),
+                ),
+            ):
+                result = verify_stack.check_security_and_timers()
+            self.assertEqual(result.status, "FAIL")
+            self.assertTrue(any("timed out" in e for e in result.errors), result.errors)
+
 
 if __name__ == "__main__":
     unittest.main()

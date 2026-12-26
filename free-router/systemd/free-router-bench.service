@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash -lc 'umask 077; LOG=%h/.gemini/config/free-router/bench.log; if [ -x %h/.local/bin/bench-run ]; then %h/.local/bin/bench-run %h/.local/bin/free-router maintain --full --max-qualify 6 --notify >> "$LOG" 2>&1; else %h/.local/bin/free-router maintain --full --max-qualify 6 --notify >> "$LOG" 2>&1; fi; rc=$?; tail -n 2500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; chmod 600 "$LOG"; exit $rc'
+ExecStart=/bin/bash -lc 'umask 077; LOG=%h/.gemini/config/free-router/bench.log; LOCK=%h/.gemini/config/free-router/.bench.log.lock; if [ -x %h/.local/bin/bench-run ]; then %h/.local/bin/bench-run %h/.local/bin/free-router maintain --full --max-qualify 6 --notify >> "$LOG" 2>&1; else %h/.local/bin/free-router maintain --full --max-qualify 6 --notify >> "$LOG" 2>&1; fi; rc=$?; ( flock -x -w 30 9 && tail -n 2500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG" && chmod 600 "$LOG" ) 9>"$LOCK"; exit $rc'
 Nice=15
 IOSchedulingClass=idle
 TimeoutStartSec=1800

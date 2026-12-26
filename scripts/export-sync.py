@@ -77,6 +77,11 @@ HARD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("Unredacted DSH Go account ID", re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")),
     ("Private key block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |)?PRIVATE KEY-----")),
     ("Bearer literal", re.compile(r"Bearer\s+[A-Za-z0-9._-]{24,}")),
+    ("Stripe key", re.compile(r"\b(?:sk|rk)_live_[0-9A-Za-z]{20,}")),
+    ("SendGrid key", re.compile(r"\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}")),
+    ("Slack webhook", re.compile(r"https://hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+")),
+    ("Discord webhook", re.compile(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\d+/[A-Za-z0-9_-]+")),
+    ("Telegram bot token", re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b")),
     ("Basic-auth URL", re.compile(r"https?://[^/\s:@]+:[^/\s@]+@")),
 ]
 
@@ -508,6 +513,14 @@ def write_if_changed(dst: Path, content: str, executable: bool = False) -> bool:
             fd = -1
             os.replace(tmp_path, dst)
             tmp_path = None
+            try:
+                dir_fd = os.open(str(dst.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
         finally:
             if fd >= 0:
                 os.close(fd)
@@ -743,7 +756,8 @@ def compute_dry_run_changes(plan: dict[str, tuple[str, bool]]) -> list[str]:
         except OSError:
             changes.append(f"M  {rel}")
             continue
-        if current != content or (is_exec and (dst.stat().st_mode & 0o777) != 0o755):
+        expected_mode = 0o755 if is_exec else 0o644
+        if current != content or (dst.stat().st_mode & 0o777) != expected_mode:
             changes.append(f"M  {rel}")
 
     for dst_rel_dir, _, _ in MIRRORED_DIRS:
@@ -795,8 +809,15 @@ def scan_text(rel: str, text: str, live_secrets: set[str]) -> list[str]:
             findings.append(f"{rel}: LIVE LOCAL SECRET MATCHED (len={len(secret)})")
 
     # 2) Personal home path check (NEVER exempted, including export-sync.py)
-    if HOME_STR in text:
+    escaped_home = HOME_STR.replace("/", r"\/")
+    home_boundary = r"(?=[/\\\s\"'`,;:\)]|$)"
+    if re.search(rf"{re.escape(HOME_STR)}{home_boundary}", text) or (
+        escaped_home != HOME_STR and re.search(rf"{re.escape(escaped_home)}{home_boundary}", text)
+    ):
         findings.append(f"{rel}: contains hardcoded personal path '{HOME_STR}'")
+    elif HOME_STR.startswith("/home/") and HOME.name:
+        if re.search(rf"/home/{re.escape(HOME.name)}{home_boundary}", text):
+            findings.append(f"{rel}: contains hardcoded personal path '/home/{HOME.name}'")
 
     # 3) High-confidence secret regexes (only regex-pattern literal lines in allowlisted file skipped)
     regex_text = _mask_self_regex_defs(rel, text)

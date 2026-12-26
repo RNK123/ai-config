@@ -358,29 +358,27 @@ def opencode_model_invariant_errors(policy: Any, oc: dict) -> list[str]:
         if policy.provider_cost_bucket(model_str) != policy.BUCKET_RENEWING_FREE:
             errors.append(f"opencode.json model={model_str} bucket != BUCKET_RENEWING_FREE")
     agents = oc.get("agents") if isinstance(oc.get("agents"), dict) else {}
-    for role in NON_HEAVY_AGENTS:
-        cfg = agents.get(role)
-        if isinstance(cfg, dict) and isinstance(cfg.get("model"), str) and cfg["model"]:
-            model_str = cfg["model"]
-            if policy.provider_cost_bucket(model_str) != policy.BUCKET_RENEWING_FREE:
-                errors.append(
-                    f"opencode.json agents.{role}.model={model_str} bucket != BUCKET_RENEWING_FREE"
-                )
-    for role in HIGH_STAKES_METERED_AGENTS:
-        cfg = agents.get(role)
-        if isinstance(cfg, dict) and isinstance(cfg.get("model"), str) and cfg["model"]:
-            model_str = cfg["model"]
+    for role, cfg in agents.items():
+        if not isinstance(cfg, dict) or not isinstance(cfg.get("model"), str) or not cfg["model"]:
+            continue
+        model_str = cfg["model"]
+        if role in HIGH_STAKES_METERED_AGENTS:
             if not _high_stakes_model_ok(policy, model_str):
                 errors.append(
                     f"opencode.json agents.{role}.model={model_str} "
                     "must be opencode-go/* or BUCKET_RENEWING_FREE"
                 )
+        elif policy.provider_cost_bucket(model_str) != policy.BUCKET_RENEWING_FREE:
+            errors.append(
+                f"opencode.json agents.{role}.model={model_str} bucket != BUCKET_RENEWING_FREE"
+            )
     return errors
 
 
 def check_live_config(policy: Any, quota: Any) -> CheckResult:
     name = "live_config_invariants"
     errors: list[str] = []
+    q_snap: Any = None
     # --- free-router.env: primaries must not contain metered opencode-go
     env_path = HOME / ".gemini/config/free-router.env"
     if not env_path.is_file():
@@ -483,13 +481,15 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
     if not dr_path.is_file():
         errors.append(f"missing dynamic-routes.json: {dr_path}")
     else:
+        dr: dict[str, Any] | None = None
         try:
-            dr = json.loads(_read_text(dr_path))
-            if not isinstance(dr, dict):
+            parsed_dr = json.loads(_read_text(dr_path))
+            if not isinstance(parsed_dr, dict):
                 raise ValueError("top level is not an object")
+            dr = parsed_dr
         except Exception as exc:
-            errors.append(f"dynamic-routes.json corrupt/unparseable: {exc}"); dr = {}
-        if dr:
+            errors.append(f"dynamic-routes.json corrupt/unparseable: {exc}")
+        if dr is not None:
             free_routes = dr.get("free_routes")
             if not isinstance(free_routes, list) or not free_routes:
                 errors.append("dynamic-routes.json: free_routes missing or empty")
@@ -629,12 +629,48 @@ def check_cross_layer() -> CheckResult:
             errors.append(r"rule-guard-shell.mjs must NOT hardcode free-router\.env in builder/assignment")
     fr_boot = _parse_boot_sec(REPO_DIR / "free-router/systemd/free-router-sync.timer")
     ai_boot = _parse_boot_sec(REPO_DIR / "systemd/ai-config-sync.timer")
+    bench_timer_path = REPO_DIR / "free-router/systemd/free-router-bench.timer"
     if fr_boot is None:
         errors.append("free-router-sync.timer OnBootSec missing/unparseable")
     if ai_boot is None:
         errors.append("ai-config-sync.timer OnBootSec missing/unparseable")
     if fr_boot is not None and ai_boot is not None and (ai_boot - fr_boot) < 900:
         errors.append(f"timer stagger <900s: ai={ai_boot}s free-router={fr_boot}s diff={ai_boot-fr_boot}s")
+    if not bench_timer_path.is_file():
+        errors.append("free-router-bench.timer missing")
+    else:
+        bench_text = _read_text(bench_timer_path)
+        bench_boot = _parse_boot_sec(bench_timer_path)
+        if bench_boot is not None:
+            for label, other in (("free-router-sync", fr_boot), ("ai-config-sync", ai_boot)):
+                if other is not None and abs(bench_boot - other) < 900:
+                    errors.append(f"timer stagger <900s: bench={bench_boot}s {label}={other}s diff={abs(bench_boot-other)}s")
+        cal_match = re.search(r"^\s*OnCalendar\s*=\s*(.+)$", bench_text, re.M)
+        if not cal_match:
+            errors.append("free-router-bench.timer OnCalendar missing/unparseable")
+        else:
+            time_match = re.search(r"(\d{2}):(\d{2})(?::\d{2})?\s*$", cal_match.group(1))
+            if not time_match:
+                errors.append(f"free-router-bench.timer OnCalendar time unparseable: {cal_match.group(1).strip()}")
+            else:
+                bench_min = int(time_match.group(1)) * 60 + int(time_match.group(2))
+                for tname, tpath in (
+                    ("free-router-sync", REPO_DIR / "free-router/systemd/free-router-sync.timer"),
+                    ("ai-config-sync", REPO_DIR / "systemd/ai-config-sync.timer"),
+                ):
+                    if not tpath.is_file():
+                        continue
+                    om = re.search(r"^\s*OnCalendar\s*=.*?([0-9,]+):(\d{2})(?::\d{2})?\s*$", _read_text(tpath), re.M)
+                    if om:
+                        target_m = int(om.group(2))
+                        for h_str in om.group(1).split(","):
+                            if h_str.isdigit():
+                                other_min = int(h_str) * 60 + target_m
+                                diff = min(abs(bench_min - other_min), 1440 - abs(bench_min - other_min))
+                                if diff < 15:
+                                    errors.append(
+                                        f"timer OnCalendar stagger <15m: free-router-bench vs {tname} (diff={diff}m)"
+                                    )
     # opencode template agents vs routes.ts BUILTIN_AGENT_DEFAULTS
     tmpl_raw = req("opencode/opencode.json.template")
     routes = req("opencode/plugins/subagent-model-guard/routes.ts")
@@ -892,8 +928,9 @@ def check_live_ping(enabled: bool, policy: Any | None) -> CheckResult:
         return _fail(name, [f"live renewing-free ping failed: {exc}"])
 
     errors: list[str] = []
-    if not str(text or "").strip():
-        errors.append(f"empty reply from {model_used}")
+    normalized_reply = str(text or "").strip().rstrip(".!").upper()
+    if normalized_reply != "OK":
+        errors.append(f"unexpected reply from {model_used}: {str(text or '').strip()!r} (expected OK)")
     if policy.provider_cost_bucket(str(model_used)) != policy.BUCKET_RENEWING_FREE:
         errors.append(f"ping routed to non-renewing-free model: {model_used}")
 
@@ -932,27 +969,43 @@ def check_security_and_timers() -> CheckResult:
             continue
         checked_files += 1
         mode = path.stat().st_mode & 0o777
-        if mode & 0o077:
-            errors.append(f"overly permissive mode {oct(mode)} on {path} (expected 0o600)")
+        if mode not in (0o600, 0o400):
+            errors.append(f"overly permissive mode {oct(mode)} on {path} (expected 0o600 or 0o400)")
 
     timers = ("free-router-sync.timer", "free-router-bench.timer", "ai-config-sync.timer")
     timer_note = "timers skipped (no systemd user bus)"
     systemctl = shutil.which("systemctl")
     if systemctl:
-        probe = subprocess.run([systemctl, "--user", "is-system-running"], capture_output=True, text=True, check=False)
-        bus_ok = probe.returncode == 0 or probe.stdout.strip() in {"running", "degraded", "starting"}
+        try:
+            probe = subprocess.run(
+                [systemctl, "--user", "is-system-running"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            bus_ok = probe.returncode == 0 or probe.stdout.strip() in {"running", "degraded", "starting"}
+        except subprocess.TimeoutExpired:
+            errors.append("systemctl --user is-system-running timed out after 10s")
+            timer_note = "timers skipped (systemctl timeout)"
+            bus_ok = False
         if bus_ok:
             enabled_count = 0
             for timer in timers:
                 unit_file = HOME / ".config" / "systemd" / "user" / timer
                 if not unit_file.is_file():
                     continue
-                res = subprocess.run(
-                    [systemctl, "--user", "is-enabled", timer],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
+                try:
+                    res = subprocess.run(
+                        [systemctl, "--user", "is-enabled", timer],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=10,
+                    )
+                except subprocess.TimeoutExpired:
+                    errors.append(f"systemctl --user is-enabled {timer} timed out after 10s")
+                    continue
                 state = (res.stdout or res.stderr or "").strip()
                 if res.returncode != 0 or state != "enabled":
                     errors.append(f"systemd user timer not enabled: {timer} (state={state or 'unknown'})")

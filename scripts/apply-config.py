@@ -122,6 +122,18 @@ def read_text_safe(path: Path) -> str | None:
         return None
 
 
+def _fsync_dir(directory: Path) -> None:
+    """Best-effort fsync of a parent directory after os.replace for rename durability."""
+    try:
+        dir_fd = os.open(str(directory), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
 def write_file(path: Path, content: str, *, executable: bool = False, mode: int | None = None) -> None:
     """Atomically write UTF-8 text via a sibling temp file with exact permissions from creation."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -151,6 +163,7 @@ def write_file(path: Path, content: str, *, executable: bool = False, mode: int 
         fd = -1
         os.replace(tmp_path, path)
         tmp_path = None
+        _fsync_dir(path.parent)
     finally:
         if fd >= 0:
             os.close(fd)
@@ -162,28 +175,103 @@ def write_file(path: Path, content: str, *, executable: bool = False, mode: int 
 
 
 def backup_once(path: Path, *, enabled: bool) -> None:
-    """Create ``<path>.bak`` once before modifying an existing file."""
-    if not enabled or not path.is_file():
+    """Create ``<path>.bak`` once before modifying an existing regular non-symlink file."""
+    if not enabled:
+        return
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISREG(st.st_mode):
         return
     bak = path.with_name(path.name + ".bak")
-    if not bak.exists():
-        shutil.copy2(path, bak)
+    src_fd = -1
+    dst_fd = -1
+    try:
+        src_fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        dst_fd = os.open(
+            str(bak),
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
+            stat.S_IMODE(st.st_mode),
+        )
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                written = os.write(dst_fd, view)
+                view = view[written:]
+        os.fsync(dst_fd)
+    except FileExistsError:
+        return
+    except OSError:
+        return
+    finally:
+        if src_fd >= 0:
+            os.close(src_fd)
+        if dst_fd >= 0:
+            os.close(dst_fd)
+    _fsync_dir(bak.parent)
 
 
 def copy_file_preserve(src: Path, dst: Path, *, executable: bool = False) -> None:
-    """Copy a file, preserving the executable bit (or forcing it)."""
+    """Atomically copy a regular file via sibling temp file, preserving/forcing exec bit."""
+    st = os.lstat(src)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(f"refusing to copy non-regular file or symlink: {src}")
     dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
-    if executable:
-        dst.chmod(0o755)
-    else:
-        st = src.stat()
-        if st.st_mode & stat.S_IXUSR:
-            dst.chmod(dst.stat().st_mode | stat.S_IXUSR)
+    target_mode = 0o755 if executable else stat.S_IMODE(st.st_mode)
+    if not executable and (st.st_mode & stat.S_IXUSR):
+        target_mode |= stat.S_IXUSR
+    src_fd = -1
+    tmp_fd = -1
+    tmp_path: Path | None = None
+    try:
+        src_fd = os.open(str(src), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        for _ in range(16):
+            candidate = dst.parent / f".{dst.name}.tmp.{os.getpid()}.{os.urandom(6).hex()}"
+            try:
+                tmp_fd = os.open(
+                    str(candidate),
+                    os.O_CREAT | os.O_WRONLY | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                    target_mode,
+                )
+                tmp_path = candidate
+                break
+            except FileExistsError:
+                continue
+        if tmp_fd < 0 or tmp_path is None:
+            raise RuntimeError(f"failed to create unique temp file for {dst}")
+        os.fchmod(tmp_fd, target_mode)
+        while True:
+            chunk = os.read(src_fd, 65536)
+            if not chunk:
+                break
+            view = memoryview(chunk)
+            while view:
+                written = os.write(tmp_fd, view)
+                view = view[written:]
+        os.fsync(tmp_fd)
+        os.close(tmp_fd)
+        tmp_fd = -1
+        os.replace(tmp_path, dst)
+        tmp_path = None
+        _fsync_dir(dst.parent)
+    finally:
+        if src_fd >= 0:
+            os.close(src_fd)
+        if tmp_fd >= 0:
+            os.close(tmp_fd)
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def files_identical(a: Path, b: Path) -> bool:
-    if not a.is_file() or not b.is_file():
+    if a.is_symlink() or b.is_symlink() or not a.is_file() or not b.is_file():
         return False
     try:
         return a.read_bytes() == b.read_bytes()
@@ -273,11 +361,17 @@ class Tracker:
 
     def write(self, path: Path, content: str, *, executable: bool = False, mode: int | None = None) -> None:
         """Write a text file atomically with backup + dry-run + mode-drift reporting."""
+        if path.is_symlink():
+            self.record_error(f"refusing to write through symlink: {path}")
+            return
         exists = path.is_file()
         target_mode = mode if mode is not None else (0o755 if executable else 0o644)
         if exists:
             current = read_text_safe(path)
-            if current is not None and current == content:
+            if current is None:
+                self.record_error(f"failed to read {path}; refusing to overwrite.")
+                return
+            if current == content:
                 try:
                     actual_mode = stat.S_IMODE(path.stat().st_mode)
                 except OSError:
@@ -610,7 +704,7 @@ def _atomic_replace_dir(src_dir: Path, dst_dir: Path) -> None:
         try:
             os.replace(staging, dst_dir)
         except Exception:
-            if moved_old and backup.exists():
+            if moved_old and (backup.exists() or backup.is_symlink()):
                 os.replace(backup, dst_dir)
             raise
         if moved_old:
@@ -1179,25 +1273,19 @@ def apply_opencode(tr: Tracker, *, force_templates: bool = False) -> None:
             if dst_json.is_file():
                 raw_local = read_text_safe(dst_json)
                 if raw_local is None:
-                    print(f"{tr.prefix}[ERROR] failed to read {dst_json}; refusing to overwrite.", file=sys.stderr)
+                    tr.record_error(f"failed to read {dst_json}; refusing to overwrite.")
                     local = None
                 else:
                     try:
                         parsed = json.loads(raw_local)
                     except json.JSONDecodeError as exc:
-                        print(
-                            f"{tr.prefix}[ERROR] malformed JSON in {dst_json} ({exc}); refusing to overwrite.",
-                            file=sys.stderr,
-                        )
+                        tr.record_error(f"malformed JSON in {dst_json} ({exc}); refusing to overwrite.")
                         local = None
                     else:
                         if isinstance(parsed, dict):
                             local = parsed
                         else:
-                            print(
-                                f"{tr.prefix}[ERROR] expected JSON object in {dst_json}; refusing to overwrite.",
-                                file=sys.stderr,
-                            )
+                            tr.record_error(f"expected JSON object in {dst_json}; refusing to overwrite.")
                             local = None
 
             if local is not None:
@@ -1366,7 +1454,7 @@ def apply_bin(tr: Tracker) -> None:
     dst_dir = HOME / ".local/bin"
     for name in ("bg-build", "bench-run", "ai-config-sync", "ai-config-verify"):
         src = src_dir / name
-        if src.is_file():
+        if src.is_file() and not src.is_symlink():
             tr.copy(src, dst_dir / name, executable=True)
 
 
@@ -1386,9 +1474,13 @@ def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
         if not src_dir.is_dir():
             continue
         for unit in sorted(src_dir.glob(pattern)):
-            if unit.suffix in (".service", ".timer") and unit.is_file():
+            if unit.suffix in (".service", ".timer") and unit.is_file() and not unit.is_symlink():
                 # Preserve %h systemd specifier; expand $HOME if present
-                content = expand_home(read_text_safe(unit) or "")
+                raw = read_text_safe(unit)
+                if raw is None:
+                    tr.record_error(f"failed to read systemd unit {unit}; refusing to overwrite.")
+                    continue
+                content = expand_home(raw)
                 tr.write(dst_dir / unit.name, content)
                 if unit.suffix == ".timer":
                     installed_timers.append(unit.name)
