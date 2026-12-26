@@ -1134,6 +1134,9 @@ def sync_opencode_token_windows(
     providers |= _configured_token_window_providers(cfg)
     buckets_by_prov = collect_opencode_token_buckets(db_path=db_path, providers=providers, now=ts)
     with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
+        locked_last_sync = float(data.get("opencode_usage_synced_at") or 0.0)
+        if not force and locked_last_sync > 0.0 and (ts - locked_last_sync) < OPENCODE_USAGE_SYNC_TTL_S:
+            return dict(data)
         tw = data.setdefault("token_windows", {})
         for prov in sorted(providers):
             if not prov:
@@ -1807,8 +1810,24 @@ def get_provider_pacing(
                 and float((go.get(wname) or {}).get("reset_ts") or 0.0) <= ts
                 for wname in ("rolling", "weekly", "monthly")
             )
-            if mode in ("burn_heavy", "burn") and any_window_reset:
-                return _apply_peak({**default, "reason": "window reset since snapshot"})
+            if mode in ("burn_heavy", "burn"):
+                reason_l = reason.lower()
+                if reason_l.startswith(("monthly", "last week")):
+                    relevant_windows = ("monthly",)
+                elif reason_l.startswith("weekly"):
+                    relevant_windows = ("weekly", "monthly")
+                elif reason_l.startswith("rolling"):
+                    relevant_windows = ("rolling", "weekly", "monthly")
+                else:
+                    relevant_windows = ("weekly", "monthly")
+                relevant_reset = any(
+                    isinstance(go.get(wname), dict)
+                    and float((go.get(wname) or {}).get("reset_ts") or 0.0) > 0.0
+                    and float((go.get(wname) or {}).get("reset_ts") or 0.0) <= ts
+                    for wname in relevant_windows
+                )
+                if relevant_reset:
+                    return _apply_peak({**default, "reason": "window reset since snapshot"})
             if mode == "burn_heavy":
                 return _apply_peak({
                     **default,

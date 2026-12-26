@@ -938,7 +938,7 @@ def try_claim_candidate(
     hard_rpd_caps = _hard_rpd_caps(cfg)
     prov = provider_from_label(label)
     if quota_snapshot is None and state_path == STATE_PATH:
-        q_snap = quota_tracker.get_quota_snapshot(cfg, refresh_async=False)
+        q_snap = quota_tracker.get_quota_snapshot(cfg, refresh_async=True)
     else:
         q_snap = quota_snapshot
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):

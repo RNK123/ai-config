@@ -118,7 +118,7 @@ const SUBAGENT_MCP_FOOTER =
   '- Tier 0 (`free-router` MCP, $0 quota — maximize usage without lowering quality):\n' +
   '  • `free_analyze_files` BEFORE reading >180L files/logs, large command/test/diff outputs, >=2 files >120L, or 3+ consecutive file reads (targeted slices <=160L after).\n' +
   '  • `free_write_draft` for new files >45L (tests/docs/scripts) or >75L (general), and test-file edits >45L.\n' +
-  '  • Multi-file edits (>=3 files & >150L, or >=4 files & >=80L): CLI `~/.local/bin/free-router agent` (no 3-min MCP cap) or `free_agent_task` with `background:true` + `free_agent_status`; review `git diff` + verify.\n' +
+  '  • Multi-file edits (>=3 files & >150L, or >=4 files & >=80L): sync `free_agent_task` is capped at ~160s — use `background:true` + `free_agent_status` or CLI `~/.local/bin/free-router agent` (no 3-min MCP cap) for >2 min work; review `git diff` + verify.\n' +
   '  • `free_ask` for first-pass reviews, second opinions, and long synthesis.\n' +
   '- CodeGraph: call `codegraph_explore` BEFORE grep/find/read_file when `.codegraph/` exists.\n' +
   '- Builds/tests: wrap heavy builds/tests with `~/.local/bin/bg-build` (`-j4`) and benchmarks with `~/.local/bin/bench-run`.';

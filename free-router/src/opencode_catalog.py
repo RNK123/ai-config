@@ -276,48 +276,65 @@ def refresh_opencode_catalog(*, force: bool = False, timeout: int = 12, cache_pa
     cache_path = _resolve_catalog_path(cache_path)
     fetch = fetcher or _fetch_default
     existing = load_opencode_catalog(cache_path)
-    if not force and existing:
-        fetched_at = existing.get("fetched_at", 0)
-        if isinstance(fetched_at, (int, float)) and time.time() - fetched_at < CATALOG_TTL_S:
-            return existing
+    now = time.time()
+    prev_fetched_at = existing.get("fetched_at", 0.0) if isinstance(existing, dict) else 0.0
+    prev_fetched_ts = float(prev_fetched_at) if isinstance(prev_fetched_at, (int, float)) else 0.0
+    go_fetched_raw = existing.get("go_fetched_at", prev_fetched_ts) if isinstance(existing, dict) else 0.0
+    zen_fetched_raw = existing.get("zen_fetched_at", prev_fetched_ts) if isinstance(existing, dict) else 0.0
+    go_fetched_at = float(go_fetched_raw) if isinstance(go_fetched_raw, (int, float)) else 0.0
+    zen_fetched_at = float(zen_fetched_raw) if isinstance(zen_fetched_raw, (int, float)) else 0.0
+    go_fresh = bool(existing) and go_fetched_at > 0.0 and (now - go_fetched_at) < CATALOG_TTL_S
+    zen_fresh = bool(existing) and zen_fetched_at > 0.0 and (now - zen_fetched_at) < CATALOG_TTL_S
+    if not force and go_fresh and zen_fresh:
+        return existing
     go_models = dict(existing.get("go_models") or {}) if isinstance(existing, dict) else {}
     zen_models = dict(existing.get("zen_free_models") or {}) if isinstance(existing, dict) else {}
-    any_ok = False
+    go_ok = False
+    zen_ok = False
     # go
-    try:
-        go_raw = fetch(GO_MODELS_URL, timeout)
-        go_list = go_raw.get("data") if isinstance(go_raw, dict) else go_raw
-        if isinstance(go_list, list):
-            new_go = {}
-            for r in go_list:
-                c = classify_go_model(r)
-                if c:
-                    new_go[c["id"]] = c
-            if new_go:
-                go_models = new_go
-                any_ok = True
-    except Exception as exc:
-        print(f"[free-router] WARN: failed to fetch opencode-go catalog: {exc}", file=sys.stderr)
+    if force or not go_fresh:
+        try:
+            go_raw = fetch(GO_MODELS_URL, timeout)
+            go_list = go_raw.get("data") if isinstance(go_raw, dict) else go_raw
+            if isinstance(go_list, list):
+                new_go = {}
+                for r in go_list:
+                    c = classify_go_model(r)
+                    if c:
+                        new_go[c["id"]] = c
+                if new_go:
+                    go_models = new_go
+                    go_fetched_at = now
+                    go_ok = True
+        except Exception as exc:
+            print(f"[free-router] WARN: failed to fetch opencode-go catalog: {exc}", file=sys.stderr)
     # zen
-    try:
-        zen_raw = fetch(ZEN_MODELS_URL, timeout)
-        zen_list = zen_raw.get("data") if isinstance(zen_raw, dict) else zen_raw
-        if isinstance(zen_list, list):
-            new_zen = {}
-            for r in zen_list:
-                c = classify_zen_free_model(r)
-                if c:
-                    new_zen[c["id"]] = c
-            if new_zen:
-                zen_models = new_zen
-                any_ok = True
-    except Exception as exc:
-        print(f"[free-router] WARN: failed to fetch opencode zen catalog: {exc}", file=sys.stderr)
+    if force or not zen_fresh:
+        try:
+            zen_raw = fetch(ZEN_MODELS_URL, timeout)
+            zen_list = zen_raw.get("data") if isinstance(zen_raw, dict) else zen_raw
+            if isinstance(zen_list, list):
+                new_zen = {}
+                for r in zen_list:
+                    c = classify_zen_free_model(r)
+                    if c:
+                        new_zen[c["id"]] = c
+                if new_zen:
+                    zen_models = new_zen
+                    zen_fetched_at = now
+                    zen_ok = True
+        except Exception as exc:
+            print(f"[free-router] WARN: failed to fetch opencode zen catalog: {exc}", file=sys.stderr)
+    any_ok = go_ok or zen_ok
     if not any_ok and existing:
         return existing
+    all_fresh_now = (go_ok or (not force and go_fresh)) and (zen_ok or (not force and zen_fresh))
+    fetched_at = now if all_fresh_now else (prev_fetched_ts if existing else 0.0)
     payload = {
         "version": 1,
-        "fetched_at": time.time() if any_ok else 0.0,
+        "fetched_at": fetched_at,
+        "go_fetched_at": go_fetched_at,
+        "zen_fetched_at": zen_fetched_at,
         "go_models": go_models,
         "zen_free_models": zen_models,
     }

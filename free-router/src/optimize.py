@@ -734,7 +734,10 @@ def optimize_configs(
     if not profiles:
         return []
 
-    opencode_data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+    try:
+        opencode_data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
     cordis_docs = yaml.safe_load(CORDIS_YML.read_text(encoding="utf-8")) if (yaml and CORDIS_YML.exists()) else []
     live_zen = zen_models if zen_models is not None else ds_qualify.list_opencode_free_models()
     # Allow Zen models that are already configured in env/opencode.json OR passed live qualification (>=75%)

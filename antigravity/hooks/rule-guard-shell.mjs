@@ -1120,7 +1120,7 @@ export function inspectShellWriteBypass(cmdLine, cwd = process.cwd()) {
 }
 
 export function extractVerifiedCliToolUsage(cmdLine, cwd = process.cwd()) {
-  const result = { analyzePaths: [], draftPaths: [], usedAgent: false, usedCodegraph: false };
+  const result = { analyzePaths: [], draftPaths: [], usedAgent: false, usedAskDiff: false, usedCodegraph: false };
   if (typeof cmdLine !== 'string' || !cmdLine.trim()) return result;
   const { commandWithoutBodies } = extractHeredocs(cmdLine);
 
@@ -1201,6 +1201,14 @@ export function extractVerifiedCliToolUsage(cmdLine, cwd = process.cwd()) {
           }
         } else if (sub === 'agent') {
           result.usedAgent = true;
+        } else if (sub === 'ask') {
+          for (let i = 0; i < subArgs.length; i += 1) {
+            const tok = subArgs[i];
+            if (tok === '--diff' || tok === '--diff-range' || tok.startsWith('--diff-range=')) {
+              result.usedAskDiff = true;
+              break;
+            }
+          }
         }
       } else if (bin === 'codegraph' && rest[0] === 'explore') {
         const query = rest.slice(1).find((t) => t && !t.startsWith('-'));

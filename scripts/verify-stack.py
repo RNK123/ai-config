@@ -7,6 +7,7 @@ Never prints raw contents of protected secret files.
 from __future__ import annotations
 
 import argparse
+import ast
 import importlib.machinery
 import importlib.util
 import json
@@ -1022,6 +1023,64 @@ def check_security_and_timers() -> CheckResult:
 # CLI entrypoint
 # ---------------------------------------------------------------------------
 
+
+def check_mcp_schema_parity() -> CheckResult:
+    """Verify MCP tool literals referenced in rule-guard.mjs match server.py TOOLS (AST-only)."""
+    server_path = REPO_DIR / "free-router" / "src" / "server.py"
+    guard_path = REPO_DIR / "antigravity" / "hooks" / "rule-guard.mjs"
+    errors: list[str] = []
+    if not server_path.is_file():
+        return CheckResult("mcp_schema_parity", "FAIL", "missing server.py", [f"Missing {server_path}"])
+    if not guard_path.is_file():
+        return CheckResult("mcp_schema_parity", "FAIL", "missing rule-guard.mjs", [f"Missing {guard_path}"])
+    try:
+        tree = ast.parse(server_path.read_text(encoding="utf-8"), filename=str(server_path))
+    except (OSError, SyntaxError) as exc:
+        return CheckResult("mcp_schema_parity", "FAIL", "failed to parse server.py", [str(exc)])
+
+    schema_tools: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "TOOLS" for t in node.targets) and isinstance(node.value, ast.List):
+                for elt in node.value.elts:
+                    if isinstance(elt, ast.Dict):
+                        for k, v in zip(elt.keys, elt.values):
+                            if isinstance(k, ast.Constant) and k.value == "name" and isinstance(v, ast.Constant) and isinstance(v.value, str):
+                                schema_tools.add(v.value)
+    if not schema_tools:
+        return CheckResult("mcp_schema_parity", "FAIL", "no TOOLS found in server.py", ["TOOLS list empty or missing"])
+
+    guard_text = guard_path.read_text(encoding="utf-8")
+    referenced: set[str] = set(re.findall(r'ToolName=["\'](free_[a-z0-9_]+)["\']', guard_text))
+    referenced.update(re.findall(r'\b(?:toolName|mcpTool)\s*===\s*["\'](free_[a-z0-9_]+)["\']', guard_text))
+    unknown = sorted(referenced - schema_tools)
+    if unknown:
+        errors.append(f"rule-guard.mjs references unknown MCP tool(s): {unknown}")
+    if not referenced:
+        errors.append("no free_* MCP tool references found in rule-guard.mjs")
+    if errors:
+        return CheckResult("mcp_schema_parity", "FAIL", f"{len(errors)} mismatch(es)", errors)
+    return CheckResult("mcp_schema_parity", "PASS", f"{len(referenced)} referenced tool(s) match {len(schema_tools)} schema TOOLS")
+
+
+def check_cli_smoke() -> CheckResult:
+    """Lightweight local-only free-router --help smoke check (no network calls)."""
+    cli_bin = HOME / ".local" / "bin" / "free-router"
+    cmd = [str(cli_bin), "--help"] if cli_bin.is_file() else [sys.executable, str(SRC_DIR / "cli.py"), "--help"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return CheckResult("cli_smoke", "FAIL", f"exec error: {exc}", [str(exc)])
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return CheckResult(
+            "cli_smoke",
+            "FAIL",
+            f"exit={proc.returncode}",
+            [f"{' '.join(cmd)} failed: rc={proc.returncode} stderr={(proc.stderr or '')[:200]}"],
+        )
+    return CheckResult("cli_smoke", "PASS", f"{Path(cmd[0]).name} --help ok")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="End-to-end verification of the ai-config stack.")
     parser.add_argument("--live-ping", action="store_true", help="Run a live renewing-free LLM ping (0 metered Go).")
@@ -1043,6 +1102,8 @@ def main(argv: list[str] | None = None) -> int:
         live_cfg_res,
         check_cross_layer(),
         check_parity(),
+        check_mcp_schema_parity(),
+        check_cli_smoke(),
         check_security_and_timers(),
         check_leak_scan(),
         check_live_ping(args.live_ping, policy),
