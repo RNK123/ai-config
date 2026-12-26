@@ -549,8 +549,8 @@ test('free-router step output.txt allowed without recursive analyze while normal
   assert.equal(rNorm.decision, 'deny');
 });
 
-test('bulk multi-file edit nudges free_agent_task, allows 1-repeat override, and unlocks after agent call', () => {
-  const files = ['e1.js', 'e2.js', 'e3.js', 'e4.js'].map((n) => {
+test('bulk multi-file edit nudges free_agent_task, caps surgical overrides (no 15m blanket bypass), and unlocks after agent call', () => {
+  const files = ['e1.js', 'e2.js', 'e3.js', 'e4.js', 'e5.js'].map((n) => {
     const p = path.join(tmpDir, n);
     writeFile(p, 20);
     return p;
@@ -558,14 +558,21 @@ test('bulk multi-file edit nudges free_agent_task, allows 1-repeat override, and
   const cid = convId();
   assert.equal(handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[0], Edits: [{ Target: 'line1', Replacement: makeLines(60) }] } } }).decision, 'allow');
   assert.equal(handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[1], Edits: [{ Target: 'line1', Replacement: makeLines(60) }] } } }).decision, 'allow');
-  // 3rd file pushes total changed >= 150L -> denied once with free_agent_task guidance
+  // 3rd file pushes total changed >= 100L -> denied once with free_agent_task guidance
   const r3 = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[2], Edits: [{ Target: 'line1', Replacement: makeLines(60) }] } } });
   assert.equal(r3.decision, 'deny');
   assert.match(r3.reason || '', /free_agent_task/);
-  // 1-repeat override unlocks 15m bypass for tightly-coupled core edits
+  // 1-repeat override allows ONLY this edit (override 1/2, no blanket 15m bypass)
   const r3Repeat = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[2], Edits: [{ Target: 'line1', Replacement: makeLines(60) }] } } });
   assert.equal(r3Repeat.decision, 'allow');
+  // 4th file is still denied on first try (no blanket bypass), then allowed via override 2/2
+  const r4 = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[3], Edits: [{ Target: 'line1', Replacement: makeLines(60) }] } } });
+  assert.equal(r4.decision, 'deny');
   assert.equal(handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[3], Edits: [{ Target: 'line1', Replacement: makeLines(60) }] } } }).decision, 'allow');
+  // 5th file exceeds 2-override cap: even repeating stays denied until free_agent_task runs
+  const r5 = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[4], Edits: [{ Target: 'line1', Replacement: makeLines(60) }] } } });
+  assert.equal(r5.decision, 'deny');
+  assert.equal(handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[4], Edits: [{ Target: 'line1', Replacement: makeLines(60) }] } } }).decision, 'deny');
 
   // Calling free_agent_task unlocks cleanly in a fresh conversation
   const cid2 = convId();

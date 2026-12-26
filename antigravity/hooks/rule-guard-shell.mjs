@@ -1,11 +1,13 @@
 // Shell parsing, security inspection, and build-rewriting helpers for rule-guard.mjs.
 // Pure Node.js built-ins only, strictly fail-open (< 10 ms).
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
 export const HOME_DIR = os.homedir();
 export const FREE_ROUTER_BIN = path.join(HOME_DIR, '.local', 'bin', 'free-router');
+export const LARGE_DIFF_MIN_LINES = 150;
 
 export const ALLOWLIST_BASENAMES = new Set([
   'SKILL.md',
@@ -929,6 +931,38 @@ export function inspectShellReadBypass(cmdLine, cwd = process.cwd()) {
           const files = rest.filter((t) => t && !t.startsWith('-'));
           for (const f of [...files, ...inputRedirs]) pushFile(f, effectiveCwd, null);
         }
+      } else if (bin === 'jq') {
+        const jqTwoArgFlags = new Set(['--arg', '--argjson', '--slurpfile', '--rawfile', '--argfile']);
+        let usesScriptFile = false;
+        const pos = [];
+        for (let qi = 0; qi < rest.length; qi += 1) {
+          const tok = rest[qi];
+          if (tok === '--') {
+            pos.push(...rest.slice(qi + 1));
+            break;
+          }
+          if (tok === '-f' || tok === '--from-file' || tok.startsWith('--from-file=')) {
+            usesScriptFile = true;
+            break;
+          }
+          if (jqTwoArgFlags.has(tok)) {
+            qi += 2;
+            continue;
+          }
+          if (tok === '-L' || tok === '--indent') {
+            qi += 1;
+            continue;
+          }
+          if (tok.startsWith('-')) continue;
+          pos.push(tok);
+        }
+        if (!usesScriptFile && pos.length >= 1) {
+          const filter = pos[0].trim();
+          const files = [...pos.slice(1), ...inputRedirs];
+          if ((filter === '.' || filter === '') && files.length > 0) {
+            for (const f of files) pushFile(f, effectiveCwd, null);
+          }
+        }
       } else if (SCRIPT_BINS.has(bin)) {
         const codeIdx = rest.findIndex((t) => t === '-c' || t === '-e');
         const code = codeIdx >= 0 ? rest[codeIdx + 1] || '' : '';
@@ -976,7 +1010,8 @@ export function inspectShellWriteBypass(cmdLine, cwd = process.cwd()) {
       }
     }
 
-    for (const seg of pipes) {
+    for (let pi = 0; pi < pipes.length; pi += 1) {
+      const seg = pipes[pi];
       const { tokens, redirects } = tokenizeShellSegment(seg);
       const { bin, rest } = unwrapCommandTokens(tokens);
 
@@ -1082,13 +1117,18 @@ export function inspectShellWriteBypass(cmdLine, cwd = process.cwd()) {
         }
       }
 
-      // Large multi-line printf / echo redirected to file
+      // Large multi-line printf / echo redirected to file or piped into tee
       if (bin === 'printf' || bin === 'echo') {
-        const outRedir = redirects.find((r) => r.op === '>' || r.op === '>>');
-        if (outRedir) {
-          const joined = rest.join(' ');
-          const lines = Math.max(joined.split('\n').length, (joined.match(/\\n/g) || []).length + 1);
-          if (lines > 30) {
+        const joined = rest.join(' ');
+        const lines = Math.max(
+          joined.split('\n').length,
+          (joined.match(/\\n/g) || []).length + 1,
+          seg.split('\n').length,
+          (seg.match(/\\n/g) || []).length + 1
+        );
+        if (lines > 30) {
+          const outRedir = redirects.find((r) => r.op === '>' || r.op === '>>');
+          if (outRedir) {
             const resolved = resolveCanonicalPath(outRedir.target, effectiveCwd);
             if (resolved) {
               out.push({
@@ -1097,6 +1137,24 @@ export function inspectShellWriteBypass(cmdLine, cwd = process.cwd()) {
                 lineCount: lines,
                 append: outRedir.op === '>>',
               });
+            }
+          } else if (pi + 1 < pipes.length) {
+            const nextParsed = tokenizeShellSegment(pipes[pi + 1]);
+            const nextUnwrapped = unwrapCommandTokens(nextParsed.tokens);
+            if (nextUnwrapped.bin === 'tee') {
+              const append = nextUnwrapped.rest.some((t) => t === '-a' || t === '--append');
+              for (const tok of nextUnwrapped.rest) {
+                if (!tok || tok.startsWith('-') || tok === '/dev/null') continue;
+                const resolved = resolveCanonicalPath(tok, effectiveCwd);
+                if (resolved) {
+                  out.push({
+                    resolved,
+                    base: path.basename(resolved),
+                    lineCount: lines,
+                    append,
+                  });
+                }
+              }
             }
           }
         }
@@ -1114,6 +1172,231 @@ export function inspectShellWriteBypass(cmdLine, cwd = process.cwd()) {
         lineCount: h.lineCount,
         append: h.append,
       });
+    }
+  }
+  return out;
+}
+
+const COMPACT_GIT_DIFF_FLAGS = new Set([
+  '--stat',
+  '--numstat',
+  '--shortstat',
+  '--dirstat',
+  '--summary',
+  '--name-only',
+  '--name-status',
+  '--check',
+  '--quiet',
+  '-q',
+  '--exit-code',
+  '-s',
+  '--no-patch',
+  '--raw',
+  '--compact-summary',
+]);
+
+const DIFF_FILTER_BINS = new Set([
+  'free-router',
+  'wc',
+  'grep',
+  'egrep',
+  'fgrep',
+  'rg',
+  'awk',
+  'gawk',
+  'mawk',
+  'sed',
+  'cut',
+  'sort',
+  'uniq',
+  'diffstat',
+]);
+
+function defaultMeasureGitDiffLines(repoDir, subcmd, cleanSubArgs) {
+  try {
+    const gitArgs = [
+      '-c',
+      'core.pager=cat',
+      subcmd,
+      '--no-ext-diff',
+      '--no-textconv',
+      '--numstat',
+      ...(subcmd === 'show' ? ['--format='] : []),
+      ...cleanSubArgs,
+    ];
+    const stdout = execFileSync('git', gitArgs, {
+      cwd: repoDir,
+      encoding: 'utf8',
+      timeout: 400,
+      maxBuffer: 256 * 1024,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    let diffLines = 0;
+    let fileCount = 0;
+    for (const line of String(stdout || '').split('\n')) {
+      const m = /^(\d+)\t(\d+)\t/.exec(line);
+      if (!m) continue;
+      diffLines += Number(m[1]) + Number(m[2]);
+      fileCount += 1;
+    }
+    return { diffLines, fileCount };
+  } catch {
+    return { diffLines: 0, fileCount: 0 };
+  }
+}
+
+export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts = {}) {
+  const out = [];
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return out;
+  const measureFn = typeof opts.measureGitDiffLines === 'function' ? opts.measureGitDiffLines : defaultMeasureGitDiffLines;
+  const minLines = Number.isFinite(opts.minLines) ? opts.minLines : LARGE_DIFF_MIN_LINES;
+  const { commandWithoutBodies } = extractHeredocs(cmdLine);
+
+  let effectiveCwd = cwd || process.cwd();
+  for (const chain of splitShellChains(commandWithoutBodies)) {
+    const pipes = splitShellPipes(chain);
+    for (let pi = 0; pi < pipes.length; pi += 1) {
+      const { tokens, redirects } = tokenizeShellSegment(pipes[pi]);
+      if (tokens.length === 0) continue;
+      let { bin, rest } = unwrapCommandTokens(tokens);
+      if (bin === 'rtk' && rest.length > 0) {
+        ({ bin, rest } = unwrapCommandTokens(rest));
+      }
+      if (bin !== 'git' || rest.length === 0) continue;
+
+      let repoDir = effectiveCwd;
+      let idx = 0;
+      const gitGlobalValueFlags = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix']);
+      while (idx < rest.length && rest[idx].startsWith('-')) {
+        const tok = rest[idx];
+        if (tok === '-C' && rest[idx + 1]) {
+          repoDir = path.resolve(effectiveCwd, rest[idx + 1]);
+          idx += 2;
+          continue;
+        }
+        if (tok.startsWith('-C') && tok.length > 2) {
+          repoDir = path.resolve(effectiveCwd, tok.slice(2));
+          idx += 1;
+          continue;
+        }
+        if (gitGlobalValueFlags.has(tok)) {
+          idx += 2;
+          continue;
+        }
+        idx += 1;
+      }
+
+      const subcmd = rest[idx];
+      if (subcmd !== 'diff' && subcmd !== 'show') continue;
+      const subArgs = rest.slice(idx + 1);
+
+      // Skip compact/metadata-only git diff/show invocations
+      let isCompact = false;
+      let isStaged = false;
+      let inPathspecs = false;
+      const cleanSubArgs = [];
+      const preDashPositionals = [];
+      for (let si = 0; si < subArgs.length; si += 1) {
+        const tok = subArgs[si];
+        if (tok === '--') {
+          inPathspecs = true;
+          cleanSubArgs.push(tok, ...subArgs.slice(si + 1));
+          break;
+        }
+        if (!inPathspecs) {
+          if (
+            COMPACT_GIT_DIFF_FLAGS.has(tok) ||
+            tok.startsWith('--stat=') ||
+            tok.startsWith('--dirstat=') ||
+            tok === '-L' ||
+            tok.startsWith('-L') ||
+            tok.startsWith('--format=') ||
+            tok.startsWith('--pretty=')
+          ) {
+            isCompact = true;
+            break;
+          }
+          if (tok === '--staged' || tok === '--cached') {
+            isStaged = true;
+          }
+          if (
+            tok === '-p' ||
+            tok === '--patch' ||
+            tok === '-u' ||
+            tok === '-W' ||
+            tok === '--function-context' ||
+            tok === '--color' ||
+            tok === '--no-color' ||
+            tok.startsWith('--color=') ||
+            tok.startsWith('-U') ||
+            tok.startsWith('--unified') ||
+            tok.startsWith('--word-diff') ||
+            tok === '--patch-with-stat' ||
+            tok === '--patch-with-raw'
+          ) {
+            continue;
+          }
+          if (!tok.startsWith('-')) {
+            preDashPositionals.push(tok);
+          }
+        }
+        cleanSubArgs.push(tok);
+      }
+      if (isCompact) continue;
+
+      // Skip `git show <ref>:<file>` single-blob reads (handled separately, not a commit diff)
+      if (subcmd === 'show' && preDashPositionals.some((p) => p.includes(':'))) continue;
+
+      // Skip if redirected to file (e.g. `git diff > /tmp/d.patch` for free_analyze_files)
+      if (redirects.some((r) => r.op === '>' || r.op === '>>')) continue;
+
+      // Skip if piped to a filter, counter, Tier-0 tool, file writer, or bounded head/tail <= 120L
+      let filteredDownstream = false;
+      for (let di = pi + 1; di < pipes.length; di += 1) {
+        const dParsed = tokenizeShellSegment(pipes[di]);
+        if (dParsed.redirects.some((r) => r.op === '>' || r.op === '>>')) {
+          filteredDownstream = true;
+          break;
+        }
+        const dUnwrapped = unwrapCommandTokens(dParsed.tokens);
+        if (DIFF_FILTER_BINS.has(dUnwrapped.bin)) {
+          filteredDownstream = true;
+          break;
+        }
+        if (dUnwrapped.bin === 'head' || dUnwrapped.bin === 'tail') {
+          const { lines } = parseHeadTailSlice(dUnwrapped.bin, dUnwrapped.rest);
+          if (lines <= 120) {
+            filteredDownstream = true;
+            break;
+          }
+        }
+      }
+      if (filteredDownstream) continue;
+
+      const measured = measureFn(repoDir, subcmd, cleanSubArgs);
+      const diffLines = Number(measured?.diffLines || 0);
+      const fileCount = Number(measured?.fileCount || 0);
+      if (diffLines <= minLines) continue;
+
+      let diffRange = '';
+      if (subcmd === 'diff') {
+        const rangeTok = preDashPositionals.find((p) => p.includes('..'));
+        if (rangeTok) {
+          diffRange = rangeTok;
+        } else if (preDashPositionals.length >= 2) {
+          diffRange = `${preDashPositionals[0]}..${preDashPositionals[1]}`;
+        } else if (preDashPositionals.length === 1 && !isStaged) {
+          diffRange = preDashPositionals[0];
+        }
+      } else if (subcmd === 'show') {
+        const rev = preDashPositionals[0] || 'HEAD';
+        diffRange = rev.includes('..') ? rev : `${rev}~1..${rev}`;
+      }
+
+      out.push({ subcmd, diffLines, fileCount, isStaged, diffRange, repoDir });
+    }
+    if (pipes.length === 1) {
+      effectiveCwd = advanceCwdIfCd(tokenizeShellSegment(pipes[0]).tokens, effectiveCwd);
     }
   }
   return out;
@@ -1204,7 +1487,13 @@ export function extractVerifiedCliToolUsage(cmdLine, cwd = process.cwd()) {
         } else if (sub === 'ask') {
           for (let i = 0; i < subArgs.length; i += 1) {
             const tok = subArgs[i];
-            if (tok === '--diff' || tok === '--diff-range' || tok.startsWith('--diff-range=')) {
+            if (
+              tok === '--diff' ||
+              tok === '--staged' ||
+              tok === '--cached' ||
+              tok === '--diff-range' ||
+              tok.startsWith('--diff-range=')
+            ) {
               result.usedAskDiff = true;
               break;
             }
@@ -1236,8 +1525,14 @@ export function extractStandaloneFreeRouterTargets(cmdLine, cwd = process.cwd())
   if (bin === 'rtk' && rest.length > 0) {
     ({ bin, rest } = unwrapCommandTokens(rest));
   }
-  if (bin !== 'free-router' || (rest[0] !== 'analyze' && rest[0] !== 'draft' && rest[0] !== 'agent')) return [];
+  if (
+    bin !== 'free-router' ||
+    (rest[0] !== 'analyze' && rest[0] !== 'draft' && rest[0] !== 'agent' && rest[0] !== 'ask')
+  ) {
+    return [];
+  }
   if (rest[0] === 'agent') return ['__agent__'];
+  if (rest[0] === 'ask') return ['__ask__'];
   const cli = extractVerifiedCliToolUsage(commandWithoutBodies, cwd);
   return [...cli.analyzePaths, ...cli.draftPaths];
 }
