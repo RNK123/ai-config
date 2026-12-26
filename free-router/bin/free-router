@@ -171,6 +171,7 @@ def read_git_diff(staged_only: bool = False, diff_range: str | None = None, cwd:
                 check=False,
             )
             if proc.returncode == 0:
+                last_err = ""
                 if proc.stdout.strip():
                     diff = proc.stdout
                     if len(diff) > DIFF_CHAR_CAP:

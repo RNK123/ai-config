@@ -845,7 +845,8 @@ def cancel_agent_job(job_id: str) -> dict:
         if status in ("succeeded", "failed", "cancelled"):
             text = format_agent_job_status(job)
             return {"content": [{"type": "text", "text": text}], "isError": status == "failed"}
-        _terminate_agent_process_group(job.get("pid"))
+        if _proc_matches_agent_job(job.get("pid"), job_id, job.get("pid_starttime")):
+            _terminate_agent_process_group(job.get("pid"))
         job["status"] = "cancelled"
         job["finished_at"] = time.time()
         job["error"] = job.get("error") or "cancelled by user"
@@ -863,10 +864,11 @@ def get_agent_job_status(args: dict) -> dict:
         raise RuntimeError(f"free_agent_status invalid action: {action!r} (expected 'status' or 'cancel')")
     if action == "cancel":
         return cancel_agent_job(job_id)
-    job = _read_agent_job(job_id)
-    if not job:
-        raise RuntimeError(f"unknown free_agent_task job_id: {job_id}")
-    job = _refresh_agent_job_liveness(job)
+    with _agent_job_lock(job_id):
+        job = _read_agent_job(job_id)
+        if not job:
+            raise RuntimeError(f"unknown free_agent_task job_id: {job_id}")
+        job = _refresh_agent_job_liveness(job)
     text = format_agent_job_status(job)
     return {"content": [{"type": "text", "text": text}], "isError": str(job.get("status") or "") == "failed"}
 

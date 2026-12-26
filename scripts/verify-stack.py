@@ -1066,7 +1066,11 @@ def check_mcp_schema_parity() -> CheckResult:
 def check_cli_smoke() -> CheckResult:
     """Lightweight local-only free-router --help smoke check (no network calls)."""
     cli_bin = HOME / ".local" / "bin" / "free-router"
-    cmd = [str(cli_bin), "--help"] if cli_bin.is_file() else [sys.executable, str(SRC_DIR / "cli.py"), "--help"]
+    cmd = (
+        [str(cli_bin), "--help"]
+        if cli_bin.is_file()
+        else [sys.executable, str(REPO_DIR / "free-router" / "bin" / "free-router"), "--help"]
+    )
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:

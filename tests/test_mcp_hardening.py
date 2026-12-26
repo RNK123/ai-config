@@ -150,7 +150,7 @@ class TestMcpHardening(unittest.TestCase):
             jobs_dir = Path(tmp) / "jobs"
             job_id = "a" * 32
             proc = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(30)"],
+                [sys.executable, "-c", "import time; time.sleep(30)", "--agent-job", job_id],
                 start_new_session=True,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
