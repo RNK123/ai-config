@@ -46,7 +46,7 @@
           - text
           - image
           reasoningEfforts:
-            false: none
+            off: none
             low: low
             medium: medium
             high: high
@@ -407,6 +407,8 @@
       model: deepseek-v4.1-flash
     - provider: gemini
       model: gemini-3.5-flash-lite
+    - provider: gemini
+      model: gemini-3.1-flash-lite-preview
 - id: ui-settings-account
   name: '@deepseek-ai/dsh-client-ui-settings-account'
   config:
