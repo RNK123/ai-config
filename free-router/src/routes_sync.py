@@ -13,6 +13,7 @@ import re
 import tempfile
 from pathlib import Path
 from typing import Any, Iterable
+from urllib.parse import urlparse
 
 try:
     import common as _common
@@ -212,11 +213,53 @@ def _drop_routes_from_arrays(routes_text: str, retired: Iterable[str]) -> str:
     return text
 
 
+def _local_providers_from_opencode(opencode_data: dict[str, Any] | None) -> frozenset[str]:
+    out: set[str] = set()
+    if not isinstance(opencode_data, dict):
+        return frozenset(out)
+    for pname, pdata in (opencode_data.get("provider") or {}).items():
+        if not isinstance(pdata, dict):
+            continue
+        opts = pdata.get("options") or {}
+        if not isinstance(opts, dict):
+            opts = {}
+        base = ""
+        for key in ("baseURL", "baseUrl", "apiBase"):
+            val = opts.get(key)
+            if isinstance(val, str) and val.strip():
+                base = val.strip()
+                break
+        try:
+            host = (urlparse(base).hostname or "").lower()
+        except Exception:
+            host = ""
+        if host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}:
+            out.add(str(pname).strip().lower())
+    return frozenset(out)
+
+
+def _is_paid_route(model: str, local_providers: set[str] | frozenset[str] | None = None) -> bool:
+    if _common is None:
+        return False
+    norm = (model or "").strip().lower()
+    if not norm:
+        return False
+    provider = norm.split("/", 1)[0] if "/" in norm else norm
+    local_set = {str(x).lower() for x in (local_providers or [])}
+    if provider in local_set:
+        return False
+    try:
+        return _common.provider_cost_bucket(norm) == _common.BUCKET_PAID
+    except Exception:
+        return False
+
+
 def align_routes_text(
     routes_text: str,
     agent_defaults: dict[str, str],
     *,
     retired: Iterable[str] | None = None,
+    local_providers: Iterable[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Return updated routes.ts text and human-readable change notes."""
     changes: list[str] = []
@@ -257,9 +300,12 @@ def align_routes_text(
 
         text = text[: match.start(2)] + _rewrite(match.group(2)) + text[match.end(2) :]
 
+    local_set = {str(x).lower() for x in (local_providers or [])}
     for role, model in desired.items():
         array_name = ROLE_ROUTE_ARRAYS.get(role)
         if not array_name or not model:
+            continue
+        if _is_paid_route(model, local_providers=local_set):
             continue
         updated = _ensure_route_in_array(text, array_name, model)
         if updated != text:
@@ -275,11 +321,12 @@ def align_routes_file(
     retired: Iterable[str] | None = None,
     dry_run: bool = False,
     mode: int = 0o644,
+    local_providers: Iterable[str] | None = None,
 ) -> list[str]:
     if not routes_path.is_file():
         return []
     original = routes_path.read_text(encoding="utf-8")
-    updated, changes = align_routes_text(original, agent_defaults, retired=retired)
+    updated, changes = align_routes_text(original, agent_defaults, retired=retired, local_providers=local_providers)
     if not changes or updated == original:
         return []
     if not dry_run:
@@ -294,15 +341,18 @@ def align_routes_with_opencode(
     retired: Iterable[str] | None = None,
     dry_run: bool = False,
     home: Path | None = None,
+    local_providers: Iterable[str] | None = None,
 ) -> list[str]:
     defaults = agent_defaults_from_opencode(opencode_data)
     if not defaults:
         return []
+    if local_providers is None:
+        local_providers = _local_providers_from_opencode(opencode_data)
     paths = list(routes_paths) if routes_paths is not None else [live_routes_path(home)]
     changes: list[str] = []
     for path in paths:
         changes.extend(
-            align_routes_file(path, defaults, retired=retired, dry_run=dry_run)
+            align_routes_file(path, defaults, retired=retired, dry_run=dry_run, local_providers=local_providers)
         )
     return changes
 
@@ -317,4 +367,8 @@ def align_routes_plan_with_template(
         return routes_text, []
     if not isinstance(template, dict):
         return routes_text, []
-    return align_routes_text(routes_text, agent_defaults_from_opencode(template))
+    return align_routes_text(
+        routes_text,
+        agent_defaults_from_opencode(template),
+        local_providers=_local_providers_from_opencode(template),
+    )

@@ -24,6 +24,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urlparse
 
 import common
 import go_sync
@@ -268,10 +269,50 @@ def compute_rolling_profiles(history: dict[str, Any]) -> dict[str, dict[str, Any
     return profiles
 
 
-def _is_paid_label(label: str) -> bool:
-    if label.startswith("inferaft/"):
-        return label.split("/", 1)[1].lower() not in common.INFERAFT_DEFAULT_FREE_MODELS
-    return (label.startswith("openrouter/") and not label.endswith(":free")) or label.startswith("opencode-go/")
+def _is_local_base_url(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urlparse(raw).hostname or "").lower()
+    except Exception:
+        return False
+    return host in {"localhost", "127.0.0.1", "::1", "0.0.0.0"}
+
+
+def _local_providers_from_opencode(opencode_data: dict[str, Any] | None) -> frozenset[str]:
+    out: set[str] = set()
+    if not isinstance(opencode_data, dict):
+        return frozenset()
+    for pname, pdata in (opencode_data.get("provider") or {}).items():
+        if not isinstance(pdata, dict):
+            continue
+        opts = pdata.get("options") or {}
+        if not isinstance(opts, dict):
+            opts = {}
+        base = ""
+        for key in ("baseURL", "baseUrl", "apiBase"):
+            val = opts.get(key)
+            if isinstance(val, str) and val.strip():
+                base = val.strip()
+                break
+        if base and _is_local_base_url(base):
+            out.add(str(pname).strip().lower())
+    return frozenset(out)
+
+
+def _is_paid_label(label: str, *, local_providers: set[str] | frozenset[str] | None = None) -> bool:
+    normalized = (label or "").strip().lower()
+    if not normalized:
+        return False
+    if normalized.startswith("opencode-go/"):
+        return True
+    prov, sep, _ = normalized.partition("/")
+    if sep and local_providers:
+        local_set = {str(x).strip().lower() for x in local_providers}
+        if prov in local_set:
+            return False
+    return common.provider_cost_bucket(normalized) == common.BUCKET_PAID
 
 
 def _is_uncensored_label(label: str) -> bool:
@@ -287,6 +328,8 @@ def _build_model_metadata(
     allowed_zen: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
     meta: dict[str, dict[str, Any]] = {}
+
+    local_providers = _local_providers_from_opencode(opencode_data)
 
     # Seed from cordis.patch.yml (has exact contextWindow + input modalities)
     for entry in cordis_docs:
@@ -306,7 +349,7 @@ def _build_model_metadata(
                     "ctx": int(m.get("contextWindow") or 131072),
                     "vision": "image" in inp or any(t in mid.lower() for t in ("-vl", "vision", "omni")),
                     "uncensored": _is_uncensored_label(lbl),
-                    "paid": _is_paid_label(lbl),
+                    "paid": _is_paid_label(lbl, local_providers=local_providers),
                 }
 
     # Ensure every active non-deprecated free model in opencode.json is represented
@@ -315,7 +358,7 @@ def _build_model_metadata(
             if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
                 continue
             lbl = f"{pname}/{mid}"
-            if _is_paid_label(lbl):
+            if _is_paid_label(lbl, local_providers=local_providers):
                 continue
             if lbl not in meta:
                 low = mid.lower()
@@ -493,9 +536,9 @@ def _select_primaries(
     return prim
 
 
-def _split_paid_tail(items: list[str]) -> tuple[list[str], list[str]]:
-    free_items = [x for x in items if not _is_paid_label(x)]
-    paid_items = [x for x in items if _is_paid_label(x)]
+def _split_paid_tail(items: list[str], *, local_providers: set[str] | frozenset[str] | None = None) -> tuple[list[str], list[str]]:
+    free_items = [x for x in items if not _is_paid_label(x, local_providers=local_providers)]
+    paid_items = [x for x in items if _is_paid_label(x, local_providers=local_providers)]
     return free_items, paid_items
 
 
@@ -526,6 +569,7 @@ def _heal_opencode_agents(
 ) -> list[str]:
     """Self-heal opencode.json default model & agents.* with hysteresis (preserves live opencode-go/* & paid reviewer)."""
     changes: list[str] = []
+    local_providers = _local_providers_from_opencode(opencode_data)
     agents = opencode_data.get("agents") or {}
     valid_free = {lbl for lbl, m in meta.items() if not m["paid"] and m["provider"] != "groq"}
     zen_set = set(zen_models)
@@ -597,7 +641,10 @@ def _heal_opencode_agents(
 
     # Top-level default `model` (preserve live opencode-go/* subscription defaults)
     cur_top = str(opencode_data.get("model") or "")
-    if not _is_live_go(cur_top):
+    _skip_top = _is_paid_label(cur_top, local_providers=local_providers) and (
+        not cur_top.startswith("opencode-go/") or _is_live_go(cur_top)
+    )
+    if not _skip_top and not _is_live_go(cur_top):
         need_top, reason_top = _needs_heal(cur_top)
         if need_top:
             rep = _pick_best(non_groq_clean, lambda p: 0.50 * p["coding"] + 0.50 * p["overall"])
@@ -612,7 +659,7 @@ def _heal_opencode_agents(
         if not isinstance(acfg, dict):
             continue
         cur = str(acfg.get("model") or "")
-        if _is_paid_label(cur) and (not cur.startswith("opencode-go/") or _is_live_go(cur)):
+        if _is_paid_label(cur, local_providers=local_providers) and (not cur.startswith("opencode-go/") or _is_live_go(cur)):
             continue
         need, reason = _needs_heal(cur)
         best = _pick_best(pool, score_fn)
@@ -897,7 +944,7 @@ def optimize_configs(
             continue
 
         orig_items = [x.strip() for x in v.strip().split(",") if x.strip()]
-        _, paid_tail = _split_paid_tail(orig_items)
+        _, paid_tail = _split_paid_tail(orig_items, local_providers=_local_providers_from_opencode(opencode_data))
         # Preserve paid tails verbatim on fallback/models lists; on *_PRIMARY and
         # OPENCODE_PRIMARY_MODELS dynamically integrate live opencode-go/* primaries (never paid OpenRouter).
         keep_paid = key.endswith("_MODELS") and not key.endswith("_PRIMARY_MODELS")

@@ -11,6 +11,7 @@ Stdlib only. Python 3.10+.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import re
@@ -1233,6 +1234,71 @@ def _merge_dict(
     return result
 
 
+def _plugin_identity(entry: Any) -> str | None:
+    raw = entry if isinstance(entry, str) else entry.get("package") if isinstance(entry, dict) else None
+    if not isinstance(raw, str):
+        return None
+    norm = raw.strip().replace("\\", "/")
+    if not norm:
+        return None
+    if "/plugins/" in norm:
+        return "local-plugin:" + norm.rsplit("/plugins/", 1)[1].strip("/").lower()
+    return norm.lower()
+
+
+def _merge_opencode_plugins(
+    template_plugins: list[Any],
+    local_plugins: list[Any],
+    *,
+    local_newer: bool,
+    force_templates: bool,
+) -> list[Any]:
+    if force_templates or not isinstance(local_plugins, list):
+        return copy.deepcopy(template_plugins)
+    local_by_id: dict[str, Any] = {}
+    for lp in local_plugins:
+        pid = _plugin_identity(lp)
+        if pid and pid not in local_by_id:
+            local_by_id[pid] = lp
+    merged: list[Any] = []
+    seen_ids: set[str] = set()
+    for tp in template_plugins:
+        pid = _plugin_identity(tp)
+        if pid:
+            seen_ids.add(pid)
+        lp = local_by_id.get(pid) if pid else None
+        if isinstance(tp, dict):
+            item = copy.deepcopy(tp)
+            if isinstance(lp, dict) and isinstance(lp.get("options"), dict):
+                t_opts = item.get("options") if isinstance(item.get("options"), dict) else {}
+                merged_opts = copy.deepcopy(t_opts)
+                is_rf = "refusal-fallback" in str(item.get("package") or "")
+                for ok, ov in lp["options"].items():
+                    if ok not in merged_opts:
+                        merged_opts[ok] = copy.deepcopy(ov)
+                    elif local_newer:
+                        if is_rf and ok == "chain":
+                            if isinstance(ov, list) and ov:
+                                merged_opts[ok] = copy.deepcopy(ov)
+                        else:
+                            merged_opts[ok] = copy.deepcopy(ov)
+                item["options"] = merged_opts
+            merged.append(item)
+        elif isinstance(tp, str) and isinstance(lp, dict) and isinstance(lp.get("options"), dict):
+            merged.append({"package": tp, "options": copy.deepcopy(lp["options"])})
+        else:
+            merged.append(copy.deepcopy(tp))
+    for lp in local_plugins:
+        pid = _plugin_identity(lp)
+        if pid:
+            if pid not in seen_ids:
+                seen_ids.add(pid)
+                merged.append(copy.deepcopy(lp))
+        else:
+            merged.append(copy.deepcopy(lp))
+    return merged
+
+
 def apply_opencode(tr: Tracker, *, force_templates: bool = False) -> None:
     src_dir = REPO_DIR / "opencode"
     dst_dir = HOME / ".config/opencode"
@@ -1290,41 +1356,29 @@ def apply_opencode(tr: Tracker, *, force_templates: bool = False) -> None:
 
             if local is not None:
                 merged = _merge_dict(template, local, tr, discovered_keys=discover_local_api_keys())
-                # Protect live dynamically-healed model/agents/refusal-fallback chain from
-                # being rolled back by an older template snapshot (override with --force-templates).
-                if (
-                    not force_templates
-                    and dst_json.is_file()
+                local_newer = (
+                    dst_json.is_file()
                     and dst_json.stat().st_mtime > template_path.stat().st_mtime
-                ):
-                    if isinstance(local.get("model"), str) and local["model"]:
-                        merged["model"] = local["model"]
-                    if isinstance(local.get("agents"), dict) and isinstance(merged.get("agents"), dict):
-                        for role, lacfg in local["agents"].items():
-                            if isinstance(lacfg, dict) and isinstance(lacfg.get("model"), str) and lacfg["model"]:
-                                if isinstance(merged["agents"].get(role), dict):
-                                    merged["agents"][role]["model"] = lacfg["model"]
+                )
+                # Protect live dynamically-healed model/agents from being rolled back by
+                # an older template snapshot, and preserve user-added plugin options/entries
+                # across template updates (override all with --force-templates).
+                if not force_templates:
+                    if local_newer:
+                        if isinstance(local.get("model"), str) and local["model"]:
+                            merged["model"] = local["model"]
+                        if isinstance(local.get("agents"), dict) and isinstance(merged.get("agents"), dict):
+                            for role, lacfg in local["agents"].items():
+                                if isinstance(lacfg, dict) and isinstance(lacfg.get("model"), str) and lacfg["model"]:
+                                    if isinstance(merged["agents"].get(role), dict):
+                                        merged["agents"][role]["model"] = lacfg["model"]
                     if isinstance(local.get("plugins"), list) and isinstance(merged.get("plugins"), list):
-                        local_rf = next(
-                            (
-                                p.get("options", {}).get("chain")
-                                for p in local["plugins"]
-                                if isinstance(p, dict)
-                                and "refusal-fallback" in str(p.get("package") or "")
-                                and isinstance(p.get("options"), dict)
-                                and isinstance(p["options"].get("chain"), list)
-                                and p["options"]["chain"]
-                            ),
-                            None,
+                        merged["plugins"] = _merge_opencode_plugins(
+                            merged["plugins"],
+                            local["plugins"],
+                            local_newer=local_newer,
+                            force_templates=force_templates,
                         )
-                        if local_rf:
-                            for mp in merged["plugins"]:
-                                if (
-                                    isinstance(mp, dict)
-                                    and "refusal-fallback" in str(mp.get("package") or "")
-                                    and isinstance(mp.get("options"), dict)
-                                ):
-                                    mp["options"]["chain"] = local_rf
                 content = json.dumps(merged, indent=2, ensure_ascii=False) + "\n"
                 tr.write(dst_json, content, mode=0o600)
 
@@ -1362,6 +1416,7 @@ def apply_opencode(tr: Tracker, *, force_templates: bool = False) -> None:
                 updated, notes = routes_sync.align_routes_text(
                     original,
                     routes_sync.agent_defaults_from_opencode(parsed),
+                    local_providers=routes_sync._local_providers_from_opencode(parsed),
                 )
                 if notes and updated != original:
                     tr.write(routes_dst, updated)

@@ -8,6 +8,10 @@ RENEWING_FREE_PROVIDERS: frozenset[str] = frozenset(
 FINITE_OR_CAPPED_FREE_PROVIDERS: frozenset[str] = frozenset(
     {"apinex", "tokenlab", "cheapllm"}
 )
+LOCAL_FREE_PROVIDERS: frozenset[str] = frozenset({"ollama", "lmstudio"})
+FREE_TIER_PROVIDERS: frozenset[str] = frozenset(
+    {"gemini", "cerebras", "nvidia", "sambanova", "mistral", "huggingface", "github-models"}
+)
 ALL_FREE_PROVIDERS: set[str] = {"apinex", "groq", "tokenlab", "cheapllm"}
 FREE_TAG_PROVIDERS: set[str] = {"infron", "openrouter", "routeway"}
 CAPPED_RPM_PROVIDERS: frozenset[str] = frozenset({"apinex", "routeway", "cheapllm"})
@@ -122,6 +126,8 @@ def is_free_provider_model(provider: str, model_id: str) -> bool:
         return mid.endswith("-free")
     if prov in FREE_ALLOWLIST_PROVIDERS:
         return mid in FREE_ALLOWLIST_PROVIDERS[prov]
+    if prov in LOCAL_FREE_PROVIDERS or prov in FREE_TIER_PROVIDERS:
+        return True
     return prov in ALL_FREE_PROVIDERS
 
 
@@ -170,8 +176,12 @@ def provider_cost_bucket(
         return BUCKET_RENEWING_FREE if free else BUCKET_PAID
     if provider in RENEWING_FREE_PROVIDERS:
         return BUCKET_RENEWING_FREE if is_free_provider_model(provider, model_id) else BUCKET_PAID
+    if provider in LOCAL_FREE_PROVIDERS:
+        return BUCKET_RENEWING_FREE
     if provider in FINITE_OR_CAPPED_FREE_PROVIDERS:
         return BUCKET_SECONDARY_FREE if is_free_provider_model(provider, model_id) else BUCKET_PAID
+    if provider in FREE_TIER_PROVIDERS:
+        return BUCKET_SECONDARY_FREE
     return BUCKET_PAID
 
 

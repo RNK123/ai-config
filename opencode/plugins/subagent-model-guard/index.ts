@@ -107,6 +107,36 @@ import {
   rankAdaptiveRoutes,
 } from "./adaptive-routes.ts"
 
+const MANAGED_POLICY_PROVIDERS = new Set(['infron','inferaft','openrouter','opencode','opencode-go','groq','routeway','apinex','tokenlab','cheapllm'])
+
+function isLocalBaseUrl(rawUrl: any): boolean {
+  const url = String(rawUrl ?? "").trim()
+  if (!url) return false
+  try {
+    const parsed = new URL(url)
+    const host = String(parsed.hostname || "").toLowerCase()
+    return (
+      host === "localhost" ||
+      host === "127.0.0.1" ||
+      host === "::1" ||
+      host === "[::1]" ||
+      host === "0.0.0.0"
+    )
+  } catch {
+    return false
+  }
+}
+
+function isPlaceholderSecret(rawKey: any): boolean {
+  const key = String(rawKey ?? "").trim()
+  if (!key) return false
+  return (
+    /^__YOUR_[A-Z0-9_]+__$/i.test(key) ||
+    /^<YOUR_[^>]+>$/i.test(key) ||
+    /^(?:changeme|replace[_-]?me|placeholder|todo|none|null)$/i.test(key)
+  )
+}
+
 const LOG_PREFIX = "[subagent-model-guard]"
 const DEFAULT_CONFIG_PATH = `${process.env.HOME ?? ""}/.config/opencode/opencode.json`
 const DEFAULT_ROUTER_STATE_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/router-state.json`
@@ -805,6 +835,7 @@ export default {
     const allowPaidP2 = options.allowPaidP2 === true
     const allowPaidP1ForAll = options.allowPaidP1ForAll === true
     const allowUnknownRoutes = options.allowUnknownRoutes === true
+    const allowCustomConfiguredRoutes = options.allowCustomConfiguredRoutes !== false
     const dynamicQuota = options.dynamicQuota !== false
     const quotaStatePath = typeof options.quotaStatePath === "string" && options.quotaStatePath ? options.quotaStatePath : undefined
     const routerStatePath =
@@ -1350,20 +1381,101 @@ export default {
     // sessionID -> parentSessionID observed on the session object
     const parentSessionOf = new Map<string, string>()
 
-    // --- opencode.json agent defaults (mtime-cached) ---------------------
-    let configCache: { mtimeMs: number; agents: Record<string, any> } | undefined
-    function configAgents(): Record<string, any> {
+    // --- opencode.json agent defaults (mtime+size-cached) -----------------
+    let configCache:
+      | {
+          mtimeMs: number
+          size: number
+          agents: Record<string, any>
+          customProviderRoutes: Set<string>
+          customAgentDefaults: Map<string, string>
+        }
+      | undefined
+    function loadConfigCache() {
       try {
-        const mtimeMs = statSync(configPath).mtimeMs
-        if (configCache && configCache.mtimeMs === mtimeMs) return configCache.agents
+        const st = statSync(configPath)
+        const mtimeMs = st.mtimeMs
+        const size = st.size
+        if (configCache && configCache.mtimeMs === mtimeMs && configCache.size === size) return configCache
         const parsed = JSON.parse(readFileSync(configPath, "utf8"))
-        const agents = parsed && typeof parsed === "object" && parsed.agents && typeof parsed.agents === "object" ? parsed.agents : {}
-        configCache = { mtimeMs, agents }
-        return agents
+        const agents =
+          parsed && typeof parsed === "object" && parsed.agents && typeof parsed.agents === "object" ? parsed.agents : {}
+        const customProviderRoutes = new Set<string>()
+        const customAgentDefaults = new Map<string, string>()
+        const blockedCustomProviders = new Set<string>()
+        const deprecatedCustomRoutes = new Set<string>()
+        if (parsed && typeof parsed === "object" && parsed.provider && typeof parsed.provider === "object") {
+          for (const [pname, pcfg] of Object.entries(parsed.provider)) {
+            const provider = String(pname).toLowerCase()
+            if (MANAGED_POLICY_PROVIDERS.has(provider)) continue
+            const pobj = pcfg && typeof pcfg === "object" ? (pcfg as any) : {}
+            const opts =
+              pobj.options && typeof pobj.options === "object" ? pobj.options : {}
+            const baseURL = stringOrEmpty(opts.baseURL ?? opts.baseUrl ?? opts.apiBase)
+            const apiKey = stringOrEmpty(opts.apiKey ?? opts.key ?? opts.token)
+            if (!isLocalBaseUrl(baseURL) && isPlaceholderSecret(apiKey)) {
+              blockedCustomProviders.add(provider)
+              continue
+            }
+            const models = pobj.models && typeof pobj.models === "object" ? pobj.models : {}
+            for (const mid of Object.keys(models)) {
+              const mdata = models[mid]
+              const key = `${provider}/${String(mid)}`.toLowerCase()
+              if (mdata && typeof mdata === "object" && String((mdata as any).status ?? "").toLowerCase() === "deprecated") {
+                deprecatedCustomRoutes.add(key)
+                continue
+              }
+              customProviderRoutes.add(key)
+            }
+          }
+        }
+        if (agents && typeof agents === "object") {
+          for (const [role, cfg] of Object.entries(agents)) {
+            if (!cfg || typeof cfg !== "object") continue
+            const route = parseRoute((cfg as any).model)
+            if (!route) continue
+            if (MANAGED_POLICY_PROVIDERS.has(route.provider)) continue
+            if (blockedCustomProviders.has(route.provider) || deprecatedCustomRoutes.has(route.key)) continue
+            customAgentDefaults.set(String(role), route.key)
+          }
+        }
+        configCache = { mtimeMs, size, agents, customProviderRoutes, customAgentDefaults }
+        return configCache
       } catch (error) {
         logWarn("cannot read opencode.json agent defaults (fail-open to fallbacks)", errorMessage(error))
-        return {}
+        const empty = {
+          mtimeMs: -1,
+          size: -1,
+          agents: {},
+          customProviderRoutes: new Set<string>(),
+          customAgentDefaults: new Map<string, string>(),
+        }
+        configCache = empty
+        return empty
       }
+    }
+    function configAgents(): Record<string, any> {
+      return loadConfigCache().agents
+    }
+    function configCustomProviderRoutes(): Set<string> {
+      return loadConfigCache().customProviderRoutes
+    }
+    function configCustomAgentDefaults(): Map<string, string> {
+      return loadConfigCache().customAgentDefaults
+    }
+    function isExplicitCustomAgentDefault(agent: string, route: ParsedRoute): boolean {
+      if (!allowCustomConfiguredRoutes) return false
+      if (!agent || !route) return false
+      if (MANAGED_POLICY_PROVIDERS.has(route.provider)) return false
+      const configured = configCustomAgentDefaults().get(agent)
+      return Boolean(configured && configured === route.key)
+    }
+    function isUserConfiguredCustomRoute(agent: string, route: ParsedRoute): boolean {
+      if (!allowCustomConfiguredRoutes) return false
+      if (!route) return false
+      if (MANAGED_POLICY_PROVIDERS.has(route.provider)) return false
+      if (configCustomProviderRoutes().has(route.key)) return true
+      return isExplicitCustomAgentDefault(agent, route)
     }
 
     function agentDefaultFromConfig(agent: string): ParsedRoute | undefined {
@@ -1785,7 +1897,7 @@ export default {
         if (!allowedKeys) return allowUnknownRoutes
         return allowedKeys.has(route.key)
       }
-      if (cls.kind === "unknown") return allowUnknownRoutes
+      if (cls.kind === "unknown") return allowUnknownRoutes || isUserConfiguredCustomRoute(agent, route)
       return true
     }
 
@@ -1972,6 +2084,7 @@ export default {
         return { ok: true, className: "paid-p1-allowed" }
       }
       if (cls.kind === "unknown") {
+        if (isUserConfiguredCustomRoute(agent, route)) return { ok: true, className: "user-configured-custom" }
         if (!allowUnknownRoutes) {
           return {
             ok: false,
@@ -1996,6 +2109,7 @@ export default {
         }
       }
       if (allowed && !allowed.has(route.key)) {
+        if (isExplicitCustomAgentDefault(agent, route)) return { ok: true, className: "user-configured-custom" }
         return {
           ok: false,
           reason: "route-off-agent-line",
@@ -2391,7 +2505,7 @@ export default {
         }
         routeClass = policy.className
 
-        if (DIVERSITY_AGENTS.has(agent) && primaryModelKey && route.key === primaryModelKey) {
+        if (DIVERSITY_AGENTS.has(agent) && primaryModelKey && route.key === primaryModelKey && !(routeClass === "user-configured-custom" && modelProvided)) {
           const overlay = currentOverlay()
           const pacing = currentPacing()
           const ctxRank = adaptiveContext(agent, overlay, pacing, now, primaryModelKey)
