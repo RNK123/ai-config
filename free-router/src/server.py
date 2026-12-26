@@ -609,8 +609,26 @@ def _refresh_agent_job_liveness(job: dict) -> dict:
     return job
 
 
+def _agent_job_lock(job_id: str):
+    import contextlib
+    import fcntl
+
+    @contextlib.contextmanager
+    def _lock():
+        status_path, _log = _agent_job_paths(job_id)
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = status_path.with_suffix(".lock")
+        with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    return _lock()
+
+
 def format_agent_job_status(job: dict) -> str:
-    job = _refresh_agent_job_liveness(dict(job))
     job_id = str(job.get("job_id") or "")
     status = str(job.get("status") or "unknown")
     log_path = str(job.get("log_path") or "")
@@ -637,7 +655,8 @@ def format_agent_job_status(job: dict) -> str:
         if result:
             lines.append(result)
         return "\n".join(lines)
-    err = str(job.get("error") or "agent job failed").strip()
+    default_err = "agent job cancelled" if status == "cancelled" else "agent job failed"
+    err = str(job.get("error") or default_err).strip()
     lines.append(err)
     tail = _tail_text_file(Path(log_path)) if log_path else ""
     if tail.strip():
@@ -695,16 +714,22 @@ def start_background_agent_job(args: dict) -> dict:
         )
     finally:
         log_fh.close()
-    job["pid"] = proc.pid
-    pid_start = _proc_starttime(proc.pid)
-    if pid_start is not None:
-        job["pid_starttime"] = pid_start
-    job["status"] = "running"
-    job["started_at"] = time.time()
-    _write_agent_job(job)
+    with _agent_job_lock(job_id):
+        current = _read_agent_job(job_id) or job
+        if str(current.get("status") or "") == "queued":
+            current["pid"] = proc.pid
+            pid_start = _proc_starttime(proc.pid)
+            if pid_start is not None:
+                current["pid_starttime"] = pid_start
+            current["status"] = "running"
+            current["started_at"] = time.time()
+            _write_agent_job(current)
+            job = current
+        else:
+            job = current
     text = (
         f"Started background free_agent_task job_id={job_id}\n"
-        f"status=running\n"
+        f"status={job.get('status') or 'running'}\n"
         f"timeout_seconds={timeout_s}\n"
         f"log_path={log_path}\n"
         f"status_path={status_path}\n"
@@ -717,14 +742,20 @@ def start_background_agent_job(args: dict) -> dict:
 
 
 def run_agent_job(job_id: str) -> int:
-    job = _read_agent_job(job_id)
-    if not job:
-        sys.stderr.write(f"free-router: unknown agent job {job_id}\n")
-        return 2
-    job["status"] = "running"
-    job["pid"] = os.getpid()
-    job["started_at"] = job.get("started_at") or time.time()
-    _write_agent_job(job)
+    with _agent_job_lock(job_id):
+        job = _read_agent_job(job_id)
+        if not job:
+            sys.stderr.write(f"free-router: unknown agent job {job_id}\n")
+            return 2
+        if str(job.get("status") or "") == "cancelled":
+            return 0
+        job["status"] = "running"
+        job["pid"] = os.getpid()
+        pid_start = _proc_starttime(os.getpid())
+        if pid_start is not None:
+            job["pid_starttime"] = pid_start
+        job["started_at"] = job.get("started_at") or time.time()
+        _write_agent_job(job)
     try:
         result = handle_tool_call(
             "free_agent_task",
@@ -741,38 +772,97 @@ def run_agent_job(job_id: str) -> int:
             for item in result.get("content", [])
             if isinstance(item, dict) and item.get("type") == "text"
         )
-        if result.get("isError"):
-            job["status"] = "failed"
-            job["error"] = text or "agent job failed"
-            job["result"] = ""
-        else:
-            job["status"] = "succeeded"
-            job["result"] = text
-            job["error"] = ""
-            model_match = re.search(r"\[free-router:\s*([^\]]+)\]", text)
-            if model_match:
-                job["model"] = model_match.group(1).strip()
-        job["finished_at"] = time.time()
-        _write_agent_job(job)
+        with _agent_job_lock(job_id):
+            latest = _read_agent_job(job_id) or job
+            if str(latest.get("status") or "") == "cancelled":
+                return 0
+            if result.get("isError"):
+                latest["status"] = "failed"
+                latest["error"] = text or "agent job failed"
+                latest["result"] = ""
+            else:
+                latest["status"] = "succeeded"
+                latest["result"] = text
+                latest["error"] = ""
+                model_match = re.search(r"\[free-router:\s*([^\]]+)\]", text)
+                if model_match:
+                    latest["model"] = model_match.group(1).strip()
+            latest["finished_at"] = time.time()
+            _write_agent_job(latest)
         if text:
             sys.stdout.write(text if text.endswith("\n") else text + "\n")
         return 1 if result.get("isError") else 0
     except Exception as exc:
-        job["status"] = "failed"
-        job["error"] = str(exc)
-        job["finished_at"] = time.time()
         try:
-            _write_agent_job(job)
+            with _agent_job_lock(job_id):
+                latest = _read_agent_job(job_id) or job
+                if str(latest.get("status") or "") != "cancelled":
+                    latest["status"] = "failed"
+                    latest["error"] = str(exc)
+                    latest["finished_at"] = time.time()
+                    _write_agent_job(latest)
         except Exception:
             pass
         sys.stderr.write(f"{exc}\n")
         return 1
 
 
+def _terminate_agent_process_group(pid: object) -> None:
+    import signal
+
+    try:
+        n = int(pid)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return
+    if n <= 1:
+        return
+    try:
+        pgid = os.getpgid(n)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    if pgid <= 1 or pgid == os.getpgrp():
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        return
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline and _pid_alive(n):
+        time.sleep(0.05)
+    if _pid_alive(n):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
+def cancel_agent_job(job_id: str) -> dict:
+    with _agent_job_lock(job_id):
+        job = _read_agent_job(job_id)
+        if not job:
+            raise RuntimeError(f"unknown free_agent_task job_id: {job_id}")
+        status = str(job.get("status") or "")
+        if status in ("succeeded", "failed", "cancelled"):
+            text = format_agent_job_status(job)
+            return {"content": [{"type": "text", "text": text}], "isError": status == "failed"}
+        _terminate_agent_process_group(job.get("pid"))
+        job["status"] = "cancelled"
+        job["finished_at"] = time.time()
+        job["error"] = job.get("error") or "cancelled by user"
+        _write_agent_job(job)
+    text = format_agent_job_status(job)
+    return {"content": [{"type": "text", "text": text}], "isError": False}
+
+
 def get_agent_job_status(args: dict) -> dict:
     job_id = str(args.get("job_id") or "").strip().lower()
     if not AGENT_JOB_ID_RE.fullmatch(job_id):
         raise RuntimeError("free_agent_status requires a 32-char hex job_id returned by background free_agent_task")
+    action = str(args.get("action") or "status").strip().lower()
+    if action not in ("status", "cancel"):
+        raise RuntimeError(f"free_agent_status invalid action: {action!r} (expected 'status' or 'cancel')")
+    if action == "cancel":
+        return cancel_agent_job(job_id)
     job = _read_agent_job(job_id)
     if not job:
         raise RuntimeError(f"unknown free_agent_task job_id: {job_id}")
@@ -1884,6 +1974,12 @@ def call_openai_http(
         plan = [(item[3], False, True) for item in primaries + fallbacks]
         claimed_first = None
 
+    if len(plan) >= 2 and total_timeout > min_remaining + 10:
+        per_attempt_timeout = min(
+            per_attempt_timeout,
+            max(min_remaining, total_timeout - min_remaining - 2),
+        )
+
     oc_providers = load_opencode_providers()
     errors = []
     for idx, (label, is_primary_slot, is_deferred_slot) in enumerate(plan):
@@ -2041,20 +2137,45 @@ PROTECTED_SECRET_REL_PATHS = (
 )
 
 
+_ENV_ALLOWED_NAMES = frozenset({".env.example", ".env.template", ".env.sample"})
+_SSH_PROTECTED_NAMES = frozenset({
+    "config",
+    "authorized_keys",
+    "authorized_keys2",
+    "known_hosts",
+    "known_hosts.old",
+})
+_SYSTEM_SECRET_PATHS = frozenset({"/etc/shadow", "/etc/gshadow"})
+
+
 def _is_protected_secret_path(path: Path) -> bool:
-    """Return True if path resolves to a protected local credential/secret file."""
+    """Return True if path (literal or resolved symlink target) is a protected secret file."""
     home = Path.home()
+    raw = path.expanduser()
     try:
-        resolved = path.expanduser().resolve(strict=False)
+        resolved = raw.resolve(strict=False)
     except OSError:
-        resolved = path.expanduser()
+        resolved = raw
+    ssh_dirs = {home / ".ssh", (home / ".ssh").resolve(strict=False)}
+    protected_targets = set()
     for rel in PROTECTED_SECRET_REL_PATHS:
-        target = (home / rel).resolve(strict=False)
-        if resolved == target:
+        protected_targets.add(home / rel)
+        protected_targets.add((home / rel).resolve(strict=False))
+    for cand in (raw, resolved):
+        if cand in protected_targets:
             return True
-    ssh_dir = (home / ".ssh").resolve(strict=False)
-    if resolved.parent == ssh_dir and resolved.name.startswith("id_") and not resolved.name.endswith(".pub"):
-        return True
+        if str(cand) in _SYSTEM_SECRET_PATHS:
+            return True
+        name_lower = cand.name.lower()
+        if (name_lower == ".env" or name_lower.startswith(".env.")) and name_lower not in _ENV_ALLOWED_NAMES:
+            return True
+        if cand.parent in ssh_dirs and not cand.name.endswith(".pub"):
+            if (
+                cand.name in _SSH_PROTECTED_NAMES
+                or cand.name.startswith("id_")
+                or cand.name.endswith((".pem", ".key"))
+            ):
+                return True
     return False
 
 
@@ -2212,7 +2333,7 @@ TOOLS = [
     {
         "name": "free_agent_status",
         "description": (
-            "Poll a background free_agent_task job. Returns status (queued/running/succeeded/failed), "
+            "Poll or cancel a background free_agent_task job. Returns status (queued/running/succeeded/failed/cancelled), "
             "log_path, recent progress, and the final summary when complete."
         ),
         "inputSchema": {
@@ -2222,6 +2343,11 @@ TOOLS = [
                     "type": "string",
                     "description": "32-char hex job_id returned by free_agent_task with background:true.",
                 },
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "cancel"],
+                    "description": "Action to perform: 'status' (default) to poll, or 'cancel' to terminate a queued/running job.",
+                },
             },
             "required": ["job_id"],
         },
@@ -2229,8 +2355,43 @@ TOOLS = [
 ]
 
 
+_TOOL_REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
+    "free_ask": ("prompt",),
+    "deepseek_ask": ("prompt",),
+    "free_analyze_files": ("paths", "instruction"),
+    "deepseek_analyze_files": ("paths", "instruction"),
+    "free_write_draft": ("output_path", "instruction"),
+    "deepseek_write_draft": ("output_path", "instruction"),
+    "free_agent_status": ("job_id",),
+    "deepseek_agent_status": ("job_id",),
+    "free_agent_task": ("workspace_dir", "task"),
+    "deepseek_agent_task": ("workspace_dir", "task"),
+}
+
+
 def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> dict:
     try:
+        if not isinstance(args, dict):
+            return {
+                "content": [{"type": "text", "text": f"{name}: arguments must be a JSON object"}],
+                "isError": True,
+            }
+        required = _TOOL_REQUIRED_ARGS.get(name)
+        if required:
+            missing = [
+                k for k in required
+                if k not in args or args.get(k) is None or (isinstance(args.get(k), str) and not args.get(k).strip())
+            ]
+            if missing:
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"{name}: missing required argument(s): {', '.join(missing)}",
+                        }
+                    ],
+                    "isError": True,
+                }
         cfg = load_config()
         max_bytes = MAX_CONTEXT_BYTES_CLI if cfg["DEEPSEEK_BACKEND"].lower() == "opencode" else MAX_CONTEXT_BYTES_HTTP
 
@@ -2306,6 +2467,14 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 raise RuntimeError(
                     f"Sécurité: écriture refusée sur le fichier de secrets protégé ({out_path})."
                 )
+            if out_path.is_symlink():
+                raise RuntimeError(
+                    f"Sécurité: écriture refusée sur un lien symbolique existant ({out_path})."
+                )
+            if out_path.exists() and not out_path.is_file():
+                raise RuntimeError(
+                    f"Sécurité: écriture refusée sur une cible non-régulière ({out_path})."
+                )
             context_paths = args.get("context_paths") or []
             bundle = read_files_bundle(context_paths, max_bytes=max_bytes) if context_paths else ""
             user_msg = args["instruction"]
@@ -2374,7 +2543,7 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                             cfg.get("DEEPSEEK_MCP_AGENT_MAX_TIMEOUT", str(MCP_AGENT_MAX_TIMEOUT_S))
                             or MCP_AGENT_MAX_TIMEOUT_S
                         ),
-                        175,
+                        MCP_AGENT_MAX_TIMEOUT_S,
                     ),
                 )
             else:
