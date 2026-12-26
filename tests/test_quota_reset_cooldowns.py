@@ -470,6 +470,142 @@ class QuotaResetCooldownTests(unittest.TestCase):
             oc = json.loads(oc_path.read_text(encoding="utf-8"))
             self.assertEqual(oc["provider_cooldowns"], {})
 
+    def test_timeout_and_rpm_429_ignore_healthy_tokenlab_budget_reset(self) -> None:
+        now_ts = datetime(2026, 12, 26, 14, 30, 0, tzinfo=timezone.utc).timestamp()
+        budget_reset = now_ts + 20 * 86400
+        snap = {
+            "headers": {
+                "tokenlab": {
+                    "provider": "tokenlab",
+                    "budget_limit_usd": 5.0,
+                    "budget_remaining_usd": 1.5647,
+                    "budget_used_usd": 3.4353,
+                    "budget_reset_at": budget_reset,
+                    "is_rpm_bucket": True,
+                    "limit_requests": 30,
+                    "remaining_requests": 29,
+                    "status_code": 200,
+                    "updated_at": now_ts,
+                }
+            }
+        }
+        self.assertEqual(
+            quota.resolve_known_reset_ts(
+                snap, "tokenlab", now=now_ts, reason="timeout", error_text="Read timed out"
+            ),
+            0.0,
+        )
+        self.assertEqual(
+            quota.resolve_known_reset_ts(
+                snap, "tokenlab", now=now_ts, reason="http_429", error_text="HTTP 429 rate limit exceeded"
+            ),
+            0.0,
+        )
+        self.assertAlmostEqual(
+            quota.resolve_known_reset_ts(
+                snap, "tokenlab", now=now_ts, reason="http_402", error_text="insufficient credits"
+            ),
+            budget_reset,
+            delta=1.0,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "quota-state.json").write_text(json.dumps(snap), encoding="utf-8")
+            state_path = root / "router-state.json"
+            lock_path = root / ".router.lock"
+            router.record_failure(
+                "tokenlab/Qwen4-35B-A3B",
+                "Read timed out",
+                kind="timeout",
+                state_path=state_path,
+                lock_path=lock_path,
+                now=now_ts,
+            )
+            router.record_failure(
+                "tokenlab/DeepSeek-V4.1-Flash",
+                "HTTP 429 rate limit exceeded",
+                status_code=429,
+                kind="rate_limit",
+                state_path=state_path,
+                lock_path=lock_path,
+                now=now_ts,
+            )
+            st = json.loads(state_path.read_text(encoding="utf-8"))
+            qwen_cd = st["model_cooldowns"]["tokenlab/Qwen4-35B-A3B"]
+            self.assertEqual(qwen_cd["reason"], "timeout")
+            self.assertAlmostEqual(qwen_cd["until"] - now_ts, router.COOLDOWN_TRANSIENT_BASE_S, delta=1.0)
+            ds_cd = st["model_cooldowns"]["tokenlab/DeepSeek-V4.1-Flash"]
+            self.assertEqual(ds_cd["reason"], "http_429")
+            self.assertLessEqual(ds_cd["until"] - now_ts, 120.0)
+
+    def test_non_daily_429_ignores_healthy_routeway_daily_and_groq_leaky_headers(self) -> None:
+        now_ts = datetime(2026, 12, 26, 14, 30, 0, tzinfo=timezone.utc).timestamp()
+        routeway_daily = now_ts + 10 * 3600
+        snap = {
+            "headers": {
+                "routeway": {
+                    "provider": "routeway",
+                    "limit_day": 200,
+                    "remaining_day": 193,
+                    "reset_day_at": routeway_daily,
+                    "limit_requests": 5,
+                    "remaining_requests": 1,
+                    "reset_requests_at": now_ts - 10,
+                    "updated_at": now_ts,
+                },
+                "groq": {
+                    "provider": "groq",
+                    "limit_requests": 100,
+                    "remaining_requests": 98,
+                    "reset_requests_at": now_ts + 1728,
+                    "limit_tokens": 8000,
+                    "remaining_tokens": 2724,
+                    "reset_tokens_at": now_ts - 5,
+                    "updated_at": now_ts,
+                },
+            }
+        }
+        self.assertEqual(
+            quota.resolve_known_reset_ts(
+                snap, "routeway", now=now_ts, reason="http_429", error_text="HTTP 429 rate limit exceeded"
+            ),
+            0.0,
+        )
+        self.assertAlmostEqual(
+            quota.resolve_known_reset_ts(
+                snap, "routeway", now=now_ts, reason="http_429_daily", error_text="daily limit exceeded"
+            ),
+            routeway_daily,
+            delta=1.0,
+        )
+        self.assertEqual(
+            quota.resolve_known_reset_ts(
+                snap, "groq", now=now_ts, reason="http_429", error_text="Rate limit reached for TPM tokens per minute"
+            ),
+            0.0,
+        )
+
+    def test_prune_state_clamps_inflated_transient_cooldowns(self) -> None:
+        now_ts = datetime(2026, 12, 26, 14, 30, 0, tzinfo=timezone.utc).timestamp()
+        state = {
+            "model_cooldowns": {
+                "tokenlab/Qwen4-35B-A3B": {"reason": "timeout", "streak": 1, "until": now_ts + 7 * 86400},
+                "tokenlab/DeepSeek-V4.1-Flash": {"reason": "timeout", "streak": 1, "until": now_ts + 7 * 86400},
+                "routeway/model": {"reason": "http_429_daily", "streak": 1, "until": now_ts + 8 * 3600},
+            },
+            "stats": {
+                "tokenlab/Qwen4-35B-A3B": {"last_err": now_ts - 2000},
+                "tokenlab/DeepSeek-V4.1-Flash": {"last_err": now_ts - 60},
+            },
+        }
+        router._prune_state(state, now_ts)
+        self.assertNotIn("tokenlab/Qwen4-35B-A3B", state["model_cooldowns"])
+        ds_until = state["model_cooldowns"]["tokenlab/DeepSeek-V4.1-Flash"]["until"]
+        self.assertLessEqual(ds_until, now_ts + router.COOLDOWN_TRANSIENT_MAX_S)
+        self.assertAlmostEqual(ds_until, (now_ts - 60) + router.COOLDOWN_TRANSIENT_MAX_S, delta=1.0)
+        self.assertAlmostEqual(state["model_cooldowns"]["routeway/model"]["until"], now_ts + 8 * 3600, delta=1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

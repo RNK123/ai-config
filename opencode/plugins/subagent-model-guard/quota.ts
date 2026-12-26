@@ -265,6 +265,14 @@ export function knownResetMsForProvider(
   hint = "",
 ): number {
   const nowSec = nowMs / 1000
+  const hintLow = hint.trim().toLowerCase()
+  if (
+    /^(?:http_404|http_401|http_403|http_413|http_5\d\d|timeout|empty|degenerate|network)\b/.test(hintLow) ||
+    hintLow.includes("provider.go-active") ||
+    hintLow.includes("freelimitgoactiveerror")
+  ) {
+    return 0
+  }
   const low = `${provider} ${hint}`.toLowerCase()
   const candidates: number[] = []
   const dailyLike =
@@ -282,6 +290,16 @@ export function knownResetMsForProvider(
       low.includes("tokens per min") ||
       low.includes("requests per min"))
   const rollingLike = low.includes("5h") || low.includes("5-hour") || low.includes("5 hour") || low.includes("rolling")
+  const budgetLike =
+    low.includes("http_402") ||
+    low.includes("budget") ||
+    low.includes("spending limit") ||
+    low.includes("insufficient credits") ||
+    low.includes("out of credits") ||
+    low.includes("credit balance") ||
+    low.includes("account balance") ||
+    low.includes("top up") ||
+    low.includes("top-up")
   const tw = pacing.tokenWindows?.[provider]
   if (tw) {
     if (tw.deferUntil > nowSec) candidates.push(tw.deferUntil)
@@ -295,18 +313,42 @@ export function knownResetMsForProvider(
   }
   const hdr = pacing.headers?.[provider]
   if (hdr && typeof hdr === "object") {
-    const headerKeys = shortLike
-      ? ["retry_after_at", "reset_requests_at", "reset_tokens_at"]
-      : dailyLike
-        ? ["retry_after_at", "reset_day_at"]
-        : ["retry_after_at", "reset_day_at", "reset_requests_at", "reset_tokens_at", "budget_reset_at"]
-    for (const key of headerKeys) {
-      const ts = Number((hdr as any)[key] || 0)
-      if (ts > nowSec) candidates.push(ts)
+    const numOrNaN = (v: unknown): number => (v == null ? Number.NaN : Number(v))
+    const retryAt = Number((hdr as any).retry_after_at || 0)
+    if (retryAt > nowSec) candidates.push(retryAt)
+
+    const remDay = numOrNaN((hdr as any).remaining_day)
+    const resetDay = Number((hdr as any).reset_day_at || 0)
+    if (resetDay > nowSec && (dailyLike || (Number.isFinite(remDay) && remDay <= 0))) {
+      candidates.push(resetDay)
     }
+
+    const remReq = numOrNaN((hdr as any).remaining_requests)
+    const resetReq = Number((hdr as any).reset_requests_at || 0)
+    if (
+      resetReq > nowSec &&
+      (!Number.isFinite(remReq) || remReq <= 0 || resetReq - nowSec <= 300 || (dailyLike && !shortLike))
+    ) {
+      candidates.push(resetReq)
+    }
+
+    const remTok = numOrNaN((hdr as any).remaining_tokens)
+    const resetTok = Number((hdr as any).reset_tokens_at || 0)
+    if (
+      resetTok > nowSec &&
+      (!Number.isFinite(remTok) ||
+        remTok <= 0 ||
+        resetTok - nowSec <= 300 ||
+        (dailyLike && !shortLike && (low.includes("token") || low.includes("tpd"))))
+    ) {
+      candidates.push(resetTok)
+    }
+
     const budgetReset = Number((hdr as any).budget_reset_at || 0)
-    const budgetRem = Number((hdr as any).budget_remaining_usd)
-    if (provider === "tokenlab" && budgetReset > nowSec && Number.isFinite(budgetRem) && budgetRem <= 0.15) {
+    const budgetRem = numOrNaN((hdr as any).budget_remaining_usd)
+    const budgetLim = Number((hdr as any).budget_limit_usd || 0)
+    const budgetExhausted = Number.isFinite(budgetRem) && budgetRem <= Math.max(0.15, 0.03 * budgetLim)
+    if (budgetReset > nowSec && (budgetLike || budgetExhausted)) {
       candidates.push(budgetReset)
     }
   }
@@ -328,7 +370,7 @@ export function knownResetMsForProvider(
     }
   }
   if (candidates.length === 0) return 0
-  const hard = dailyLike || rollingLike || low.includes("budget") || low.includes("gousagelimit") || low.includes("go usage")
+  const hard = dailyLike || rollingLike || budgetLike || low.includes("gousagelimit") || low.includes("go usage")
   const chosen = hard ? Math.max(...candidates) : Math.min(...candidates)
   return Math.max(0, Math.round((chosen - nowSec) * 1000))
 }

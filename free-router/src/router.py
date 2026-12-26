@@ -61,6 +61,7 @@ AUTO_SYNC_BIN = Path.home() / ".local" / "bin" / "free-router"
 COOLDOWN_TRANSIENT_BASE_S = 90.0
 COOLDOWN_TRANSIENT_MAX_S = 1800.0
 COOLDOWN_CHRONIC_MIN_S = 900.0
+_TRANSIENT_CAPPED_REASONS = frozenset({"timeout", "empty", "degenerate", "network"})
 FAILURE_STREAK_DECAY_S = 1800.0
 FAILURE_STREAK_PRUNE_S = 3600.0
 ERROR_RATE_HALF_LIFE_S = 7200.0
@@ -260,12 +261,28 @@ def _prune_state(state: dict[str, Any], now: float) -> None:
         if not isinstance(day_key, str) or day_key < cutoff_model_day or not isinstance(mhist[day_key], dict):
             del mhist[day_key]
 
+    stats_map = state.get("stats") if isinstance(state.get("stats"), dict) else {}
     for key in ("provider_cooldowns", "model_cooldowns"):
         cd = state.setdefault(key, {})
         for name in list(cd.keys()):
             entry = cd[name]
             if not isinstance(entry, dict) or float(entry.get("until", 0.0)) <= now:
                 del cd[name]
+                continue
+            if key == "model_cooldowns" and entry.get("reason") in _TRANSIENT_CAPPED_REASONS:
+                until_val = float(entry.get("until", 0.0))
+                if until_val > now + COOLDOWN_TRANSIENT_MAX_S:
+                    st_entry = stats_map.get(name) if isinstance(stats_map.get(name), dict) else {}
+                    last_err = float(st_entry.get("last_err") or 0.0)
+                    max_until = (
+                        last_err + COOLDOWN_TRANSIENT_MAX_S
+                        if last_err > 0.0
+                        else now + COOLDOWN_TRANSIENT_MAX_S
+                    )
+                    if max_until <= now:
+                        del cd[name]
+                    else:
+                        entry["until"] = round(min(until_val, max_until), 1)
 
     p402 = state.setdefault("provider_402_models", {})
     if isinstance(p402, dict):
@@ -1276,28 +1293,29 @@ def record_failure(
     ts_eval = time.time() if now is None else now
     reason, base_cd, provider_level = _classify_failure(error_text, status_code, kind, now=ts_eval)
     retry_after = _parse_retry_after_seconds_raw((error_text or "").lower(), now=ts_eval)
-    quota_path = state_path.parent / "quota-state.json"
-    quota_lock = state_path.parent / ".quota-state.lock"
-    try:
-        snap = quota_tracker.get_quota_snapshot(
-            refresh_async=False,
-            state_path=quota_path,
-            lock_path=quota_lock,
-            now=now,
-        )
-    except Exception:
-        snap = {}
     known_until = 0.0
-    try:
-        known_until = quota_tracker.resolve_known_reset_ts(
-            snap,
-            prov,
-            now=now if now is not None else time.time(),
-            reason=reason,
-            error_text=error_text or "",
-        )
-    except Exception:
-        known_until = 0.0
+    if reason in quota_tracker.QUOTA_RESET_REASONS:
+        quota_path = state_path.parent / "quota-state.json"
+        quota_lock = state_path.parent / ".quota-state.lock"
+        try:
+            snap = quota_tracker.get_quota_snapshot(
+                refresh_async=False,
+                state_path=quota_path,
+                lock_path=quota_lock,
+                now=now,
+            )
+        except Exception:
+            snap = {}
+        try:
+            known_until = quota_tracker.resolve_known_reset_ts(
+                snap,
+                prov,
+                now=now if now is not None else time.time(),
+                reason=reason,
+                error_text=error_text or "",
+            )
+        except Exception:
+            known_until = 0.0
     recorded_until = 0.0
     recorded_reason = reason
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
@@ -1353,7 +1371,7 @@ def record_failure(
                 cd_s = float(retry_after)
             else:
                 cd_s = clamped_ra
-        if known_until > ts and reason not in ("http_429_overloaded", "http_429_concurrency", "http_429_zen_go_active"):
+        if known_until > ts and reason in quota_tracker.QUOTA_RESET_REASONS:
             known_cd = max(COOLDOWN_CONCURRENCY_429_S, min(COOLDOWN_DAILY_429_MAX_S, known_until - ts))
             if not has_retry_after and reason in ("http_429_daily", "http_429_5h"):
                 cd_s = known_cd

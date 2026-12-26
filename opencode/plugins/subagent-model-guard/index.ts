@@ -850,6 +850,7 @@ export default {
       if (classified.reason === "provider.go-active / FreeLimitGoActiveError") {
         return serverMs > 0 ? serverMs : ZEN_GO_ACTIVE_FALLBACK_MS
       }
+      if (classified.reason === "http_404") return MODEL_UNAVAILABLE_COOLDOWN_MS
       if (serverMs > 0) return serverMs
       const pacing = currentPacing()
       const hint = `${classified.reason} ${collectErrorSignals(err).combined}`
@@ -857,7 +858,6 @@ export default {
       if (knownMs > 0) return knownMs
       if (classified.reason === "groq-short-limit") return serverMs || GROQ_SHORT_LIMIT_DEFAULT_MS
       if (classified.reason === "http_402" && route.provider === "apinex") return APINEX_402_COOLDOWN_MS
-      if (classified.reason === "http_404") return MODEL_UNAVAILABLE_COOLDOWN_MS
       if (
         classified.reason === "hard-quota" ||
         classified.reason === "groq-daily-limit" ||

@@ -1170,6 +1170,9 @@ def is_opencode_go_subscription_active(
     return fetched > 0.0 and (ts - fetched) <= 7200.0
 
 
+QUOTA_RESET_REASONS = frozenset({"http_429", "http_429_daily", "http_429_5h", "http_402"})
+
+
 def resolve_known_reset_ts(
     snapshot: dict[str, Any] | None,
     prov: str,
@@ -1184,7 +1187,34 @@ def resolve_known_reset_ts(
         snapshot = {}
     ts = time.time() if now is None else now
     p = (prov or "").strip().lower()
-    text = f"{reason} {error_text}".lower()
+    reason_norm = (reason or "").strip().lower()
+    if reason_norm and reason_norm not in QUOTA_RESET_REASONS:
+        return 0.0
+    text = f"{reason_norm} {error_text}".lower()
+    daily_like = (
+        "daily" in text
+        or "rpd" in text
+        or "per day" in text
+        or "tpd" in text
+        or reason_norm.endswith("daily")
+    )
+    short_like = any(tok in text for tok in ("tpm", "rpm", "per minute", "tokens per min", "requests per min"))
+    budget_like = (
+        reason_norm == "http_402"
+        or any(
+            tok in text
+            for tok in (
+                "budget",
+                "spending limit",
+                "insufficient credits",
+                "out of credits",
+                "credit balance",
+                "account balance",
+                "top up",
+                "top-up",
+            )
+        )
+    )
     candidates: list[float] = []
 
     tw_entry = (snapshot.get("token_windows") or {}).get(p)
@@ -1207,16 +1237,42 @@ def resolve_known_reset_ts(
 
     hdrs = (snapshot.get("headers") or {}).get(p)
     if isinstance(hdrs, dict):
-        for key in (
-            "retry_after_at",
-            "reset_day_at",
-            "reset_requests_at",
-            "reset_tokens_at",
-            "budget_reset_at",
+        retry_at = float(hdrs.get("retry_after_at") or 0.0)
+        if retry_at > ts:
+            candidates.append(retry_at)
+
+        rem_day = hdrs.get("remaining_day")
+        reset_day = float(hdrs.get("reset_day_at") or 0.0)
+        if reset_day > ts and (daily_like or (rem_day is not None and float(rem_day) <= 0.0)):
+            candidates.append(reset_day)
+
+        rem_req = hdrs.get("remaining_requests")
+        reset_req = float(hdrs.get("reset_requests_at") or 0.0)
+        if reset_req > ts and (
+            rem_req is None
+            or float(rem_req) <= 0.0
+            or (reset_req - ts) <= 300.0
+            or (daily_like and not short_like)
         ):
-            val = float(hdrs.get(key) or 0.0)
-            if val > ts:
-                candidates.append(val)
+            candidates.append(reset_req)
+
+        rem_tok = hdrs.get("remaining_tokens")
+        reset_tok = float(hdrs.get("reset_tokens_at") or 0.0)
+        if reset_tok > ts and (
+            rem_tok is None
+            or float(rem_tok) <= 0.0
+            or (reset_tok - ts) <= 300.0
+            or (daily_like and not short_like and ("token" in text or "tpd" in text))
+        ):
+            candidates.append(reset_tok)
+
+        budget_reset = float(hdrs.get("budget_reset_at") or 0.0)
+        budget_rem = hdrs.get("budget_remaining_usd")
+        budget_lim = float(hdrs.get("budget_limit_usd") or 0.0)
+        budget_exhausted = budget_rem is not None and float(budget_rem) <= max(0.15, 0.03 * budget_lim)
+        if budget_reset > ts and (budget_like or budget_exhausted):
+            candidates.append(budget_reset)
+
         hp = compute_header_pacing(hdrs, ts)
         defer_until = float(hp.get("defer_until") or 0.0)
         if defer_until > ts:
@@ -1257,30 +1313,30 @@ def resolve_known_reset_ts(
             if reset_ts > ts:
                 candidates.append(reset_ts)
 
-    daily_like = "daily" in text or "rpd" in text or "per day" in text or "tpd" in text or str(reason).endswith("daily")
-    short_like = any(tok in text for tok in ("tpm", "rpm", "per minute", "tokens per min", "requests per min"))
     if p in ("openrouter", "infron", "routeway") and daily_like:
         candidates.append(_next_utc_midnight_ts(ts))
     if p == "groq" and daily_like and not short_like:
         reset_day = float((hdrs or {}).get("reset_day_at") or 0.0) if isinstance(hdrs, dict) else 0.0
         candidates.append(reset_day if reset_day > ts else _next_utc_midnight_ts(ts))
     if p == "groq" and short_like:
-        for key in ("reset_tokens_at", "reset_requests_at", "retry_after_at"):
+        for key, rem_key in (
+            ("reset_tokens_at", "remaining_tokens"),
+            ("reset_requests_at", "remaining_requests"),
+            ("retry_after_at", None),
+        ):
             val = float((hdrs or {}).get(key) or 0.0) if isinstance(hdrs, dict) else 0.0
-            if val > ts:
-                candidates.append(val)
-
-    if p == "tokenlab":
-        budget_reset = float((hdrs or {}).get("budget_reset_at") or 0.0) if isinstance(hdrs, dict) else 0.0
-        budget_rem = (hdrs or {}).get("budget_remaining_usd") if isinstance(hdrs, dict) else None
-        if budget_reset > ts and budget_rem is not None and float(budget_rem) <= 0.15:
-            candidates.append(budget_reset)
+            if val <= ts:
+                continue
+            rem_val = (hdrs or {}).get(rem_key) if (rem_key and isinstance(hdrs, dict)) else None
+            if rem_key == "remaining_requests" and rem_val is not None and float(rem_val) > 0.0 and (val - ts) > 300.0:
+                continue
+            candidates.append(val)
 
     future = [c for c in candidates if c > ts]
     if not future:
         return 0.0
     # Hard quota waits until the provider is actually usable again.
-    if daily_like or "gousagelimit" in text or "go usage" in text or "5h" in text or "budget" in text:
+    if daily_like or budget_like or "gousagelimit" in text or "go usage" in text or "5h" in text:
         return max(future)
     return min(future)
 

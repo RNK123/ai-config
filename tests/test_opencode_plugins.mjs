@@ -9,7 +9,7 @@ import * as detector from "../opencode/plugins/refusal-fallback/detector.ts"
 import refusalFallback from "../opencode/plugins/refusal-fallback/index.ts"
 import delegationGuard from "../opencode/plugins/delegation-guard/index.ts"
 import * as routes from "../opencode/plugins/subagent-model-guard/routes.ts"
-import { readQuotaPacing, NORMAL_PACING } from "../opencode/plugins/subagent-model-guard/quota.ts"
+import { readQuotaPacing, knownResetMsForProvider, NORMAL_PACING } from "../opencode/plugins/subagent-model-guard/quota.ts"
 import {
   LatencyTracker,
   PRIMARY_MODEL_DIVERSITY_PENALTY,
@@ -2173,6 +2173,76 @@ describe("subagent-model-guard known reset cooldowns", () => {
     await assert.doesNotReject(() => beforeHook(follow))
     assert.notEqual(follow.input.model, "inferaft/deepseek-v4.1-flash")
     assert.ok(switches.length >= 1, "follow-up must switch the child model instead of throwing")
+  })
+
+  test("healthy tokenlab budget_reset_at and routeway reset_day_at do not poison non-budget or 404 cooldowns", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const quotaPath = join(tmpDir, "quota-state.json")
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    const nowMs = Date.now()
+    const nowSec = Math.floor(nowMs / 1000)
+    const budgetReset = nowSec + 20 * 86400
+    const routewayDaily = nowSec + 10 * 3600
+    writeFileSync(
+      quotaPath,
+      JSON.stringify({
+        headers: {
+          tokenlab: {
+            provider: "tokenlab",
+            budget_limit_usd: 5.0,
+            budget_remaining_usd: 1.5647,
+            budget_reset_at: budgetReset,
+            limit_requests: 30,
+            remaining_requests: 29,
+            status_code: 200,
+            updated_at: nowSec,
+          },
+          routeway: {
+            provider: "routeway",
+            limit_day: 200,
+            remaining_day: 193,
+            reset_day_at: routewayDaily,
+            limit_requests: 5,
+            remaining_requests: 1,
+            reset_requests_at: nowSec - 10,
+            updated_at: nowSec,
+          },
+        },
+      }),
+    )
+    const pacing = readQuotaPacing(quotaPath, nowMs)
+    assert.equal(knownResetMsForProvider(pacing, "tokenlab", nowMs, "hard-quota rate limit exceeded"), 0)
+    assert.equal(knownResetMsForProvider(pacing, "tokenlab", nowMs, "http_404 model not found"), 0)
+    assert.ok(knownResetMsForProvider(pacing, "tokenlab", nowMs, "http_402 insufficient credits") > 10 * 86400 * 1000)
+    assert.equal(knownResetMsForProvider(pacing, "routeway", nowMs, "hard-quota rate limit exceeded"), 0)
+    const exhaustedPacing = {
+      ...pacing,
+      headers: {
+        ...pacing.headers,
+        tokenlab: { ...pacing.headers.tokenlab, budget_remaining_usd: 0.01 },
+      },
+    }
+    assert.ok(knownResetMsForProvider(exhaustedPacing, "tokenlab", nowMs, "hard-quota") > 10 * 86400 * 1000)
+
+    const { retryHook } = await setupGuard(t, {
+      quotaStatePath: quotaPath,
+      routerStatePath: join(tmpDir, "router-state.json"),
+      opencodeCooldownsPath: cooldownPath,
+    })
+    await retryHook({
+      sessionID: "sess_tokenlab_404",
+      agent: "worker",
+      model: { providerID: "tokenlab", id: "DeepSeek-V4.1-Flash" },
+      error: { status: 404, message: "model not found" },
+      attempt: 1,
+      decision: { retry: false, delay: 0 },
+    })
+    const persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
+    const until = persisted.model_cooldowns?.["tokenlab/deepseek-v4.1-flash"]?.until
+    assert.ok(
+      until > nowSec && until - nowSec <= 22_000,
+      `404 cooldown should use 6h MODEL_UNAVAILABLE_COOLDOWN_MS, not 20d budget reset, got ${until - nowSec}s`,
+    )
   })
 })
 
