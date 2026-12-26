@@ -1378,17 +1378,28 @@ def run_maintain(
                 print(f"OpenCode live catalog refresh skipped: {exc}")
 
             # 6. Run catalog check.
-            sync_changes = ds_catalog.run_check(
-                sync_free=True,
-                dry_run=dry_run,
-                qualify_new=True,
-                recheck_rejected=recheck_rejected,
-                max_qualify=max(max_qualify, 12),
-                return_changes=True,
-                providers_filter=providers,
-            )
-            if isinstance(sync_changes, list):
-                all_changes.extend(sync_changes)
+            prev_hashes = maint_state.get("last_onboard_provider_hashes")
+            has_prev_hashes = isinstance(prev_hashes, dict) and bool(prev_hashes)
+            changed_providers = {p for p, h in prov_hashes.items() if prev_hashes.get(p) != h} if has_prev_hashes else set()
+            removed_only = not force and not providers and has_prev_hashes and not changed_providers and bool(set(prev_hashes) - set(prov_hashes))
+            catalog_providers_filter = set(providers) if providers else None
+            if not force and not catalog_providers_filter and changed_providers:
+                catalog_providers_filter = set(changed_providers)
+
+            if not removed_only:
+                sync_changes = ds_catalog.run_check(
+                    sync_free=True,
+                    dry_run=dry_run,
+                    qualify_new=True,
+                    recheck_rejected=recheck_rejected,
+                    max_qualify=max(max_qualify, 12),
+                    return_changes=True,
+                    providers_filter=catalog_providers_filter,
+                )
+                if isinstance(sync_changes, list):
+                    all_changes.extend(sync_changes)
+            else:
+                print("[onboard] provider removal only — skipping catalog qualification")
 
             zen_live = ds_qualify.list_opencode_free_models()
 
@@ -1400,15 +1411,13 @@ def run_maintain(
             if not isinstance(opencode_data2, dict):
                 opencode_data2 = opencode_data
             managed = common.get_managed_free_providers(opencode_data2)
-            if providers:
-                managed = [p for p in managed if p in providers]
+            if catalog_providers_filter:
+                managed = [p for p in managed if p in catalog_providers_filter]
             try:
                 history = load_history()
                 profiles = compute_rolling_profiles(history)
             except Exception:
                 profiles = {}
-            prev_hashes = maint_state.get("last_onboard_provider_hashes")
-            has_prev_hashes = isinstance(prev_hashes, dict) and bool(prev_hashes)
             bench_providers: set[str] = set()
             for p in managed:
                 pdata = (opencode_data2.get("provider") or {}).get(p, {})

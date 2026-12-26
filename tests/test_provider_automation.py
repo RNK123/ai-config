@@ -358,6 +358,32 @@ class TestCatalogAndQualificationAutomation(unittest.TestCase):
             self.assertEqual(mock_q.call_count, 1)
             self.assertTrue(any("short-circuit" in n.lower() or "402" in n for n in notes))
 
+    def test_qualify_model_only_403_does_not_short_circuit_provider(self) -> None:
+        oc_data = {"provider": {"vercel": {"options": {"baseURL": "https://ai-gateway.vercel.sh/v1", "apiKey": "fake"}, "models": {}}}}
+        catalogs = {
+            "vercel": {
+                "aaa/pro-only-model": {"id": "aaa/pro-only-model", "pricing": {"input": "0", "output": "0"}},
+                "zzz/nemotron-free": {"id": "zzz/nemotron-free", "pricing": {"input": "0", "output": "0"}},
+            }
+        }
+        def _fake_q(_client, mid):
+            if mid == "aaa/pro-only-model":
+                return ("rejected_http", 'http_403:{"error":{"message":"stealth/glyph-cluster on stealth requires an active Pro pla', None)
+            return ("qualified", "ok", {"overall": 82.0})
+        with (
+            mock.patch.object(qualify, "load_candidate_cache", return_value={}),
+            mock.patch.object(qualify, "save_candidate_cache"),
+            mock.patch.object(qualify, "qualify_http_candidate", side_effect=_fake_q) as mock_q,
+            mock.patch.object(qualify, "qualify_opencode_candidate", side_effect=AssertionError("no opencode")),
+        ):
+            q_http, _, notes = catalog._qualify_new_candidates(
+                opencode_data=oc_data, catalogs=catalogs, errors={}, zen_live=[],
+                env_models={}, max_qualify=6, dry_run=False, providers_filter={"vercel"},
+            )
+            self.assertEqual(mock_q.call_count, 2)
+            self.assertEqual([m for _, m, _, _ in q_http], ["zzz/nemotron-free"])
+            self.assertFalse(any("short-circuit" in n.lower() for n in notes))
+
 
 class TestOnboardAntiLoop(unittest.TestCase):
     def test_fingerprint_and_skip_when_unchanged(self) -> None:
@@ -406,6 +432,76 @@ class TestOnboardAntiLoop(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 mock_check.assert_not_called()
                 mock_opt.assert_not_called()
+
+    def test_onboard_scopes_catalog_to_changed_provider_and_skips_pure_removal(self) -> None:
+        oc_base = {
+            "provider": {
+                "gemini": {
+                    "options": {"baseURL": "https://generativelanguage.googleapis.com/v1beta/openai", "apiKey": "gemini_key"},
+                    "models": {"gemini-2.5-flash": {"name": "Gemini Flash"}},
+                },
+                "vercel": {
+                    "options": {"baseURL": "https://gateway.vercel.ai/v1", "apiKey": "vercel_old"},
+                    "models": {"anthropic/claude-sonnet-4": {"name": "Claude Sonnet"}},
+                },
+            }
+        }
+        _, _, ph_base = optimize._compute_onboard_fingerprint(oc_base)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            oc_path = td_path / "opencode.json"
+            ms_path = td_path / "maintenance-state.json"
+
+            @contextlib.contextmanager
+            def _fake_lock(*_a, **_kw):
+                yield True
+
+            # Case (a): vercel apiKey changed
+            oc_modified = json.loads(json.dumps(oc_base))
+            oc_modified["provider"]["vercel"]["options"]["apiKey"] = "vercel_new"
+            oc_path.write_text(json.dumps(oc_modified), encoding="utf-8")
+            ms_path.write_text(json.dumps({"last_onboard_provider_hashes": ph_base}), encoding="utf-8")
+
+            import benchmarks as ds_benchmarks
+            import qualify as ds_qualify
+
+            with (
+                mock.patch.object(optimize, "OPENCODE_JSON", oc_path),
+                mock.patch.object(optimize, "MAINT_STATE_PATH", ms_path),
+                mock.patch.object(optimize, "maintenance_lock", _fake_lock),
+                mock.patch.object(ds_benchmarks, "refresh_public_benchmarks", return_value={}),
+                mock.patch.object(ds_qualify, "list_opencode_free_models", return_value=[]),
+                mock.patch.object(optimize, "optimize_configs", return_value=[]),
+                mock.patch.object(catalog, "run_check", return_value=[]) as mock_check,
+            ):
+                rc = optimize.run_maintain(mode="onboard", dry_run=True)
+                self.assertEqual(rc, 0)
+                mock_check.assert_called_once()
+                call_kwargs = mock_check.call_args[1]
+                self.assertEqual(call_kwargs.get("providers_filter"), {"vercel"})
+
+            # Case (b): vercel is removed (present in prev_hashes, absent in cur_hashes, gemini unchanged)
+            oc_removed = {
+                "provider": {
+                    "gemini": oc_base["provider"]["gemini"]
+                }
+            }
+            oc_path.write_text(json.dumps(oc_removed), encoding="utf-8")
+            ms_path.write_text(json.dumps({"last_onboard_provider_hashes": ph_base}), encoding="utf-8")
+
+            with (
+                mock.patch.object(optimize, "OPENCODE_JSON", oc_path),
+                mock.patch.object(optimize, "MAINT_STATE_PATH", ms_path),
+                mock.patch.object(optimize, "maintenance_lock", _fake_lock),
+                mock.patch.object(ds_benchmarks, "refresh_public_benchmarks", return_value={}),
+                mock.patch.object(ds_qualify, "list_opencode_free_models", return_value=[]),
+                mock.patch.object(optimize, "optimize_configs", return_value=[]),
+                mock.patch.object(catalog, "run_check") as mock_check2,
+            ):
+                rc = optimize.run_maintain(mode="onboard", dry_run=True)
+                self.assertEqual(rc, 0)
+                mock_check2.assert_not_called()
 
 
 class TestSecretScannerPathUnitsAndRedaction(unittest.TestCase):

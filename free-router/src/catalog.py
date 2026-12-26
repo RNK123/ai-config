@@ -719,7 +719,23 @@ def _qualify_new_candidates(
             if verdict == "qualified" and res is not None:
                 qualified_http.append((pname, mid, raw, res))
                 notes.append(f"QUALIFIED new HTTP model {lbl} ({reason})")
-            if reason.startswith(("http_401", "http_402", "http_403")) or verdict == "rejected_provider_blocked":
+            reason_low = reason.lower()
+            is_model_only_403 = reason_low.startswith("http_403") and any(
+                tok in reason_low
+                for tok in (
+                    "no_providers",
+                    "requires an active pro",
+                    "requires an enterprise",
+                    "not available on your plan",
+                    "model is not available",
+                    "does not have access to model",
+                )
+            )
+            if (
+                reason_low.startswith(("http_401", "http_402"))
+                or (reason_low.startswith("http_403") and not is_model_only_403)
+                or verdict == "rejected_provider_blocked"
+            ):
                 blocked_providers.add(pname)
                 notes.append(f"provider {pname} returned {reason} — short-circuiting remaining candidates")
                 # skip remaining candidates for pname
