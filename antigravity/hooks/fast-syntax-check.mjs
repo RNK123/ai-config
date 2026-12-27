@@ -45,6 +45,12 @@ function runCheck(cmd, argv) {
   }
 }
 
+function isJsoncPath(filePath) {
+  const basename = path.basename(filePath);
+  return /^(?:ts|js)config(?:\..+)?\.json$/i.test(basename)
+    || (filePath.includes('/.vscode/') && filePath.endsWith('.json'));
+}
+
 function checkFile(filePath) {
   let st;
   try {
@@ -56,6 +62,7 @@ function checkFile(filePath) {
 
   const ext = path.extname(filePath).toLowerCase();
   if (ext === '.json') {
+    if (isJsoncPath(filePath)) return null;
     try {
       JSON.parse(fs.readFileSync(filePath, 'utf8'));
       return null;

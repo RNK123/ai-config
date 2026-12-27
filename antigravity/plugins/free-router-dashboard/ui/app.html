@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none';" />
   <title>Free Router — Tableau de bord</title>
   <style>
     :root {
@@ -1546,7 +1547,20 @@
       flex-direction: column;
       gap: 4px;
     }
-    .timer-name { font-size: 13px; font-weight: 600; color: var(--tx-1); }
+    .timer-card.is-failed {
+      border-color: var(--err, #ef4444);
+      background: color-mix(in srgb, var(--err, #ef4444) 8%, var(--bg-1));
+    }
+    .timer-name { font-size: 13px; font-weight: 600; color: var(--tx-1); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .timer-err-badge {
+      font-size: 10px;
+      font-weight: 700;
+      color: var(--err, #ef4444);
+      border: 1px solid color-mix(in srgb, var(--err, #ef4444) 55%, transparent);
+      border-radius: 999px;
+      padding: 1px 6px;
+      white-space: nowrap;
+    }
     .timer-meta {
       font-size: 12px;
       color: var(--tx-2);
@@ -3796,15 +3810,26 @@ function renderChainsView(snap) {
         <div>
           <div class="sys-k" style="margin-bottom:8px;">Tâches planifiées (systemd)</div>
           <div class="timer-list">
-            ${timers.map((t) => `
-              <div class="timer-card">
-                <div class="timer-name">${esc(t.label || t.unit)}</div>
+            ${timers.map((t) => {
+              const isFailed = Boolean(t.failed);
+              const tipParts = [];
+              if (t.service_result) tipParts.push(`result=${t.service_result}`);
+              if (t.service_state) tipParts.push(`state=${t.service_state}`);
+              if (t.exit_status !== null && t.exit_status !== undefined) tipParts.push(`exit=${t.exit_status}`);
+              const tip = tipParts.length ? ` title="${esc(tipParts.join(", "))}"` : "";
+              const badge = isFailed
+                ? `<span class="timer-err-badge">Échec${t.exit_status !== null && t.exit_status !== undefined ? ` (${esc(String(t.exit_status))})` : ""}</span>`
+                : "";
+              return `
+              <div class="timer-card${isFailed ? " is-failed" : ""}"${tip}>
+                <div class="timer-name"><span>${esc(t.label || t.unit)}</span>${badge}</div>
                 <div class="timer-meta">
                   <span>Prochain : <strong>${esc(t.next_in || "—")}</strong></span>
                   <span>Dernier : ${esc(t.last_ago || "—")}</span>
                 </div>
               </div>
-            `).join("")}
+            `;
+            }).join("")}
           </div>
         </div>
       ` : ""}
@@ -4249,8 +4274,40 @@ function tickLiveNodes() {
   }
 }
 
+let booted = false;
+let timersActive = false;
+
+function stopTimers() {
+  timersActive = false;
+  if (pollTimerId !== null) clearInterval(pollTimerId);
+  pollTimerId = null;
+  if (tickTimerId !== null) clearInterval(tickTimerId);
+  tickTimerId = null;
+  if (indicatorTimerId !== null) clearInterval(indicatorTimerId);
+  indicatorTimerId = null;
+}
+
+function startTimers() {
+  if (document.hidden || timersActive) return;
+  stopTimers();
+  timersActive = true;
+  pollTimerId = setInterval(() => {
+    if (!state.busyRefresh && !state.busyReset) fetchSnapshot(true);
+  }, POLL_INTERVAL_MS);
+  tickTimerId = setInterval(tickLiveNodes, 1_000);
+  indicatorTimerId = setInterval(updateStaleSyncBadge, 5_000);
+}
+
+window.addEventListener("pagehide", stopTimers);
+window.addEventListener("beforeunload", stopTimers);
+
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") flushPendingRender();
+  if (document.hidden) {
+    stopTimers();
+  } else {
+    flushPendingRender();
+    if (booted) startTimers();
+  }
 });
 
 function snapshotDataSignature(snap) {
@@ -4416,16 +4473,8 @@ async function boot() {
     applyThemeContext(app.getHostContext());
     if (!state.snap) await fetchSnapshot(true);
 
-    if (pollTimerId !== null) clearInterval(pollTimerId);
-    if (tickTimerId !== null) clearInterval(tickTimerId);
-    if (indicatorTimerId !== null) clearInterval(indicatorTimerId);
-
-    pollTimerId = setInterval(() => {
-      if (!state.busyRefresh && !state.busyReset) fetchSnapshot(true);
-    }, POLL_INTERVAL_MS);
-
-    tickTimerId = setInterval(tickLiveNodes, 1_000);
-    indicatorTimerId = setInterval(updateStaleSyncBadge, 5_000);
+    booted = true;
+    startTimers();
   } catch (err) {
     state.error = err?.message || String(err);
     render();

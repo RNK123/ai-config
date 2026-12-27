@@ -1343,7 +1343,8 @@ class DashboardOpenCodeMergeTests(unittest.TestCase):
             with mock.patch.object(dash.subprocess, "run", return_value=completed) as run_mock:
                 first = dash._systemd_timers()
                 second = dash._systemd_timers()
-                self.assertEqual(run_mock.call_count, 1)
+                # list-timers + show = 2 calls per cache miss, 0 additional on cache hit
+                self.assertEqual(run_mock.call_count, 2)
                 first[0]["label"] = "MUTATED"
                 self.assertNotEqual(second[0]["label"], "MUTATED")
         finally:
@@ -1628,11 +1629,12 @@ class DashboardHardeningTests(unittest.TestCase):
             w1: list[str] = []
             t1 = dash._systemd_timers(w1)
             t2 = dash._systemd_timers(w1)
-            self.assertEqual(run_mock.call_count, 1)
+            # list-timers + show = 2 calls per cache miss, 0 additional on cache hit
+            self.assertEqual(run_mock.call_count, 2)
             self.assertEqual(len(t1), 1)
             self.assertEqual(t1, t2)
             dash._systemd_timers(w1)
-            self.assertEqual(run_mock.call_count, 2)
+            self.assertEqual(run_mock.call_count, 4)
             self.assertEqual(w1, [])
 
         dash._TIMERS_CACHE = None
@@ -1737,6 +1739,137 @@ class DashboardHardeningTests(unittest.TestCase):
         self.assertIn("function showChipTooltip(", html)
         self.assertIn(".unconf-chip[data-tip]", html)
         self.assertIn("data-tip-title=", html)
+
+    def test_systemd_timers_failed_service_and_locale_c(self) -> None:
+        list_out = (
+            "Wed 2026-12-23 11:40:24 CET 3h 18min Wed 2026-12-23 05:33:03 CET 2h 48min ago "
+            "free-router-sync.timer free-router-sync.service\n"
+            "Wed 2026-12-23 12:00:00 CET 4h Wed 2026-12-23 06:00:00 CET 2h ago "
+            "ai-config-devtools-update.timer ai-config-devtools-update.service\n"
+        )
+        show_out = (
+            "Id=free-router-sync.service\n"
+            "Result=exit-code\n"
+            "ExecMainStatus=1\n"
+            "ActiveState=failed\n"
+            "SubState=failed\n\n"
+            "Id=ai-config-devtools-update.service\n"
+            "Result=success\n"
+            "ExecMainStatus=0\n"
+            "ActiveState=inactive\n"
+            "SubState=dead\n"
+        )
+        dash._TIMERS_CACHE = None
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((cmd, kwargs))
+            if "list-timers" in cmd:
+                return mock.Mock(returncode=0, stdout=list_out, stderr="")
+            return mock.Mock(returncode=0, stdout=show_out, stderr="")
+
+        try:
+            with mock.patch.object(dash.subprocess, "run", side_effect=fake_run):
+                warns: list[str] = []
+                timers = dash._systemd_timers(warns)
+                self.assertEqual(len(timers), 2)
+                self.assertTrue(timers[0]["failed"])
+                self.assertEqual(timers[0]["exit_status"], 1)
+                self.assertEqual(timers[0]["service_result"], "exit-code")
+                self.assertFalse(timers[1]["failed"])
+                self.assertEqual(timers[1]["label"], "Mise à jour outils dev")
+                self.assertTrue(any("free-router-sync.service" in w and "failed" in w for w in warns))
+                for _, kw in calls:
+                    self.assertEqual(kw.get("env", {}).get("LC_ALL"), "C")
+                # Cached call preserves failure warning without re-running systemctl
+                warns2: list[str] = []
+                dash._systemd_timers(warns2)
+                self.assertEqual(len(calls), 2)
+                self.assertTrue(any("free-router-sync.service" in w for w in warns2))
+        finally:
+            dash._TIMERS_CACHE = None
+
+    def test_systemd_timers_errors_and_malformed_lines(self) -> None:
+        for exc in (FileNotFoundError("systemctl missing"), subprocess.TimeoutExpired(["systemctl"], 2.0)):
+            dash._TIMERS_CACHE = None
+            with mock.patch.object(dash.subprocess, "run", side_effect=exc):
+                warns: list[str] = []
+                self.assertEqual(dash._systemd_timers(warns), [])
+                self.assertTrue(warns)
+
+        dash._TIMERS_CACHE = None
+        malformed = mock.Mock(returncode=0, stdout="garbage free-router no-unit-suffix\n\n", stderr="")
+        try:
+            with mock.patch.object(dash.subprocess, "run", return_value=malformed):
+                warns = []
+                self.assertEqual(dash._systemd_timers(warns), [])
+                self.assertEqual(warns, [])
+        finally:
+            dash._TIMERS_CACHE = None
+
+    def test_ai_config_health_warnings_and_corrupt_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = Path(td)
+            (state_dir / "devtools-state.json").write_text(
+                json.dumps(
+                    {
+                        "failed": ["ripgrep"],
+                        "alerts": [{"severity": "critical", "acked": False}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            now = 1_767_000_000.0
+            recent_iso = dt.datetime.fromtimestamp(now - 600, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            old_iso = dt.datetime.fromtimestamp(now - 200_000, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+            (state_dir / "failures.log").write_text(
+                f"{old_iso} old failure\n{recent_iso} recent failure\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(dash, "_AI_CONFIG_STATE_DIR", state_dir):
+                warns = dash._ai_config_health_warnings(now)
+            self.assertTrue(any("ripgrep" in w for w in warns))
+            self.assertTrue(any("critical alert" in w for w in warns))
+            self.assertTrue(any("1 recent failure" in w for w in warns))
+
+            # Corrupt JSON / missing files fail open
+            (state_dir / "devtools-state.json").write_text("{broken json", encoding="utf-8")
+            (state_dir / "failures.log").unlink()
+            with mock.patch.object(dash, "_AI_CONFIG_STATE_DIR", state_dir):
+                self.assertEqual(dash._ai_config_health_warnings(now), [])
+            self.assertEqual(dash._read_json_safe(state_dir / "devtools-state.json"), {})
+
+    def test_snapshot_cache_ttl_expiry(self) -> None:
+        dash._invalidate_snapshot_cache()
+        calls = []
+
+        def fake_build(*, refresh_quota: bool = False):
+            calls.append(refresh_quota)
+            return {"snapshot_ts": len(calls)}
+
+        try:
+            with mock.patch.object(dash, "build_dashboard_snapshot", side_effect=fake_build), \
+                 mock.patch.object(dash.time, "monotonic", side_effect=[10.0, 10.0, 11.0, 15.0, 15.0]):
+                s1 = dash._get_cached_app_snapshot()
+                s2 = dash._get_cached_app_snapshot()
+                s3 = dash._get_cached_app_snapshot()
+                self.assertEqual(s1["snapshot_ts"], 1)
+                self.assertEqual(s2["snapshot_ts"], 1)
+                self.assertEqual(s3["snapshot_ts"], 2)
+                self.assertEqual(len(calls), 2)
+        finally:
+            dash._invalidate_snapshot_cache()
+
+    def test_ui_csp_failed_timer_and_lifecycle_cleanup(self) -> None:
+        html_path = REPO_ROOT / "antigravity/plugins/free-router-dashboard/ui/app.html"
+        html = html_path.read_text(encoding="utf-8")
+        self.assertIn('http-equiv="Content-Security-Policy"', html)
+        self.assertIn("default-src 'none'", html)
+        self.assertIn("is-failed", html)
+        self.assertIn("timer-err-badge", html)
+        self.assertIn('window.addEventListener("pagehide", stopTimers);', html)
+        self.assertIn('window.addEventListener("beforeunload", stopTimers);', html)
+        self.assertIn("if (document.hidden)", html)
 
     def test_validate_env_file_path_rejects_symlinks(self):
         real_db = self.tmp / "real.db"

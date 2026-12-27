@@ -199,20 +199,21 @@ export function isCircuitBreakerPath(rawPath, cwd) {
 
 const COUNT_LINES_CHUNK_BYTES = 64 * 1024;
 
-export function countLinesFast(filePath, _maxCheckBytes = 2 * 1024 * 1024, maxLines = 0) {
+export function countLinesFast(filePath, maxCheckBytes = 0, maxLines = 0) {
   try {
     const st = fs.statSync(filePath);
     if (!st.isFile() || st.size === 0) return 0;
+    const byteLimit = Number.isFinite(maxCheckBytes) && maxCheckBytes > 0 ? Math.min(st.size, Math.floor(maxCheckBytes)) : st.size;
     const threshold = Number.isFinite(maxLines) && maxLines > 0 ? Math.floor(maxLines) : 0;
-    const chunkSize = Math.min(COUNT_LINES_CHUNK_BYTES, st.size);
+    const chunkSize = Math.min(COUNT_LINES_CHUNK_BYTES, byteLimit);
     const fd = fs.openSync(filePath, 'r');
     try {
       const buf = Buffer.allocUnsafe(chunkSize);
       let offset = 0;
       let newlines = 0;
       let lastByte = 0;
-      while (offset < st.size) {
-        const toRead = Math.min(chunkSize, st.size - offset);
+      while (offset < byteLimit) {
+        const toRead = Math.min(chunkSize, byteLimit - offset);
         const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
         if (bytesRead === 0) break;
         for (let i = 0; i < bytesRead; i += 1) {
@@ -227,6 +228,9 @@ export function countLinesFast(filePath, _maxCheckBytes = 2 * 1024 * 1024, maxLi
         offset += bytesRead;
       }
       if (offset === 0) return 0;
+      if (offset < st.size) {
+        return Math.max(1, newlines + 1);
+      }
       const lines = lastByte === 0x0a ? newlines : newlines + 1;
       return Math.max(1, lines);
     } finally {

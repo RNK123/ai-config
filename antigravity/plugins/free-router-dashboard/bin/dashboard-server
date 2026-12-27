@@ -54,7 +54,7 @@ _OPENCODE_USAGE_CACHE: tuple[tuple[Any, ...], dict[str, Any]] | None = None
 _OPENCODE_USAGE_FAIL_CACHE: tuple[tuple[Any, ...], float, str] | None = None
 _OPENCODE_FAIL_BACKOFF_S = 10.0
 _OPENCODE_WINDOW_DAYS = 35
-_TIMERS_CACHE: tuple[float, list[dict[str, Any]], str | None] | None = None
+_TIMERS_CACHE: tuple[float, list[dict[str, Any]], list[str]] | None = None
 _TIMERS_CACHE_TTL_S = 20.0
 _MODULES_CACHE: tuple[Any, Any, Any, Any, Any, Any] | None = None
 _LAST_OPENCODE_WARNING: str | None = None
@@ -1213,13 +1213,83 @@ def _provider_meta(prov: str, ds_common: Any = None, oc_prov: dict[str, Any] | N
     }
 
 
+_AI_CONFIG_STATE_DIR = Path.home() / ".local" / "state" / "ai-config"
+
+
+def _ai_config_health_warnings(now: float) -> list[str]:
+    warnings: list[str] = []
+    state_dir = _AI_CONFIG_STATE_DIR
+    try:
+        devtools_path = state_dir / "devtools-state.json"
+        if devtools_path.is_file():
+            data = _read_json_safe(devtools_path)
+            if isinstance(data, dict) and data:
+                failed_tools: list[str] = []
+                raw_failed = data.get("failed")
+                if isinstance(raw_failed, list):
+                    failed_tools.extend(str(x) for x in raw_failed if x)
+                raw_tools = data.get("tools")
+                if isinstance(raw_tools, dict):
+                    for name, info in raw_tools.items():
+                        if isinstance(info, dict):
+                            status = str(info.get("status") or "").lower()
+                            if status in ("failed", "error") or info.get("ok") is False:
+                                failed_tools.append(str(name))
+                if failed_tools:
+                    sample = ", ".join(dict.fromkeys(failed_tools))[:80]
+                    warnings.append(f"ai-config devtools failed: {sample}")
+                raw_alerts = data.get("alerts")
+                if isinstance(raw_alerts, list):
+                    unacked = [
+                        a
+                        for a in raw_alerts
+                        if isinstance(a, dict)
+                        and str(a.get("severity") or "").lower() == "critical"
+                        and not a.get("acked")
+                        and not a.get("acknowledged")
+                    ]
+                    if unacked:
+                        warnings.append(f"ai-config: {len(unacked)} unacknowledged critical alert(s)")
+    except Exception:
+        pass
+    try:
+        failures_path = state_dir / "failures.log"
+        if failures_path.is_file():
+            cutoff = now - 86_400.0
+            raw_text = failures_path.read_text(encoding="utf-8", errors="replace")
+            non_empty = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+            recent = 0
+            saw_ts = False
+            for ln in non_empty:
+                m = re.match(r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})", ln)
+                if not m:
+                    continue
+                saw_ts = True
+                try:
+                    dt_val = _dt.datetime.fromisoformat(m.group(1).replace(" ", "T"))
+                    if dt_val.tzinfo is None:
+                        dt_val = dt_val.replace(tzinfo=_dt.timezone.utc)
+                    if dt_val.timestamp() >= cutoff:
+                        recent += 1
+                except ValueError:
+                    continue
+            if not saw_ts and non_empty:
+                if failures_path.stat().st_mtime >= cutoff:
+                    recent = len(non_empty)
+            if recent > 0:
+                warnings.append(f"ai-config: {recent} recent failure(s) in failures.log (<24h)")
+    except Exception:
+        pass
+    return warnings
+
+
 def _systemd_timers(warnings: list[str] | None = None) -> list[dict[str, Any]]:
     global _TIMERS_CACHE
     mono_now = time.monotonic()
     with _TIMERS_LOCK:
         if _TIMERS_CACHE is not None and mono_now < _TIMERS_CACHE[0]:
             if warnings is not None and _TIMERS_CACHE[2]:
-                warnings.append(_TIMERS_CACHE[2])
+                warnings.extend(_TIMERS_CACHE[2])
             return [dict(item) for item in _TIMERS_CACHE[1]]
     try:
         proc = subprocess.run(
@@ -1227,30 +1297,29 @@ def _systemd_timers(warnings: list[str] | None = None) -> list[dict[str, Any]]:
             capture_output=True,
             text=True,
             timeout=2.0,
+            env={**os.environ, 'LC_ALL': 'C'},
         )
         if proc.returncode != 0:
-            warn_msg = "systemctl timer query returned non-zero status"
+            warn_msg = ["systemctl timer query returned non-zero status"]
             with _TIMERS_LOCK:
                 _TIMERS_CACHE = (mono_now + _TIMERS_CACHE_TTL_S, [], warn_msg)
             if warnings is not None:
-                warnings.append(warn_msg)
+                warnings.extend(warn_msg)
             return []
         timers: list[dict[str, Any]] = []
+        svc_units: list[str] = []
         for line in proc.stdout.splitlines():
-            if "free-router" not in line and "ai-config-sync" not in line:
+            if not any(k in line for k in ('free-router', 'ai-config')):
                 continue
             raw = line.strip()
             parts = raw.split()
             unit = next((p for p in parts if p.endswith(".timer")), "")
-            if not unit:
-                continue
-            # Extract human-readable relative NEXT and LAST intervals when present.
-            # Typical format: "Wed 2026-12-23 11:40:24 CET 3h 18min Wed 2026-12-23 05:33:03 CET 2h 48min ago unit.timer unit.service"
+            if not unit: continue
+            
             unit_idx = raw.find(unit)
             prefix = raw[:unit_idx].strip() if unit_idx > 0 else raw
             next_in = ""
             last_ago = ""
-            # Match two timestamps separated by relative durations (or "n/a" / "-")
             m = re.match(
                 r"^(?:[A-Za-z]{3}\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+\S+|n/a|-)\s+"
                 r"(.+?)\s+"
@@ -1262,38 +1331,76 @@ def _systemd_timers(warnings: list[str] | None = None) -> list[dict[str, Any]]:
                 next_in = m.group(1).strip()
                 last_dt = m.group(2).strip()
                 last_ago = m.group(3).strip()
-                if next_in in ("-", "n/a"):
-                    next_in = ""
+                if next_in in ("-", "n/a"): next_in = ""
                 if last_ago in ("-", "n/a"):
-                    # Fall back to short date (YYYY-MM-DD) when systemd prints "-" for PASSED
                     dm = re.search(r"(\d{4}-\d{2}-\d{2})", last_dt)
                     last_ago = dm.group(1) if dm else ""
                 elif last_ago.endswith(" ago"):
                     last_ago = "il y a " + last_ago[:-4].strip()
             label_map = {
-                "free-router-sync.timer": "Synchronisation modèles",
-                "free-router-bench.timer": "Benchmarks périodiques",
-                "ai-config-sync.timer": "Sauvegarde ai-config",
+                'free-router-sync.timer': 'Synchronisation modèles',
+                'free-router-bench.timer': 'Benchmarks périodiques',
+                'free-router-onboard.timer': 'Découverte modèles',
+                'ai-config-sync.timer': 'Sauvegarde ai-config',
+                'ai-config-devtools-update.timer': 'Mise à jour outils dev',
             }
-            timers.append(
-                {
-                    "unit": unit,
-                    "label": label_map.get(unit, unit.removesuffix(".timer")),
-                    "next_in": next_in,
-                    "last_ago": last_ago,
-                    "raw": raw,
-                }
-            )
+            timers.append({
+                "unit": unit,
+                "label": label_map.get(unit, unit.removesuffix(".timer")),
+                "next_in": next_in,
+                "last_ago": last_ago,
+                "raw": raw,
+                "service_result": "",
+                "exit_status": None,
+                "service_state": "",
+                "failed": False,
+            })
+            svc_units.append(unit.removesuffix(".timer") + ".service")
+
+        if timers and svc_units:
+            try:
+                p2 = subprocess.run(
+                    ["systemctl", "--user", "show", "--property=Id,Result,ExecMainStatus,ActiveState,SubState"] + svc_units,
+                    capture_output=True, text=True, timeout=2.0, env={**os.environ, 'LC_ALL': 'C'}
+                )
+                if p2.returncode == 0:
+                    stanzas = p2.stdout.split('\n\n')
+                    timer_warnings: list[str] = []
+                    for stanza in stanzas:
+                        d = dict(line.split('=', 1) for line in stanza.splitlines() if '=' in line)
+                        unit_id = d.get('Id')
+                        if not unit_id: continue
+                        res = d.get('Result', '')
+                        state = d.get('ActiveState', '')
+                        status = d.get('ExecMainStatus', '')
+                        failed = bool(state == 'failed' or (res not in ('', 'success')))
+                        for t in timers:
+                            if t['unit'].removesuffix('.timer') + '.service' == unit_id:
+                                t.update({
+                                    'service_result': res,
+                                    'exit_status': int(status) if status.isdigit() else None,
+                                    'service_state': state,
+                                    'failed': failed
+                                })
+                                if failed:
+                                    timer_warnings.append(f'Service {unit_id} failed (result={res or state}, exit={status})')
+                    if warnings is not None:
+                        warnings.extend(timer_warnings)
+                    with _TIMERS_LOCK:
+                        _TIMERS_CACHE = (mono_now + _TIMERS_CACHE_TTL_S, [dict(item) for item in timers], timer_warnings)
+                    return [dict(item) for item in timers]
+            except Exception: pass
+            
         with _TIMERS_LOCK:
-            _TIMERS_CACHE = (mono_now + _TIMERS_CACHE_TTL_S, [dict(item) for item in timers], None)
+            _TIMERS_CACHE = (mono_now + _TIMERS_CACHE_TTL_S, [dict(item) for item in timers], [])
         return [dict(item) for item in timers]
     except Exception as exc:
         print(f"[dashboard] systemctl timers failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-        warn_msg = "systemctl timer query failed"
+        warn_msg = ["systemctl timer query failed"]
         with _TIMERS_LOCK:
             _TIMERS_CACHE = (mono_now + _TIMERS_CACHE_TTL_S, [], warn_msg)
         if warnings is not None:
-            warnings.append(warn_msg)
+            warnings.extend(warn_msg)
         return []
 
 
@@ -1424,6 +1531,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
         rolling_profiles = {}
         history_runs = 0
 
+    warnings.extend(_ai_config_health_warnings(now))
     maint_state = _read_json_safe(FREE_ROUTER_DIR / "maintenance-state.json")
     bench_results = _read_json_safe(FREE_ROUTER_DIR / "bench-results.json")
     pub_bench = _read_json_safe(FREE_ROUTER_DIR / "public-benchmarks.json")

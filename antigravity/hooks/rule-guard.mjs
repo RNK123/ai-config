@@ -117,6 +117,13 @@ const CMD_FAILURE_TTL_MS = 10 * 60 * 1000;
 const CMD_FAILURE_STRIKE_LIMIT = 2;
 const CMD_FAILURE_MAX_ENTRIES = 32;
 const TELEMETRY_MAX_BYTES = 2 * 1024 * 1024;
+const TELEMETRY_MAX_BACKUPS = 3;
+const STATE_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const CONSECUTIVE_READ_TINY_LINES = 35;
+const CONSECUTIVE_READ_TINY_BYTES = 1536;
+const READ_LINE_COUNT_CAP = Math.max(MAX_UNANALYZED_SINGLE_LINES, MAX_ANALYZED_SINGLE_LINES, 500) + 1;
+const READ_LINE_COUNT_MAX_BYTES = 2 * 1024 * 1024;
 const STATE_DIR = path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
 
 // [workaround:forbidden-swarm-models|added:2026-12|prune:when swarm-routing policy ships in the upstream model catalog] See HARNESS_DECISIONS.md.
@@ -162,16 +169,54 @@ function readStdin() {
   }
 }
 
+function maybePruneStateDir(nowMs = Date.now()) {
+  try {
+    const stampPath = path.join(STATE_DIR, '.last-prune');
+    try {
+      const st = fs.statSync(stampPath);
+      if (nowMs - st.mtimeMs < STATE_PRUNE_INTERVAL_MS) return;
+    } catch {
+      // no stamp yet -> run prune
+    }
+    try {
+      fs.writeFileSync(stampPath, `${nowMs}\n`, { mode: 0o600 });
+    } catch {
+      // best effort stamp
+    }
+    const entries = fs.readdirSync(STATE_DIR);
+    for (const name of entries) {
+      if (name === '.last-prune') continue;
+      const isJson = name.endsWith('.json');
+      const isLock = name.endsWith('.lock');
+      if (!isJson && !isLock) continue;
+      const fullPath = path.join(STATE_DIR, name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (!st.isFile()) continue;
+        const ageMs = nowMs - st.mtimeMs;
+        if ((isJson && ageMs > STATE_TTL_MS) || (isLock && ageMs > LOCK_STALE_MS)) {
+          fs.unlinkSync(fullPath);
+        }
+      } catch {
+        // ignore race / missing entry
+      }
+    }
+  } catch {
+    // opportunistic pruning is fail-open
+  }
+}
+
 function ensureStateDir() {
   try {
     fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+    maybePruneStateDir();
   } catch {
     // ignore
   }
 }
 
 function stateFileFor(convId) {
-  const safe = crypto.createHash('sha256').update(String(convId || 'default')).digest('hex').slice(0, 16);
+  const safe = crypto.createHash('sha256').update(String(convId || 'default')).digest('hex').slice(0, 32);
   return path.join(STATE_DIR, `${safe}.json`);
 }
 
@@ -446,6 +491,13 @@ export function appendTelemetryEvent(event) {
     try {
       const st = fs.statSync(filePath);
       if (st.isFile() && st.size > TELEMETRY_MAX_BYTES) {
+        for (let i = TELEMETRY_MAX_BACKUPS - 1; i >= 1; i -= 1) {
+          try {
+            fs.renameSync(`${filePath}.${i}`, `${filePath}.${i + 1}`);
+          } catch {
+            // backup slot may not exist yet
+          }
+        }
         fs.renameSync(filePath, `${filePath}.1`);
       }
     } catch {
@@ -485,7 +537,8 @@ export function classifyGuardResult(mode, toolName, res) {
     return { decision, reason, hardSafety: false, rule: 'allow', override };
   }
   const tool = String(toolName || '').toLowerCase();
-  let rule = 'allow';
+  let rule = 'other';
+  let subrule = '';
   if (/protected secret|\bsecret\b|env dump|\/proc\/.*environ/i.test(reason)) rule = 'secret';
   else if (/force push/i.test(reason)) rule = 'force_push';
   else if (/destructive|broad recursive permission|pipe-to-shell/i.test(reason)) rule = 'destructive';
@@ -495,17 +548,21 @@ export function classifyGuardResult(mode, toolName, res) {
   else if (/first-pass diff review|raw `git (?:diff|show)`|large diff/i.test(reason)) rule = 'large_diff';
   else if (/codegraph/i.test(reason)) rule = 'codegraph';
   else if (
-    /free_write_draft|free-router draft|creating new file|growing newly-created stub|direct write/i.test(reason) ||
-    tool === 'write_file' ||
-    tool === 'write_to_file'
-  ) {
-    rule = 'write_cap';
-  } else if (
-    /free_analyze_files|free-router analyze|whole-file (?:read|shell read)|slice of|shell read|consecutive file reads|cumulative reads|byteoffset|large saved command/i.test(
+    /free_analyze_files|free-router analyze|whole-file (?:read|shell read)|slice of|shell read|consecutive file reads|cumulative reads|byteoffset|large saved command|narrow.*slices/i.test(
       reason
     )
   ) {
     rule = 'read_cap';
+    if (/consecutive file reads/i.test(reason)) subrule = 'consecutive';
+    else if (/cumulative reads/i.test(reason)) subrule = 'cum_cap';
+    else if (/narrow.*slices/i.test(reason)) subrule = 'narrow_multi';
+    else subrule = 'single_cap';
+  } else if (
+    tool === 'write_file' ||
+    tool === 'write_to_file' ||
+    /free_write_draft|free-router draft|creating new file|growing newly-created stub|direct write/i.test(reason)
+  ) {
+    rule = 'write_cap';
   } else if (
     /edit_file|free_agent_surgical|free_agent_task|free-router agent|surgical override|distinct files/i.test(reason)
   ) {
@@ -520,10 +577,8 @@ export function classifyGuardResult(mode, toolName, res) {
     /HANDOFF\.md|rollover|context (?:is|cap)|200K|230K/i.test(reason)
   ) {
     rule = 'context_cap';
-  } else if (decision === 'allow') {
-    rule = 'allow';
   }
-  return { decision, reason, hardSafety, rule, override };
+  return { decision, reason, hardSafety, rule, ...(subrule ? { subrule } : {}), override };
 }
 
 export function applyAuditOnlyIfEnabled(mode, toolName, res) {
@@ -819,10 +874,26 @@ function consecutiveReadState(state, nowMs) {
 }
 
 function evaluateConsecutiveReadStreak(state, opts, nowMs) {
-  const { resolved, escapeKey: rangeEscapeKey, requestedLines, hasExplicitBounds, wasAnalyzed, isSwarm } =
-    opts;
+  const {
+    resolved,
+    escapeKey: rangeEscapeKey,
+    requestedLines,
+    lineCount = 0,
+    fileBytes = 0,
+    hasExplicitBounds,
+    wasAnalyzed,
+    isSwarm,
+  } = opts;
   if (wasAnalyzed) return { deny: false, dirty: false };
   if (hasExplicitBounds && requestedLines > 0 && requestedLines <= NARROW_SURGICAL_SLICE_MAX) {
+    return { deny: false, dirty: false };
+  }
+  if (
+    lineCount > 0 &&
+    lineCount <= CONSECUTIVE_READ_TINY_LINES &&
+    fileBytes > 0 &&
+    fileBytes <= CONSECUTIVE_READ_TINY_BYTES
+  ) {
     return { deny: false, dirty: false };
   }
   if (!hasFreeRouterInstalled()) return { deny: false, dirty: false };
@@ -1458,7 +1529,14 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
   const logOrCommandOutput = isLogOrCommandOutput(resolved, base);
   const isHostGenerated = HOST_GENERATED_PATH_RE.test(normResolved) && !logOrCommandOutput;
 
-  const lineCount = countLinesFast(resolved);
+  let fileBytes = 0;
+  try {
+    const st = fs.statSync(resolved);
+    if (st.isFile()) fileBytes = st.size;
+  } catch {
+    fileBytes = 0;
+  }
+  const lineCount = countLinesFast(resolved, READ_LINE_COUNT_MAX_BYTES, READ_LINE_COUNT_CAP);
   const hasStart = args.StartLine !== undefined && args.StartLine !== null;
   const hasEnd = args.EndLine !== undefined && args.EndLine !== null;
   const hasByteOffset = Number(args.ByteOffset ?? 0) > 0;
@@ -1522,6 +1600,8 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
         resolved,
         escapeKey,
         requestedLines,
+        lineCount,
+        fileBytes,
         hasExplicitBounds: hasStart && hasEnd,
         wasAnalyzed: Boolean(state.analyzedFiles[resolved]),
         isSwarm: Boolean(state.isSwarmWorker),
@@ -2461,6 +2541,7 @@ function buildTelemetryEvent({
   enforced,
   auditOnly,
   rule,
+  subrule,
   latencyMs,
   override,
   hardSafety,
@@ -2476,6 +2557,7 @@ function buildTelemetryEvent({
     enforced: Boolean(enforced),
     audit_only: Boolean(auditOnly),
     rule,
+    ...(subrule ? { subrule } : {}),
     latency_ms: Number(Number(latencyMs).toFixed(2)),
     override: Boolean(override),
     hard_safety: Boolean(hardSafety),
@@ -2493,6 +2575,7 @@ function completeHook(eventName, payload, res, latencyMs) {
       enforced: meta.enforced,
       auditOnly: meta.auditOnly,
       rule: meta.rule,
+      subrule: meta.subrule,
       latencyMs,
       override: meta.override,
       hardSafety: meta.hardSafety,

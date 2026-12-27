@@ -342,7 +342,7 @@ test('swarm/subagent model blocks', () => {
 
 // 6. Phase 2 regression tests
 function stateFileForTest(cid) {
-  const safe = crypto.createHash('sha256').update(String(cid || 'default')).digest('hex').slice(0, 16);
+  const safe = crypto.createHash('sha256').update(String(cid || 'default')).digest('hex').slice(0, 32);
   return path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`, `${safe}.json`);
 }
 
@@ -1555,4 +1555,92 @@ test('fast-syntax-check: JSON/JS/bash syntax checks, file_path fallback, and mal
   const badSh = path.join(tmpDir, 'bad.sh');
   fs.writeFileSync(badSh, 'if true; then\n', 'utf8');
   assert.match(runHook(JSON.stringify({ toolCall: { args: { Path: badSh } } })).overwriteResult || '', /fast syntax check failed/);
+});
+
+test('tiny manifest/config reads (<=35L and <=1536B) do not trigger consecutive-read streak', () => {
+  const manifests = ['plugins.json', 'mcp_config.json', 'plugin.json', 'settings.json'].map((name) => {
+    const fp = path.join(tmpDir, name);
+    fs.writeFileSync(fp, '{\n  "ok": true,\n  "name": "' + name + '"\n}\n', 'utf8');
+    return fp;
+  });
+  const cid = convId();
+  for (const fp of manifests) {
+    assert.equal(
+      handleReadGuard({
+        conversationId: cid,
+        cwd: tmpDir,
+        toolCall: { name: 'read_file', args: { Path: fp } },
+      }).decision,
+      'allow',
+      `tiny manifest ${path.basename(fp)} must stay allowed`
+    );
+  }
+});
+
+test('fast-syntax-check skips JSONC files (tsconfig/jsconfig/.vscode) but validates normal JSON', () => {
+  const syntaxHook = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../antigravity/hooks/fast-syntax-check.mjs');
+  const runSyntax = (filePath) => {
+    const r = spawnSync(process.execPath, [syntaxHook], {
+      input: JSON.stringify({ toolCall: { args: { Path: filePath } } }),
+      encoding: 'utf8',
+    });
+    assert.equal(r.status, 0);
+    return JSON.parse(r.stdout || '{}');
+  };
+
+  const tsconfig = path.join(tmpDir, 'tsconfig.json');
+  fs.writeFileSync(tsconfig, '{\n  // JSONC comment\n  "compilerOptions": { "strict": true, }\n}\n', 'utf8');
+  assert.deepEqual(runSyntax(tsconfig), {});
+
+  const tsconfigApp = path.join(tmpDir, 'tsconfig.app.json');
+  fs.writeFileSync(tsconfigApp, '{\n  /* comment */\n  "include": ["src"]\n}\n', 'utf8');
+  assert.deepEqual(runSyntax(tsconfigApp), {});
+
+  const vscodeDir = path.join(tmpDir, '.vscode');
+  fs.mkdirSync(vscodeDir, { recursive: true });
+  const vscodeSettings = path.join(vscodeDir, 'settings.json');
+  fs.writeFileSync(vscodeSettings, '{\n  // vscode setting\n  "editor.tabSize": 2,\n}\n', 'utf8');
+  assert.deepEqual(runSyntax(vscodeSettings), {});
+
+  const badJson = path.join(tmpDir, 'broken.json');
+  fs.writeFileSync(badJson, '{ // not jsonc\n  "a": 1\n}\n', 'utf8');
+  assert.match(runSyntax(badJson).overwriteResult || '', /fast syntax check failed/);
+});
+
+test('STATE_DIR TTL pruning unlinks stale *.json (>7d) and orphaned *.lock (>LOCK_STALE_MS)', () => {
+  const isoTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-prune-tmp-'));
+  const stateDir = path.join(isoTmp, `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
+  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  const staleJson = path.join(stateDir, 'stale.json');
+  const freshJson = path.join(stateDir, 'fresh.json');
+  const staleLock = path.join(stateDir, 'orphan.json.lock');
+  fs.writeFileSync(staleJson, '{}');
+  fs.writeFileSync(freshJson, '{}');
+  fs.writeFileSync(staleLock, '999999:0:dead');
+  const eightDaysAgo = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
+  const oneMinAgo = new Date(Date.now() - 60_000);
+  fs.utimesSync(staleJson, eightDaysAgo, eightDaysAgo);
+  fs.utimesSync(staleLock, oneMinAgo, oneMinAgo);
+
+  const probe = path.join(tmpDir, 'prune_probe.js');
+  fs.writeFileSync(probe, 'export const ok = true;\n');
+  const hookPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../antigravity/hooks/rule-guard.mjs');
+  try {
+    const r = spawnSync(process.execPath, [hookPath, 'PreToolUse'], {
+      input: JSON.stringify({
+        conversationId: 'prune-test-conv',
+        cwd: tmpDir,
+        toolCall: { name: 'read_file', args: { Path: probe } },
+      }),
+      env: { ...process.env, TMPDIR: isoTmp, RULE_GUARD_TELEMETRY_DISABLE: '1' },
+      encoding: 'utf8',
+    });
+    assert.equal(r.status, 0);
+    assert.equal(fs.existsSync(staleJson), false, 'stale >7d json should be pruned');
+    assert.equal(fs.existsSync(staleLock), false, 'orphaned >LOCK_STALE_MS lock should be pruned');
+    assert.equal(fs.existsSync(freshJson), true, 'fresh json should be preserved');
+    assert.equal(fs.existsSync(path.join(stateDir, '.last-prune')), true, '.last-prune stamp should be written');
+  } finally {
+    fs.rmSync(isoTmp, { recursive: true, force: true });
+  }
 });

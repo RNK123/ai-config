@@ -19,6 +19,7 @@ import {
 
 import {
   appendTelemetryEvent,
+  classifyGuardResult,
   getTelemetryPath,
 } from '../antigravity/hooks/rule-guard.mjs';
 
@@ -33,7 +34,7 @@ function makeTmpDir(t) {
 }
 
 function stateFileFor(convId) {
-  const safe = crypto.createHash('sha256').update(String(convId || 'default')).digest('hex').slice(0, 16);
+  const safe = crypto.createHash('sha256').update(String(convId || 'default')).digest('hex').slice(0, 32);
   return safe;
 }
 
@@ -406,4 +407,62 @@ test('H6: readLockInfo uses O_NOFOLLOW/fstatSync and unlinkIfSameInode uses lsta
   assert.ok(/O_NOFOLLOW/.test(RULE_GUARD_SRC), 'lock open must pass O_NOFOLLOW');
   assert.ok(/fs\.fstatSync\(fd\)/.test(RULE_GUARD_SRC), 'readLockInfo must fstatSync the fd');
   assert.ok(/fs\.lstatSync\(lockPath\)/.test(RULE_GUARD_SRC), 'unlinkIfSameInode must lstatSync the lock path');
+});
+
+test('P0: classifyGuardResult defaults non-allow denials to other and orders read_cap before write_cap', () => {
+  const unknown = classifyGuardResult('PreToolUse', 'run_command', {
+    decision: 'deny',
+    reason: 'Blocked for an unclassified policy reason.',
+  });
+  assert.equal(unknown.rule, 'other');
+
+  const readDenied = classifyGuardResult('PreToolUse', 'read_file', {
+    decision: 'deny',
+    reason:
+      'Slice of big.js (500L) requests 200 lines. Also note free-router draft is mentioned here.',
+  });
+  assert.equal(readDenied.rule, 'read_cap');
+  assert.equal(readDenied.subrule, 'single_cap');
+
+  const streakDenied = classifyGuardResult('PreToolUse', 'read_file', {
+    decision: 'deny',
+    reason: '[rule-guard] 3 consecutive file reads across 2 files without calling free-router.',
+  });
+  assert.equal(streakDenied.rule, 'read_cap');
+  assert.equal(streakDenied.subrule, 'consecutive');
+
+  const cumDenied = classifyGuardResult('PreToolUse', 'read_file', {
+    decision: 'deny',
+    reason: '[rule-guard] Cumulative reads on unanalyzed foo.js (300L) would reach 180 lines.',
+  });
+  assert.equal(cumDenied.rule, 'read_cap');
+  assert.equal(cumDenied.subrule, 'cum_cap');
+});
+
+test('P1: countLinesFast honors explicit maxCheckBytes cap', (t) => {
+  const dir = makeTmpDir(t);
+  const big = path.join(dir, 'capped-bytes.txt');
+  fs.writeFileSync(big, 'x\n'.repeat(100_000));
+  const capped = countLinesFast(big, 64 * 1024, 0);
+  assert.ok(capped > 10_000, `expected substantial count, got ${capped}`);
+  assert.ok(capped < 100_000, `expected byte-capped early stop, got ${capped}`);
+});
+
+test('P1: appendTelemetryEvent rotates up to 3 backup files (.1, .2, .3)', (t) => {
+  const dir = makeTmpDir(t);
+  const file = path.join(dir, 'telemetry.jsonl');
+  withTelemetryEnv(t, { RULE_GUARD_TELEMETRY_PATH: file, RULE_GUARD_TELEMETRY_DISABLE: undefined });
+
+  const overLimit = 'x'.repeat(2 * 1024 * 1024 + 16);
+  for (let i = 1; i <= 4; i += 1) {
+    fs.writeFileSync(file, `gen-${i}:${overLimit}`);
+    appendTelemetryEvent({ hook: 'PreToolUse', gen: i });
+  }
+  assert.ok(fs.existsSync(file));
+  assert.ok(fs.existsSync(`${file}.1`));
+  assert.ok(fs.existsSync(`${file}.2`));
+  assert.ok(fs.existsSync(`${file}.3`));
+  assert.ok(fs.readFileSync(`${file}.1`, 'utf8').startsWith('gen-4:'));
+  assert.ok(fs.readFileSync(`${file}.2`, 'utf8').startsWith('gen-3:'));
+  assert.ok(fs.readFileSync(`${file}.3`, 'utf8').startsWith('gen-2:'));
 });
