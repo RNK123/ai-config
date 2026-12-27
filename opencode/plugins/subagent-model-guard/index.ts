@@ -2780,7 +2780,13 @@ export default {
             /* keep empty agent; pickHealthyAlternative still walks the free union */
           }
         }
-        const replacement = pickHealthyAlternative(agent, new Set([route.key]), now)
+        const preferNonZen =
+          route.provider === "opencode" &&
+          (classified?.reason === "provider.go-active / FreeLimitGoActiveError" || classified?.kind === "hard")
+        const replacement =
+          (preferNonZen
+            ? pickHealthyAlternative(agent, new Set([route.key]), now, { excludeProviders: new Set(["opencode"]) })
+            : undefined) ?? pickHealthyAlternative(agent, new Set([route.key]), now)
         if (!replacement) {
           event.decision = { retry: false }
           logWarn("retry-fallback-exhausted", `session=${sessionID}`, `route=${route.display}`, `attempt=${attempt}`)
@@ -2798,6 +2804,7 @@ export default {
           `to=${replacement.display}`,
           `attempt=${attempt}`,
           `kind=${classified?.kind || "cooling"}`,
+          `reason=${classified?.reason || "cooling"}`,
         )
       } catch (error) {
         logWarn("retry hook error (ignored)", errorMessage(error))

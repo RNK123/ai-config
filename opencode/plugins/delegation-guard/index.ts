@@ -25,10 +25,400 @@ const MAX_TRACKED_SESSIONS = 500
 const DELEGATION_TOOLS = new Set(["subagent", "task"])
 const EXEMPT_TOOLS = new Set(["skill", "question", "todowrite", "todoread", "list"])
 const RECON_TOOLS = new Set(["read", "grep", "glob", "webfetch", "websearch"])
+const SHELL_TOOLS = new Set(["shell", "bash"])
 const STATEFUL_TOOLS = new Set(["shell", "edit", "write", "execute", "apply_patch", "patch", "bash"])
+
+const READONLY_SHELL_BINS = new Set([
+  "uname",
+  "uptime",
+  "id",
+  "whoami",
+  "pwd",
+  "ls",
+  "stat",
+  "cat",
+  "head",
+  "tail",
+  "wc",
+  "file",
+  "which",
+  "env",
+  "printenv",
+  "echo",
+  "printf",
+  "date",
+  "df",
+  "free",
+  "lsblk",
+  "findmnt",
+  "lspci",
+  "lsusb",
+  "ps",
+  "pgrep",
+  "ss",
+  "journalctl",
+  "dmesg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "rg",
+  "bgrep",
+  "awk",
+  "sort",
+  "uniq",
+  "cut",
+  "tr",
+  "true",
+  "false",
+  "basename",
+  "dirname",
+  "realpath",
+  "readlink",
+])
+
+const READONLY_GIT_SUBCMDS = new Set([
+  "status",
+  "log",
+  "diff",
+  "branch",
+  "show",
+  "rev-parse",
+  "describe",
+  "ls-files",
+  "blame",
+])
 
 function isReconTool(name: string) {
   return RECON_TOOLS.has(name) || name.includes("codegraph")
+}
+
+function shellCommandOf(event: any): string {
+  const raw = event?.input?.command ?? event?.args?.command ?? event?.arguments?.command
+  return typeof raw === "string" ? raw : ""
+}
+
+function splitShellSegments(cmd: string): string[] {
+  const segments: string[] = []
+  let cur = ""
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i]
+    if (escaped) {
+      cur += ch
+      escaped = false
+      continue
+    }
+    if (ch === "\\" && quote !== "'") {
+      cur += ch
+      escaped = true
+      continue
+    }
+    if (quote) {
+      cur += ch
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      cur += ch
+      continue
+    }
+    if (ch === ";" || ch === "\n") {
+      if (cur.trim()) segments.push(cur.trim())
+      cur = ""
+      continue
+    }
+    if (ch === "|" || ch === "&") {
+      if (cmd[i + 1] === ch) i++
+      if (cur.trim()) segments.push(cur.trim())
+      cur = ""
+      continue
+    }
+    cur += ch
+  }
+  if (cur.trim()) segments.push(cur.trim())
+  return segments
+}
+
+function tokenizeSimpleCommand(segment: string): string[] {
+  const tokens: string[] = []
+  let cur = ""
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]
+    if (escaped) {
+      cur += ch
+      escaped = false
+      continue
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      else cur += ch
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur)
+        cur = ""
+      }
+      continue
+    }
+    cur += ch
+  }
+  if (cur) tokens.push(cur)
+  return tokens
+}
+
+function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
+  let i = 0
+  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++
+  while (i < tokens.length && (tokens[i] === "command" || tokens[i] === "rtk" || tokens[i] === "timeout")) {
+    const bin = tokens[i]
+    i++
+    if (bin === "timeout") {
+      while (i < tokens.length && tokens[i].startsWith("-")) i++
+      if (i < tokens.length && /^[0-9]+(\.[0-9]+)?[smhd]?$/.test(tokens[i])) i++
+    }
+  }
+  return tokens.slice(i)
+}
+
+function hasUnquotedRedirection(segment: string): boolean {
+  let quote: "'" | '"' | null = null
+  let escaped = false
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === "\\" && quote !== "'") {
+      escaped = true
+      continue
+    }
+    if (quote) {
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch
+      continue
+    }
+    if (ch === ">") {
+      // Allow harmless stderr-to-null or stderr-to-stdout redirections (2>/dev/null, 2>&1)
+      const tail = segment.slice(i)
+      const prev = i > 0 ? segment[i - 1] : ""
+      if (prev === "2" && (/^>\s*\/dev\/null\b/.test(tail) || /^>&1\b/.test(tail))) continue
+      return true
+    }
+    if (ch === "`") return true
+    if (ch === "$" && segment[i + 1] === "(") return true
+  }
+  return false
+}
+
+export function detectUnboundedRootScan(cmd: string): string | null {
+  if (!cmd) return null
+  for (const seg of splitShellSegments(cmd)) {
+    const tokens = stripLeadingEnvAndWrappers(tokenizeSimpleCommand(seg))
+    if (tokens.length === 0) continue
+    const bin = tokens[0].split("/").pop() || tokens[0]
+    const args = tokens.slice(1)
+
+    if (bin === "grep" || bin === "egrep" || bin === "fgrep") {
+      let recursive = false
+      let skipNext = false
+      let hasExplicitPatternFlag = false
+      const positionals: string[] = []
+      const excludedDirs: string[] = []
+      let seenDoubleDash = false
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]
+        if (skipNext) {
+          skipNext = false
+          continue
+        }
+        if (a === "--") {
+          seenDoubleDash = true
+          continue
+        }
+        if (!seenDoubleDash && a.startsWith("-")) {
+          if (a === "--recursive" || a === "--dereference-recursive" || /^-[^-]*[rR]/.test(a)) {
+            recursive = true
+          }
+          if (a.startsWith("--exclude-dir=")) {
+            excludedDirs.push(a.slice("--exclude-dir=".length))
+          } else if (a === "--exclude-dir" && i + 1 < args.length) {
+            excludedDirs.push(args[++i])
+          } else if (/^-[^-]*[ef]$/.test(a) || a === "--file" || a === "--regexp") {
+            hasExplicitPatternFlag = true
+            skipNext = true
+          } else if (/^-[mABC]$/.test(a)) {
+            skipNext = true
+          }
+          continue
+        }
+        positionals.push(a)
+      }
+      const pathArgs = hasExplicitPatternFlag ? positionals : positionals.slice(1)
+      if (recursive && pathArgs.includes("/")) {
+        const ex = excludedDirs.join(" ").toLowerCase()
+        const prunesVirtual = ex.includes("proc") && ex.includes("sys") && ex.includes("dev")
+        if (!prunesVirtual) {
+          return (
+            `[delegation-guard] Scan récursif non borné sur \`/\` interdit (\`${bin}\` sur \`/\` parcourt \`/proc\`, \`/sys\`, \`/dev\` → risque OOM/blocage). ` +
+            `Cible des dossiers précis (\`/etc\`, \`/boot\`, \`/var/log\`, \`/usr/lib\`, etc.) ou exclus \`proc\`, \`sys\` et \`dev\` via \`--exclude-dir\`.`
+          )
+        }
+      }
+    } else if (bin === "rg" || bin === "bgrep") {
+      let skipNext = false
+      let hasExplicitPatternFlag = false
+      let seenDoubleDash = false
+      const positionals: string[] = []
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]
+        if (skipNext) {
+          skipNext = false
+          continue
+        }
+        if (a === "--") {
+          seenDoubleDash = true
+          continue
+        }
+        if (!seenDoubleDash && a.startsWith("-")) {
+          if (/^-[^-]*[ef]$/.test(a) || a === "--regexp" || a === "--file") {
+            hasExplicitPatternFlag = true
+            skipNext = true
+          } else if (/^-[gmutABC]$/.test(a) || a === "--glob" || a === "--type") {
+            skipNext = true
+          }
+          continue
+        }
+        positionals.push(a)
+      }
+      const pathArgs = hasExplicitPatternFlag ? positionals : positionals.slice(1)
+      if (pathArgs.includes("/")) {
+        return (
+          `[delegation-guard] Scan récursif non borné sur \`/\` interdit (\`${bin}\` sur \`/\`). ` +
+          `Cible des dossiers précis (\`/etc\`, \`/boot\`, \`/var/log\`, \`/usr/lib\`, etc.).`
+        )
+      }
+    } else if (bin === "find" || bin === "bfd") {
+      const paths: string[] = []
+      for (let i = 0; i < args.length; i++) {
+        const a = args[i]
+        if (a === "-H" || a === "-L" || a === "-P") continue
+        if (a.startsWith("-") || a === "!" || a === "(" || a === ")") break
+        paths.push(a)
+      }
+      if (paths.includes("/")) {
+        const hasXdev = args.includes("-xdev") || args.includes("-mount")
+        const maxDepthIdx = args.indexOf("-maxdepth")
+        const isShallow = maxDepthIdx >= 0 && Number(args[maxDepthIdx + 1]) <= 1
+        const low = seg.toLowerCase()
+        const prunesVirtual = low.includes("/proc") && low.includes("/sys") && low.includes("-prune")
+        if (!hasXdev && !isShallow && !prunesVirtual) {
+          return (
+            `[delegation-guard] Scan non borné \`${bin} /\` interdit (parcourt \`/proc\`, \`/sys\`, \`/dev\`). ` +
+            `Cible des dossiers précis (\`/etc\`, \`/boot\`, \`/var/log\`, etc.) ou ajoute \`-xdev\` / \`-path /proc -prune -o -path /sys -prune -o -path /dev -prune\`.`
+          )
+        }
+      }
+    }
+  }
+  return null
+}
+
+export function detectOpenCodeSecretScrape(cmd: string): string | null {
+  if (!cmd) return null
+  const targetsOpenCodeDb =
+    /(?:^|[\s'"=(/])(?:~|\/home\/[^/\s'"]+|\$HOME)?\/?\.local\/share\/opencode\/opencode\.db\b/.test(cmd) ||
+    /\bsqlite3\b[^\n;|&]*\bopencode\.db\b/.test(cmd) ||
+    /sqlite3\.connect\([^\n)]*opencode\.db/.test(cmd) ||
+    (/\bopencode\.db\b/.test(cmd) &&
+      /\b(credential|env_secret|session_part|session_message|session_v2|\.tables|\.schema|SELECT\b)/i.test(cmd))
+  const targetsServiceJson =
+    /(?:~|\/home\/[^/\s'"]+|\$HOME)\/\.(?:config|local\/share)\/opencode\/service\.json\b/.test(cmd) ||
+    /\.(?:config|local\/share)\/opencode\/service\.json\b/.test(cmd)
+  if (targetsOpenCodeDb || targetsServiceJson) {
+    return (
+      `[delegation-guard] Accès direct à \`opencode.db\` ou \`service.json\` interdit (sécurité credentials/transcripts). ` +
+      `N'extrais jamais de mots de passe/tokens depuis les fichiers internes d'OpenCode : ` +
+      `si une action requiert \`sudo\` ou un contexte d'une autre session, demande à l'utilisateur via \`question\` ou réutilise la session enfant en follow-up.`
+    )
+  }
+  return null
+}
+
+export function isOpenCodeSessionControl(cmd: string): boolean {
+  if (!cmd) return false
+  const segs = splitShellSegments(cmd)
+  if (segs.length === 0) return false
+  let hasSessionApiCurl = false
+  for (const seg of segs) {
+    if (hasUnquotedRedirection(seg)) return false
+    const tokens = stripLeadingEnvAndWrappers(tokenizeSimpleCommand(seg))
+    if (tokens.length === 0) continue
+    const bin = tokens[0].split("/").pop() || tokens[0]
+    if (bin === "curl") {
+      if (
+        /https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\/api\/(?:experimental\/)?session\/[A-Za-z0-9_-]+\/(?:interrupt|abort|status)\b/.test(
+          seg,
+        )
+      ) {
+        hasSessionApiCurl = true
+        continue
+      }
+      return false
+    }
+    if (bin === "head" || bin === "tail" || bin === "grep" || bin === "echo" || bin === "printf") {
+      continue
+    }
+    return false
+  }
+  return hasSessionApiCurl
+}
+
+export function isReadOnlyShellCommand(cmd: string): boolean {
+  if (!cmd.trim()) return false
+  const segs = splitShellSegments(cmd)
+  if (segs.length === 0) return false
+  for (const seg of segs) {
+    if (hasUnquotedRedirection(seg)) return false
+    const tokens = stripLeadingEnvAndWrappers(tokenizeSimpleCommand(seg))
+    if (tokens.length === 0) continue
+    const bin = tokens[0].split("/").pop() || tokens[0]
+    if (READONLY_SHELL_BINS.has(bin)) continue
+    if (bin === "git") {
+      const sub = tokens.slice(1).find((t) => !t.startsWith("-"))
+      if (sub && READONLY_GIT_SUBCMDS.has(sub)) continue
+      if (sub === "worktree" && tokens.includes("list")) continue
+      return false
+    }
+    if (bin === "pacman") {
+      const flags = tokens.slice(1).filter((t) => t.startsWith("-"))
+      if (flags.length > 0 && flags.every((f) => /^-[Qq][a-zA-Z]*$/.test(f))) continue
+      return false
+    }
+    if (bin === "sed") {
+      if (tokens.includes("-i") || tokens.some((t) => /^-[^-]*i/.test(t) || t.startsWith("--in-place"))) return false
+      if (tokens.includes("-n")) continue
+      return false
+    }
+    return false
+  }
+  return true
 }
 
 function logInfo(...args: any[]) {
@@ -135,11 +525,29 @@ export default {
     }
 
     async function beforeTool(event: any) {
+      const name = toolName(event)
+
+      // Shell safety guards apply to ALL sessions (primary AND subagents):
+      // prevent runaway root-FS scans (`grep -rl /`, unpruned `find /`) and
+      // scraping of OpenCode's internal DB / service credentials.
+      if (SHELL_TOOLS.has(name)) {
+        const cmd = shellCommandOf(event)
+        const scanErr = detectUnboundedRootScan(cmd)
+        if (scanErr) {
+          logWarn("blocked-unsafe-shell", `session=${sessionIDOf(event) || "?"}`, "unbounded-root-scan")
+          throw new Error(scanErr)
+        }
+        const secretErr = detectOpenCodeSecretScrape(cmd)
+        if (secretErr) {
+          logWarn("blocked-unsafe-shell", `session=${sessionIDOf(event) || "?"}`, "opencode-secret-scrape")
+          throw new Error(secretErr)
+        }
+      }
+
       // Headless bounded worker invocations (e.g. free-router agent) must edit directly
       // without being forced into nested subagent delegation.
       if (process.env.OPENCODE_HEADLESS_WORKER === "1") return
 
-      const name = toolName(event)
       const sessionID = sessionIDOf(event)
 
       if (!sessionID) return
@@ -151,7 +559,18 @@ export default {
       if (EXEMPT_TOOLS.has(name)) return
       if (!(await isPrimarySession(sessionID))) return
 
-      const kind = isReconTool(name) ? "recon" : "stateful"
+      if (SHELL_TOOLS.has(name)) {
+        const cmd = shellCommandOf(event)
+        if (isOpenCodeSessionControl(cmd)) {
+          logInfo("exempt-session-control", `session=${sessionID}`, `tool=${name}`)
+          return
+        }
+      }
+
+      const kind =
+        isReconTool(name) || (SHELL_TOOLS.has(name) && isReadOnlyShellCommand(shellCommandOf(event)))
+          ? "recon"
+          : "stateful"
       const limit = kind === "recon" ? maxRecon : maxStateful
       const entry = getCounters(sessionID)
       const used = entry[kind]
