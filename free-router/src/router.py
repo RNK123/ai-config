@@ -143,10 +143,24 @@ def _model_health(state: dict[str, Any], label: str, now: float | None = None) -
         tier = 0
     total = ok + err
     p95_s = float(st.get("p95_s", 0.0) or 0.0)
-    sum_s_est = float(st.get("avg_s", 0.0) or 0.0) * ok
+    sum_s = float(st.get("sum_s", 0.0) or 0.0)
+    if sum_s <= 0.0:
+        sum_s = float(st.get("avg_s", 0.0) or 0.0) * ok
     err_s = float(st.get("err_s", 0.0) or 0.0)
-    wasted_ratio = (err_s / (sum_s_est + err_s)) if (sum_s_est + err_s) > 0.0 else 0.0
-    if total >= 3 and (p95_s >= 60.0 or wasted_ratio >= 0.5):
+    wasted_ratio = (err_s / (sum_s + err_s)) if (sum_s + err_s) > 0.0 else 0.0
+    raw_lat = st.get("lat_samples")
+    lat_sample_count = (
+        len(raw_lat)
+        if isinstance(raw_lat, list)
+        else (int(st.get("lat_sample_count", ok) or 0) if p95_s > 0.0 else 0)
+    )
+    if common.is_slow_or_wasteful(
+        total=total,
+        err=err,
+        p95_s=p95_s,
+        lat_sample_count=lat_sample_count,
+        wasted_time_ratio=wasted_ratio,
+    ):
         tier = min(3, tier + 1)
     return tier, round(err_rate, 3), streak
 
@@ -1372,6 +1386,8 @@ def record_success(
         prev_avg = float(stats.get("avg_s", 0.0))
         stats["ok"] = ok_count
         stats["avg_s"] = round(latency_s if ok_count == 1 else (0.7 * prev_avg + 0.3 * latency_s), 2)
+        if float(latency_s or 0.0) > 0.0:
+            stats["sum_s"] = round(float(stats.get("sum_s", 0.0) or 0.0) + float(latency_s), 3)
         stats["last_ok"] = round(ts, 1)
         _update_latency_samples(stats, latency_s)
         success_ts = ts
@@ -1770,7 +1786,6 @@ def record_failure(
         err_out = max(0, int(output_tokens or 0))
         if err_lat > 0.0:
             stats["err_s"] = round(float(stats.get("err_s", 0.0) or 0.0) + err_lat, 2)
-            _update_latency_samples(stats, err_lat)
         if err_in > 0:
             stats["err_in_tok"] = int(stats.get("err_in_tok", 0) or 0) + err_in
         if err_out > 0:
@@ -1784,7 +1799,6 @@ def record_failure(
             err_s=err_lat,
             err_in_tok=err_in,
             err_out_tok=err_out,
-            max_s=err_lat,
         )
 
         should_auto_sync = False
@@ -1925,7 +1939,13 @@ def get_runtime_health(
         if total == 0 and streak == 0 and not in_cd:
             continue
         err_rate = round(err / total, 4) if total > 0 else (1.0 if streak > 0 else 0.0)
-        p95_s = round(float(st_dict.get("p95_s", 0.0) or 0.0), 3)
+        if ok > 0:
+            p95_s = round(float(st_dict.get("p95_s", 0.0) or 0.0), 3)
+            raw_lat = st_dict.get("lat_samples")
+            lat_sample_count = len(raw_lat) if isinstance(raw_lat, list) else (ok if p95_s > 0.0 else 0)
+        else:
+            p95_s = 0.0
+            lat_sample_count = 0
         max_s = round(max(hist_max_s, float(st_dict.get("max_s", 0.0) or 0.0)), 3)
         total_time = sum_s + err_s
         wasted_time_ratio = round(err_s / total_time, 4) if total_time > 0.0 else 0.0
@@ -1938,6 +1958,7 @@ def get_runtime_health(
             "err_s": err_s,
             "err_tok": err_tok,
             "p95_s": p95_s,
+            "lat_sample_count": lat_sample_count,
             "max_s": max_s,
             "wasted_time_ratio": wasted_time_ratio,
             "fail_streak": streak,

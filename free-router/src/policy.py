@@ -1228,6 +1228,29 @@ RELIABILITY_MIN_SAMPLES = 3
 RELIABILITY_DEGRADED_ERR_RATE = 0.25
 RELIABILITY_SEVERE_ERR_RATE = 0.45
 RELIABILITY_LAPLACE_PRIOR = 1.5
+RELIABILITY_LATENCY_MIN_SAMPLES = 5
+RELIABILITY_P95_SLOW_S = 120.0
+RELIABILITY_WASTED_TIME_MIN_CALLS = 4
+RELIABILITY_WASTED_TIME_MIN_ERRORS = 2
+RELIABILITY_WASTED_TIME_RATIO = 0.55
+RELIABILITY_SLOW_OR_WASTEFUL_MULT = 0.72
+
+
+def is_slow_or_wasteful(
+    *,
+    total: int,
+    err: int,
+    p95_s: float,
+    lat_sample_count: int,
+    wasted_time_ratio: float,
+) -> bool:
+    slow = lat_sample_count >= RELIABILITY_LATENCY_MIN_SAMPLES and p95_s >= RELIABILITY_P95_SLOW_S
+    wasteful = (
+        total >= RELIABILITY_WASTED_TIME_MIN_CALLS
+        and err >= RELIABILITY_WASTED_TIME_MIN_ERRORS
+        and wasted_time_ratio >= RELIABILITY_WASTED_TIME_RATIO
+    )
+    return slow or wasteful
 
 
 def is_free_provider_model(

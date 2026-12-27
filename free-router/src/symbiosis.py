@@ -436,8 +436,15 @@ def _evaluate_runtime_health(rh) -> tuple[float, bool, float, int, int, int]:
             mult = min(mult, 0.40)
     p95_s = float(rh.get("p95_s", 0.0) or 0.0)
     wasted_time_ratio = float(rh.get("wasted_time_ratio", 0.0) or 0.0)
-    if total >= 3 and (p95_s >= 60.0 or wasted_time_ratio >= 0.5):
-        mult = min(mult, 0.72)
+    lat_sample_count = int(rh.get("lat_sample_count", rh.get("ok", 0)) or 0)
+    if common.is_slow_or_wasteful(
+        total=total,
+        err=err_n,
+        p95_s=p95_s,
+        lat_sample_count=lat_sample_count,
+        wasted_time_ratio=wasted_time_ratio,
+    ):
+        mult = min(mult, common.RELIABILITY_SLOW_OR_WASTEFUL_MULT)
     mult = max(0.05, min(1.0, mult))
     return mult, degraded_flag, err_rate, total, streak, err_n
 
@@ -595,6 +602,8 @@ def select_dynamic_go_primaries(
             live = 0.80 * live + 0.20 * float(prof["real_regression"])
         ctx_bonus = 0.08 if (role in ("analyze", "mega") and (gm.get("ctx") or 0) >= 900_000) else 0.0
         eco_bonus = 0.04 if gm.get("tier") == "eco" else 0.0
+        if "overall_raw" in prof:
+            return 0.65 * live + (0.35 * pub + ctx_bonus + eco_bonus) * rr
         return (0.65 * live + 0.35 * pub + ctx_bonus + eco_bonus) * rr
 
     eco_pro_sorted = sorted(_dedup(eco_pro), key=lambda x: (-_score(x), x))

@@ -69,8 +69,9 @@ class TestRouterLatencyAndFailureCost(unittest.TestCase):
             self.assertEqual(row["total"], 2)
             self.assertAlmostEqual(row["err_s"], 30.0, places=2)
             self.assertEqual(row["err_tok"], 210)
-            self.assertAlmostEqual(row["max_s"], 30.0, places=3)
-            self.assertAlmostEqual(row["p95_s"], 30.0, places=3)
+            self.assertAlmostEqual(row["max_s"], 2.0, places=3)
+            self.assertAlmostEqual(row["p95_s"], 2.0, places=3)
+            self.assertEqual(row["lat_sample_count"], 1)
             self.assertAlmostEqual(row["wasted_time_ratio"], round(30.0 / 32.0, 4), places=4)
 
             state = json.loads(sp.read_text(encoding="utf-8"))
@@ -112,21 +113,14 @@ class TestRouterLatencyAndFailureCost(unittest.TestCase):
         tier_fast, _er, _st = router._model_health(fast_state, "p/fast")
         self.assertEqual(tier_fast, 0)
 
-        slow_state = {
-            "stats": {
-                "p/slow": {"ok": 3, "err": 0, "avg_s": 40.0, "p95_s": 75.0, "err_s": 0.0},
-            },
-            "model_failures": {},
-        }
+        heavy_state = {"stats": {"p/heavy": {"ok": 5, "err": 0, "avg_s": 40.0, "p95_s": 75.0, "lat_sample_count": 5, "err_s": 0.0}}, "model_failures": {}}
+        self.assertEqual(router._model_health(heavy_state, "p/heavy")[0], 0)
+
+        slow_state = {"stats": {"p/slow": {"ok": 5, "err": 0, "avg_s": 60.0, "p95_s": 135.0, "lat_sample_count": 5, "err_s": 0.0}}, "model_failures": {}}
         tier_slow, _er, _st = router._model_health(slow_state, "p/slow")
         self.assertGreaterEqual(tier_slow, 1)
 
-        wasteful_state = {
-            "stats": {
-                "p/waste": {"ok": 2, "err": 1, "avg_s": 5.0, "p95_s": 10.0, "err_s": 40.0},
-            },
-            "model_failures": {},
-        }
+        wasteful_state = {"stats": {"p/waste": {"ok": 2, "err": 2, "avg_s": 5.0, "sum_s": 10.0, "p95_s": 10.0, "err_s": 40.0}}, "model_failures": {}}
         tier_waste, _er, _st = router._model_health(wasteful_state, "p/waste")
         self.assertGreaterEqual(tier_waste, 1)
 
@@ -151,21 +145,17 @@ class TestSymbiosisRuntimeHealthLatency(unittest.TestCase):
         self.assertTrue(degraded)
 
     def test_high_p95_caps_multiplier_to_072(self):
-        mult, *_ = symbiosis._evaluate_runtime_health(
-            {"ok": 3, "err": 0, "total": 3, "err_rate": 0.0, "fail_streak": 0, "p95_s": 65.0, "wasted_time_ratio": 0.0}
-        )
+        self.assertAlmostEqual(symbiosis._evaluate_runtime_health({"ok": 5, "err": 0, "total": 5, "err_rate": 0.0, "fail_streak": 0, "p95_s": 75.0, "lat_sample_count": 5, "wasted_time_ratio": 0.0})[0], 1.0, places=4)
+        self.assertAlmostEqual(symbiosis._evaluate_runtime_health({"ok": 4, "err": 0, "total": 4, "err_rate": 0.0, "fail_streak": 0, "p95_s": 150.0, "lat_sample_count": 4, "wasted_time_ratio": 0.0})[0], 1.0, places=4)
+        mult, *_ = symbiosis._evaluate_runtime_health({"ok": 5, "err": 0, "total": 5, "err_rate": 0.0, "fail_streak": 0, "p95_s": 135.0, "lat_sample_count": 5, "wasted_time_ratio": 0.0})
         self.assertAlmostEqual(mult, 0.72, places=4)
 
     def test_high_wasted_time_ratio_caps_multiplier_to_072(self):
-        mult, *_ = symbiosis._evaluate_runtime_health(
-            {"ok": 2, "err": 1, "total": 3, "err_rate": 0.33, "fail_streak": 0, "p95_s": 10.0, "wasted_time_ratio": 0.6}
-        )
+        mult, *_ = symbiosis._evaluate_runtime_health({"ok": 2, "err": 2, "total": 4, "err_rate": 0.5, "fail_streak": 0, "p95_s": 10.0, "lat_sample_count": 2, "wasted_time_ratio": 0.6})
         self.assertLessEqual(mult, 0.72)
 
     def test_total_below_three_ignores_high_p95(self):
-        mult, *_ = symbiosis._evaluate_runtime_health(
-            {"ok": 2, "err": 0, "total": 2, "err_rate": 0.0, "fail_streak": 0, "p95_s": 120.0, "wasted_time_ratio": 0.9}
-        )
+        mult, *_ = symbiosis._evaluate_runtime_health({"ok": 2, "err": 0, "total": 2, "err_rate": 0.0, "fail_streak": 0, "p95_s": 150.0, "lat_sample_count": 2, "wasted_time_ratio": 0.9})
         self.assertAlmostEqual(mult, 1.0, places=4)
 
     def test_high_error_rate_with_enough_samples_stays_035(self):

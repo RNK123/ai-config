@@ -1,6 +1,7 @@
 // Shell parsing, security inspection, and build-rewriting helpers for rule-guard.mjs.
 // Pure Node.js built-ins only, strictly fail-open (< 10 ms).
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1717,13 +1718,44 @@ const SAFE_RM_RELATIVE_DIRS = new Set([
   '.pytest_cache', 'coverage', '.turbo', '.parcel-cache', '.venv', '.ruff_cache',
 ]);
 const DANGEROUS_CHMOD_TARGETS = new Set(['/', '~', '$HOME', '${HOME}', HOME_DIR, '/etc', '/usr', '/var', '/boot', '/opt', '/home']);
-const PIPE_SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'python', 'python3', 'node', 'perl', 'ruby']);
+const PIPE_PURE_SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish']);
+const PIPE_INTERPRETER_BINS = new Set(['python', 'python3', 'node', 'perl', 'ruby']);
+const BENIGN_EXIT_ONE_BINS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'diff', 'cmp', 'test', '[']);
+
+export function isBenignExitOneCommand(cmdLine) {
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return false;
+  const { commandWithoutBodies } = extractHeredocs(cmdLine);
+  const chains = splitShellChains(commandWithoutBodies);
+  if (chains.length === 0) return false;
+  const pipes = splitShellPipes(chains[chains.length - 1]);
+  if (pipes.length === 0) return false;
+  const { tokens } = tokenizeShellSegment(pipes[pipes.length - 1]);
+  const { bin, rest } = unwrapCommandTokens(tokens);
+  if (!bin) return false;
+  if (BENIGN_EXIT_ONE_BINS.has(bin)) return true;
+  if (bin === 'git') {
+    let idx = 0;
+    while (idx < rest.length && rest[idx].startsWith('-')) {
+      if (rest[idx] === '-C' || rest[idx] === '-c' || rest[idx] === '--git-dir' || rest[idx] === '--work-tree') idx += 2;
+      else idx += 1;
+    }
+    if (rest[idx] === 'diff' && rest.slice(idx + 1).includes('--quiet')) return true;
+  }
+  return false;
+}
 const RAW_DISK_BINS_RE = /^(?:mkfs(?:\.[a-z0-9]+)?|fdisk|parted|wipefs|shred|blkdiscard)$/;
 
 function isSafeRmTarget(tok) {
-  if (!tok || tok.includes('*') || tok.includes('?') || tok.includes('..')) return false;
-  if (/^\/(?:var\/)?tmp\/[^/\s]/.test(tok)) return true;
-  const cleaned = tok.replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!tok || tok.includes('?') || tok.includes('..')) return false;
+  const starCount = (tok.match(/\*/g) || []).length;
+  let candidate = tok;
+  if (starCount > 0) {
+    if (starCount !== 1 || !tok.endsWith('/*')) return false;
+    candidate = tok.slice(0, -2);
+    if (!candidate || candidate.endsWith('/')) return false;
+  }
+  if (/^\/(?:var\/)?tmp\/[^/\s]/.test(candidate)) return true;
+  const cleaned = candidate.replace(/^\.\//, '').replace(/\/+$/, '');
   if (!cleaned || cleaned.startsWith('/') || cleaned.startsWith('~') || cleaned.startsWith('$')) return false;
   const firstSeg = cleaned.split('/')[0];
   return SAFE_RM_RELATIVE_DIRS.has(firstSeg);
@@ -1737,7 +1769,12 @@ export function checkDestructiveCommand(cmdLine) {
     if (pipes.length >= 2) {
       const first = unwrapCommandTokens(tokenizeShellSegment(pipes[0]).tokens);
       const last = unwrapCommandTokens(tokenizeShellSegment(pipes[pipes.length - 1]).tokens);
-      if ((first.bin === 'curl' || first.bin === 'wget') && PIPE_SHELL_BINS.has(last.bin)) {
+      if (
+        (first.bin === 'curl' || first.bin === 'wget') &&
+        (PIPE_PURE_SHELL_BINS.has(last.bin) ||
+          (PIPE_INTERPRETER_BINS.has(last.bin) &&
+            !last.rest.some((t) => t === '-c' || t === '-e' || t === '-m' || (t && !t.startsWith('-') && t !== '-'))))
+      ) {
         return `[rule-guard] Destructive/high-risk command detected (\`${first.bin} | ${last.bin}\` remote pipe-to-shell). Confirm to proceed.`;
       }
     }
@@ -1861,7 +1898,8 @@ export function normalizeCommandSignature(cmdLine) {
   let s = cmdLine.trim().replace(/\s+/g, ' ');
   s = s.replace(/^(?:(?:RTK_DISABLED=1|BG_BUILD_DISABLE=1|BENCH_RUN_NO_LOCK=1)\s+)+/, '');
   s = s.replace(/^(?:(?:~\/\.local\/bin\/|\/[^\s]+\/)?(?:rtk|bg-build|bench-run)\s+)+/, '');
-  return s.slice(0, 240);
+  if (!s) return '';
+  return crypto.createHash('sha256').update(s).digest('hex').slice(0, 32);
 }
 
 function capUnquotedSpan(span) {

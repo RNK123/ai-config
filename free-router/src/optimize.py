@@ -1665,16 +1665,8 @@ def run_maintain(
             missing_dynamic_routes = not ds_symbiosis.DYNAMIC_ROUTES_PATH.exists()
             rh_check = ds_router.get_runtime_health(window_days=3)
             has_runtime_degraded = any(
-                (r.get("total", 0) >= 6 and r.get("err_rate", 0.0) >= 0.70)
-                or r.get("fail_streak", 0) >= 4
-                or (
-                    r.get("total", 0) >= 3
-                    and (
-                        float(r.get("p95_s", 0.0) or 0.0) >= 60.0
-                        or float(r.get("wasted_time_ratio", 0.0) or 0.0) >= 0.5
-                    )
-                )
-                for r in rh_check.values()
+                deg_flag or mult < 1.0
+                for mult, deg_flag, *_ in (ds_symbiosis._evaluate_runtime_health(r) for r in rh_check.values())
             )
         except Exception:
             pass

@@ -46,6 +46,7 @@ import {
   inspectShellLargeDiffBypass,
   inspectShellReadBypass,
   inspectShellWriteBypass,
+  isBenignExitOneCommand,
   isCircuitBreakerPath,
   isProtectedSecretPath,
   isRepoWideSearchCommand,
@@ -372,6 +373,9 @@ export function classifyGuardResult(mode, toolName, res) {
   const reason = String(res?.reason || '');
   const hardSafety = HARD_SAFETY_PATTERNS.some((re) => re.test(reason));
   const override = Boolean(res?.override) || /\boverride\b/i.test(reason);
+  if (decision === 'allow' && !res?.injectSteps) {
+    return { decision, reason, hardSafety: false, rule: 'allow', override };
+  }
   const tool = String(toolName || '').toLowerCase();
   let rule = 'allow';
   if (/protected secret|\bsecret\b|env dump|\/proc\/.*environ/i.test(reason)) rule = 'secret';
@@ -431,10 +435,13 @@ export function applyAuditOnlyIfEnabled(mode, toolName, res) {
   return { output: res, meta: { ...meta, enforced: true, auditOnly } };
 }
 
-export function extractCommandFailure(payload) {
+export function extractCommandFailure(payload, cmdLine = '') {
   if (typeof payload?.error === 'string' && payload.error.trim().length > 0) return true;
   for (const code of [payload?.toolResponse?.exitCode, payload?.result?.exitCode]) {
-    if (typeof code === 'number' && Number.isFinite(code) && code !== 0) return true;
+    if (typeof code === 'number' && Number.isFinite(code) && code !== 0) {
+      if (code === 1 && isBenignExitOneCommand(cmdLine)) continue;
+      return true;
+    }
   }
   return false;
 }
@@ -1220,7 +1227,7 @@ export function handlePostToolUse(payload, nowMs = Date.now()) {
     const cmdVal = typeof args.CommandLine === 'string' ? args.CommandLine : args.command;
     const sig = normalizeCommandSignature(typeof cmdVal === 'string' ? cmdVal : '');
     const sigKey = sig ? crypto.createHash('sha256').update(sig).digest('hex').slice(0, 16) : '';
-    const failed = extractCommandFailure(payload);
+    const failed = extractCommandFailure(payload, typeof cmdVal === 'string' ? cmdVal : '');
     const targets = errorText ? extractStandaloneFreeRouterTargets(cmdVal, cwd) : [];
     const cli = !errorText && !failed ? extractVerifiedCliToolUsage(cmdVal, cwd) : null;
     const hasCliUsage = Boolean(

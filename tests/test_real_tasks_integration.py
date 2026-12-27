@@ -90,10 +90,11 @@ class TestRealTasksPipelineIntegration(unittest.TestCase):
         }
         rh = {
             "prov/m": {
-                "p95_s": 75.0,
-                "total": 4,
+                "p95_s": 135.0,
+                "lat_sample_count": 6,
+                "total": 6,
                 "err": 0,
-                "ok": 4,
+                "ok": 6,
                 "err_rate": 0.0,
                 "fail_streak": 0,
                 "wasted_time_ratio": 0.0,
@@ -101,6 +102,31 @@ class TestRealTasksPipelineIntegration(unittest.TestCase):
         }
         symbiosis.apply_runtime_reliability(profiles, rh)
         self.assertAlmostEqual(profiles["prov/m"]["real_regression"], 0.72, places=3)
+
+        # Verify select_dynamic_go_primaries does not double-penalize live scores when overall_raw is set
+        catalog_dp = {
+            "go_models": {
+                "m-scaled": {"tier": "eco", "apis": ["chat-completions"], "featured": True},
+                "m-baseline": {"tier": "eco", "apis": ["chat-completions"], "featured": True},
+            }
+        }
+        # m-scaled had raw coding=1.0 -> scaled by 0.72 -> 0.72 (with overall_raw=1.0);
+        # m-baseline has raw coding=0.60, rr=1.0. Without double-penalty:
+        # m-scaled = 0.65*0.72 + (0.35*0.50 + 0.04)*0.72 = 0.468 + 0.1548 = 0.6228
+        # m-baseline = 0.65*0.60 + 0.35*0.50 + 0.04 = 0.6050 -> m-scaled MUST stay ahead!
+        dp_profiles = {
+            "opencode-go/m-scaled": {"overall": 0.72, "overall_raw": 1.0, "coding": 0.72, "runtime_reliability": 0.72},
+            "opencode-go/m-baseline": {"overall": 0.60, "coding": 0.60, "runtime_reliability": 1.0},
+        }
+        ranked_dp = symbiosis.select_dynamic_go_primaries(
+            catalog_dp,
+            dp_profiles,
+            ["opencode-go/m-baseline", "opencode-go/m-scaled"],
+            role="draft",
+            demoted=set(),
+            pub_scores={},
+        )
+        self.assertEqual(ranked_dp[0], "opencode-go/m-scaled")
 
         catalog = {
             "go_models": {
@@ -165,8 +191,7 @@ class TestRealTasksPipelineIntegration(unittest.TestCase):
 
         src = inspect.getsource(optimize.run_maintain)
         self.assertIn("include_real_tasks=True", src)
-        self.assertIn("p95_s", src)
-        self.assertIn("wasted_time_ratio", src)
+        self.assertIn("_evaluate_runtime_health", src)
 
 
 if __name__ == "__main__":
