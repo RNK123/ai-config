@@ -62,7 +62,7 @@ DEVTOOL_RELEASES: dict[str, tuple[str, str]] = {
         "mold",
     ),
 }
-MANAGED_GIT_HOOKS = ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout")
+MANAGED_GIT_HOOKS = ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout", "pre-push")
 
 # ---------------------------------------------------------------------------
 # Helpers

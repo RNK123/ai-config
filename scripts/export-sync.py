@@ -697,7 +697,7 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
 
     # 8) Managed global CodeGraph Git hooks
     git_hooks_dir = HOME / ".local/share/git-hooks"
-    for hook_name in ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout"):
+    for hook_name in ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout", "pre-push"):
         hook_src = git_hooks_dir / hook_name
         if hook_src.is_file() and not hook_src.is_symlink():
             add_file(f"git-hooks/{hook_name}", sanitize_text_file(hook_src), executable=True)

@@ -813,7 +813,7 @@ def check_parity() -> CheckResult:
                 compare_text(str(unit.relative_to(REPO_DIR)), HOME / ".config/systemd/user" / unit.name)
 
     compare_text("rtk/config.toml", HOME / ".config/rtk/config.toml")
-    for hook in ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout"):
+    for hook in ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout", "pre-push"):
         compare_text(f"git-hooks/{hook}", HOME / ".local/share/git-hooks" / hook, exec_bit=True)
 
     if problems:

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Deterministic pre-push gate managed by ai-config (~/.local/share/git-hooks/pre-push).
+# Runs ai-config-verify (unit tests + live/repo parity + zero-leak scan) when pushing
+# the ai-config repo; zero-overhead no-op on unrelated repositories.
+set -euo pipefail
+
+if [[ "${AI_CONFIG_SKIP_PRE_PUSH:-0}" == "1" ]]; then
+  exit 0
+fi
+
+TOPLEVEL="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -z "$TOPLEVEL" ]]; then
+  exit 0
+fi
+
+# Only gate ai-config repositories (identified by its verification + export scripts)
+if [[ -f "$TOPLEVEL/scripts/verify-stack.py" && -f "$TOPLEVEL/scripts/export-sync.py" ]]; then
+  echo "[pre-push] Running ai-config verification & leak scan..." >&2
+  python3 "$TOPLEVEL/scripts/verify-stack.py"
+  python3 "$TOPLEVEL/scripts/export-sync.py" --scan-only
+fi
