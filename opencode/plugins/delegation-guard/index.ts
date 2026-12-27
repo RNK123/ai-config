@@ -390,6 +390,197 @@ export function isOpenCodeSessionControl(cmd: string): boolean {
   return hasSessionApiCurl
 }
 
+const SED_ADDR_ATOM = String.raw`(?:[0-9]+|\$|~[0-9]+|\+[0-9]+|/(?:\\.|[^/\\])*/[IM]*)`
+const SED_ADDRESS = String.raw`(?:${SED_ADDR_ATOM}(?:,${SED_ADDR_ATOM})?)?!?`
+const SED_PREFIX_RE = new RegExp(String.raw`^\s*(?:\d+|\$|~[0-9]+|\+[0-9]+)?(?:,(?:\d+|\$|~[0-9]+|\+[0-9]+))?$`)
+const SED_ADDRESS_STRIP_RE = new RegExp(String.raw`^\s*(?:${SED_ADDRESS}\s*)?`)
+const SED_ADDRESS_FULL_RE = new RegExp(String.raw`^\s*(?:${SED_ADDRESS}\s*)?$`)
+const SED_SIMPLE_COMMAND_RE = /^(?:p|P|q|Q|d|D|=|n|N|l|g|G|h|H|x|z)(?:\s+[0-9]+)?$/
+
+function sedSubstituteFlags(clause: string): string | null {
+  // clause starts with 's' (possibly after an address)
+  let i = 1
+  while (i < clause.length && /\s/.test(clause[i])) i++
+  if (i >= clause.length) return null
+  const delim = clause[i++]
+  if (delim === "\\" || /\s/.test(delim)) return null
+  let parts = 0
+  let escaped = false
+  for (; i < clause.length; i++) {
+    const ch = clause[i]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === "\\") {
+      escaped = true
+      continue
+    }
+    if (ch === delim) {
+      parts++
+      if (parts === 2) return clause.slice(i + 1)
+    }
+  }
+  return null
+}
+
+function splitSedClauses(script: string): string[] {
+  const clauses: string[] = []
+  let cur = ""
+  let subDelim: string | null = null
+  let subFields = 0
+  let inAddrRegex = false
+  let escaped = false
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i]
+    if (ch === "\\" && !escaped) {
+      cur += ch
+      escaped = true
+      continue
+    }
+    if (escaped) {
+      escaped = false
+      if (ch === "\n") {
+        // escaped newline is a sed line continuation
+        continue
+      }
+      cur += ch
+      continue
+    }
+    if (subDelim !== null) {
+      cur += ch
+      if (ch === subDelim) {
+        subFields++
+        if (subFields >= 2) subDelim = null
+      }
+      continue
+    }
+    if (inAddrRegex) {
+      cur += ch
+      if (ch === "/") inAddrRegex = false
+      continue
+    }
+    if (ch === "\n" || ch === ";") {
+      if (cur.trim()) clauses.push(cur.trim())
+      cur = ""
+      inAddrRegex = false
+      continue
+    }
+    cur += ch
+    if (ch === "/" && SED_PREFIX_RE.test(cur.slice(0, -1))) {
+      inAddrRegex = true
+      continue
+    }
+    if (ch === "s" && SED_ADDRESS_FULL_RE.test(cur.slice(0, -1))) {
+      let j = i + 1
+      while (j < script.length && /\s/.test(script[j])) j++
+      if (j < script.length && script[j] !== "\\" && !/\s/.test(script[j])) {
+        cur += script.slice(i + 1, j + 1)
+        subDelim = script[j]
+        subFields = 0
+        i = j
+      }
+    }
+  }
+  if (cur.trim()) clauses.push(cur.trim())
+  return clauses
+}
+
+function isSafeReadOnlySedClause(clause: string): boolean {
+  const trimmed = clause.trim()
+  if (!trimmed || trimmed.startsWith("#")) return true
+  const rest = trimmed.replace(SED_ADDRESS_STRIP_RE, "")
+  if (!rest) return false
+  if (rest.startsWith("s")) {
+    const flags = sedSubstituteFlags(rest)
+    if (flags === null) return false
+    return !/[wWe]/.test(flags)
+  }
+  return SED_SIMPLE_COMMAND_RE.test(rest)
+}
+
+function isSafeReadOnlySed(tokens: string[]): boolean {
+  const args = tokens.slice(1)
+  let quiet = false
+  let endOfOpts = false
+  const scripts: string[] = []
+  let hasPositional = false
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i]
+    if (!endOfOpts && a === "--") {
+      endOfOpts = true
+      continue
+    }
+    if (!endOfOpts && a.startsWith("--")) {
+      if (a === "--quiet" || a === "--silent") {
+        quiet = true
+        continue
+      }
+      if (
+        a === "--in-place" ||
+        a.startsWith("--in-place=") ||
+        a === "--file" ||
+        a.startsWith("--file=")
+      ) {
+        return false
+      }
+      if (a === "--expression") {
+        if (i + 1 >= args.length) return false
+        scripts.push(args[++i])
+        continue
+      }
+      if (a.startsWith("--expression=")) {
+        scripts.push(a.slice("--expression=".length))
+        continue
+      }
+      if (
+        a === "--posix" ||
+        a === "--regexp-extended" ||
+        a === "--separate" ||
+        a === "--unbuffered" ||
+        a === "--sandbox" ||
+        a === "--debug" ||
+        a === "--follow-symlinks" ||
+        /^--line-length=[0-9]+$/.test(a)
+      ) {
+        continue
+      }
+      return false
+    }
+    if (!endOfOpts && a.startsWith("-") && a !== "-") {
+      const flags = a.slice(1)
+      const eIdx = flags.indexOf("e")
+      if (eIdx >= 0) {
+        const prefix = flags.slice(0, eIdx)
+        if (!/^[nErsuz]*$/.test(prefix)) return false
+        if (prefix.includes("n")) quiet = true
+        const attached = flags.slice(eIdx + 1)
+        if (attached) {
+          scripts.push(attached)
+        } else {
+          if (i + 1 >= args.length) return false
+          scripts.push(args[++i])
+        }
+        continue
+      }
+      if (!/^[nErsuz]*$/.test(flags)) return false
+      if (flags.includes("n")) quiet = true
+      continue
+    }
+    if (scripts.length === 0 && !hasPositional) {
+      scripts.push(a)
+      hasPositional = true
+    }
+  }
+  if (!quiet || scripts.length === 0) return false
+  for (const script of scripts) {
+    for (const clause of splitSedClauses(script)) {
+      if (!isSafeReadOnlySedClause(clause)) return false
+    }
+  }
+  return true
+}
+
 export function isReadOnlyShellCommand(cmd: string): boolean {
   if (!cmd.trim()) return false
   const segs = splitShellSegments(cmd)
@@ -412,9 +603,8 @@ export function isReadOnlyShellCommand(cmd: string): boolean {
       return false
     }
     if (bin === "sed") {
-      if (tokens.includes("-i") || tokens.some((t) => /^-[^-]*i/.test(t) || t.startsWith("--in-place"))) return false
-      if (tokens.includes("-n")) continue
-      return false
+      if (!isSafeReadOnlySed(tokens)) return false
+      continue
     }
     return false
   }

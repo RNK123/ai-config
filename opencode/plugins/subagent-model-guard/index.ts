@@ -163,20 +163,18 @@ const GROQ_SHORT_LIMIT_DEFAULT_MS = 60_000
 const MAX_TRACKED_SESSIONS = 500
 const MAX_ACTIVE_ENTRIES = 500
 const RECENT_ENDED_TTL_MS = 30_000
-const OPENCODE_COOLDOWNS_LOCK_WAIT_MS = 500
+const OPENCODE_COOLDOWNS_LOCK_WAIT_MS = 25
 const OPENCODE_COOLDOWNS_LOCK_STALE_MS = 10_000
+const SESSION_LOOKUP_TIMEOUT_MS = 2_000
+const CLEANUP_THROTTLE_MS = 5_000
 const SHARED_STATE_KEY = Symbol.for("opencode.subagent-model-guard.state.v1")
 
 function sleepSyncMs(ms: number): void {
   if (!(ms > 0)) return
   try {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
-    return
   } catch {
-    const end = Date.now() + ms
-    while (Date.now() < end) {
-      /* fallback short spin */
-    }
+    /* avoid CPU-spinning fallback when Atomics.wait is unavailable */
   }
 }
 
@@ -190,7 +188,7 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function withCooldownsFileLock<T>(targetPath: string, fn: () => T): T {
+function withCooldownsFileLock<T>(targetPath: string, fn: () => T): { acquired: boolean; value?: T } {
   const dir = dirname(targetPath)
   mkdirSync(dir, { recursive: true })
   const lockPath = join(dir, ".opencode-cooldowns.wlock")
@@ -241,16 +239,15 @@ function withCooldownsFileLock<T>(targetPath: string, fn: () => T): T {
       sleepSyncMs(8)
     }
   }
+  if (!acquired) return { acquired: false }
   try {
-    return fn()
+    return { acquired: true, value: fn() }
   } finally {
-    if (acquired) {
-      try {
-        const current = readFileSync(lockPath, "utf8").trim()
-        if (current === token) unlinkSync(lockPath)
-      } catch {
-        /* already removed */
-      }
+    try {
+      const current = readFileSync(lockPath, "utf8").trim()
+      if (current === token) unlinkSync(lockPath)
+    } catch {
+      /* already removed */
     }
   }
 }
@@ -1066,6 +1063,23 @@ export default {
       return a ?? b
     }
 
+    let cooldownsRetryTimer: ReturnType<typeof setTimeout> | undefined
+    const pendingClearedModels = new Set<string>()
+    const pendingClearedProviders = new Set<string>()
+
+    function scheduleCooldownsRetry() {
+      if (cooldownsRetryTimer !== undefined) return
+      cooldownsRetryTimer = setTimeout(() => {
+        cooldownsRetryTimer = undefined
+        const models = Array.from(pendingClearedModels)
+        const providers = Array.from(pendingClearedProviders)
+        pendingClearedModels.clear()
+        pendingClearedProviders.clear()
+        persistOpenCodeCooldowns(Date.now(), { models, providers })
+      }, 100)
+      ;(cooldownsRetryTimer as any)?.unref?.()
+    }
+
     function persistOpenCodeCooldowns(
       now = Date.now(),
       cleared?: { models?: Iterable<string>; providers?: Iterable<string> },
@@ -1083,7 +1097,7 @@ export default {
         if (k) clearedProviders.add(k)
       }
       try {
-        withCooldownsFileLock(opencodeCooldownsPath, () => {
+        const result = withCooldownsFileLock(opencodeCooldownsPath, () => {
           const provider_cooldowns: Record<string, { until: number; reason: string }> = {}
           const model_cooldowns: Record<string, { until: number; reason: string; streak: number }> = {}
 
@@ -1180,6 +1194,11 @@ export default {
           renameSync(tmpPath, opencodeCooldownsPath)
           opencodeCooldownsCache = undefined
         })
+        if (!result.acquired) {
+          for (const m of clearedModels) pendingClearedModels.add(m)
+          for (const p of clearedProviders) pendingClearedProviders.add(p)
+          scheduleCooldownsRetry()
+        }
       } catch (error) {
         logWarn("cannot persist opencode-cooldowns.json", errorMessage(error))
       }
@@ -1556,8 +1575,15 @@ export default {
         return false
       }
       if (typeof ctx?.session?.get !== "function") return true
+      let timeoutId: ReturnType<typeof setTimeout> | undefined
       try {
-        const res = await ctx.session.get({ sessionID })
+        const res = await Promise.race([
+          ctx.session.get({ sessionID }),
+          new Promise<never>((_, reject) => {
+            timeoutId = setTimeout(() => reject(new Error("session lookup timeout")), SESSION_LOOKUP_TIMEOUT_MS)
+            ;(timeoutId as any)?.unref?.()
+          }),
+        ])
         const session = unwrapData(res)
         if (!session || typeof session !== "object") {
           logWarn("session lookup returned no session (fail-closed)", `session=${sessionID}`)
@@ -1572,11 +1598,16 @@ export default {
       } catch (error) {
         logWarn("session lookup failed (fail-closed)", `session=${sessionID}`, errorMessage(error))
         return false
+      } finally {
+        if (timeoutId !== undefined) clearTimeout(timeoutId)
       }
     }
 
     // --- turn buckets ------------------------------------------------------
+    let lastCleanupAt = 0
+
     function cleanup(now: number) {
+      lastCleanupAt = now
       for (const [sid, entry] of sessions) {
         if (now - entry.lastSeenAt > windowMs) sessions.delete(sid)
       }
@@ -1589,7 +1620,9 @@ export default {
     }
 
     function bucketFor(sessionKey: string, event: any, now: number) {
-      cleanup(now)
+      if (sessions.size > MAX_TRACKED_SESSIONS || now - lastCleanupAt >= CLEANUP_THROTTLE_MS) {
+        cleanup(now)
+      }
       // messageID identifies the assistant message (the turn). The per-call
       // `id`/`callID` must NOT be used: parallel calls have distinct ids.
       const messageID = stringOrEmpty(event?.messageID ?? event?.messageId)
@@ -1736,15 +1769,6 @@ export default {
         if (routeKeyHint && e.routeKey !== routeKeyHint) continue
         idx = i
         break
-      }
-      if (idx < 0 && routeKeyHint) {
-        for (let i = active.length - 1; i >= 0; i--) {
-          const e = active[i]
-          if (e.parentSession === parentSession && !e.childSession) {
-            idx = i
-            break
-          }
-        }
       }
       if (idx < 0) return
       const entry = active[idx]
@@ -2959,6 +2983,10 @@ export default {
       }
       return () => {
         clearInterval(timer)
+        if (cooldownsRetryTimer !== undefined) {
+          clearTimeout(cooldownsRetryTimer)
+          cooldownsRetryTimer = undefined
+        }
         sessions.clear()
         recentResets.clear()
         primaryCache.clear()

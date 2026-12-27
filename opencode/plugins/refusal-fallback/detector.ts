@@ -141,7 +141,12 @@ export function formatModel(model) {
  */
 export function normalizeOptions(raw) {
   const options = raw && typeof raw === "object" ? raw : {}
-  const enabled = options.enabled === undefined ? true : options.enabled !== false && options.enabled !== "false"
+  const enabled =
+    options.enabled === undefined
+      ? true
+      : typeof options.enabled === "string"
+        ? !["", "false", "0"].includes(options.enabled.trim().toLowerCase())
+        : Boolean(options.enabled)
 
   let chain = DEFAULT_CHAIN.map(parseModelRef).filter(Boolean)
   if (Array.isArray(options.chain)) {

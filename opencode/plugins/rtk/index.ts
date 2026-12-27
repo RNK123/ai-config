@@ -24,6 +24,20 @@ type Answer = { command?: string }
 const NEGATIVE_PROBE_TTL_MS = 30_000
 let cachedRtkPath: string | null = null
 let probedBin: { bin: string; capable: boolean; expiresAt?: number } | null = null
+let activeSetupDispose: (() => void) | null = null
+let activeSetupSeq = 0
+
+function disposeActiveSetup(): void {
+  const dispose = activeSetupDispose
+  activeSetupDispose = null
+  if (dispose) {
+    try {
+      dispose()
+    } catch {
+      /* ignore */
+    }
+  }
+}
 
 export function _resetCachedRtkPath(): void {
   cachedRtkPath = null
@@ -302,8 +316,15 @@ const RtkOpenCodePlugin = {
 
   // OpenCode 2.x entrypoint: `{tool, sessionID, agent, messageID, id, input}`.
   async setup(ctx: any) {
-    const rtkBin = await ensureRtkUsable()
-    if (!rtkBin) return
+    const seq = ++activeSetupSeq
+    disposeActiveSetup()
+    let rtkBin: string | null
+    try {
+      rtkBin = await ensureRtkUsable()
+    } catch {
+      return
+    }
+    if (!rtkBin || seq !== activeSetupSeq) return
     const rtkDir = dirname(rtkBin)
 
     const hookCalls: Promise<any>[] = []
@@ -338,7 +359,11 @@ const RtkOpenCodePlugin = {
         errors.push(r.reason)
       }
     }
+    let disposed = false
     const dispose = () => {
+      if (disposed) return
+      disposed = true
+      if (activeSetupDispose === dispose) activeSetupDispose = null
       for (const r of registrations) {
         try {
           if (typeof r?.dispose === "function") void r.dispose()
@@ -351,13 +376,23 @@ const RtkOpenCodePlugin = {
       dispose()
       throw errors[0]
     }
+    if (seq !== activeSetupSeq) {
+      dispose()
+      return
+    }
+    activeSetupDispose = dispose
     return dispose
   },
 
   // OpenCode 1.x entrypoint: `{tool, sessionID, callID}` — no agent field, so
   // an agent-scoped ask stays silenced here.
   async server() {
-    const rtkBin = await ensureRtkUsable()
+    let rtkBin: string | null
+    try {
+      rtkBin = await ensureRtkUsable()
+    } catch {
+      return {}
+    }
     if (!rtkBin) return {}
     const rtkDir = dirname(rtkBin)
 

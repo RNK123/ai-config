@@ -48,7 +48,18 @@ import { dirname, join } from "node:path"
 
 const DEFAULT_ROUTER_STATE_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/router-state.json`
 const DEFAULT_OPENCODE_COOLDOWNS_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/opencode-cooldowns.json`
+const MAX_COOLDOWN_CACHE_ENTRIES = 8
 const cooldownFileCaches = new Map()
+
+function setCooldownFileCache(target, entry) {
+  if (cooldownFileCaches.has(target)) cooldownFileCaches.delete(target)
+  cooldownFileCaches.set(target, entry)
+  while (cooldownFileCaches.size > MAX_COOLDOWN_CACHE_ENTRIES) {
+    const oldest = cooldownFileCaches.keys().next().value
+    if (oldest === undefined) break
+    cooldownFileCaches.delete(oldest)
+  }
+}
 
 function readCooldownFile(target) {
   if (!target) return { models: {}, providers: {} }
@@ -58,7 +69,9 @@ function readCooldownFile(target) {
     let raw = cached?.data
     if (!cached || st.mtimeMs !== cached.mtimeMs) {
       raw = JSON.parse(readFileSync(target, "utf8"))
-      cooldownFileCaches.set(target, { mtimeMs: st.mtimeMs, data: raw })
+      setCooldownFileCache(target, { mtimeMs: st.mtimeMs, data: raw })
+    } else {
+      setCooldownFileCache(target, cached)
     }
     if (!raw || typeof raw !== "object") return { models: {}, providers: {} }
     return {
@@ -347,15 +360,15 @@ export default {
         // Case A: nothing pending -> start the fallback chain on refusal.
         // -----------------------------------------------------------------
         if (!pending) {
-          if (!detection.refused || isProcessed(state, messageID)) return
+          if (!detection.refused || isProcessed(state, messageID, sessionID)) return
           if (chain.length === 0) {
-            markProcessed(state, messageID)
+            markProcessed(state, messageID, 500, sessionID)
             return
           }
           const originalModel = resolveOriginalModel(undefined, session.model)
           if (!originalModel || !originalModel.providerID || !originalModel.id) {
             logWarn("no session model to remember; skipping", sessionID)
-            markProcessed(state, messageID)
+            markProcessed(state, messageID, 500, sessionID)
             return
           }
           const start = startIndexFor(session.model, chain)
@@ -370,7 +383,7 @@ export default {
             messageID,
             attemptedOut: attempted,
           })
-          markProcessed(state, messageID)
+          markProcessed(state, messageID, 500, sessionID)
           if (started) return
 
           logWarn("chain exhausted without working fallback", sessionID, `original=${formatModel(originalModel)}`)
@@ -382,23 +395,22 @@ export default {
         // Case B: a fallback is pending -> restore or continue the chain.
         // -----------------------------------------------------------------
         if (!detection.refused) {
-          markProcessed(state, messageID)
+          markProcessed(state, messageID, 500, sessionID)
           const restored = await restoreOriginal(sessionID, pending, "answer-ok")
           if (restored) state.pending.delete(sessionID)
           return
         }
 
         // Same refused message re-delivered by a duplicate hook call: ignore.
-        if (pending.refusedMessageID === messageID || isProcessed(state, messageID)) return
+        if (pending.refusedMessageID === messageID || isProcessed(state, messageID, sessionID)) return
 
-        markProcessed(state, messageID)
-        const nextStart = (typeof pending.currentIndex === "number" ? pending.currentIndex : -1) + 1
+        markProcessed(state, messageID, 500, sessionID)
         const started = await tryFallback({
           sessionID,
           messages,
           pending,
           originalModel: pending.originalModel,
-          startIndex: nextStart,
+          startIndex: 0,
           detection,
           messageID,
         })
