@@ -307,6 +307,55 @@ class BloodBrowserWrapperTests(unittest.TestCase):
                 dst = home / ".local" / "libexec" / "blood-browser" / "blood-browser"
                 self.assertFalse(dst.exists())
 
+    def test_apply_config_blood_cli_devtools_pinned_and_tar_install(self):
+        import io, tarfile
+
+        blood_clis = ("uq", "bgrep", "bfd", "bjq", "bdu")
+        for tool in blood_clis:
+            self.assertIn(tool, apply_config.DEVTOOL_RELEASES)
+            url, kind = apply_config.DEVTOOL_RELEASES[tool]
+            self.assertEqual(kind, "tar.gz")
+            self.assertTrue(url.startswith("https://"))
+            digest = apply_config.DEVTOOL_SHA256.get(tool, "")
+            self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            home = tmp / "home"
+            home.mkdir()
+            tgz = tmp / "uq.tar.gz"
+            payload = b"#!/bin/sh\necho ok\n"
+            with tarfile.open(tgz, "w:gz") as tf:
+                ti = tarfile.TarInfo("uq")
+                ti.size = len(payload)
+                ti.mode = 0o755
+                tf.addfile(ti, io.BytesIO(payload))
+            good_sha = hashlib.sha256(tgz.read_bytes()).hexdigest()
+
+            def fake_urlopen(url, *args, **kwargs):
+                return open(tgz, "rb")
+
+            with mock.patch.object(apply_config, "HOME", home), \
+                 mock.patch.object(apply_config, "DEVTOOL_SHA256", {"uq": good_sha}), \
+                 mock.patch("shutil.which", return_value=None), \
+                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                tr = apply_config.Tracker(dry_run=False, no_backup=True)
+                apply_config._install_release_tool("uq", "https://example.invalid/uq.tar.gz", "tar.gz", tr)
+                dst = home / ".local/bin/uq"
+                self.assertTrue(dst.is_file() and os.access(dst, os.X_OK))
+                self.assertEqual(dst.read_bytes(), payload)
+                self.assertEqual(tr.created, 1)
+
+            with mock.patch.object(apply_config, "HOME", home), \
+                 mock.patch.object(apply_config, "DEVTOOL_SHA256", {"uq": "0" * 64}), \
+                 mock.patch("shutil.which", return_value=None), \
+                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+                (home / ".local/bin/uq").unlink()
+                tr_bad = apply_config.Tracker(dry_run=False, no_backup=True)
+                apply_config._install_release_tool("uq", "https://example.invalid/uq.tar.gz", "tar.gz", tr_bad)
+                self.assertTrue(tr_bad.errors)
+                self.assertFalse((home / ".local/bin/uq").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -65,6 +65,26 @@ DEVTOOL_RELEASES: dict[str, tuple[str, str]] = {
         "https://github.com/context-dot-dev/blood-browser/releases/download/v0.1.6/blood-browser-linux-x64.gz",
         "gzip-libexec",
     ),
+    "uq": (
+        "https://github.com/kaumnen/uq/releases/download/v0.3.1/uq_linux_amd64.tar.gz",
+        "tar.gz",
+    ),
+    "bgrep": (
+        "https://anoma.ly/release/bgrep/files/329abdc0d96467cb97d56cbfdc4f8c64dff051c97ae284deccbf1e81ac6d37fb/bgrep-0.1.9-linux-x64.tar.gz",
+        "tar.gz",
+    ),
+    "bfd": (
+        "https://anoma.ly/release/bfd/files/24678737810d733349fb859d10bc9365d0c903a0b89f4a674df3fc1b7a86306d/bfd-0.1.5-linux-x64.tar.gz",
+        "tar.gz",
+    ),
+    "bjq": (
+        "https://anoma.ly/release/bjq/files/8757312032b4f1be78102a0773683cab7369937d70bacd451622c1c1d7fa939e/bjq-0.1.2-linux-x64.tar.gz",
+        "tar.gz",
+    ),
+    "bdu": (
+        "https://anoma.ly/release/bdu/files/f71f66a55a413dc58d6f110ac93d5b9003d0582fa21769a921f28d7a392589b9/bdu-0.1.3-linux-x64.tar.gz",
+        "tar.gz",
+    ),
 }
 MANAGED_GIT_HOOKS = ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout", "pre-push")
 
@@ -558,6 +578,11 @@ def _find_tool(name: str) -> str | None:
 
 DEVTOOL_SHA256: dict[str, str] = {
     "blood-browser": "c52c18d774cefbaadb336acdbe8b1c207fb3da7f9a5f716e1abca138408acf13",
+    "uq": "4a67ac2e39034425f23504a3fc54f2693ff1e78bb0a0777419e0b0c1633e5380",
+    "bgrep": "329abdc0d96467cb97d56cbfdc4f8c64dff051c97ae284deccbf1e81ac6d37fb",
+    "bfd": "24678737810d733349fb859d10bc9365d0c903a0b89f4a674df3fc1b7a86306d",
+    "bjq": "8757312032b4f1be78102a0773683cab7369937d70bacd451622c1c1d7fa939e",
+    "bdu": "f71f66a55a413dc58d6f110ac93d5b9003d0582fa21769a921f28d7a392589b9",
 }
 _GH_RELEASE_RE = re.compile(
     r"^https://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)$"
@@ -842,7 +867,7 @@ def apply_rtk(tr: Tracker) -> None:
 
 
 def apply_devtools(tr: Tracker, *, include_rtk: bool = True) -> None:
-    """Install lean RTK config and user-space CLI optimizers (rtk, ast-grep, sccache, mold)."""
+    """Install lean RTK config and user-space CLI optimizers (rtk, ast-grep, sccache, mold, blood-browser, uq, bgrep, bfd, bjq, bdu)."""
     if include_rtk:
         apply_rtk(tr)
 
