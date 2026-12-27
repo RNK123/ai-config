@@ -75,5 +75,44 @@ class TestPhase2Fixes(unittest.TestCase):
             with optimize.maintenance_lock():
                 self.assertFalse(legacy_lock.exists())
 
-if __name__ == '__main__':
-    unittest.main()
+    # 4. test_optimize_provider_402_promotes_to_hard_dead
+    def test_optimize_provider_402_promotes_to_hard_dead(self):
+        from optimize import compute_rolling_profiles
+        history = {
+            "runs": [
+                {
+                    "timestamp": "2026-12-27T00:00:00Z",
+                    "models": {
+                        "apinex/model-a": {"errors": ["http_402: Top up at least $7"], "ok_tasks": 0, "overall": 0.0},
+                        "apinex/model-b": {"errors": ["http_402"], "ok_tasks": 0, "overall": 0.0},
+                        "opencode-go/model-c": {"errors": [], "ok_tasks": 4, "overall": 1.0, "coding": 1.0, "clean_rate": 1.0},
+                    },
+                }
+            ]
+        }
+        profiles = compute_rolling_profiles(history)
+        self.assertEqual(profiles["apinex/model-a"]["status"], "hard_dead")
+        self.assertEqual(profiles["apinex/model-b"]["status"], "hard_dead")
+        self.assertEqual(profiles["opencode-go/model-c"]["status"], "healthy")
+
+    # 5. test_optimize_zen_dynamic_metadata_precedence
+    def test_optimize_zen_dynamic_metadata_precedence(self):
+        import opencode_catalog
+        from optimize import _build_model_metadata
+        with patch.object(
+            opencode_catalog,
+            "get_zen_free_metadata",
+            return_value={"opencode/muse-ember-1.1-free": {"ctx": 512000, "vision": False}},
+        ):
+            meta = _build_model_metadata(
+                {"provider": {}},
+                {},
+                ["opencode/muse-ember-1.1-free"],
+                allowed_zen={"opencode/muse-ember-1.1-free"},
+            )
+        self.assertEqual(meta["opencode/muse-ember-1.1-free"]["ctx"], 512000)
+        self.assertEqual(meta["opencode/muse-ember-1.1-free"]["vision"], False)
+
+    if __name__ == '__main__':
+        unittest.main()
+

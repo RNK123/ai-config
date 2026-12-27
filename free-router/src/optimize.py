@@ -283,6 +283,30 @@ def compute_rolling_profiles(history: dict[str, Any]) -> dict[str, dict[str, Any
             "samples": len(samples),
             "status": status,
         }
+
+    # Provider-wide HTTP 402 auto-quarantine: if a provider returns an account
+    # paywall/billing 402 (or >=2 models on the same provider return http_402),
+    # immediately promote all failing models on that provider to hard_dead so they
+    # do not linger as 'degraded_temp' zombies in ANALYZE/fallback chains.
+    _paywall_tokens = ("top up", "top-up", "insufficient credits", "account balance", "billing", "payment", "spending limit")
+    _prov_402_count: dict[str, int] = {}
+    _prov_402_paywall: set[str] = set()
+    for lbl, prof in profiles.items():
+        prov = lbl.split("/", 1)[0] if "/" in lbl else ""
+        if not prov:
+            continue
+        errs_low = [str(e).lower() for e in (prof.get("latest_errors") or [])]
+        if any("http_402" in e for e in errs_low):
+            _prov_402_count[prov] = _prov_402_count.get(prov, 0) + 1
+            if any(any(tok in e for tok in _paywall_tokens) for e in errs_low):
+                _prov_402_paywall.add(prov)
+    quarantined_402_provs = _prov_402_paywall | {p for p, cnt in _prov_402_count.items() if cnt >= 2}
+    if quarantined_402_provs:
+        for lbl, prof in profiles.items():
+            prov = lbl.split("/", 1)[0] if "/" in lbl else ""
+            if prov in quarantined_402_provs and not prof.get("latest_ok"):
+                prof["status"] = "hard_dead"
+
     return profiles
 
 

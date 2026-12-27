@@ -1206,12 +1206,14 @@ def run_bench(
             if err_402:
                 try:
                     import router as _smart_router
-                    _smart_router.record_failure(
-                        res["label"],
-                        err_402,
-                        status_code=402,
-                        kind="http_402",
-                    )
+                    prov_labels = [f"{pname}/{mid}" for mid in targets.get(pname, [])] or [res["label"]]
+                    for _lbl_402 in prov_labels:
+                        _smart_router.record_failure(
+                            _lbl_402,
+                            err_402,
+                            status_code=402,
+                            kind="http_402",
+                        )
                 except Exception:
                     pass
             if any(e.startswith(("http_402", "http_403")) for e in task_errs):
