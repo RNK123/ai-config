@@ -499,7 +499,7 @@ def _build_model_metadata(
                     "provider": pname,
                     "id": mid,
                     "ctx": ctx,
-                    "vision": any(t in low for t in ("-vl", "vision", "omni", "gemma-4-31b", "minicpm")),
+                    "vision": any(t in low for t in ("-vl", "vision", "omni", "gemma-4-31b", "minicpm", "gemini-2", "gemini-3")),
                     "uncensored": _is_uncensored_label(lbl),
                     "paid": False,
                 }
@@ -741,15 +741,23 @@ def _heal_opencode_agents(
             return True, f"degraded({p['overall']*100:.0f}%)"
         return False, "healthy"
 
+    go_active = bool(go_set) or str(opencode_data.get("model") or "").startswith("opencode-go/")
+
     def _pick_best(pool: list[str], score_fn) -> str | None:
         if not pool:
             return None
         ranked = _rank_candidates(pool, profiles, score_fn, max_per_capped_in_top=1, top_window=4)
-        for lbl in ranked:
+        if go_active:
+            non_zen = [lbl for lbl in ranked if not lbl.startswith("opencode/")]
+            zen = [lbl for lbl in ranked if lbl.startswith("opencode/")]
+            ordered = non_zen + zen
+        else:
+            ordered = ranked
+        for lbl in ordered:
             p = profiles.get(lbl)
             if p and p["consecutive_failures"] == 0 and p["latest_ok"]:
                 return lbl
-        return ranked[0] if ranked else None
+        return ordered[0] if ordered else None
 
     # Candidate pools respecting OpenCode policies (never groq; no routeway for standard coding)
     non_groq_clean = [
@@ -1020,7 +1028,7 @@ def optimize_configs(
                     "provider": prov,
                     "id": str(mid),
                     "ctx": ctx,
-                    "vision": any(t in low for t in ("-vl", "vision", "omni", "gemma-4-31b", "minicpm")),
+                    "vision": any(t in low for t in ("-vl", "vision", "omni", "gemma-4-31b", "minicpm", "gemini-2", "gemini-3")),
                     "uncensored": _is_uncensored_label(lbl),
                     "paid": False,
                 }
