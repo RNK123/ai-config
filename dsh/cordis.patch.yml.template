@@ -46,7 +46,7 @@
           - text
           - image
           reasoningEfforts:
-            false: none
+            off: none
             low: low
             medium: medium
             high: high
