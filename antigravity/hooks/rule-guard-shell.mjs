@@ -35,6 +35,11 @@ export const PROTECTED_SECRET_REL_PATHS = [
   '.dsh/.credentials.yaml',
   '.config/antigravity/byok-secrets.json',
   '.netrc',
+  '.aws/credentials',
+  '.kube/config',
+  '.docker/config.json',
+  '.npmrc',
+  '.pypirc',
 ];
 
 export function realpathSafe(p) {
@@ -74,8 +79,11 @@ export const PROTECTED_SECRET_ABS_SET = new Set(
   })
 );
 export const SSH_DIR_ABS = realpathSafe(path.join(HOME_DIR, '.ssh'));
+export const GNUPG_DIR_ABS = realpathSafe(path.join(HOME_DIR, '.gnupg'));
 const SECRET_BACKUP_SUFFIX_PATTERN = '(?:\\.(?:bak|old|tmp|orig)|~)*';
 const SECRET_BACKUP_SUFFIX_RE = /(?:\.(?:bak|old|tmp|orig)|~)+$/i;
+const SAFE_DOTENV_SUFFIX_RE = /^\.env\.(?:example|template|sample|dist|schema|defaults?)$/i;
+const SSH_SENSITIVE_FILES = new Set(['config', 'authorized_keys', 'known_hosts']);
 
 export function isProtectedSecretPath(rawPath, cwd) {
   if (!rawPath || typeof rawPath !== 'string') return false;
@@ -98,12 +106,67 @@ export function isProtectedSecretPath(rawPath, cwd) {
     const baseStripped = base.replace(SECRET_BACKUP_SUFFIX_RE, '');
     if (
       (dir === SSH_DIR_ABS || dir === path.join(HOME_DIR, '.ssh')) &&
-      /^id_[A-Za-z0-9._-]+$/.test(baseStripped) &&
-      !baseStripped.endsWith('.pub')
+      ((/^id_[A-Za-z0-9._-]+$/.test(baseStripped) && !baseStripped.endsWith('.pub')) ||
+        SSH_SENSITIVE_FILES.has(baseStripped))
     ) {
       return true;
     }
+    if (
+      candidate === path.join(GNUPG_DIR_ABS, 'secring.gpg') ||
+      candidate.startsWith(path.join(GNUPG_DIR_ABS, 'private-keys-v1.d') + path.sep) ||
+      candidate.startsWith(path.join(HOME_DIR, '.gnupg', 'private-keys-v1.d') + path.sep)
+    ) {
+      return true;
+    }
+    if (
+      (baseStripped === '.env' || /^\.env\.[A-Za-z0-9._-]+$/i.test(baseStripped)) &&
+      !SAFE_DOTENV_SUFFIX_RE.test(baseStripped)
+    ) {
+      return true;
+    }
+    if (candidate === '/etc/shadow' || candidate === '/etc/gshadow') return true;
     if (/^\/proc\/(?:self|\d+)\/environ$/.test(candidate)) return true;
+  }
+  return false;
+}
+
+const CIRCUIT_BREAKER_EXACT_PATHS = new Set(
+  [
+    '.gemini/config/hooks.json',
+    '.gemini/config/agy-guard.json',
+  ].flatMap((rel) => {
+    const joined = path.join(HOME_DIR, rel);
+    return [path.normalize(joined), realpathSafe(joined)];
+  })
+);
+
+const CIRCUIT_BREAKER_DIRS = [
+  '.gemini/config/hooks',
+  '.config/opencode/plugins',
+  '.local/share/git-hooks',
+].flatMap((rel) => {
+  const joined = path.join(HOME_DIR, rel);
+  return [...new Set([path.normalize(joined), realpathSafe(joined)])];
+});
+
+export function isCircuitBreakerPath(rawPath, cwd) {
+  if (!rawPath || typeof rawPath !== 'string') return false;
+  const canonical = resolveCanonicalPath(rawPath, cwd);
+  const expanded =
+    rawPath === '~'
+      ? HOME_DIR
+      : rawPath.startsWith('~/')
+        ? path.join(HOME_DIR, rawPath.slice(2))
+        : rawPath;
+  const normalized = path.isAbsolute(expanded)
+    ? path.normalize(expanded)
+    : path.resolve(cwd || process.cwd(), expanded);
+  for (const candidate of [normalized, canonical]) {
+    if (!candidate) continue;
+    if (CIRCUIT_BREAKER_EXACT_PATHS.has(candidate)) return true;
+    for (const dir of CIRCUIT_BREAKER_DIRS) {
+      if (candidate === dir || candidate.startsWith(dir + path.sep)) return true;
+    }
   }
   return false;
 }
@@ -167,11 +230,15 @@ export function buildProtectedSecretCmdRe(relPaths = PROTECTED_SECRET_REL_PATHS,
     }
   }
   homeBranches.push(`\\.ssh\\/id_[A-Za-z0-9._*?\\[\\]-]+(?<!\\.pub)${SECRET_BACKUP_SUFFIX_PATTERN}`);
+  homeBranches.push(`\\.ssh\\/(?:config|authorized_keys|known_hosts)${SECRET_BACKUP_SUFFIX_PATTERN}`);
+  homeBranches.push(`\\.gnupg\\/(?:secring\\.gpg${SECRET_BACKUP_SUFFIX_PATTERN}|private-keys-v1\\.d\\/[^\\s"'\\);|&>]+)`);
 
   return new RegExp(
     `(?:^|[\\s"'=:(<])(?:` +
       `${homePrefix}\\/(?:${homeBranches.join('|')})|` +
       `${relativeBranches.join('|')}|` +
+      `(?:\\/|^)\\.env(?:\\.(?!(?:example|template|sample|dist|schema|defaults?)(?:$|[\\s"'\\);|&>\`]))[A-Za-z0-9._-]+)?${SECRET_BACKUP_SUFFIX_PATTERN}|` +
+      `\\/etc\\/(?:shadow|gshadow)|` +
       `\\/proc\\/(?:self|\\d+|\\*)\\/environ` +
       `)(?=$|[\\s"'\\);|&>\`])`
   );
@@ -1484,18 +1551,22 @@ export function extractVerifiedCliToolUsage(cmdLine, cwd = process.cwd()) {
           }
         } else if (sub === 'agent') {
           result.usedAgent = true;
-        } else if (sub === 'ask') {
-          for (let i = 0; i < subArgs.length; i += 1) {
-            const tok = subArgs[i];
-            if (
-              tok === '--diff' ||
-              tok === '--staged' ||
-              tok === '--cached' ||
-              tok === '--diff-range' ||
-              tok.startsWith('--diff-range=')
-            ) {
-              result.usedAskDiff = true;
-              break;
+        } else if (sub === 'ask' || sub === 'review') {
+          if (sub === 'review') {
+            result.usedAskDiff = true;
+          } else {
+            for (let i = 0; i < subArgs.length; i += 1) {
+              const tok = subArgs[i];
+              if (
+                tok === '--diff' ||
+                tok === '--staged' ||
+                tok === '--cached' ||
+                tok === '--diff-range' ||
+                tok.startsWith('--diff-range=')
+              ) {
+                result.usedAskDiff = true;
+                break;
+              }
             }
           }
         }
@@ -1527,12 +1598,12 @@ export function extractStandaloneFreeRouterTargets(cmdLine, cwd = process.cwd())
   }
   if (
     bin !== 'free-router' ||
-    (rest[0] !== 'analyze' && rest[0] !== 'draft' && rest[0] !== 'agent' && rest[0] !== 'ask')
+    (rest[0] !== 'analyze' && rest[0] !== 'draft' && rest[0] !== 'agent' && rest[0] !== 'ask' && rest[0] !== 'review')
   ) {
     return [];
   }
   if (rest[0] === 'agent') return ['__agent__'];
-  if (rest[0] === 'ask') return ['__ask__'];
+  if (rest[0] === 'ask' || rest[0] === 'review') return ['__ask__'];
   const cli = extractVerifiedCliToolUsage(commandWithoutBodies, cwd);
   return [...cli.analyzePaths, ...cli.draftPaths];
 }
@@ -1639,6 +1710,158 @@ export function checkForcePushCommand(cmdLine) {
     }
   }
   return null;
+}
+
+const SAFE_RM_RELATIVE_DIRS = new Set([
+  'node_modules', 'dist', 'build', 'target', '.next', '.cache', '__pycache__',
+  '.pytest_cache', 'coverage', '.turbo', '.parcel-cache', '.venv', '.ruff_cache',
+]);
+const DANGEROUS_CHMOD_TARGETS = new Set(['/', '~', '$HOME', '${HOME}', HOME_DIR, '/etc', '/usr', '/var', '/boot', '/opt', '/home']);
+const PIPE_SHELL_BINS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish', 'python', 'python3', 'node', 'perl', 'ruby']);
+const RAW_DISK_BINS_RE = /^(?:mkfs(?:\.[a-z0-9]+)?|fdisk|parted|wipefs|shred|blkdiscard)$/;
+
+function isSafeRmTarget(tok) {
+  if (!tok || tok.includes('*') || tok.includes('?') || tok.includes('..')) return false;
+  if (/^\/(?:var\/)?tmp\/[^/\s]/.test(tok)) return true;
+  const cleaned = tok.replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!cleaned || cleaned.startsWith('/') || cleaned.startsWith('~') || cleaned.startsWith('$')) return false;
+  const firstSeg = cleaned.split('/')[0];
+  return SAFE_RM_RELATIVE_DIRS.has(firstSeg);
+}
+
+export function checkDestructiveCommand(cmdLine) {
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return null;
+  const { commandWithoutBodies } = extractHeredocs(cmdLine);
+  for (const chain of splitShellChains(commandWithoutBodies)) {
+    const pipes = splitShellPipes(chain);
+    if (pipes.length >= 2) {
+      const first = unwrapCommandTokens(tokenizeShellSegment(pipes[0]).tokens);
+      const last = unwrapCommandTokens(tokenizeShellSegment(pipes[pipes.length - 1]).tokens);
+      if ((first.bin === 'curl' || first.bin === 'wget') && PIPE_SHELL_BINS.has(last.bin)) {
+        return `[rule-guard] Destructive/high-risk command detected (\`${first.bin} | ${last.bin}\` remote pipe-to-shell). Confirm to proceed.`;
+      }
+    }
+    if (/\b(?:sh|bash|zsh|dash)\b[^|;&\n]*<\(\s*(?:curl|wget)\b/.test(chain)) {
+      return '[rule-guard] Destructive/high-risk command detected (remote process-substitution execution). Confirm to proceed.';
+    }
+    for (const seg of pipes) {
+      const { tokens } = tokenizeShellSegment(seg);
+      const { bin, rest } = unwrapCommandTokens(tokens);
+      if (!bin) continue;
+      if (RAW_DISK_BINS_RE.test(bin)) {
+        return `[rule-guard] Destructive disk command detected (\`${bin}\`). Confirm to proceed.`;
+      }
+      if (bin === 'dd') {
+        const ofArg = rest.find((t) => t.startsWith('of='));
+        if (ofArg && /^of=(?:\/dev\/|\/$)/.test(ofArg)) {
+          return `[rule-guard] Destructive \`dd\` target detected (\`${ofArg}\`). Confirm to proceed.`;
+        }
+      }
+      if (bin === 'rm') {
+        let hasR = false;
+        let hasF = false;
+        const targets = [];
+        let endFlags = false;
+        for (const t of rest) {
+          if (!endFlags && t === '--') { endFlags = true; continue; }
+          if (!endFlags && t.startsWith('--')) {
+            if (t === '--recursive') hasR = true;
+            if (t === '--force') hasF = true;
+            continue;
+          }
+          if (!endFlags && t.startsWith('-') && t.length > 1) {
+            if (/[rR]/.test(t)) hasR = true;
+            if (/f/.test(t)) hasF = true;
+            continue;
+          }
+          targets.push(t);
+        }
+        if (hasR && hasF && targets.length > 0 && targets.some((t) => !isSafeRmTarget(t))) {
+          return `[rule-guard] Destructive recursive delete detected (\`rm -rf ${targets.join(' ')}\`). Confirm to proceed.`;
+        }
+      }
+      if (bin === 'chmod' || bin === 'chown') {
+        const recursive = rest.some((t) => t === '-R' || t === '--recursive' || (/^-[A-Za-z]+$/.test(t) && t.includes('R')));
+        const targets = rest.filter((t) => !t.startsWith('-')).slice(1);
+        if (recursive && targets.some((t) => t === '*' || t.includes('*') || DANGEROUS_CHMOD_TARGETS.has(t.replace(/\/+$/, '') || '/'))) {
+          return `[rule-guard] Broad recursive permission change detected (\`${bin} -R\`). Confirm to proceed.`;
+        }
+      }
+      if (bin === 'git') {
+        let idx = 0;
+        while (idx < rest.length && rest[idx].startsWith('-')) {
+          if (rest[idx] === '-C' || rest[idx] === '-c' || rest[idx] === '--git-dir' || rest[idx] === '--work-tree') idx += 2;
+          else idx += 1;
+        }
+        const sub = rest[idx];
+        const subArgs = rest.slice(idx + 1);
+        if (sub === 'reset' && subArgs.includes('--hard')) {
+          return '[rule-guard] Destructive git command detected (`git reset --hard`). Confirm to proceed.';
+        }
+        if (sub === 'clean') {
+          const hasF = subArgs.some((t) => t === '--force' || (/^-[A-Za-z]+$/.test(t) && t.includes('f')));
+          const hasDX = subArgs.some((t) => /^-[A-Za-z]+$/.test(t) && (t.includes('d') || t.includes('x') || t.includes('X')));
+          if (hasF && hasDX) {
+            return '[rule-guard] Destructive git command detected (`git clean -fd/-fdx`). Confirm to proceed.';
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+const CIRCUIT_MUTATING_BINS = new Set(['rm', 'mv', 'cp', 'chmod', 'chown', 'truncate', 'ln', 'install', 'tee']);
+
+export function checkCircuitBreakerCommand(cmdLine, cwd = process.cwd()) {
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return null;
+  const { commandWithoutBodies } = extractHeredocs(cmdLine);
+  let effectiveCwd = cwd || process.cwd();
+  for (const chain of splitShellChains(commandWithoutBodies)) {
+    const pipes = splitShellPipes(chain);
+    for (const seg of pipes) {
+      const { tokens } = tokenizeShellSegment(seg);
+      const { bin, rest } = unwrapCommandTokens(tokens);
+      if (!bin) continue;
+      // Allow sanctioned deploy script (apply-config.py) to sync repo -> live hooks
+      const firstNonFlag = rest.find((t) => t && !t.startsWith('-')) || '';
+      if ((bin === 'python3' || bin === 'python') && !rest.includes('-c') && /(?:^|\/)apply-config\.py$/.test(firstNonFlag)) {
+        continue;
+      }
+      if (CIRCUIT_MUTATING_BINS.has(bin) || (bin === 'sed' && rest.some((t) => t === '-i' || t.startsWith('-i')))) {
+        const nonFlags = rest.filter((t) => t && !t.startsWith('-'));
+        const targets =
+          bin === 'cp' || bin === 'install' || bin === 'ln'
+            ? nonFlags.length >= 2
+              ? [nonFlags[nonFlags.length - 1]]
+              : nonFlags
+            : nonFlags;
+        for (const t of targets) {
+          if (isCircuitBreakerPath(t, effectiveCwd)) {
+            return `[rule-guard] Circuit-breaker protection: shell command modifies live harness hook/permission file (\`${t}\`). Edit in ai-config and run apply-config.py, or confirm to proceed.`;
+          }
+        }
+      }
+    }
+    if (pipes.length === 1) {
+      effectiveCwd = advanceCwdIfCd(tokenizeShellSegment(pipes[0]).tokens, effectiveCwd);
+    }
+  }
+  const writeBypass = inspectShellWriteBypass(cmdLine, cwd);
+  for (const w of writeBypass) {
+    if (w?.resolved && isCircuitBreakerPath(w.resolved, cwd)) {
+      return `[rule-guard] Circuit-breaker protection: shell redirect/write targets live harness file (\`${w.resolved}\`). Edit in ai-config and run apply-config.py, or confirm to proceed.`;
+    }
+  }
+  return null;
+}
+
+export function normalizeCommandSignature(cmdLine) {
+  if (typeof cmdLine !== 'string') return '';
+  let s = cmdLine.trim().replace(/\s+/g, ' ');
+  s = s.replace(/^(?:(?:RTK_DISABLED=1|BG_BUILD_DISABLE=1|BENCH_RUN_NO_LOCK=1)\s+)+/, '');
+  s = s.replace(/^(?:(?:~\/\.local\/bin\/|\/[^\s]+\/)?(?:rtk|bg-build|bench-run)\s+)+/, '');
+  return s.slice(0, 240);
 }
 
 function capUnquotedSpan(span) {

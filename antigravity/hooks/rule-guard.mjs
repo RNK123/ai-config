@@ -26,6 +26,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { performance } from 'node:perf_hooks';
 import {
   ALLOWLIST_BASENAMES,
   BINARY_EXTS,
@@ -35,6 +36,8 @@ import {
   LARGE_DIFF_MIN_LINES,
   WRITE_SKIP_PATH_RE,
   capParallelismFlags,
+  checkCircuitBreakerCommand,
+  checkDestructiveCommand,
   checkForcePushCommand,
   checkSecretCommand,
   countLinesFast,
@@ -43,8 +46,10 @@ import {
   inspectShellLargeDiffBypass,
   inspectShellReadBypass,
   inspectShellWriteBypass,
+  isCircuitBreakerPath,
   isProtectedSecretPath,
   isRepoWideSearchCommand,
+  normalizeCommandSignature,
   realpathSafe,
   resolveCanonicalPath,
   rewriteBuildOrBenchCommand,
@@ -52,10 +57,14 @@ import {
 
 export {
   capParallelismFlags,
+  checkCircuitBreakerCommand,
+  checkDestructiveCommand,
   checkForcePushCommand,
   checkSecretCommand,
   inspectShellLargeDiffBypass,
+  isCircuitBreakerPath,
   isProtectedSecretPath,
+  normalizeCommandSignature,
   rewriteBuildOrBenchCommand,
 };
 
@@ -68,6 +77,7 @@ const MAX_ANALYZED_CUMULATIVE_LINES = 350;
 const HIGH_CTX_MAX_READ_LINES = 110;
 const HIGH_CTX_CUMULATIVE_LINES = 130;
 const HIGH_CTX_ANALYZED_CUMULATIVE_LINES = 220;
+// [workaround:high-ctx-threshold|added:2026-12|prune:when the context window ladder is derived from model config] See HARNESS_DECISIONS.md.
 const HIGH_CTX_THRESHOLD = 130_000;
 const MULTI_FILE_WINDOW_MS = 10 * 60 * 1000;
 const MULTI_FILE_MIN_SLICE = 40;
@@ -89,6 +99,7 @@ const AGENT_EDIT_HARD_MIN_LINES = 80;
 const AGENT_EDIT_MICRO_EXEMPT_LINES = 10;
 const MAX_AGENT_SURGICAL_OVERRIDES = 2;
 const ASK_DIFF_TTL_MS = 15 * 60 * 1000;
+// [workaround:max-neon-workers-per-swarm|added:2026-12|prune:when swarm-routing natively enforces per-model worker caps] See HARNESS_DECISIONS.md.
 const MAX_NEON_WORKERS_PER_SWARM = 2;
 const CONSECUTIVE_READ_STREAK_MIN = 3;
 const CONSECUTIVE_READ_DISTINCT_MIN = 2;
@@ -101,12 +112,18 @@ const ESCAPE_TTL_MS = 3 * 60 * 1000;
 const PARALLEL_INHERIT_WINDOW_MS = 15 * 1000;
 const LOCK_STALE_MS = 5000;
 const LOCK_WAIT_MS = 600;
+const CMD_FAILURE_TTL_MS = 10 * 60 * 1000;
+const CMD_FAILURE_STRIKE_LIMIT = 2;
+const CMD_FAILURE_MAX_ENTRIES = 32;
+const TELEMETRY_MAX_BYTES = 2 * 1024 * 1024;
 const STATE_DIR = path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
 
+// [workaround:forbidden-swarm-models|added:2026-12|prune:when swarm-routing policy ships in the upstream model catalog] See HARNESS_DECISIONS.md.
 const FORBIDDEN_SWARM_MODEL_RE = /\b(carbon|opus)\b|helium.*xhigh|xhigh.*helium/i;
 const NEON_XHIGH_RE = /\bneon\b.*xhigh|xhigh.*\bneon\b/i;
 const NEON_MODEL_RE = /\bneon\b/i;
 const HELIUM_LOW_RE = /helium.*low|low.*helium/i;
+// [workaround:monitor-name-pin|added:2026-12|prune:when monitor workers are configured by role instead of name] See HARNESS_DECISIONS.md.
 const MONITOR_NAME_RE = /^monitor(?:-|$)/;
 const STEP_OUTPUT_PATH_RE = /\/\.system_generated\/steps\/\d+\/output\.txt$/;
 const HOST_GENERATED_PATH_RE = /\/\.system_generated\/(?:steps|swarm)\//;
@@ -309,6 +326,168 @@ function saveState(convId, state) {
   } catch {
     return false;
   }
+}
+
+export function getTelemetryPath() {
+  if (process.env.RULE_GUARD_TELEMETRY_DISABLE === '1') return '';
+  const override = process.env.RULE_GUARD_TELEMETRY_PATH;
+  if (typeof override === 'string' && override.trim()) return override;
+  return path.join(HOME_DIR, '.gemini', 'config', 'rule-guard-telemetry.jsonl');
+}
+
+export function appendTelemetryEvent(event) {
+  try {
+    const filePath = getTelemetryPath();
+    if (!filePath) return;
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try {
+      const st = fs.statSync(filePath);
+      if (st.isFile() && st.size > TELEMETRY_MAX_BYTES) {
+        fs.renameSync(filePath, `${filePath}.1`);
+      }
+    } catch {
+      // no existing file yet
+    }
+    fs.appendFileSync(filePath, `${JSON.stringify(event)}\n`, { mode: 0o600 });
+  } catch {
+    // telemetry is fail-open and must never break a hook
+  }
+}
+
+export function isAuditOnlyMode() {
+  return process.env.RULE_GUARD_AUDIT_ONLY === '1' || process.env.RULE_GUARD_AUDIT_ONLY === 'true';
+}
+
+const HARD_SAFETY_PATTERNS = [
+  /protected secret|secret|env dump|\/proc\/.*environ/i,
+  /force push/i,
+  /destructive|broad recursive permission|pipe-to-shell/i,
+  /circuit-breaker/i,
+  /session-lock|lock contention|failed to acquire lock/i,
+];
+
+export function classifyGuardResult(mode, toolName, res) {
+  const decision = res?.decision || (res?.injectSteps ? 'inject' : 'allow');
+  const reason = String(res?.reason || '');
+  const hardSafety = HARD_SAFETY_PATTERNS.some((re) => re.test(reason));
+  const override = Boolean(res?.override) || /\boverride\b/i.test(reason);
+  const tool = String(toolName || '').toLowerCase();
+  let rule = 'allow';
+  if (/protected secret|\bsecret\b|env dump|\/proc\/.*environ/i.test(reason)) rule = 'secret';
+  else if (/force push/i.test(reason)) rule = 'force_push';
+  else if (/destructive|broad recursive permission|pipe-to-shell/i.test(reason)) rule = 'destructive';
+  else if (/circuit-breaker/i.test(reason)) rule = 'circuit_breaker';
+  else if (/session-lock|lock contention|failed to acquire lock|session state lock/i.test(reason)) rule = 'lock_timeout';
+  else if (/2-strike|loop guard/i.test(reason)) rule = 'loop_2strike';
+  else if (/first-pass diff review|raw `git (?:diff|show)`|large diff/i.test(reason)) rule = 'large_diff';
+  else if (/codegraph/i.test(reason)) rule = 'codegraph';
+  else if (
+    /free_write_draft|free-router draft|creating new file|growing newly-created stub|direct write/i.test(reason) ||
+    tool === 'write_file' ||
+    tool === 'write_to_file'
+  ) {
+    rule = 'write_cap';
+  } else if (
+    /free_analyze_files|free-router analyze|whole-file (?:read|shell read)|slice of|shell read|consecutive file reads|cumulative reads|byteoffset|large saved command/i.test(
+      reason
+    )
+  ) {
+    rule = 'read_cap';
+  } else if (
+    /edit_file|free_agent_surgical|free_agent_task|free-router agent|surgical override|distinct files/i.test(reason)
+  ) {
+    rule = 'edit_bulk';
+  } else if (/swarm-routing|swarm|monitor workers|neon workers/i.test(reason)) {
+    rule = 'swarm_guard';
+  } else if (/invoke_subagent|subagent|flash_lite|parallel `invoke_subagent`/i.test(reason)) {
+    rule = 'subagent_guard';
+  } else if (
+    mode === 'PreInvocation' ||
+    res?.injectSteps ||
+    /HANDOFF\.md|rollover|context (?:is|cap)|200K|230K/i.test(reason)
+  ) {
+    rule = 'context_cap';
+  } else if (decision === 'allow') {
+    rule = 'allow';
+  }
+  return { decision, reason, hardSafety, rule, override };
+}
+
+export function applyAuditOnlyIfEnabled(mode, toolName, res) {
+  const meta = classifyGuardResult(mode, toolName, res);
+  const auditOnly = isAuditOnlyMode();
+  if (
+    auditOnly &&
+    mode === 'PreToolUse' &&
+    !meta.hardSafety &&
+    (meta.decision === 'deny' || meta.decision === 'ask')
+  ) {
+    return {
+      output: { decision: 'allow' },
+      meta: { ...meta, decision: 'allow', enforced: false, auditOnly: true, originalDecision: meta.decision },
+    };
+  }
+  return { output: res, meta: { ...meta, enforced: true, auditOnly } };
+}
+
+export function extractCommandFailure(payload) {
+  if (typeof payload?.error === 'string' && payload.error.trim().length > 0) return true;
+  for (const code of [payload?.toolResponse?.exitCode, payload?.result?.exitCode]) {
+    if (typeof code === 'number' && Number.isFinite(code) && code !== 0) return true;
+  }
+  return false;
+}
+
+export function summarizeTelemetry(filePath = getTelemetryPath()) {
+  const summary = {
+    total: 0,
+    byRule: {},
+    byDecision: {},
+    auditOnlyDowngraded: 0,
+    hardSafetyBlocks: 0,
+    latencyMs: { p50: 0, p95: 0, max: 0 },
+  };
+  if (!filePath) return summary;
+  let raw = '';
+  try {
+    raw = fs.readFileSync(filePath, 'utf8');
+  } catch {
+    return summary;
+  }
+  const latencies = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let ev = null;
+    try {
+      ev = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!ev || typeof ev !== 'object') continue;
+    summary.total += 1;
+    const rule = typeof ev.rule === 'string' && ev.rule ? ev.rule : 'unknown';
+    summary.byRule[rule] = (summary.byRule[rule] || 0) + 1;
+    const decision = typeof ev.decision === 'string' && ev.decision ? ev.decision : 'unknown';
+    summary.byDecision[decision] = (summary.byDecision[decision] || 0) + 1;
+    if (ev.audit_only === true && ev.enforced === false) summary.auditOnlyDowngraded += 1;
+    if (ev.hard_safety === true) summary.hardSafetyBlocks += 1;
+    const lat = Number(ev.latency_ms);
+    if (Number.isFinite(lat) && lat >= 0) latencies.push(lat);
+  }
+  latencies.sort((a, b) => a - b);
+  const percentile = (p) => {
+    if (latencies.length === 0) return 0;
+    const idx = Math.min(latencies.length - 1, Math.max(0, Math.ceil((p / 100) * latencies.length) - 1));
+    return Number(latencies[idx].toFixed(2));
+  };
+  summary.latencyMs = {
+    p50: percentile(50),
+    p95: percentile(95),
+    max: latencies.length ? Number(latencies[latencies.length - 1].toFixed(2)) : 0,
+  };
+  return summary;
 }
 
 function resolveSwarmWorker(state, payload, convId) {
@@ -1038,43 +1217,68 @@ export function handlePostToolUse(payload, nowMs = Date.now()) {
   }
 
   if (toolName === 'run_command') {
-    const cmdVal = args.CommandLine ?? args.command ?? '';
-    if (errorText) {
-      const targets = extractStandaloneFreeRouterTargets(cmdVal, cwd);
-      if (targets.length === 0) return {};
-      withSessionLock(
-        convId,
-        () => {
-          const state = loadState(convId);
+    const cmdVal = typeof args.CommandLine === 'string' ? args.CommandLine : args.command;
+    const sig = normalizeCommandSignature(typeof cmdVal === 'string' ? cmdVal : '');
+    const sigKey = sig ? crypto.createHash('sha256').update(sig).digest('hex').slice(0, 16) : '';
+    const failed = extractCommandFailure(payload);
+    const targets = errorText ? extractStandaloneFreeRouterTargets(cmdVal, cwd) : [];
+    const cli = !errorText && !failed ? extractVerifiedCliToolUsage(cmdVal, cwd) : null;
+    const hasCliUsage = Boolean(
+      cli &&
+        (cli.analyzePaths.length > 0 ||
+          cli.draftPaths.length > 0 ||
+          cli.usedAgent ||
+          cli.usedAskDiff ||
+          cli.usedCodegraph)
+    );
+    if (!sigKey && targets.length === 0 && !hasCliUsage) return {};
+    withSessionLock(
+      convId,
+      () => {
+        const state = loadState(convId);
+        let dirty = false;
+        if (targets.length > 0) {
           state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
           for (const res of targets) {
             if (res) state.freeRouterFailed[res] = nowMs;
           }
-          saveState(convId, state);
-        },
-        () => ({})
-      );
-    } else {
-      const cli = extractVerifiedCliToolUsage(cmdVal, cwd);
-      if (
-        cli.analyzePaths.length > 0 ||
-        cli.draftPaths.length > 0 ||
-        cli.usedAgent ||
-        cli.usedAskDiff ||
-        cli.usedCodegraph
-      ) {
-        withSessionLock(
-          convId,
-          () => {
-            const state = loadState(convId);
-            if (recordCliUsage(state, cli, nowMs)) {
-              saveState(convId, state);
+          dirty = true;
+        }
+        if (hasCliUsage && recordCliUsage(state, cli, nowMs)) {
+          dirty = true;
+        }
+        const failures =
+          state.cmdFailures && typeof state.cmdFailures === 'object' ? state.cmdFailures : {};
+        let pruned = false;
+        for (const [key, entry] of Object.entries(failures)) {
+          const lastAt = Number(entry?.lastAt || 0);
+          if (!lastAt || nowMs - lastAt > CMD_FAILURE_TTL_MS) {
+            delete failures[key];
+            pruned = true;
+          }
+        }
+        if (sigKey) {
+          if (failed) {
+            const prev = failures[sigKey];
+            failures[sigKey] = { count: Number(prev?.count || 0) + 1, lastAt: nowMs };
+            const entries = Object.entries(failures);
+            if (entries.length > CMD_FAILURE_MAX_ENTRIES) {
+              entries
+                .sort((a, b) => Number(a[1]?.lastAt || 0) - Number(b[1]?.lastAt || 0))
+                .slice(0, entries.length - CMD_FAILURE_MAX_ENTRIES)
+                .forEach(([key]) => delete failures[key]);
             }
-          },
-          () => ({})
-        );
-      }
-    }
+            dirty = true;
+          } else if (Object.prototype.hasOwnProperty.call(failures, sigKey)) {
+            delete failures[sigKey];
+            dirty = true;
+          }
+        }
+        state.cmdFailures = failures;
+        if (dirty || pruned) saveState(convId, state);
+      },
+      () => ({})
+    );
   }
 
   return {};
@@ -1225,6 +1429,13 @@ export function handleWriteGuard(payload, nowMs = Date.now()) {
       reason: `[rule-guard] Blocked direct write to protected secret file (${path.basename(rawPath)}).`,
     };
   }
+  if (isCircuitBreakerPath(rawPath, cwd)) {
+    return {
+      decision: 'ask',
+      reason:
+        '[rule-guard] Circuit-breaker protection: modifying live harness hook/permission file requires explicit user approval. Edit in ai-config and deploy via apply-config.py, or confirm to proceed.',
+    };
+  }
 
   const resolved = resolveCanonicalPath(rawPath, cwd);
   const base = path.basename(resolved);
@@ -1263,6 +1474,13 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
     return {
       decision: 'deny',
       reason: `[rule-guard] Blocked direct edit of protected secret file (${path.basename(rawPath)}).`,
+    };
+  }
+  if (isCircuitBreakerPath(rawPath, cwd)) {
+    return {
+      decision: 'ask',
+      reason:
+        '[rule-guard] Circuit-breaker protection: modifying live harness hook/permission file requires explicit user approval. Edit in ai-config and deploy via apply-config.py, or confirm to proceed.',
     };
   }
 
@@ -1719,6 +1937,61 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
     return { decision: 'ask', reason: forcePushAsk };
   }
 
+  // 2b. Ask before destructive shell commands
+  const destructiveAsk = checkDestructiveCommand(cmdVal);
+  if (destructiveAsk) {
+    return { decision: 'ask', reason: destructiveAsk };
+  }
+
+  // 2c. Ask before mutating live harness hook/permission files (circuit breaker)
+  const circuitBreakerAsk = checkCircuitBreakerCommand(cmdVal, cwd);
+  if (circuitBreakerAsk) {
+    return { decision: 'ask', reason: circuitBreakerAsk };
+  }
+
+  // 2d. 2-strike repeated command failure loop guard
+  const cmdSig = normalizeCommandSignature(cmdVal);
+  const cmdSigKey = cmdSig ? crypto.createHash('sha256').update(cmdSig).digest('hex').slice(0, 16) : '';
+  if (cmdSigKey) {
+    const loopGuardVerdict = withSessionLock(convId, () => {
+      const state = loadState(convId);
+      const failures =
+        state.cmdFailures && typeof state.cmdFailures === 'object' ? state.cmdFailures : {};
+      let dirty = false;
+      for (const [key, entry] of Object.entries(failures)) {
+        const lastAt = Number(entry?.lastAt || 0);
+        if (!lastAt || nowMs - lastAt > CMD_FAILURE_TTL_MS) {
+          delete failures[key];
+          dirty = true;
+        }
+      }
+      state.cmdFailures = failures;
+      const entry = failures[cmdSigKey];
+      if (entry && Number(entry.count || 0) >= CMD_FAILURE_STRIKE_LIMIT) {
+        state.escapes = pruneTimestampMap(state.escapes, nowMs, ESCAPE_TTL_MS);
+        const escapeKey = `loop2:${cmdSigKey}`;
+        if (state.escapes[escapeKey]) {
+          delete state.escapes[escapeKey];
+          delete failures[cmdSigKey];
+          saveState(convId, state);
+          return null;
+        }
+        state.escapes[escapeKey] = nowMs;
+        saveState(convId, state);
+        return {
+          decision: 'deny',
+          reason:
+            `[rule-guard] 2-strike loop guard: this command failed ${entry.count} times in the last 10m without a passing run. ` +
+            `STOP retrying blindly — re-read the full stacktrace and surrounding code, state a new root-cause hypothesis, ` +
+            `or escalate to Neon before running again. (Repeat the exact command once to override if you changed the root cause.)`,
+        };
+      }
+      if (dirty) saveState(convId, state);
+      return null;
+    });
+    if (loopGuardVerdict) return loopGuardVerdict;
+  }
+
   // 3. Inspect shell read/write/large-diff bypasses of free-router BEFORE crediting CLI usage in the same chained command
   const shellReads = inspectShellReadBypass(cmdVal, cwd);
   const shellWrites = inspectShellWriteBypass(cmdVal, cwd);
@@ -1819,12 +2092,13 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
                 : ld.isStaged
                   ? '--staged'
                   : '--diff';
+              const reviewCmd = `\`~/.local/bin/free-router review${cwdFlag} ${diffFlag}\``;
               const askCmd = `\`~/.local/bin/free-router ask${cwdFlag} ${diffFlag} "Review this diff for bugs, regressions, edge cases, and missing tests"\``;
               return {
                 decision: 'deny',
                 reason:
                   `[rule-guard] Raw \`git ${ld.subcmd}\` touches ~${ld.diffLines}L across ${ld.fileCount} file(s) (> ${LARGE_DIFF_MIN_LINES}L cap). ` +
-                  `Run a Tier 0 ($0 quota) first-pass diff review FIRST: ${askCmd} ` +
+                  `Run a Tier 0 ($0 quota) first-pass diff review FIRST: ${reviewCmd} (independent critic) or ${askCmd} ` +
                   `(or use \`git ${ld.subcmd} --stat\`, or redirect to a file and call \`free_analyze_files\`). ` +
                   `Only if you need raw line-by-line pre-commit verification right now, repeat this exact command once to override.`,
               };
@@ -2032,12 +2306,12 @@ export function handlePreInvocationGuard(payload) {
     const urgency =
       bucket >= 230
         ? `MID-TURN CONTEXT HARD CAP REACHED (${kLabel} >= 230K agy-guard mid-turn cap). STOP all tool expansion NOW (read cap ${HIGH_CTX_MAX_READ_LINES}L). ` +
-          `If /swarm worker or subagent: return immediately. If main session: update <project>/HANDOFF.md (< 40L), run \`agy-guard rollover --archive --prompt "<next step>"\`, reply with the new thread link and STOP (or tell the user to run /compact).`
+          `If /swarm worker or subagent: return immediately. If main session: update <project>/HANDOFF.md (< 40L covering Done, Current state, Uncertainties/Dead ends, Next), run \`agy-guard rollover --archive --prompt "<next step>"\`, reply with the new thread link and STOP (or tell the user to run /compact).`
         : bucket >= 200
           ? `CONTEXT CAP REACHED (${kLabel} >= 200K hard limit; mid-turn cap 230K). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). ` +
             `If you are a /swarm worker or subagent: do NOT run agy-guard rollover; finish your current edit/check and report back NOW. ` +
             `If you are a main session: if the task is DONE (or <= 3-5 turns from finishing), finish and reply directly (update HANDOFF.md; do NOT spawn an empty rollover thread just to wait). ` +
-            `Only if substantial work remains: (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Next), ` +
+            `Only if substantial work remains: (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Uncertainties/Dead ends, Next), ` +
             `(2) run \`agy-guard rollover --archive --prompt "<concise next step from HANDOFF.md>"\` via run_command, ` +
             `(3) reply with the clickable \`[Ouvrir le nouveau fil](conversation://<new-id>)\` link + brief summary and STOP (no further tool calls). If rollover fails, tell the user to run /compact.`
           : bucket >= 185
@@ -2056,8 +2330,59 @@ export function handlePreInvocationGuard(payload) {
   }, () => ({}));
 }
 
+function buildTelemetryEvent({
+  eventName,
+  payload,
+  decision,
+  enforced,
+  auditOnly,
+  rule,
+  latencyMs,
+  override,
+  hardSafety,
+}) {
+  const convId = payload?.conversationId || 'default';
+  return {
+    schema: 'atif-hook-v1',
+    ts: new Date().toISOString(),
+    conv_id: crypto.createHash('sha256').update(String(convId || 'default')).digest('hex').slice(0, 16),
+    hook: eventName,
+    tool: String(payload?.toolCall?.name || '').toLowerCase(),
+    decision,
+    enforced: Boolean(enforced),
+    audit_only: Boolean(auditOnly),
+    rule,
+    latency_ms: Number(Number(latencyMs).toFixed(2)),
+    override: Boolean(override),
+    hard_safety: Boolean(hardSafety),
+  };
+}
+
+function completeHook(eventName, payload, res, latencyMs) {
+  const toolName = String(payload?.toolCall?.name || '').toLowerCase();
+  const { output, meta } = applyAuditOnlyIfEnabled(eventName, toolName, res);
+  appendTelemetryEvent(
+    buildTelemetryEvent({
+      eventName,
+      payload,
+      decision: meta.decision,
+      enforced: meta.enforced,
+      auditOnly: meta.auditOnly,
+      rule: meta.rule,
+      latencyMs,
+      override: meta.override,
+      hardSafety: meta.hardSafety,
+    })
+  );
+  return output;
+}
+
 function main() {
   const mode = process.argv[2] || '';
+  if (mode === 'stats') {
+    process.stdout.write(JSON.stringify(summarizeTelemetry(), null, 2) + '\n');
+    return;
+  }
   const failOpen = mode === 'PreToolUse' ? { decision: 'allow' } : {};
   try {
     const raw = readStdin();
@@ -2069,16 +2394,23 @@ function main() {
     const eventName = mode || payload.hookEventName || '';
 
     if (eventName === 'PreInvocation') {
-      process.stdout.write(JSON.stringify(handlePreInvocationGuard(payload)));
+      const started = performance.now();
+      const res = handlePreInvocationGuard(payload);
+      const latencyMs = performance.now() - started;
+      process.stdout.write(JSON.stringify(completeHook(eventName, payload, res, latencyMs)));
       return;
     }
 
     if (eventName === 'PostToolUse') {
-      process.stdout.write(JSON.stringify(handlePostToolUse(payload)));
+      const started = performance.now();
+      const res = handlePostToolUse(payload);
+      const latencyMs = performance.now() - started;
+      process.stdout.write(JSON.stringify(completeHook(eventName, payload, res, latencyMs)));
       return;
     }
 
     if (eventName === 'PreToolUse') {
+      const started = performance.now();
       const toolName = String(payload?.toolCall?.name || '').toLowerCase();
       let res = { decision: 'allow' };
       if (toolName === 'call_mcp_tool') {
@@ -2100,7 +2432,8 @@ function main() {
       } else if (toolName === 'invoke_subagent') {
         res = handleInvokeSubagentGuard(payload);
       }
-      process.stdout.write(JSON.stringify(res));
+      const latencyMs = performance.now() - started;
+      process.stdout.write(JSON.stringify(completeHook(eventName, payload, res, latencyMs)));
       return;
     }
 
