@@ -462,7 +462,7 @@ def apply_runtime_reliability(profiles, runtime_health):
         if mult < 1.0:
             if "overall_raw" not in prof:
                 prof["overall_raw"] = prof.get("overall")
-            for key in ("overall", "coding", "reasoning", "analyze", "agent"):
+            for key in ("overall", "coding", "reasoning", "analyze", "agent", "real_regression"):
                 if key in prof and isinstance(prof[key], (int, float)):
                     prof[key] = prof[key] * mult
         if degraded_flag:
@@ -591,6 +591,8 @@ def select_dynamic_go_primaries(
         else:
             live = float(prof.get("overall", 0.72) or 0.72)
             pub = float(prof.get("pub_general", ps.get("pub_general", 0.50)) or 0.50)
+        if isinstance(prof.get("real_regression"), (int, float)):
+            live = 0.80 * live + 0.20 * float(prof["real_regression"])
         ctx_bonus = 0.08 if (role in ("analyze", "mega") and (gm.get("ctx") or 0) >= 900_000) else 0.0
         eco_bonus = 0.04 if gm.get("tier") == "eco" else 0.0
         return (0.65 * live + 0.35 * pub + ctx_bonus + eco_bonus) * rr

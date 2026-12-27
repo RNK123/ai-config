@@ -1125,12 +1125,15 @@ def print_leaderboard(results: list[dict[str, Any]]) -> None:
             f"{r['avg_latency_s']:5.1f}s {int(r['clean_rate']*100):4d}%"
         )
 
-    for cat, key in [
+    cats = [
         ("TOP CODING / DRAFT", "coding"),
         ("TOP REASONING / ASK", "reasoning"),
         ("TOP ANALYZE / JSON", "analyze"),
         ("TOP AGENT / TOOLS", "agent"),
-    ]:
+    ]
+    if any(r.get("real_regression") is not None for r in results):
+        cats.append(("TOP REAL-TASK REGRESSION", "real_regression"))
+    for cat, key in cats:
         top = sorted(
             (r for r in results if r.get(key) is not None),
             key=lambda r: (r[key], -r["avg_latency_s"]),
@@ -1205,7 +1208,11 @@ def run_bench(
         if m_flt:
             oc_models = [m for m in oc_models if m in m_flt or m.split("/", 1)[-1] in m_flt]
         for lbl in oc_models:
-            res = ds_qualify.bench_opencode_model(lbl, timeout=timeout)
+            res = ds_qualify.bench_opencode_model(
+                lbl,
+                timeout=timeout,
+                include_real_tasks=bool(include_real_tasks and not quick),
+            )
             with res_lock:
                 results.append(res)
                 t = res["tasks"]
@@ -1241,6 +1248,7 @@ def run_bench(
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "quick": quick,
         "include_opencode": want_opencode,
+        "include_real_tasks": bool(include_real_tasks and not quick),
         "count": len(results),
         "results": sorted(results, key=lambda r: (r["overall"], r["coding"], -r["avg_latency_s"]), reverse=True),
     }

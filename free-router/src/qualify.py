@@ -263,8 +263,12 @@ def _classify_cli_err(text: str) -> str:
     return "cli_error"
 
 
-def bench_opencode_model(model_label: str, timeout: int = 55) -> dict[str, Any]:
-    """Run deterministic bugfix + codegen harness against an OpenCode Zen model."""
+def bench_opencode_model(
+    model_label: str,
+    timeout: int = 55,
+    include_real_tasks: bool = False,
+) -> dict[str, Any]:
+    """Run deterministic bugfix + codegen (+ optional real-task) harness against an OpenCode Zen model."""
     tasks: dict[str, dict[str, Any]] = {}
 
     ok, out, lat, err = _run_opencode_prompt(model_label, ds_bench.BUGFIX_PROMPT, timeout=timeout)
@@ -315,6 +319,22 @@ def bench_opencode_model(model_label: str, timeout: int = 55) -> dict[str, Any]:
             "rtok": 0,
         }
 
+    if include_real_tasks:
+        ok3, out3, lat3, err3 = _run_opencode_prompt(model_label, ds_bench.REAL_DIFF_REVIEW_PROMPT, timeout=timeout)
+        if ok3:
+            p3, t3, clean3, herr3 = ds_bench.eval_real_diff_review(out3)
+            tasks["real_diff_review"] = {"score": round(p3 / t3, 4), "passed": p3, "total": t3, "latency_s": lat3, "clean": clean3, "err": herr3, "rtok": 0}
+        else:
+            tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": lat3, "clean": False, "err": err3, "rtok": 0}
+
+        ok4, out4, lat4, err4 = _run_opencode_prompt(model_label, ds_bench.REAL_POLICY_FIX_PROMPT, timeout=timeout)
+        if ok4:
+            code4, clean4 = ds_bench.strip_fences(out4)
+            p4, t4, herr4 = ds_bench.run_python_harness(code4, ds_bench.REAL_POLICY_FIX_HARNESS, 6)
+            tasks["real_policy_fix"] = {"score": round(p4 / t4, 4), "passed": p4, "total": t4, "latency_s": lat4, "clean": clean4, "err": herr4, "rtok": 0}
+        else:
+            tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": lat4, "clean": False, "err": err4, "rtok": 0}
+
     bg = tasks["bugfix"]["score"]
     cg = tasks["codegen"]["score"]
     coding = round(0.55 * cg + 0.45 * bg, 4)
@@ -324,9 +344,9 @@ def bench_opencode_model(model_label: str, timeout: int = 55) -> dict[str, Any]:
         for v in tasks.values()
         if not str(v["err"]).startswith(("http_", "timeout", "upstream_", "cli_"))
     )
-    clean_cnt = sum(1 for v in tasks.values() if v["clean"])
+    clean_cnt = sum(1 for k in ("bugfix", "codegen") if tasks[k]["clean"])
     model_id = model_label.split("/", 1)[1] if "/" in model_label else model_label
-    return {
+    result: dict[str, Any] = {
         "label": model_label,
         "provider": "opencode",
         "model": model_id,
@@ -337,10 +357,16 @@ def bench_opencode_model(model_label: str, timeout: int = 55) -> dict[str, Any]:
         "agent": coding,
         "avg_latency_s": round(sum(lats) / len(lats), 2) if lats else 0.0,
         "ok_tasks": ok_tasks,
-        "total_tasks": 2,
+        "total_tasks": len(tasks),
         "clean_rate": round(clean_cnt / 2.0, 2),
         "tasks": tasks,
     }
+    if include_real_tasks:
+        result["real_regression"] = round(
+            (tasks["real_diff_review"]["score"] + tasks["real_policy_fix"]["score"]) / 2.0,
+            4,
+        )
+    return result
 
 
 def _err_category(err: str) -> str:

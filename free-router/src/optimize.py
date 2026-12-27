@@ -89,6 +89,7 @@ def _compact_entry(res: dict[str, Any]) -> dict[str, Any]:
         "reasoning": _opt_score(res.get("reasoning")),
         "analyze": _opt_score(res.get("analyze")),
         "agent": _opt_score(res.get("agent")),
+        "real_regression": _opt_score(res.get("real_regression")),
         "avg_latency_s": round(float(res.get("avg_latency_s", 0.0)), 2),
         "ok_tasks": int(res.get("ok_tasks", 0)),
         "total_tasks": int(res.get("total_tasks", 0)),
@@ -216,6 +217,13 @@ def compute_rolling_profiles(history: dict[str, Any]) -> dict[str, dict[str, Any
             tw = sum(w for w, _ in pairs)
             return round(sum(w * v for w, v in pairs) / tw, 4)
 
+        def _wavg_opt(field: str) -> float | None:
+            pairs = [(w, float(s[field])) for w, s in zip(ws, samples) if s.get(field) is not None]
+            if not pairs:
+                return None
+            tw = sum(w for w, _ in pairs)
+            return round(sum(w * v for w, v in pairs) / tw, 4)
+
         consec_fail = 0
         for s in samples:
             if _is_failed_entry(s):
@@ -236,6 +244,7 @@ def compute_rolling_profiles(history: dict[str, Any]) -> dict[str, dict[str, Any
         r_reasoning = _wavg("reasoning", fallback=r_coding)
         r_analyze = _wavg("analyze", fallback=r_coding)
         r_agent = _wavg("agent", fallback=r_coding)
+        r_real_reg = _wavg_opt("real_regression")
         r_lat = round(sum(w * float(s.get("avg_latency_s", 0.0)) for w, s in zip(ws, samples)), 2)
         r_clean = _wavg("clean_rate")
 
@@ -256,6 +265,7 @@ def compute_rolling_profiles(history: dict[str, Any]) -> dict[str, dict[str, Any
             "reasoning": r_reasoning,
             "analyze": r_analyze,
             "agent": r_agent,
+            "real_regression": r_real_reg,
             "avg_latency_s": r_lat,
             "clean_rate": r_clean,
             "latest_overall": float(latest.get("overall", 0.0)),
@@ -562,8 +572,16 @@ def _rank_candidates(
     return top + deferred
 
 
+def _blend_real_regression(base: float, p: dict[str, Any], weight: float = 0.20) -> float:
+    rr = p.get("real_regression")
+    if not isinstance(rr, (int, float)):
+        return base
+    return (1.0 - weight) * base + weight * float(rr)
+
+
 def draft_live_score(p: dict[str, Any]) -> float:
-    return 0.60 * float(p.get("coding", 0.0)) + 0.25 * float(p.get("overall", 0.0)) + 0.15 * float(p.get("clean_rate", 0.0))
+    base = 0.60 * float(p.get("coding", 0.0)) + 0.25 * float(p.get("overall", 0.0)) + 0.15 * float(p.get("clean_rate", 0.0))
+    return _blend_real_regression(base, p, weight=0.22)
 
 
 def draft_rank_score(p: dict[str, Any]) -> float:
@@ -1015,10 +1033,10 @@ def optimize_configs(
     )
 
     # Live quality gates (ensure ONLY proven reliable live endpoints enter *_PRIMARY)
-    ask_live = lambda p: 0.45 * p["reasoning"] + 0.35 * p["overall"] + 0.20 * p["coding"]
+    ask_live = lambda p: _blend_real_regression(0.45 * p["reasoning"] + 0.35 * p["overall"] + 0.20 * p["coding"], p, weight=0.15)
     draft_live = draft_live_score
-    analyze_live = lambda p: 0.55 * p["analyze"] + 0.25 * p["overall"] + 0.20 * p["coding"]
-    agent_live = lambda p: 0.45 * p["agent"] + 0.40 * p["coding"] + 0.15 * p["overall"]
+    analyze_live = lambda p: _blend_real_regression(0.55 * p["analyze"] + 0.25 * p["overall"] + 0.20 * p["coding"], p, weight=0.20)
+    agent_live = lambda p: _blend_real_regression(0.45 * p["agent"] + 0.40 * p["coding"] + 0.15 * p["overall"], p, weight=0.22)
 
     # Hybrid ranking scores: 65% live rolling endpoint quality + 35% public benchmark strength
     # (AA + SWE + Aider + Arena text/coding/hard/webdev/agent/vision + Terminal-Bench + Bug Hunt + AI Coding Daily)
@@ -1026,7 +1044,7 @@ def optimize_configs(
     draft_score = draft_rank_score
     analyze_score = lambda p: 0.65 * analyze_live(p) + 0.35 * (0.70 * p.get("pub_reasoning", p.get("pub_general", 0.50)) + 0.30 * p.get("pub_general", 0.50))
     agent_score = lambda p: 0.65 * agent_live(p) + 0.35 * p.get("pub_agent", 0.50)
-    fallback_score = lambda p: 0.65 * p["overall"] + 0.35 * p.get("pub_general", 0.50)
+    fallback_score = lambda p: 0.65 * _blend_real_regression(p["overall"], p, weight=0.15) + 0.35 * p.get("pub_general", 0.50)
 
     ask_ranked = _rank_candidates(http_free, profiles, ask_score, max_per_capped_in_top=2, top_window=5)
     draft_ranked = _rank_candidates(http_free, profiles, draft_score, max_per_capped_in_top=1, top_window=5, coding_rank=True)
@@ -1628,10 +1646,10 @@ def run_maintain(
 
         zen_live = ds_qualify.list_opencode_free_models()
 
-        # 2. Optional full live benchmark (HTTP + OpenCode Zen)
+        # 2. Optional full live benchmark (HTTP + OpenCode Zen + real-task regression evals)
         if mode == "full":
-            print("\nRunning full live benchmark (HTTP + OpenCode Zen)...", flush=True)
-            ds_bench.run_bench(timeout=55, include_opencode=True)
+            print("\nRunning full live benchmark (HTTP + OpenCode Zen + real tasks)...", flush=True)
+            ds_bench.run_bench(timeout=55, include_opencode=True, include_real_tasks=True)
             if BENCH_RESULTS_PATH.exists():
                 raw = json.loads(BENCH_RESULTS_PATH.read_text(encoding="utf-8"))
                 record_bench_run(raw.get("results") or [], raw.get("timestamp"))
@@ -1647,7 +1665,15 @@ def run_maintain(
             missing_dynamic_routes = not ds_symbiosis.DYNAMIC_ROUTES_PATH.exists()
             rh_check = ds_router.get_runtime_health(window_days=3)
             has_runtime_degraded = any(
-                (r.get("total", 0) >= 6 and r.get("err_rate", 0.0) >= 0.70) or r.get("fail_streak", 0) >= 4
+                (r.get("total", 0) >= 6 and r.get("err_rate", 0.0) >= 0.70)
+                or r.get("fail_streak", 0) >= 4
+                or (
+                    r.get("total", 0) >= 3
+                    and (
+                        float(r.get("p95_s", 0.0) or 0.0) >= 60.0
+                        or float(r.get("wasted_time_ratio", 0.0) or 0.0) >= 0.5
+                    )
+                )
                 for r in rh_check.values()
             )
         except Exception:
