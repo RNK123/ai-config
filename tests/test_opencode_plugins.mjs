@@ -238,9 +238,9 @@ describe("subagent-model-guard/routes.ts invariants", () => {
     assert.ok(routes.VISION_ROUTES.includes("opencode-go/subq-savant-1.5"))
     assert.equal(routes.VISION_ROUTES.includes("opencode-go/subq-savant-1.4"), false)
     assert.ok(
-      routes.ZEN_FREE_ROUTES.includes(routes.BUILTIN_AGENT_DEFAULTS.vision) &&
+      !routes.ZEN_FREE_ROUTES.includes(routes.BUILTIN_AGENT_DEFAULTS.vision) &&
         routes.VISION_ROUTES.includes(routes.BUILTIN_AGENT_DEFAULTS.vision),
-      `BUILTIN_AGENT_DEFAULTS.vision must stay on a free Zen vision route (got ${routes.BUILTIN_AGENT_DEFAULTS.vision})`,
+      `BUILTIN_AGENT_DEFAULTS.vision must stay on a non-Zen vision route (got ${routes.BUILTIN_AGENT_DEFAULTS.vision})`,
     )
     const agentsMd = readFileSync(join(REPO_ROOT, "opencode", "AGENTS.md"), "utf8")
     assert.ok(agentsMd.includes("opencode-go/subq-savant-1.5") || agentsMd.includes("subq-savant-1.5"))
@@ -340,9 +340,9 @@ describe("subagent-model-guard/routes.ts invariants", () => {
       assert.equal(templateAgents[role]?.model, "opencode-go/iceman-contributor-free", `${role} must stay off-quota`)
     }
     assert.ok(
-      routes.ZEN_FREE_ROUTES.includes(templateAgents.vision?.model) &&
+      !routes.ZEN_FREE_ROUTES.includes(templateAgents.vision?.model) &&
         routes.VISION_ROUTES.includes(templateAgents.vision?.model),
-      `vision must stay on a free Zen vision route (got ${templateAgents.vision?.model})`,
+      `vision must stay on a non-Zen vision route (got ${templateAgents.vision?.model})`,
     )
     assert.ok(
       routes.UNCENSORED_ROUTES.includes(templateAgents.uncensored?.model) &&

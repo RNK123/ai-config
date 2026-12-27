@@ -16,6 +16,8 @@
 //
 // Subagent sessions (parentID set) are never guarded.
 
+import { posix } from "node:path"
+
 const LOG_PREFIX = "[delegation-guard]"
 const DEFAULT_MAX_STATEFUL = 2
 const DEFAULT_MAX_RECON = 3
@@ -214,11 +216,13 @@ function hasUnquotedRedirection(segment: string): boolean {
       quote = ch
       continue
     }
-    if (ch === ">") {
+    if (ch === ">" || ch === "<") {
       // Allow harmless stderr-to-null or stderr-to-stdout redirections (2>/dev/null, 2>&1)
-      const tail = segment.slice(i)
-      const prev = i > 0 ? segment[i - 1] : ""
-      if (prev === "2" && (/^>\s*\/dev\/null\b/.test(tail) || /^>&1\b/.test(tail))) continue
+      if (ch === ">") {
+        const tail = segment.slice(i)
+        const prev = i > 0 ? segment[i - 1] : ""
+        if (prev === "2" && (/^>\s*\/dev\/null\b/.test(tail) || /^>&1\b/.test(tail))) continue
+      }
       return true
     }
     if (ch === "`") return true
@@ -322,7 +326,14 @@ export function detectUnboundedRootScan(cmd: string): string | null {
         if (a.startsWith("-") || a === "!" || a === "(" || a === ")") break
         paths.push(a)
       }
-      if (paths.includes("/")) {
+      const isRootScanPath = (raw: string): boolean => {
+        if (!raw) return false
+        const norm = posix.normalize(raw)
+        if (norm === "/" || norm === "/.") return true
+        if (norm === "." && process.cwd() === "/") return true
+        return false
+      }
+      if (paths.some(isRootScanPath)) {
         const hasXdev = args.includes("-xdev") || args.includes("-mount")
         const maxDepthIdx = args.indexOf("-maxdepth")
         const isShallow = maxDepthIdx >= 0 && Number(args[maxDepthIdx + 1]) <= 1
@@ -687,6 +698,8 @@ export default {
     // Returns true for top-level (primary) sessions, false for subagent
     // sessions. Fails open (returns false = do not block) when the lookup
     // errors so subagent sessions are never falsely blocked.
+    const primaryInFlight = new Map<string, Promise<boolean>>()
+
     async function isPrimarySession(sessionID: string): Promise<boolean> {
       const cached = primaryCache.get(sessionID)
       if (cached !== undefined) {
@@ -694,24 +707,32 @@ export default {
         primaryCache.set(sessionID, cached)
         return cached
       }
-      try {
-        const res = await ctx.session.get({ sessionID })
-        const session = unwrapData(res)
-        if (!session || typeof session !== "object") {
-          logWarn("session lookup returned no session (fail-open: skip guard)", `session=${sessionID}`)
+      const existing = primaryInFlight.get(sessionID)
+      if (existing) return existing
+      const lookup = (async (): Promise<boolean> => {
+        try {
+          const res = await ctx.session.get({ sessionID })
+          const session = unwrapData(res)
+          if (!session || typeof session !== "object") {
+            logWarn("session lookup returned no session (fail-open: skip guard)", `session=${sessionID}`)
+            return false
+          }
+          const primary = !session.parentID
+          if (primaryCache.size >= MAX_TRACKED_SESSIONS) {
+            const oldest = primaryCache.keys().next().value as string | undefined
+            if (oldest !== undefined) primaryCache.delete(oldest)
+          }
+          primaryCache.set(sessionID, primary)
+          return primary
+        } catch (error) {
+          logWarn("session lookup failed (fail-open: skip guard)", `session=${sessionID}`, errorMessage(error))
           return false
+        } finally {
+          primaryInFlight.delete(sessionID)
         }
-        const primary = !session.parentID
-        if (primaryCache.size >= MAX_TRACKED_SESSIONS) {
-          const oldest = primaryCache.keys().next().value as string | undefined
-          if (oldest !== undefined) primaryCache.delete(oldest)
-        }
-        primaryCache.set(sessionID, primary)
-        return primary
-      } catch (error) {
-        logWarn("session lookup failed (fail-open: skip guard)", `session=${sessionID}`, errorMessage(error))
-        return false
-      }
+      })()
+      primaryInFlight.set(sessionID, lookup)
+      return lookup
     }
 
     async function beforeTool(event: any) {

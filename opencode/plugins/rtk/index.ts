@@ -218,12 +218,31 @@ export function probeRtkHookOpencode(rtkBin: string): Promise<boolean> {
  * resolves to null, so a broken rtk passes the command through instead of
  * blocking the tool call.
  */
+const NO_REWRITE_CACHE_MAX = 128
+const NO_REWRITE_CACHE_TTL_MS = 30_000
+const noRewriteCache = new Map<string, number>()
+
+export function clearNoRewriteCacheForTest(): void {
+  noRewriteCache.clear()
+}
+
 export function runHookOpencode(
   rtkBin: string,
   command: string,
   agent?: string,
   timeoutMs = 3000
 ): Promise<string | null> {
+  const cacheKey = `${rtkBin}\0${agent ?? ""}\0${command}`
+  const cachedUntil = noRewriteCache.get(cacheKey)
+  if (cachedUntil !== undefined) {
+    if (Date.now() < cachedUntil) {
+      noRewriteCache.delete(cacheKey)
+      noRewriteCache.set(cacheKey, cachedUntil)
+      return Promise.resolve(null)
+    }
+    noRewriteCache.delete(cacheKey)
+  }
+
   const argv = ["hook", "opencode"]
   if (agent) argv.push("--agent", agent)
   argv.push(command)
@@ -240,7 +259,16 @@ export function runHookOpencode(
       }
 
       const rewritten = typeof answer?.command === "string" ? answer.command.trim() : ""
-      resolve(rewritten && rewritten !== command ? rewritten : null)
+      if (rewritten && rewritten !== command) {
+        noRewriteCache.delete(cacheKey)
+        return resolve(rewritten)
+      }
+      if (noRewriteCache.size >= NO_REWRITE_CACHE_MAX) {
+        const oldest = noRewriteCache.keys().next().value as string | undefined
+        if (oldest !== undefined) noRewriteCache.delete(oldest)
+      }
+      noRewriteCache.set(cacheKey, Date.now() + NO_REWRITE_CACHE_TTL_MS)
+      resolve(null)
     })
   })
 }

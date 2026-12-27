@@ -43,6 +43,20 @@ const TOKEN_WINDOW_ROLLING_SEC = 5 * 3600
 const TOKEN_WINDOW_CONSERVE_PCT = 85
 const TOKEN_WINDOW_HARD_BLOCK_PCT = 97
 const TOKEN_WINDOW_MIN_REMAINING = 32_000
+const TOKEN_WINDOW_MIN_REMAINING_RATIO = 0.03
+const QUOTA_CACHE_MAX_TTL_MS = 5_000
+const OPENROUTER_SHARED_DAILY_RESET_PROVIDERS = new Set(["openrouter", "infron", "routeway"])
+
+function tokenWindowMinRemaining(limit: number): number {
+  if (!(limit > 0)) return 0
+  return Math.min(Math.floor(limit * TOKEN_WINDOW_MIN_REMAINING_RATIO), TOKEN_WINDOW_MIN_REMAINING)
+}
+
+function normalizeEpochSec(value: unknown): number {
+  const n = Number(value || 0)
+  if (!Number.isFinite(n) || n <= 0) return 0
+  return n > 1e11 ? n / 1000 : n
+}
 
 const TRANSIENT_CAPACITY_429_PATTERNS = [
   "free_daily_busy",
@@ -95,8 +109,10 @@ export function isTransientCapacity429(text: string): boolean {
 
 export function isDailyQuotaText(text: string): boolean {
   const low = (text || "").toLowerCase()
-  if (!low || isTransientCapacity429(low) || isConcurrency429(low)) return false
-  return DAILY_QUOTA_429_PATTERNS.some((pat) => low.includes(pat)) || /\b(?:rpd|tpd)\b/.test(low)
+  if (!low || isTransientCapacity429(low)) return false
+  if (DAILY_QUOTA_429_PATTERNS.some((pat) => low.includes(pat)) || /\b(?:rpd|tpd)\b/.test(low)) return true
+  if (isConcurrency429(low)) return false
+  return false
 }
 
 export const NORMAL_PACING: QuotaPacing = Object.freeze({
@@ -213,7 +229,7 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
       persistedRolling > nowSec ? persistedRolling : rolling5hFreeUpSec(entry.buckets, nowSec, lim5h)
     const persistedDaily = Number(entry.daily_reset_at || 0)
     const dailyResetAt = persistedDaily > nowSec ? persistedDaily : nextUtcMidnightSec(nowSec)
-    let deferUntil = staleTransientBlock ? 0 : Number(entry.defer_until || 0)
+    let deferUntil = staleTransientBlock ? 0 : normalizeEpochSec(entry.defer_until)
 
     if (blockedUntil > nowSec) {
       deferUntil = Math.max(deferUntil, blockedUntil)
@@ -229,7 +245,7 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
         dailyResetAt,
         blockedUntil,
       }
-    } else if (lim5h > 0 && (pct5h >= TOKEN_WINDOW_HARD_BLOCK_PCT || rem5h < TOKEN_WINDOW_MIN_REMAINING)) {
+    } else if (lim5h > 0 && (pct5h >= TOKEN_WINDOW_HARD_BLOCK_PCT || rem5h < tokenWindowMinRemaining(lim5h))) {
       deferUntil = rolling5hResetAt > nowSec ? rolling5hResetAt : nowSec + 300
       out[prov] = {
         mode: "blocked",
@@ -243,7 +259,7 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
         dailyResetAt,
         blockedUntil,
       }
-    } else if (limDay > 0 && (pctDay >= TOKEN_WINDOW_HARD_BLOCK_PCT || remDay < TOKEN_WINDOW_MIN_REMAINING)) {
+    } else if (limDay > 0 && (pctDay >= TOKEN_WINDOW_HARD_BLOCK_PCT || remDay < tokenWindowMinRemaining(limDay))) {
       deferUntil = dailyResetAt
       out[prov] = {
         mode: "blocked",
@@ -292,26 +308,43 @@ let cachePath = ""
 let cacheMtimeMs = -1
 let cacheSize = -1
 let cacheIno = -1
+let cacheLoadedAt = 0
 let cacheRaw: any = null
 
 function loadQuotaJson(filePath: string): any {
   try {
+    const now = Date.now()
     const st = statSync(filePath)
     if (
       filePath === cachePath &&
       st.mtimeMs === cacheMtimeMs &&
       st.size === cacheSize &&
       st.ino === cacheIno &&
-      cacheRaw !== null
+      cacheRaw !== null &&
+      now - cacheLoadedAt < QUOTA_CACHE_MAX_TTL_MS
     ) {
       return cacheRaw
     }
-    const parsed = JSON.parse(readFileSync(filePath, "utf8"))
-    cachePath = filePath
-    cacheMtimeMs = st.mtimeMs
-    cacheSize = st.size
-    cacheIno = st.ino
-    cacheRaw = parsed
+    const rawText = readFileSync(filePath, "utf8")
+    const parsed = JSON.parse(rawText)
+    let stAfter = st
+    try {
+      stAfter = statSync(filePath)
+    } catch {
+      /* keep pre-read stat if file vanished mid-read */
+    }
+    if (stAfter.mtimeMs === st.mtimeMs && stAfter.size === st.size && stAfter.ino === st.ino) {
+      cachePath = filePath
+      cacheMtimeMs = stAfter.mtimeMs
+      cacheSize = stAfter.size
+      cacheIno = stAfter.ino
+      cacheLoadedAt = now
+      cacheRaw = parsed
+    } else {
+      cachePath = ""
+      cacheRaw = null
+      cacheLoadedAt = 0
+    }
     return parsed
   } catch {
     return null
@@ -423,7 +456,7 @@ export function knownResetMsForProvider(
       }
     }
   }
-  if ((provider === "openrouter" || provider === "infron" || provider === "routeway") && pacing.openrouterDailyResetAt > nowSec) {
+  if (OPENROUTER_SHARED_DAILY_RESET_PROVIDERS.has(provider) && pacing.openrouterDailyResetAt > nowSec) {
     if (provider !== "openrouter" || pacing.openrouterPaidBlocked || dailyLike) {
       candidates.push(pacing.openrouterDailyResetAt)
     }

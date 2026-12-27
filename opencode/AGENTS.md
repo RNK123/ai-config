@@ -8,7 +8,7 @@ Applies globally to every primary agent (`build`, `plan`, etc.) and every model.
 - **Anti-solo cap (`delegation-guard`)**: max **2 stateful** (`shell`/`edit`/`write`), **3 recon** (`read`/`grep`/`glob`/`codegraph*`), **4 total** direct calls before delegating. Resets on successful `subagent` or new user prompt.
 - **CodeGraph first**: if `.codegraph/` exists, call `codegraph_explore` (MCP or `codegraph explore "<q>"`) before `grep`/`find`/reading files; treat returned lines as read. If missing in a git repo with **50–5,000 tracked files**, run `codegraph init --yes --local-only` once (for > 5,000, ask first).
 - **Specialists**: `explore` (read-only recon, ≤15 steps) · `worker` (edits/shell) · `vision` (images/UI/PDF/audio/video) · `architect` (design/unblock) · `mega` (>250 KB dumps; `opencode-go/subq-savant-1.5` for >1M) · `fast` (<15 KB, 1–2 turns, no loops) · `uncensored` · `summarizer` · `reviewer` (surgical escalation, ≤10 steps).
-  - **Inline screenshots (`@pasted-image-*`)**: if primary is text-only/weak-vision, do **not** guess — tell the user to switch primary to a 1M Vision model (`opencode-go/deepseek-v4.1-flash` or `opencode-go/muse-ember-1.1`).
+  - **Inline screenshots (`@pasted-image-*`)**: if primary is text-only/weak-vision, do **not** guess — tell the user to switch primary to a 1M Vision route (non-Zen Go Eco vision tier).
 - **Parallel spawns (`subagent-model-guard`)**:
   - **Hard anti-duplicate rule**: never spawn two subagents with the same `provider/model` in one turn (`model` is mandatory on every parallel spawn).
   - **Spread across providers** (max 2 concurrent/provider; `apinex`/`routeway` max 1, 1–3 turns) without downgrading capability (keep 1M/Vision tasks on 1M/Vision routes).
@@ -18,12 +18,12 @@ Applies globally to every primary agent (`build`, `plan`, etc.) and every model.
 
 Exact pools, live quotas, and per-agent defaults are enforced automatically by `subagent-model-guard` (`~/.config/opencode/plugins/subagent-model-guard/`) + `~/.gemini/config/free-router/dynamic-routes.json` (run `free-router status` / `free-router quota` if needed — do not rely on stale hardcoded model lists).
 
-- **Ladder**: `0%-quota Go` (`beam-contributor`, `iceman-contributor-free`) & renewing `$0` free first → **Go Eco** → **Go Pro** → **Secondary free** failover → **P1 paid OpenRouter** (`reviewer` surgical escalation only, $5 key cap) → **Go Heavy / P2** (**USER REQUEST ONLY**; Go Heavy unlocks automatically only in `BURN_HEAVY` near Go reset).
+- **Ladder**: `0%-quota Go` (off-quota contributor tier) & renewing `$0` free first → **Go Eco** → **Go Pro** → **Secondary free** failover → **P1 paid OpenRouter** (`reviewer` surgical escalation only, $5 key cap) → **Go Heavy / P2** (**USER REQUEST ONLY**; Go Heavy unlocks automatically only in `BURN_HEAVY` near Go reset).
 - **Dynamic pacing**: `CONSERVE` steers metered Go back to `$0` + off-quota Go; `BURN` prioritizes Go; Infron is strictly `:free` ($0).
 - **Active workarounds** *(see `ai-config/HARNESS_DECISIONS.md` to prune on upgrades)*:
   - `[workaround:groq-8k-tpm|2026-12]` Never route subagents to Groq (7–8K TPM < ~9.5K agent prompt).
   - `[workaround:zen-go-429|2026-12]` Zen `opencode/*-free` hits `FreeLimitGoActiveError` 429 quickly while OpenCode Go is active — prefer 0%-quota Go / `inferaft` for single workers.
-  - `[workaround:deepseek-peak-x2|2026-12]` DeepSeek Go models burn ×2 quota Mon–Fri `01:00–04:00` & `06:00–10:00 UTC` — prefer `opencode-go/muse-ember-1.1` / off-quota Go during peak.
+  - `[workaround:deepseek-peak-x2|2026-12]` DeepSeek Go models burn ×2 quota Mon–Fri `01:00–04:00` & `06:00–10:00 UTC` — prefer non-DeepSeek Go Eco / off-quota Go during peak.
   - `[workaround:low-rpm-free|2026-12]` `apinex` & `routeway` = 5 RPM shared (routeway 62K ctx < 40K prompt, no bash loops); max 1 active worker, 1–3 turns.
 
 ## 3. Machine Limits, Verification & Safety

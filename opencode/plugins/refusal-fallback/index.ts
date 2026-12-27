@@ -240,7 +240,7 @@ export default {
     // free-router cooldown (still falling back to cooled-down candidates if all
     // healthy candidates fail), handling compaction-portability checks, model
     // switches and the synthetic retry message.
-    async function tryFallback({ sessionID, messages, pending, originalModel, startIndex, detection, messageID, attemptedOut }) {
+    async function tryFallback({ sessionID, messages, pending, originalModel, startIndex, detection, messageID, attemptedOut, cooledOut }) {
       const bindings = collectCompactionBindings(messages)
       const cooldowns = readRouterCooldowns(routerStatePath, opencodeCooldownsPath)
       const nowSec = Date.now() / 1000
@@ -251,6 +251,9 @@ export default {
         else orderedIndices.push(i)
       }
       const tryOrder = orderedIndices.concat(cooledIndices)
+      let eligibleNonCooled = 0
+      let eligibleCooled = 0
+      const cooledSet = new Set(cooledIndices)
 
       for (const index of tryOrder) {
         const candidate = chain[index]
@@ -269,6 +272,8 @@ export default {
           logWarn("skip fallback candidate", sessionID, formatModel(candidate), `reason=${compatible.reason}`)
           continue
         }
+        if (cooledSet.has(index)) eligibleCooled += 1
+        else eligibleNonCooled += 1
 
         let switched = false
         try {
@@ -328,6 +333,9 @@ export default {
           }
         }
       }
+      if (cooledOut && eligibleCooled > 0 && eligibleNonCooled === 0) {
+        cooledOut.allCooled = true
+      }
       return false
     }
 
@@ -343,8 +351,8 @@ export default {
 
       if (state.busy.has(sessionID)) return
       state.busy.add(sessionID)
-      prunePending(state)
       try {
+        prunePending(state)
         const session = await getSession(sessionID)
         if (!session) return
         const messages = await getContext(sessionID)
@@ -373,6 +381,7 @@ export default {
           }
           const start = startIndexFor(session.model, chain)
           const attempted = new Set([modelKey(originalModel)])
+          const cooledOut = { allCooled: false }
           const started = await tryFallback({
             sessionID,
             messages,
@@ -382,8 +391,11 @@ export default {
             detection,
             messageID,
             attemptedOut: attempted,
+            cooledOut,
           })
-          markProcessed(state, messageID, 500, sessionID)
+          if (started || !cooledOut.allCooled) {
+            markProcessed(state, messageID, 500, sessionID)
+          }
           if (started) return
 
           logWarn("chain exhausted without working fallback", sessionID, `original=${formatModel(originalModel)}`)
@@ -428,7 +440,7 @@ export default {
       }
     }
 
-    ctx.session.hook("experimental.idle", handleIdle)
+    const idleHook = ctx.session.hook("experimental.idle", handleIdle)
 
     let controller
     if (typeof ctx?.event?.subscribe === "function") {
@@ -462,7 +474,12 @@ export default {
 
     return () => {
       controller?.abort()
-      // Hook is disposed by the runtime; shared state persists across reloads.
+      try {
+        if (typeof idleHook === "function") idleHook()
+        else if (typeof idleHook?.dispose === "function") idleHook.dispose()
+      } catch (error) {
+        logWarn("idle hook dispose failed", errorMessage(error))
+      }
     }
   },
 }

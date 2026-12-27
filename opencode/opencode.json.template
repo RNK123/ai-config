@@ -80,9 +80,9 @@
       ]
     },
     "vision": {
-      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Zen free hy4-flash (fallback: opencode-go/subq-savant-1.5, opencode/muse-ember-1.1-free).",
+      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen Go Eco vision route (avoids Zen free 429s while Go is active).",
       "mode": "subagent",
-      "model": "opencode/muse-ember-1.1-free",
+      "model": "opencode-go/subq-savant-1.5",
       "steps": 15,
       "permissions": [
         {

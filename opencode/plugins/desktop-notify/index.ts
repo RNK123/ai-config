@@ -33,19 +33,23 @@ export default {
     ) {
       if (unavailable) return
       try {
-        await run("notify-send", [
-          "-a",
-          "OpenCode",
-          "-u",
-          urgency,
-          "-t",
-          String(expire),
-          "-i",
-          "utilities-terminal",
-          "--",
-          title,
-          body,
-        ])
+        await run(
+          "notify-send",
+          [
+            "-a",
+            "OpenCode",
+            "-u",
+            urgency,
+            "-t",
+            String(expire),
+            "-i",
+            "utilities-terminal",
+            "--",
+            title,
+            body,
+          ],
+          { timeout: 5000, windowsHide: true },
+        )
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
           unavailable = true
@@ -56,12 +60,21 @@ export default {
       }
     }
 
-    async function sessionInfo(sessionID: string) {
+    async function sessionInfo(sessionID: string, timeoutMs = 2000) {
+      let timer: ReturnType<typeof setTimeout> | undefined
       try {
-        const result = await ctx.session.get({ sessionID })
+        const result = await Promise.race([
+          ctx.session.get({ sessionID }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error("session lookup timeout")), timeoutMs)
+            ;(timer as any)?.unref?.()
+          }),
+        ])
         return result?.data ?? result
       } catch {
         return undefined
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
       }
     }
 
