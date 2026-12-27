@@ -415,6 +415,8 @@
       model: nvidia/nemotron-3-super-120b-a12b
     - provider: vercel
       model: openai/gpt-5.4-nano
+    - provider: nvidia
+      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning
 - id: ui-settings-account
   name: '@deepseek-ai/dsh-client-ui-settings-account'
   config:
