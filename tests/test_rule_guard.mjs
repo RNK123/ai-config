@@ -256,6 +256,28 @@ test('shell read bypass denied', () => {
   }
   const allowed = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: `head -n 20 ${f}` } } });
   assert.equal(allowed.decision, 'allow');
+  // rtk hook rewrites head/tail into `rtk read <file> --head-lines/--tail-lines N`:
+  // bounded rtk read slices must match head/tail budgets while unbounded/oversized rtk read stays denied.
+  for (const okCmd of [
+    `rtk read ${f} --head-lines 30`,
+    `rtk read ${f} --tail-lines 25`,
+    `rtk read ${f} -m 20`,
+    `rtk read ${f} --max-lines=20`,
+    `rtk read -l minimal ${f} --head-lines 30`,
+    `rtk rg -n "line" ${f} && rtk read ${f} --head-lines 30`,
+  ]) {
+    const r = handleRunCommandGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: okCmd } } });
+    assert.equal(r.decision, 'allow', okCmd);
+  }
+  for (const badCmd of [
+    `rtk read ${f} --head-lines 300`,
+    `rtk read ${f} --tail-lines 300`,
+    `rtk read ${f} -m 300`,
+    `rtk read -l minimal ${f}`,
+  ]) {
+    const r = handleRunCommandGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: badCmd } } });
+    assert.equal(r.decision, 'deny', badCmd);
+  }
 });
 
 test('heredoc writes denied', () => {

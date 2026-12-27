@@ -886,6 +886,75 @@ function parseHeadTailSlice(bin, rest) {
   return { files, lines, isTail: bin === 'tail', hasExplicitBytes };
 }
 
+function parseRtkReadSlice(rest) {
+  let headLines = null;
+  let tailLines = null;
+  let maxLines = null;
+  const files = [];
+  const parsePosInt = (raw) => {
+    const trimmed = String(raw || '').trim();
+    if (!/^\+?\d+$/.test(trimmed)) return null;
+    const n = parseInt(trimmed, 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  for (let i = 0; i < rest.length; i += 1) {
+    const tok = rest[i];
+    if (tok === '--') {
+      files.push(...rest.slice(i + 1));
+      break;
+    }
+    if (tok === '-l' || tok === '--level') {
+      i += 1;
+      continue;
+    }
+    if (/^--level=/.test(tok) || /^-l.+/.test(tok)) continue;
+    if (tok === '--head-lines') {
+      const n = parsePosInt(rest[i + 1]);
+      if (n !== null) headLines = n;
+      i += 1;
+      continue;
+    }
+    if (/^--head-lines=/.test(tok)) {
+      const n = parsePosInt(tok.slice('--head-lines='.length));
+      if (n !== null) headLines = n;
+      continue;
+    }
+    if (tok === '--tail-lines') {
+      const n = parsePosInt(rest[i + 1]);
+      if (n !== null) tailLines = n;
+      i += 1;
+      continue;
+    }
+    if (/^--tail-lines=/.test(tok)) {
+      const n = parsePosInt(tok.slice('--tail-lines='.length));
+      if (n !== null) tailLines = n;
+      continue;
+    }
+    if (tok === '-m' || tok === '--max-lines') {
+      const n = parsePosInt(rest[i + 1]);
+      if (n !== null) maxLines = n;
+      i += 1;
+      continue;
+    }
+    if (/^--max-lines=/.test(tok)) {
+      const n = parsePosInt(tok.slice('--max-lines='.length));
+      if (n !== null) maxLines = n;
+      continue;
+    }
+    if (/^-m\+?\d+$/.test(tok)) {
+      const n = parsePosInt(tok.slice(2));
+      if (n !== null) maxLines = n;
+      continue;
+    }
+    if (tok.startsWith('-')) continue;
+    files.push(tok);
+  }
+  const caps = [headLines, tailLines, maxLines].filter((v) => v !== null);
+  const lines = caps.length > 0 ? Math.min(...caps) : null;
+  const isTail = tailLines !== null && headLines === null;
+  return { files, lines, isTail };
+}
+
 function parseSedCommand(rest) {
   let inPlace = false;
   let hasScriptFlag = false;
@@ -1011,9 +1080,10 @@ export function inspectShellReadBypass(cmdLine, cwd = process.cwd()) {
     for (const seg of pipes) {
       const { tokens, redirects } = tokenizeShellSegment(seg);
       if (tokens.length === 0) continue;
-      let { bin, rest } = unwrapCommandTokens(tokens);
+      let { bin, rawBin, rest } = unwrapCommandTokens(tokens);
 
-      // Handle `rtk read <file>`
+      // Handle `rtk read <file>` (including bounded --head-lines / --tail-lines / -m / --max-lines)
+      const isRtkRead = rawBin === 'rtk read' || (bin === 'rtk' && rest[0] === 'read');
       if (bin === 'rtk' && rest[0] === 'read') {
         bin = 'cat';
         rest = rest.slice(1);
@@ -1021,7 +1091,22 @@ export function inspectShellReadBypass(cmdLine, cwd = process.cwd()) {
 
       const inputRedirs = redirects.filter((r) => r.op === '<').map((r) => r.target);
 
-      if (READ_BINS.has(bin)) {
+      if (isRtkRead) {
+        const { files, lines, isTail } = parseRtkReadSlice(rest);
+        for (const f of [...files, ...inputRedirs]) {
+          if (lines === null) {
+            pushFile(f, effectiveCwd, null);
+          } else {
+            const resolved = resolveCanonicalPath(f, effectiveCwd);
+            const lc = countLinesFast(resolved);
+            if (lc <= 0) continue;
+            const slice = isTail
+              ? { start: Math.max(1, lc - lines + 1), end: lc, requestedLines: Math.min(lc, lines) }
+              : { start: 1, end: Math.min(lc, lines), requestedLines: Math.min(lc, lines) };
+            pushFile(f, effectiveCwd, slice);
+          }
+        }
+      } else if (READ_BINS.has(bin)) {
         if (bin === 'head' || bin === 'tail') {
           const { files, lines, isTail } = parseHeadTailSlice(bin, rest);
           for (const f of [...files, ...inputRedirs]) {
@@ -1532,7 +1617,13 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
           filteredDownstream = true;
           break;
         }
-        if (dUnwrapped.bin === 'head' || dUnwrapped.bin === 'tail') {
+        if (dUnwrapped.rawBin === 'rtk read') {
+          const { lines } = parseRtkReadSlice(dUnwrapped.rest);
+          if (lines !== null && lines <= 120) {
+            filteredDownstream = true;
+            break;
+          }
+        } else if (dUnwrapped.bin === 'head' || dUnwrapped.bin === 'tail') {
           const { lines } = parseHeadTailSlice(dUnwrapped.bin, dUnwrapped.rest);
           if (lines <= 120) {
             filteredDownstream = true;
