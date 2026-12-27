@@ -13,6 +13,12 @@ AI assistants charge every request against a quota, and most requests don't need
 - **Fewer wasted calls.** Guardrails check work before expensive calls, keep sub-agents off models that are too costly for their task, and watch consumption so a day's quota doesn't burn in an hour.
 - **Quality stays the criterion.** The goal isn't the cheapest model everywhere, it's the cheapest model that does the job right. Hard tasks go to a model that can nail them first try.
 
+## How it works once installed
+
+1. **You install** with `python3 scripts/apply-config.py`. The script first looks at the configurations already on your machine: if API access is already set up there, it reuses it as-is, without overwriting it.
+2. **You add your own if you want.** If some access is missing, the install summary says which. You can then add your own keys, including for free providers — you choose which ones to plug in.
+3. **The assistants delegate.** Once running, tasks that don't need the main model are spread across several free providers and their free models, depending on who's available and reliable at the time. The main model keeps steering and handling the hard problems, while everyday work happens elsewhere, without burning its quota.
+
 ## What's inside
 
 - `free-router/` — the router that picks the model, with its benchmarks

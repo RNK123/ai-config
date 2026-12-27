@@ -13,6 +13,12 @@ Les assistants IA facturent chaque demande en quota, et la plupart des demandes 
 - **Moins d’appels gâchés.** Des garde-fous vérifient le travail avant les appels coûteux, empêchent les sous-agents de partir sur des modèles trop chers pour leur tâche, et surveillent la consommation pour ne pas brûler le quota d’une journée en une heure.
 - **La qualité reste le critère.** L’objectif n’est pas d’utiliser le modèle le moins cher partout, mais le moins cher qui fait le travail correctement. Quand une tâche est difficile, elle va au modèle capable de la réussir du premier coup.
 
+## Comment ça se passe, une fois installé
+
+1. **Tu installes** avec `python3 scripts/apply-config.py`. Le script regarde d’abord les configurations déjà présentes sur ta machine : si des accès API y sont déjà configurés, il les réutilise tels quels, sans les écraser.
+2. **Tu complètes si tu veux.** S’il manque des accès, le résumé d’installation indique lesquels. Tu peux alors ajouter tes propres clés, notamment pour des fournisseurs gratuits — c’est toi qui choisis lesquels brancher.
+3. **Les assistants délèguent.** Une fois en place, les tâches qui n’ont pas besoin du modèle principal sont réparties entre plusieurs fournisseurs gratuits et leurs modèles gratuits, selon leur disponibilité et leur fiabilité du moment. Le modèle principal garde le pilotage et les problèmes difficiles, pendant que le travail courant est fait ailleurs, sans consommer son quota.
+
 ## Ce qu’il y a dedans
 
 - `free-router/` — le routeur qui choisit le modèle, avec ses benchmarks
