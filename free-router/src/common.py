@@ -219,25 +219,57 @@ def maintenance_lock(
     resolved = str(Path(lock_path).expanduser().resolve())
     p = Path(resolved)
     p.parent.mkdir(parents=True, exist_ok=True)
-    acquired_fresh = False
+    need_fresh = False
+    upgrade_fh = None
     with _MAINT_LOCK_GUARD:
         entry = _MAINT_LOCKS.get(resolved)
         if entry is not None:
             fh, refcount, is_ex = entry
-            if not shared and not is_ex:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-                entry[2] = True
             entry[1] = refcount + 1
+            if not shared and not is_ex:
+                upgrade_fh = fh
         else:
-            fd = os.open(resolved, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-            fh = os.fdopen(fd, "r+")
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
-            except Exception:
-                fh.close()
-                raise
-            _MAINT_LOCKS[resolved] = [fh, 1, not shared]
-            acquired_fresh = True
+            need_fresh = True
+
+    if upgrade_fh is not None:
+        try:
+            fcntl.flock(upgrade_fh.fileno(), fcntl.LOCK_EX)
+        except BaseException:
+            with _MAINT_LOCK_GUARD:
+                entry = _MAINT_LOCKS.get(resolved)
+                if entry is not None:
+                    entry[1] -= 1
+                    if entry[1] <= 0:
+                        _MAINT_LOCKS.pop(resolved, None)
+                        try:
+                            fcntl.flock(entry[0].fileno(), fcntl.LOCK_UN)
+                        finally:
+                            entry[0].close()
+            raise
+        with _MAINT_LOCK_GUARD:
+            entry = _MAINT_LOCKS.get(resolved)
+            if entry is not None:
+                entry[2] = True
+    elif need_fresh:
+        fd = os.open(resolved, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        fh = os.fdopen(fd, "r+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
+        except BaseException:
+            fh.close()
+            raise
+        with _MAINT_LOCK_GUARD:
+            existing = _MAINT_LOCKS.get(resolved)
+            if existing is not None:
+                existing[1] += 1
+                if not shared:
+                    existing[2] = True
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                finally:
+                    fh.close()
+            else:
+                _MAINT_LOCKS[resolved] = [fh, 1, not shared]
     try:
         yield
     finally:
@@ -252,8 +284,6 @@ def maintenance_lock(
                         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
                     finally:
                         fh.close()
-            elif acquired_fresh:
-                pass
 
 
 @contextlib.contextmanager

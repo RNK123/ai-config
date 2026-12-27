@@ -7,30 +7,53 @@ Supports:
   - DEEPSEEK_BACKEND=opencode: runs autonomous tasks via local `opencode run`.
 """
 
+from __future__ import annotations
+
 import atexit
+import errno
 import hashlib
 import json
 import os
 import re
 import secrets
-import shutil
 import signal
-import subprocess
+import stat
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
-import autoconfig as ds_autoconfig  # noqa: E402
 import common  # noqa: E402
 import quota as quota_tracker  # noqa: E402
 import router as smart_router  # noqa: E402
+
+_DS_AUTOCONFIG_CACHE = None
+
+
+def _ds_autoconfig():
+    """Lazily import and cache the autoconfig module (keeps MCP startup light)."""
+    global _DS_AUTOCONFIG_CACHE
+    if _DS_AUTOCONFIG_CACHE is None:
+        import autoconfig as _mod
+
+        _DS_AUTOCONFIG_CACHE = _mod
+    return _DS_AUTOCONFIG_CACHE
+
+
+def __getattr__(name):
+    if name == "ds_autoconfig":
+        return _ds_autoconfig()
+    if name in ("subprocess", "shutil", "urllib"):
+        import importlib
+
+        mod = importlib.import_module(name)
+        globals()[name] = mod
+        return mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class LLMCallError(RuntimeError):
@@ -41,22 +64,66 @@ class LLMCallError(RuntimeError):
 
 
 ENV_PATH = Path.home() / ".gemini" / "config" / "free-router.env"
+OPENCODE_JSON_PATH = Path.home() / ".config" / "opencode" / "opencode.json"
 MAX_CONTEXT_BYTES_HTTP = 250_000
 MAX_CONTEXT_BYTES_MEGA = 1_600_000
 MAX_CONTEXT_BYTES_CLI = 250_000
 
 
 def _is_placeholder_key(val: str) -> bool:
-    return ds_autoconfig.is_placeholder_key(val)
+    return _ds_autoconfig().is_placeholder_key(val)
 
 
 def _match_provider_alias(hint: str) -> str | None:
-    return ds_autoconfig.match_provider_alias(hint)
+    return _ds_autoconfig().match_provider_alias(hint)
 
 
 def discover_local_provider_keys() -> dict[str, str]:
     """Auto-discover local API keys across env, opencode.json, auth.json, free-router.env, dsh, BYOK, and codex."""
-    return ds_autoconfig.discover_local_api_keys(include_meta=True, probe_local=False)
+    return _ds_autoconfig().discover_local_api_keys(include_meta=True, probe_local=False)
+
+
+_DEFAULT_DISCOVER_LOCAL_PROVIDER_KEYS = discover_local_provider_keys
+_DISCOVERED_KEYS_CACHE: tuple[tuple, dict[str, str]] | None = None
+_LOAD_CONFIG_CACHE: tuple[tuple, dict] | None = None
+
+
+def _discovery_cache_key() -> tuple:
+    """Cheap mtime/size/env fingerprint for config and key-discovery caches."""
+    stat_parts = []
+    for p in (
+        ENV_PATH,
+        OPENCODE_JSON_PATH,
+        Path.home() / ".config" / "opencode" / "auth.json",
+        Path.home() / ".codex" / "auth.json",
+        Path.home() / ".dsh" / ".credentials.yaml",
+    ):
+        try:
+            st = p.stat()
+            stat_parts.append((str(p), st.st_mtime_ns, st.st_size))
+        except OSError:
+            stat_parts.append((str(p), None, None))
+    env_parts = tuple(
+        sorted(
+            (k, v)
+            for k, v in os.environ.items()
+            if any(tok in k.upper() for tok in ("KEY", "TOKEN", "DEEPSEEK", "OPENCODE", "FREE_ROUTER", "ANTHROPIC", "INFERAFT"))
+        )
+    )
+    return (tuple(stat_parts), env_parts)
+
+
+def _cached_discover_local_provider_keys() -> dict[str, str]:
+    """Reuse discovered keys within a request unless relevant files/env changed (or function was patched)."""
+    global _DISCOVERED_KEYS_CACHE
+    if discover_local_provider_keys is not _DEFAULT_DISCOVER_LOCAL_PROVIDER_KEYS:
+        return dict(discover_local_provider_keys())
+    key = _discovery_cache_key()
+    if _DISCOVERED_KEYS_CACHE is not None and _DISCOVERED_KEYS_CACHE[0] == key:
+        return dict(_DISCOVERED_KEYS_CACHE[1])
+    result = dict(discover_local_provider_keys())
+    _DISCOVERED_KEYS_CACHE = (key, result)
+    return dict(result)
 
 
 def resolve_dsh_credential(ref_name: str) -> str:
@@ -68,15 +135,28 @@ def resolve_dsh_credential(ref_name: str) -> str:
     return match.group(1).strip().strip('"').strip("'") if match else ""
 
 
+_OPENCODE_PROVIDERS_CACHE: tuple[tuple[str, int, int] | None, dict] | None = None
+
+
 def load_opencode_providers() -> dict:
-    oc_path = Path.home() / ".config" / "opencode" / "opencode.json"
-    if not oc_path.is_file():
-        return {}
+    global _OPENCODE_PROVIDERS_CACHE
     try:
-        data = json.loads(oc_path.read_text(encoding="utf-8", errors="replace"))
-        return data.get("provider") or {}
-    except Exception:
-        return {}
+        st = OPENCODE_JSON_PATH.stat()
+        cache_key: tuple[str, int, int] | None = (str(OPENCODE_JSON_PATH), st.st_mtime_ns, st.st_size)
+    except OSError:
+        cache_key = None
+    if _OPENCODE_PROVIDERS_CACHE is not None and _OPENCODE_PROVIDERS_CACHE[0] == cache_key:
+        cached = _OPENCODE_PROVIDERS_CACHE[1]
+        return {k: (dict(v) if isinstance(v, dict) else v) for k, v in cached.items()}
+    providers: dict = {}
+    if cache_key is not None:
+        try:
+            data = json.loads(OPENCODE_JSON_PATH.read_text(encoding="utf-8", errors="replace"))
+            providers = data.get("provider") or {}
+        except Exception:
+            providers = {}
+    _OPENCODE_PROVIDERS_CACHE = (cache_key, providers)
+    return {k: (dict(v) if isinstance(v, dict) else v) for k, v in providers.items()}
 
 
 ZERO_COST_FREE_ONLY_PROVIDERS = common.ZERO_COST_FREE_ONLY_PROVIDERS
@@ -155,6 +235,11 @@ atexit.register(_terminate_all_active_children)
 
 
 def load_config() -> dict:
+    global _LOAD_CONFIG_CACHE
+    cache_key = _discovery_cache_key()
+    if _LOAD_CONFIG_CACHE is not None and _LOAD_CONFIG_CACHE[0] == cache_key:
+        cached_cfg = dict(_LOAD_CONFIG_CACHE[1])
+        return cached_cfg
     _check_source_drift()
     cfg = {
         "DEEPSEEK_BACKEND": os.environ.get("DEEPSEEK_BACKEND", "openai"),
@@ -240,7 +325,7 @@ def load_config() -> dict:
             if key in cfg and val:
                 cfg[key] = val
     api_key = cfg["DEEPSEEK_API_KEY"]
-    discovered = discover_local_provider_keys()
+    discovered = _cached_discover_local_provider_keys()
     ds_base = cfg["DEEPSEEK_API_BASE"].lower()
     if api_key.startswith("dsh:"):
         cfg["DEEPSEEK_API_KEY"] = resolve_dsh_credential(api_key[4:].strip())
@@ -261,6 +346,8 @@ def load_config() -> dict:
         cfg["INFERAFT_API_KEY"] = resolve_dsh_credential(inf_key[4:].strip())
     elif _is_placeholder_key(inf_key):
         cfg["INFERAFT_API_KEY"] = discovered.get("inferaft", "") or resolve_dsh_credential("INFERAFT_API_KEY")
+    cfg["_discovered_keys"] = dict(discovered)
+    _LOAD_CONFIG_CACHE = (cache_key, dict(cfg))
     return cfg
 
 
@@ -456,6 +543,8 @@ def _is_opencode_model_allowed(model_spec: str, cfg: dict | None = None) -> bool
 
 def _terminate_process_group(proc: subprocess.Popen, grace_s: float = 2.0) -> None:
     """Terminate an entire child process group (POSIX) so standalone OpenCode never outlives a run."""
+    import subprocess
+
     if proc.poll() is not None:
         return
     killpg = getattr(os, "killpg", None)
@@ -509,6 +598,8 @@ def _run_opencode_once(
     timeout: int,
     cfg: dict | None = None,
 ) -> str:
+    import subprocess
+
     if not _is_opencode_model_allowed(model, cfg=cfg):
         raise RuntimeError(f"Sécurité budget: modèle bloqué en routage auto ({model}).")
     cmd = [
@@ -797,6 +888,8 @@ def format_agent_job_status(job: dict) -> str:
 
 
 def start_background_agent_job(args: dict) -> dict:
+    import subprocess
+
     ws = Path(str(args.get("workspace_dir") or "")).expanduser().resolve()
     if not ws.is_dir():
         raise RuntimeError(f"Répertoire introuvable: {ws}")
@@ -1012,6 +1105,8 @@ def call_opencode(
     timeout_override: int | None = None,
     exclude_models: set[str] | None = None,
 ) -> tuple[str, str]:
+    import shutil
+
     opencode_bin = cfg["OPENCODE_BIN"]
     if not Path(opencode_bin).is_file():
         found = shutil.which("opencode")
@@ -1199,7 +1294,7 @@ def _resolve_spec_list(raw_specs: str, cfg: dict, providers: dict) -> list[tuple
                 and _is_zero_cost_allowed(base, model_id, cfg=cfg, allow_burn_for_pool_load=True)
             ):
                 continue
-            is_local = ds_autoconfig._is_local_url(base)
+            is_local = _ds_autoconfig()._is_local_url(base)
             if not base or (not is_local and _is_placeholder_key(key)):
                 sys.stderr.write(f"free-router: skipping unconfigured provider '{prov_name}' for spec '{spec}'\n")
                 continue
@@ -1207,7 +1302,7 @@ def _resolve_spec_list(raw_specs: str, cfg: dict, providers: dict) -> list[tuple
             continue
         # Otherwise treat as another model on the primary base URL
         primary_base = cfg["DEEPSEEK_API_BASE"].rstrip("/")
-        if not ds_autoconfig._is_local_url(primary_base) and _is_placeholder_key(cfg.get("DEEPSEEK_API_KEY", "")):
+        if not _ds_autoconfig()._is_local_url(primary_base) and _is_placeholder_key(cfg.get("DEEPSEEK_API_KEY", "")):
             continue
         resolved.append((primary_base, cfg["DEEPSEEK_API_KEY"], spec, spec))
     return resolved
@@ -1233,7 +1328,9 @@ def _resolve_http_pools(
         k: (dict(v) if isinstance(v, dict) else v)
         for k, v in load_opencode_providers().items()
     }
-    discovered = discover_local_provider_keys()
+    discovered = cfg.get("_discovered_keys") if isinstance(cfg.get("_discovered_keys"), dict) else None
+    if discovered is None:
+        discovered = _cached_discover_local_provider_keys()
     for pname, pcfg in providers.items():
         if not isinstance(pcfg, dict):
             continue
@@ -1282,7 +1379,7 @@ def _resolve_http_pools(
     # Default primary + DEEPSEEK_FALLBACKS when no task-specific chain is set
     primary_base = cfg["DEEPSEEK_API_BASE"].rstrip("/")
     primary_key_val = cfg["DEEPSEEK_API_KEY"]
-    if primary_base and (ds_autoconfig._is_local_url(primary_base) or not _is_placeholder_key(primary_key_val)):
+    if primary_base and (_ds_autoconfig()._is_local_url(primary_base) or not _is_placeholder_key(primary_key_val)):
         _add(
             primaries,
             (
@@ -1298,13 +1395,13 @@ def _resolve_http_pools(
             _add(fallbacks, item)
 
     if not primaries and not fallbacks:
-        for b, k, m, lbl in ds_autoconfig.synthesize_runtime_fallback_pool(providers, probe_local=True):
+        for b, k, m, lbl in _ds_autoconfig().synthesize_runtime_fallback_pool(providers, probe_local=True):
             pname = lbl.split("/", 1)[0] if "/" in lbl else ""
             if not _is_zero_cost_allowed(b, m, cfg=cfg):
                 continue
             if pname and not _is_zero_cost_allowed(pname, m, cfg=cfg):
                 continue
-            if not ds_autoconfig._is_local_url(b) and _is_placeholder_key(k):
+            if not _ds_autoconfig()._is_local_url(b) and _is_placeholder_key(k):
                 continue
             _add(primaries, (b, k, m, lbl))
     return primaries, fallbacks
@@ -1638,6 +1735,8 @@ def _read_openai_sse_with_deadline(
 
 
 def _raise_for_http_error(exc: urllib.error.HTTPError, eff_prov: str, model: str) -> None:
+    import urllib.error
+
     body = exc.read().decode("utf-8", errors="replace")[:400]
     if eff_prov:
         try:
@@ -1715,7 +1814,10 @@ def _call_anthropic_once(
     reasoning_effort: str | None = None,
     content_ttft_timeout: int | None = None,
 ) -> str:
-    if not ds_autoconfig._is_local_url(base) and _is_placeholder_key(api_key):
+    import urllib.error
+    import urllib.request
+
+    if not _ds_autoconfig()._is_local_url(base) and _is_placeholder_key(api_key):
         raise RuntimeError(
             f"Clé API Anthropic non configurée. Configure ANTHROPIC_API_KEY ou {ENV_PATH}."
         )
@@ -1872,7 +1974,10 @@ def _call_openai_once(
     reasoning_effort: str | None = None,
     content_ttft_timeout: int | None = None,
 ) -> str:
-    is_local = ds_autoconfig._is_local_url(base)
+    import urllib.error
+    import urllib.request
+
+    is_local = _ds_autoconfig()._is_local_url(base)
     if not is_local and _is_placeholder_key(api_key):
         raise RuntimeError(
             f"Clé API non configurée. Ouvre {ENV_PATH} et remplace COLLE_TA_CLE_ICI par ta clé API."
@@ -2354,8 +2459,10 @@ def call_llm(
     reasoning_effort: str | None = None,
     allow_paid: bool = True,
     exclude_models: set[str] | None = None,
+    cfg: dict | None = None,
 ) -> tuple[str, str]:
-    cfg = load_config()
+    if cfg is None:
+        cfg = load_config()
     if cfg["DEEPSEEK_BACKEND"].lower() == "opencode":
         if exclude_models:
             return call_opencode(messages, cfg, exclude_models=exclude_models)
@@ -2457,21 +2564,44 @@ def read_files_bundle(paths: list, max_bytes: int, line_numbers: bool = False) -
     total = 0
     for p in paths:
         path = Path(p).expanduser()
-        if _is_protected_secret_path(path):
-            raise RuntimeError(
-                f"Sécurité: lecture refusée pour le fichier de secrets protégé ({p})."
-            )
-        if not path.is_file():
-            chunks.append(f"=== {p} (NOT FOUND) ===\n")
-            continue
-        raw = path.read_bytes()
         remaining = max_bytes - total
         if remaining <= 0:
             chunks.append(f"=== {p} (SKIPPED: context cap reached) ===\n")
             continue
+        if _is_protected_secret_path(path):
+            raise RuntimeError(
+                f"Sécurité: lecture refusée pour le fichier de secrets protégé ({p})."
+            )
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(
+                    f"Sécurité: lecture refusée sur un lien symbolique ({p})."
+                ) from exc
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+                chunks.append(f"=== {p} (NOT FOUND) ===\n")
+                continue
+            raise
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                chunks.append(f"=== {p} (NOT FOUND) ===\n")
+                continue
+            if _is_protected_secret_path(path.resolve()):
+                raise RuntimeError(
+                    f"Sécurité: lecture refusée pour le fichier de secrets protégé ({p})."
+                )
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(remaining + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
         truncated = len(raw) > remaining
-        text = raw[:remaining].decode("utf-8", errors="replace")
-        total += len(raw[:remaining])
+        chunk = raw[:remaining]
+        total += len(chunk)
+        text = chunk.decode("utf-8", errors="replace")
         if line_numbers:
             numbered = "\n".join(f"{idx}: {line}" for idx, line in enumerate(text.splitlines(), 1))
             text = numbered
@@ -2660,6 +2790,30 @@ _TOOL_REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _validate_draft_output_path(out_path: Path) -> None:
+    """Guard the draft output target against secrets, symlink swaps, and non-regular targets."""
+    if _is_protected_secret_path(out_path):
+        raise RuntimeError(
+            f"Sécurité: écriture refusée sur le fichier de secrets protégé ({out_path})."
+        )
+    if _is_protected_secret_path(out_path.parent.resolve() / out_path.name):
+        raise RuntimeError(
+            f"Sécurité: écriture refusée sur le fichier de secrets protégé ({out_path})."
+        )
+    try:
+        st = os.lstat(out_path)
+    except FileNotFoundError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        raise RuntimeError(
+            f"Sécurité: écriture refusée sur un lien symbolique existant ({out_path})."
+        )
+    if not stat.S_ISREG(st.st_mode):
+        raise RuntimeError(
+            f"Sécurité: écriture refusée sur une cible non-régulière ({out_path})."
+        )
+
+
 def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> dict:
     try:
         if not isinstance(args, dict):
@@ -2716,7 +2870,7 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
             exclude_raw = str(args.get("exclude_model") or "").strip()
             if exclude_raw:
                 call_kwargs["exclude_models"] = {exclude_raw}
-            reply, model_used = call_llm(messages, **call_kwargs)
+            reply, model_used = call_llm(messages, cfg=cfg, **call_kwargs)
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
         if name in ("free_analyze_files", "deepseek_analyze_files"):
@@ -2760,23 +2914,13 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 per_attempt_timeout_override=90 if use_mega else None,
                 reasoning_effort=analyze_effort,
                 allow_paid=allow_paid_analyze,
+                cfg=cfg,
             )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
         if name in ("free_write_draft", "deepseek_write_draft"):
             out_path = Path(args["output_path"]).expanduser()
-            if _is_protected_secret_path(out_path):
-                raise RuntimeError(
-                    f"Sécurité: écriture refusée sur le fichier de secrets protégé ({out_path})."
-                )
-            if out_path.is_symlink():
-                raise RuntimeError(
-                    f"Sécurité: écriture refusée sur un lien symbolique existant ({out_path})."
-                )
-            if out_path.exists() and not out_path.is_file():
-                raise RuntimeError(
-                    f"Sécurité: écriture refusée sur une cible non-régulière ({out_path})."
-                )
+            _validate_draft_output_path(out_path)
             context_paths = args.get("context_paths") or []
             bundle = read_files_bundle(context_paths, max_bytes=max_bytes) if context_paths else ""
             user_msg = args["instruction"]
@@ -2808,8 +2952,10 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 allow_reasoning_fallback=False,
                 reasoning_effort=draft_effort,
                 allow_paid=allow_paid_draft,
+                cfg=cfg,
             )
             clean_content = strip_outer_code_fence(raw_content)
+            _validate_draft_output_path(out_path)
             common.atomic_write_text(
                 out_path,
                 clean_content + ("\n" if not clean_content.endswith("\n") else ""),

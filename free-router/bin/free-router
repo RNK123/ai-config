@@ -7,7 +7,6 @@ to invoke the exact same Tier 0 model chains via run_command.
 
 import argparse
 import os
-import subprocess
 import sys
 from pathlib import Path
 
@@ -19,12 +18,23 @@ if str(MCP_DIR) not in sys.path:
     sys.path.insert(0, str(MCP_DIR))
 
 
+def __getattr__(name: str):
+    if name == "subprocess":
+        import subprocess as _sp
+
+        globals()["subprocess"] = _sp
+        return _sp
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def resolve_path(p: str) -> str:
     return os.path.abspath(os.path.expanduser(p))
 
 
 def resolve_text(direct: str | None, file_path: str | None, label: str) -> str:
     if file_path:
+        import stat
+
         import server as ds_server
 
         p = Path(file_path).expanduser()
@@ -32,16 +42,35 @@ def resolve_text(direct: str | None, file_path: str | None, label: str) -> str:
             sys.stderr.write(f"free-router: refused to read protected secret file: {file_path}\n")
             sys.exit(2)
         try:
-            st = p.stat()
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         except OSError as exc:
             sys.stderr.write(f"free-router: cannot read {label} file {file_path}: {exc}\n")
             sys.exit(2)
-        if st.st_size > MAX_INPUT_FILE_BYTES:
-            sys.stderr.write(
-                f"free-router: {label} file {file_path} exceeds {MAX_INPUT_FILE_BYTES} byte cap ({st.st_size} bytes)\n"
-            )
-            sys.exit(2)
-        text = p.read_text(encoding="utf-8")
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                sys.stderr.write(f"free-router: {label} path is not a regular file: {file_path}\n")
+                sys.exit(2)
+            if st.st_size > MAX_INPUT_FILE_BYTES:
+                sys.stderr.write(
+                    f"free-router: {label} file {file_path} exceeds {MAX_INPUT_FILE_BYTES} byte cap ({st.st_size} bytes)\n"
+                )
+                sys.exit(2)
+            if ds_server._is_protected_secret_path(p.resolve()):
+                sys.stderr.write(f"free-router: refused to read protected secret file: {file_path}\n")
+                sys.exit(2)
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                raw = fh.read(MAX_INPUT_FILE_BYTES + 1)
+            if len(raw) > MAX_INPUT_FILE_BYTES:
+                sys.stderr.write(
+                    f"free-router: {label} file {file_path} exceeds {MAX_INPUT_FILE_BYTES} byte cap\n"
+                )
+                sys.exit(2)
+            text = raw.decode("utf-8")
+        finally:
+            if fd >= 0:
+                os.close(fd)
     elif direct is not None and direct != "-":
         text = direct
     elif not sys.stdin.isatty():
@@ -151,6 +180,8 @@ def cmd_agent_status(ns: argparse.Namespace) -> None:
 
 
 def read_git_diff(staged_only: bool = False, diff_range: str | None = None, cwd: str | None = None) -> str:
+    import subprocess
+
     base_cmd = ["git", "-C", resolve_path(cwd)] if cwd else ["git"]
     if diff_range:
         cmds = [[*base_cmd, "diff", diff_range]]

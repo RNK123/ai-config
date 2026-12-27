@@ -24,14 +24,10 @@ import fcntl
 import json
 import os
 import re
-import sqlite3
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import quote
 
 import common
 
@@ -1033,6 +1029,8 @@ def _as_epoch_seconds(raw: Any) -> float:
 
 
 def _sqlite_ro_uri(path: Path) -> str:
+    from urllib.parse import quote
+
     posix = path.expanduser().resolve().as_posix()
     return f"file:{quote(posix, safe='/')}?mode=ro"
 
@@ -1075,7 +1073,7 @@ def _opencode_payload_provider(payload: dict[str, Any]) -> str:
     return str(payload.get("providerID") or payload.get("providerId") or "").strip().lower()
 
 
-def _sqlite_table_names(conn: sqlite3.Connection) -> set[str]:
+def _sqlite_table_names(conn: Any) -> set[str]:
     try:
         rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
     except Exception:
@@ -1088,7 +1086,7 @@ def _sqlite_table_names(conn: sqlite3.Connection) -> set[str]:
     return names
 
 
-def _sqlite_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+def _sqlite_table_columns(conn: Any, table: str) -> set[str]:
     if table not in _OPENCODE_USAGE_TABLES:
         return set()
     try:
@@ -1112,8 +1110,10 @@ def collect_opencode_token_buckets(
     out: dict[str, dict[str, int]] = {prov: {} for prov in wanted}
     if not path.is_file() or not wanted:
         return out
-    conn: sqlite3.Connection | None = None
+    conn: Any = None
     try:
+        import sqlite3
+
         conn = sqlite3.connect(_sqlite_ro_uri(path), uri=True, timeout=2.0)
         tables = _sqlite_table_names(conn)
         seen_ids: set[str] = set()
@@ -1520,6 +1520,8 @@ _MAX_HTTP_JSON_BYTES = 2 * 1024 * 1024
 
 
 def _http_get_json(url: str, bearer_key: str, *, timeout: float = 6.0) -> dict[str, Any]:
+    import urllib.request
+
     req = urllib.request.Request(
         url,
         headers={

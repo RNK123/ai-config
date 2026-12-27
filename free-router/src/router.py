@@ -26,7 +26,7 @@ import fcntl
 import json
 import os
 import re
-import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Iterator
@@ -434,6 +434,23 @@ def _read_state_unlocked(state_path: Path, now: float) -> dict[str, Any]:
 
 def _write_state_unlocked(state_path: Path, state: dict[str, Any]) -> None:
     common.atomic_write_json(state_path, state, mode=0o600, sort_keys=True)
+
+
+@contextlib.contextmanager
+def _read_state_locked(
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+    now: float | None = None,
+) -> Iterator[tuple[dict[str, Any], float]]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_SH)
+        try:
+            ts = time.time() if now is None else now
+            state = _read_state_unlocked(state_path, ts)
+            yield state, ts
+        finally:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
@@ -1815,6 +1832,8 @@ def record_failure(
 
     if should_auto_sync:
         try:
+            import subprocess
+
             subprocess.Popen(
                 [str(AUTO_SYNC_BIN), "maintain", "--sync"],
                 stdin=subprocess.DEVNULL,
@@ -1822,23 +1841,29 @@ def record_failure(
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            sys.stderr.write(
+                f"[free-router] warning: auto-sync spawn failed ({type(exc).__name__}): {exc}\n"
+            )
 
     if recorded_until > 0 and prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
         try:
+            q_state_path = state_path.parent / "quota-state.json"
+            q_lock_path = state_path.parent / ".quota-state.lock"
             quota_tracker.record_token_window_429(
                 prov,
                 recorded_reason,
                 retry_after_s=max(1.0, recorded_until - (now if now is not None else time.time())),
                 is_daily=recorded_reason == "http_429_daily",
                 is_rolling_5h=recorded_reason == "http_429_5h",
-                state_path=quota_path,
-                lock_path=quota_lock,
+                state_path=q_state_path,
+                lock_path=q_lock_path,
                 now=now,
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            sys.stderr.write(
+                f"[free-router] warning: record_token_window_429 failed ({type(exc).__name__}): {exc}\n"
+            )
 
 
 def reset_cooldowns(*, state_path: Path = STATE_PATH, lock_path: Path = LOCK_PATH) -> None:
@@ -1977,7 +2002,7 @@ def get_status_snapshot(
     refresh_quota: bool = False,
     quota_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    with _locked_state(state_path=state_path, lock_path=lock_path) as (state, ts):
+    with _read_state_locked(state_path=state_path, lock_path=lock_path) as (state, ts):
         today = _today_str(ts)
         rpm_caps = _rpm_caps(cfg, quota_path=_quota_path_for(state_path))
         rpd_caps = _primary_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
