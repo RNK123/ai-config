@@ -51,6 +51,8 @@ COOLDOWN_HTTP_429_RETRY_AFTER_MAX_S = 7 * 86400.0
 COOLDOWN_APINEX_402_S = 18 * 3600.0
 COOLDOWN_ZEN_GO_ACTIVE_FALLBACK_S = 75 * 60.0
 COOLDOWN_CONCURRENCY_429_S = 10.0
+COOLDOWN_CAPACITY_429_S = 15.0
+COOLDOWN_CAPACITY_429_MAX_S = 60.0
 COOLDOWN_PROVIDER_429_S = 60.0
 COOLDOWN_PAYLOAD_S = 15.0
 COOLDOWN_FORBIDDEN_S = 1800.0
@@ -1574,22 +1576,10 @@ def _classify_failure(
     if is_rate_limit:
         if common.is_concurrency_429(text):
             return "http_429_concurrency", COOLDOWN_CONCURRENCY_429_S, False
-        is_daily = is_zen_free_limit or any(
-            tok in text
-            for tok in (
-                "daily limit",
-                "requests per day",
-                "per day",
-                "free-models-per-day",
-                "daily quota",
-                "tokens a day",
-                "tokens per day",
-                "daily token",
-                "daily rpd",
-                "rpd limit",
-                "5m tokens",
-            )
-        )
+        if common.is_transient_capacity_429(text):
+            ra_cap = _parse_retry_after_seconds_raw(text, now=ts_ref)
+            return "http_429_capacity", min(COOLDOWN_CAPACITY_429_MAX_S, max(COOLDOWN_CAPACITY_429_S, float(ra_cap))) if (ra_cap and ra_cap > 0) else COOLDOWN_CAPACITY_429_S, False
+        is_daily = is_zen_free_limit or common.is_daily_quota_429(text)
         if is_daily:
             daily_cd = _parse_retry_after_seconds_raw(text, now=ts_ref)
             if daily_cd is None or daily_cd <= 0:
@@ -1597,10 +1587,7 @@ def _classify_failure(
             else:
                 daily_cd = max(COOLDOWN_RATE_LIMIT_S, min(COOLDOWN_DAILY_429_MAX_S, daily_cd))
             return "http_429_daily", daily_cd, True
-        is_5h = any(
-            tok in text
-            for tok in ("5-hour", "5 hour", "5h window", "per 5 hours", "2m tokens", "5h token")
-        )
+        is_5h = common.is_rolling_5h_429(text)
         if is_5h:
             ra_5h = _parse_retry_after_seconds_raw(text, now=ts_ref)
             cd_5h = max(COOLDOWN_RATE_LIMIT_S, min(COOLDOWN_DAILY_429_MAX_S, ra_5h)) if (ra_5h and ra_5h > 0) else 900.0
@@ -1648,11 +1635,12 @@ def record_failure(
     state_path: Path = STATE_PATH,
     lock_path: Path = LOCK_PATH,
     now: float | None = None,
+    retry_after_s: float | None = None,
 ) -> None:
     prov = provider_from_label(label)
     ts_eval = time.time() if now is None else now
     reason, base_cd, provider_level = _classify_failure(error_text, status_code, kind, now=ts_eval)
-    retry_after = _parse_retry_after_seconds_raw((error_text or "").lower(), now=ts_eval)
+    retry_after = float(retry_after_s) if (retry_after_s is not None and float(retry_after_s) > 0) else _parse_retry_after_seconds_raw((error_text or "").lower(), now=ts_eval)
     known_until = 0.0
     if reason in quota_tracker.QUOTA_RESET_REASONS:
         quota_path = state_path.parent / "quota-state.json"
@@ -1701,6 +1689,8 @@ def record_failure(
 
         if reason in ("http_429_daily", "http_429_5h", "http_429_zen_go_active"):
             cd_s = base_cd
+        elif reason == "http_429_capacity":
+            cd_s = min(COOLDOWN_CAPACITY_429_MAX_S, max(float(retry_after or 0.0), min(COOLDOWN_CAPACITY_429_MAX_S, COOLDOWN_CAPACITY_429_S * min(streak, 4))))
         elif reason == "http_429_overloaded":
             cd_s = _overload_cooldown_s(streak, retry_after)
         elif reason == "http_429":
@@ -1720,7 +1710,11 @@ def record_failure(
                 cd_s = min(COOLDOWN_TRANSIENT_MAX_S, max(cd_s, chronic_cd))
 
         text_low = (error_text or "").lower()
-        has_retry_after = retry_after is not None and retry_after > 0 and reason != "http_429_overloaded"
+        has_retry_after = (
+            retry_after is not None
+            and retry_after > 0
+            and reason not in ("http_429_overloaded", "http_429_capacity")
+        )
         if has_retry_after:
             clamped_ra = max(COOLDOWN_CONCURRENCY_429_S, min(COOLDOWN_DAILY_429_MAX_S, float(retry_after)))
             if reason in ("http_401", "http_402", "http_403"):

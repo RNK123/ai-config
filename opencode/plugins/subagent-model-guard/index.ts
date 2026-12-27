@@ -95,7 +95,7 @@ import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, st
 import { dirname, join } from "node:path"
 import { CAPPED_PROVIDERS, INFERAFT_FREE_MODELS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
 import { getGoPeakMultiplier, readDynamicRoutes, STATIC_ROUTE_OVERLAY, type DynamicRouteOverlay } from "./dynamic-routes.ts"
-import { NORMAL_PACING, knownResetMsForProvider, readQuotaPacing } from "./quota.ts"
+import { NORMAL_PACING, isConcurrency429, isDailyQuotaText, isTransientCapacity429, knownResetMsForProvider, readQuotaPacing } from "./quota.ts"
 import {
   DEFAULT_LATENCY_STATS_PATH,
   DEFAULT_OPENCODE_DB_PATH,
@@ -575,8 +575,26 @@ function classifyRetryError(err: any, route: ParsedRoute): RetryErrorClass | nul
       retryAfterMs: retry || MODEL_UNAVAILABLE_COOLDOWN_MS,
     }
   }
+  if (is429 && isConcurrency429(low)) {
+    return {
+      kind: "transient",
+      providerWide: false,
+      coolMeteredGo: false,
+      reason: "transient-429-concurrency",
+      retryAfterMs: retry > 0 ? Math.min(15_000, Math.max(1_000, retry)) : 10_000,
+    }
+  }
+  if (is429 && isTransientCapacity429(low)) {
+    return {
+      kind: "transient",
+      providerWide: false,
+      coolMeteredGo: false,
+      reason: "transient-429-capacity",
+      retryAfterMs: retry > 0 ? Math.min(60_000, Math.max(5_000, retry)) : 15_000,
+    }
+  }
   const hardQuota =
-    low.includes("daily") ||
+    isDailyQuotaText(low) ||
     low.includes("requests per day") ||
     /\brpd\b/.test(low) ||
     /\btpd\b/.test(low) ||
@@ -629,7 +647,7 @@ function classifyRetryError(err: any, route: ParsedRoute): RetryErrorClass | nul
       route.provider === "routeway" ||
       route.provider === "tokenlab" ||
       ((route.provider === "openrouter" || route.provider === "infron") &&
-        (route.key.endsWith(":free") || low.includes("daily") || low.includes("rpd") || low.includes("per day")))
+        (route.key.endsWith(":free") || isDailyQuotaText(low) || low.includes("rpd") || low.includes("per day")))
     return {
       kind: "hard",
       providerWide,
@@ -903,7 +921,7 @@ export default {
             route.provider === "infron" ||
             route.provider === "routeway" ||
             classified.reason === "groq-daily-limit" ||
-            hint.toLowerCase().includes("daily")
+            isDailyQuotaText(hint)
           ) {
             return Math.max(60_000, midnight - now)
           }

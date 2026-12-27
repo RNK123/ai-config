@@ -423,6 +423,7 @@ def record_token_window_429(
     retry_after_s: float | None = None,
     is_daily: bool = False,
     is_rolling_5h: bool = False,
+    is_capacity: bool = False,
     state_path: Path = QUOTA_STATE_PATH,
     lock_path: Path = QUOTA_LOCK_PATH,
     now: float | None = None,
@@ -434,6 +435,11 @@ def record_token_window_429(
         return None
     ts = time.time() if now is None else now
     is_concurrency = common.is_concurrency_429(reason)
+    is_capacity = (
+        bool(is_capacity)
+        or common.is_transient_capacity_429(reason)
+        or (reason or "").strip().lower() == "http_429_capacity"
+    )
     with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
         tw = data.setdefault("token_windows", {})
         entry = tw.get(prov)
@@ -442,21 +448,32 @@ def record_token_window_429(
             tw[prov] = entry
         _sync_token_window_entry(entry, prov, ts, cfg=cfg)
         pacing = compute_token_window_pacing(prov, entry, ts, cfg=cfg)
+        eff_ra = float(retry_after_s) if (retry_after_s is not None and retry_after_s > 0) else None
+        if eff_ra is None:
+            hdr = data.get("headers", {}).get(prov)
+            hdr = hdr if isinstance(hdr, dict) else {}
+            hdr_ra_at = float(hdr.get("retry_after_at") or 0.0)
+            hdr_updated_at = float(hdr.get("updated_at") or 0.0)
+            if hdr_ra_at > ts and (ts - hdr_updated_at) <= 60.0:
+                eff_ra = max(1.0, hdr_ra_at - ts)
         known_until = 0.0
-        if is_daily:
-            known_until = float(pacing.get("daily_reset_at") or 0.0)
-        elif is_rolling_5h:
-            known_until = float(pacing.get("rolling_5h_reset_at") or pacing.get("defer_until") or 0.0)
-        else:
-            known_until = max(
-                float(pacing.get("defer_until") or 0.0),
-                float(pacing.get("rolling_5h_reset_at") or 0.0) if pacing.get("hard_block") else 0.0,
-                float(pacing.get("daily_reset_at") or 0.0) if pacing.get("hard_block") else 0.0,
-            )
+        if not is_concurrency and not is_capacity:
+            if is_daily:
+                known_until = float(pacing.get("daily_reset_at") or 0.0)
+            elif is_rolling_5h:
+                known_until = float(pacing.get("rolling_5h_reset_at") or pacing.get("defer_until") or 0.0)
+            else:
+                known_until = max(
+                    float(pacing.get("defer_until") or 0.0),
+                    float(pacing.get("rolling_5h_reset_at") or 0.0) if pacing.get("hard_block") else 0.0,
+                    float(pacing.get("daily_reset_at") or 0.0) if pacing.get("hard_block") else 0.0,
+                )
         if is_concurrency:
-            until = ts + min(15.0, max(1.0, float(retry_after_s or 5.0)))
-        elif retry_after_s is not None and retry_after_s > 0:
-            until = ts + float(retry_after_s)
+            until = ts + min(15.0, max(1.0, float(eff_ra or 5.0)))
+        elif is_capacity:
+            until = ts + min(60.0, max(5.0, float(eff_ra or 15.0)))
+        elif eff_ra is not None and eff_ra > 0:
+            until = ts + eff_ra
         elif known_until > ts:
             until = known_until
         elif is_daily:
@@ -466,7 +483,7 @@ def record_token_window_429(
         else:
             until = ts + 180.0
         prev_until = float(entry.get("blocked_until") or 0.0)
-        if not is_concurrency or until > prev_until:
+        if (not is_concurrency and not is_capacity) or until > prev_until:
             entry["blocked_until"] = round(max(prev_until, until), 1)
             entry["blocked_reason"] = (reason or "upstream 429")[:120]
         _sync_token_window_entry(entry, prov, ts, cfg=cfg)
@@ -999,7 +1016,10 @@ def _read_quota_unlocked(state_path: Path = QUOTA_STATE_PATH) -> dict[str, Any]:
                         continue
                     b_until = float(tw_entry.get("blocked_until") or 0.0)
                     b_reason = str(tw_entry.get("blocked_reason") or "")
-                    if b_until > (now_ts + 60.0) and common.is_concurrency_429(b_reason):
+                    if (
+                        (b_until > (now_ts + 60.0) and common.is_concurrency_429(b_reason))
+                        or (b_until > (now_ts + 120.0) and common.is_transient_capacity_429(b_reason))
+                    ):
                         tw_entry.pop("blocked_until", None)
                         tw_entry.pop("blocked_reason", None)
             return data
@@ -1272,13 +1292,12 @@ def resolve_known_reset_ts(
     if reason_norm and reason_norm not in QUOTA_RESET_REASONS:
         return 0.0
     text = f"{reason_norm} {error_text}".lower()
-    daily_like = (
-        "daily" in text
-        or "rpd" in text
-        or "per day" in text
-        or "tpd" in text
-        or reason_norm.endswith("daily")
-    )
+    if common.is_concurrency_429(text) or common.is_transient_capacity_429(text):
+        hdrs_cap = (snapshot.get("headers") or {}).get(p)
+        retry_at = float(hdrs_cap.get("retry_after_at") or 0.0) if isinstance(hdrs_cap, dict) else 0.0
+        return retry_at if ts < retry_at <= ts + 120.0 else 0.0
+    daily_like = reason_norm.endswith("daily") or common.is_daily_quota_429(text)
+    rolling_like = reason_norm.endswith("5h") or common.is_rolling_5h_429(text)
     short_like = any(tok in text for tok in ("tpm", "rpm", "per minute", "tokens per min", "requests per min"))
     budget_like = (
         reason_norm == "http_402"
@@ -1311,9 +1330,9 @@ def resolve_known_reset_ts(
             candidates.append(defer_until)
         if blocked_until > ts:
             candidates.append(blocked_until)
-        if rolling_reset > ts and (rolling_blocked or "5h" in text or "5-hour" in text or "5 hour" in text):
+        if rolling_reset > ts and (rolling_blocked or rolling_like):
             candidates.append(rolling_reset)
-        if daily_reset > ts and (daily_blocked or "daily" in text or "per day" in text or "tpd" in text):
+        if daily_reset > ts and (daily_blocked or daily_like):
             candidates.append(daily_reset)
 
     hdrs = (snapshot.get("headers") or {}).get(p)

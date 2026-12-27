@@ -497,6 +497,10 @@ CONCURRENCY_429_PATTERNS: tuple[str, ...] = (
     "in-flight",
     "too many concurrent",
 )
+TRANSIENT_CAPACITY_429_PATTERNS = ("free_daily_busy", "at capacity right now", "free requests are at capacity", "temporarily at capacity", "servers are at capacity", "server is at capacity", "retry in a few seconds", "try again in a few seconds")
+DAILY_QUOTA_429_PATTERNS = ("daily limit", "daily quota", "daily token", "daily rpd", "daily cap", "daily usage", "daily budget", "requests per day", "per day", "free-models-per-day", "tokens a day", "tokens per day", "rpd limit", "5m tokens", "free usage limit reached", "daily token limit reached")
+ROLLING_5H_429_PATTERNS = ("5-hour", "5 hour", "5h window", "5h token", "5h limit", "5h cap", "5h quota", "5h usage", "per 5 hours", "2m tokens")
+_DAILY_QUOTA_WORD_RE = re.compile(r"\b(?:rpd|tpd)\b", re.IGNORECASE)
 
 GEMINI_NON_CHAT_RE = re.compile(
     r"(?:^models/)?(?:aqa$|lyria|genie|nano-banana|gemini-2\.5-|gemini-2\.0-|"
@@ -518,6 +522,25 @@ def is_concurrency_429(err_text: str) -> bool:
     """Return whether an HTTP 429 error text indicates a transient concurrency cap."""
     low = (err_text or "").lower()
     return any(pat in low for pat in CONCURRENCY_429_PATTERNS)
+
+
+def is_transient_capacity_429(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return any(pat in low for pat in TRANSIENT_CAPACITY_429_PATTERNS)
+
+
+def is_daily_quota_429(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    if not low or is_concurrency_429(low) or is_transient_capacity_429(low):
+        return False
+    return any(pat in low for pat in DAILY_QUOTA_429_PATTERNS) or bool(_DAILY_QUOTA_WORD_RE.search(low))
+
+
+def is_rolling_5h_429(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    if not low or is_concurrency_429(low) or is_transient_capacity_429(low):
+        return False
+    return any(pat in low for pat in ROLLING_5H_429_PATTERNS)
 
 
 def is_local_url(url: str) -> bool:

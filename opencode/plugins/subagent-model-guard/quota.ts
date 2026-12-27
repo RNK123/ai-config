@@ -44,6 +44,61 @@ const TOKEN_WINDOW_CONSERVE_PCT = 85
 const TOKEN_WINDOW_HARD_BLOCK_PCT = 97
 const TOKEN_WINDOW_MIN_REMAINING = 32_000
 
+const TRANSIENT_CAPACITY_429_PATTERNS = [
+  "free_daily_busy",
+  "at capacity right now",
+  "free requests are at capacity",
+  "temporarily at capacity",
+  "servers are at capacity",
+  "server is at capacity",
+  "retry in a few seconds",
+  "try again in a few seconds",
+]
+const DAILY_QUOTA_429_PATTERNS = [
+  "daily limit",
+  "daily quota",
+  "daily token",
+  "daily rpd",
+  "daily cap",
+  "daily usage",
+  "daily budget",
+  "requests per day",
+  "per day",
+  "free-models-per-day",
+  "tokens a day",
+  "tokens per day",
+  "rpd limit",
+  "5m tokens",
+  "free usage limit reached",
+  "daily token limit reached",
+  "groq-daily-limit",
+  "http_429_daily",
+]
+const CONCURRENCY_429_PATTERNS = [
+  "at a time",
+  "at most",
+  "concurrent",
+  "concurrency_limit",
+  "in-flight",
+  "too many concurrent",
+]
+
+export function isConcurrency429(text: string): boolean {
+  const low = (text || "").toLowerCase()
+  return CONCURRENCY_429_PATTERNS.some((pat) => low.includes(pat))
+}
+
+export function isTransientCapacity429(text: string): boolean {
+  const low = (text || "").toLowerCase()
+  return TRANSIENT_CAPACITY_429_PATTERNS.some((pat) => low.includes(pat))
+}
+
+export function isDailyQuotaText(text: string): boolean {
+  const low = (text || "").toLowerCase()
+  if (!low || isTransientCapacity429(low) || isConcurrency429(low)) return false
+  return DAILY_QUOTA_429_PATTERNS.some((pat) => low.includes(pat)) || /\b(?:rpd|tpd)\b/.test(low)
+}
+
 export const NORMAL_PACING: QuotaPacing = Object.freeze({
   mode: "normal",
   unlockReviewer: false,
@@ -147,13 +202,18 @@ function computeTokenWindows(rawWindows: any, nowMs: number): Record<string, Tok
     const remDay = limDay > 0 ? Math.max(0, limDay - usedDay) : 0
     const pct5h = lim5h > 0 ? Math.round((used5h * 10000) / lim5h) / 100 : 0
     const pctDay = limDay > 0 ? Math.round((usedDay * 10000) / limDay) / 100 : 0
-    const blockedUntil = Number(entry.blocked_until || 0)
+    const rawBlockedUntil = Number(entry.blocked_until || 0)
+    const bReason = typeof entry.blocked_reason === "string" ? entry.blocked_reason : ""
+    const staleTransientBlock =
+      (rawBlockedUntil > nowSec + 60 && isConcurrency429(bReason)) ||
+      (rawBlockedUntil > nowSec + 120 && isTransientCapacity429(bReason))
+    const blockedUntil = staleTransientBlock ? 0 : rawBlockedUntil
     const persistedRolling = Number(entry.rolling_5h_reset_at || 0)
     const rolling5hResetAt =
       persistedRolling > nowSec ? persistedRolling : rolling5hFreeUpSec(entry.buckets, nowSec, lim5h)
     const persistedDaily = Number(entry.daily_reset_at || 0)
     const dailyResetAt = persistedDaily > nowSec ? persistedDaily : nextUtcMidnightSec(nowSec)
-    let deferUntil = Number(entry.defer_until || 0)
+    let deferUntil = staleTransientBlock ? 0 : Number(entry.defer_until || 0)
 
     if (blockedUntil > nowSec) {
       deferUntil = Math.max(deferUntil, blockedUntil)
@@ -274,14 +334,13 @@ export function knownResetMsForProvider(
     return 0
   }
   const low = `${provider} ${hint}`.toLowerCase()
+  if (isConcurrency429(low) || isTransientCapacity429(low)) {
+    const hdrCap = pacing.headers?.[provider]
+    const retryAt = Number((hdrCap as any)?.retry_after_at || 0)
+    return retryAt > nowSec && retryAt <= nowSec + 120 ? Math.round((retryAt - nowSec) * 1000) : 0
+  }
   const candidates: number[] = []
-  const dailyLike =
-    low.includes("daily") ||
-    low.includes("per day") ||
-    low.includes("rpd") ||
-    low.includes("tpd") ||
-    low.includes("tokens per day") ||
-    low.includes("requests per day")
+  const dailyLike = isDailyQuotaText(low)
   const shortLike =
     !dailyLike &&
     (low.includes("tpm") ||
@@ -307,7 +366,7 @@ export function knownResetMsForProvider(
     if (tw.rolling5hResetAt > nowSec && (rollingLike || (tw.hardBlock && tw.reason.includes("5h")))) {
       candidates.push(tw.rolling5hResetAt)
     }
-    if (tw.dailyResetAt > nowSec && (dailyLike || (tw.hardBlock && tw.reason.includes("daily")))) {
+    if (tw.dailyResetAt > nowSec && (dailyLike || (tw.hardBlock && isDailyQuotaText(tw.reason)))) {
       candidates.push(tw.dailyResetAt)
     }
   }

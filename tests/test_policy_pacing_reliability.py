@@ -248,6 +248,47 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         ok, _reason = quota.can_fit_token_window("inferaft", 1000, state_path=state_path, now=now_ts)
         self.assertTrue(ok)
 
+    def test_inferaft_free_daily_busy_capacity_429_not_daily_block(self) -> None:
+        import io, time as _time, urllib.error, common, server
+        from email.message import Message
+
+        body = (
+            '{"error":{"message":"Free requests are at capacity right now. Retry in a few seconds, '
+            'or activate a plan at inferaft.com/pricing for priority.","type":"rate_limit_error","code":"free_daily_busy"}}'
+        )
+        msg = f"Rate limit atteint (HTTP 429) sur deepseek-v4.1-flash: {body}"
+        self.assertTrue(common.is_transient_capacity_429(msg))
+        self.assertFalse(common.is_daily_quota_429(msg))
+        self.assertTrue(common.is_daily_quota_429("Daily token limit of 5M tokens reached"))
+
+        now_ts = _time.time()
+        q_path, q_lock = Path(self.tmp.name) / "q-cap.json", Path(self.tmp.name) / ".q-cap.lock"
+        r_path, r_lock = Path(self.tmp.name) / "r-cap.json", Path(self.tmp.name) / ".r-cap.lock"
+        hdrs = Message()
+        hdrs["Retry-After"] = "15"
+        http_err = urllib.error.HTTPError("https://inferaft.com/v1/chat/completions", 429, "Too Many Requests", hdrs, io.BytesIO(body.encode()))
+        with self.assertRaises(server.LLMCallError) as ctx:
+            server._raise_for_http_error(http_err, "inferaft", "deepseek-v4.1-flash")
+        self.assertAlmostEqual(ctx.exception.retry_after_s, 15.0, delta=0.5)
+
+        entry = quota.record_token_window_429("inferaft", str(ctx.exception)[:120], retry_after_s=ctx.exception.retry_after_s, is_daily=True, state_path=q_path, lock_path=q_lock, now=now_ts)
+        self.assertLessEqual(entry["blocked_until"] - now_ts, 60.1)
+        self.assertEqual(quota.resolve_known_reset_ts({"token_windows": {"inferaft": {"daily_reset_at": now_ts + 25000}}}, "inferaft", now=now_ts, reason="http_429", error_text=msg), 0.0)
+
+        reason, cd_s, prov_wide = router._classify_failure(msg, 429, "rate_limit", now=now_ts)
+        self.assertEqual(reason, "http_429_capacity")
+        self.assertFalse(prov_wide)
+        self.assertLessEqual(cd_s, 60.0)
+        router.record_failure("inferaft/deepseek-v4.1-flash", msg, status_code=429, kind="rate_limit", retry_after_s=15.0, state_path=r_path, lock_path=r_lock, now=now_ts)
+        r_state = json.loads(r_path.read_text(encoding="utf-8"))
+        self.assertLessEqual(r_state["model_cooldowns"]["inferaft/deepseek-v4.1-flash"]["until"] - now_ts, 60.1)
+        self.assertNotIn("inferaft", r_state.get("provider_cooldowns", {}))
+
+        q_path.write_text(json.dumps({"version": 1, "token_windows": {"inferaft": {"blocked_until": now_ts + 26000.0, "blocked_reason": msg[:120], "buckets": {}}}}), encoding="utf-8")
+        healed = quota._read_quota_unlocked(q_path)["token_windows"]["inferaft"]
+        self.assertNotIn("blocked_until", healed)
+        self.assertNotIn("blocked_reason", healed)
+
     def test_provider_concurrency_slot_cap(self) -> None:
         import common
 

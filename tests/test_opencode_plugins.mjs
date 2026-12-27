@@ -2057,6 +2057,29 @@ describe("subagent-model-guard known reset cooldowns", () => {
     assert.ok(until > nowSec + 4 * 3600, "inferaft cooldown must outlast a blind 1h retry")
   })
 
+  test("inferaft free_daily_busy capacity 429 is transient and self-heals stale block", async (t) => {
+    const tmpDir = makeTempDir(t)
+    const quotaPath = join(tmpDir, "quota-state.json")
+    const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
+    const nowMs = Date.now(), nowSec = nowMs / 1000
+    const busyMsg =
+      '{"error":{"message":"Free requests are at capacity right now. Retry in a few seconds, or activate a plan at inferaft.com/pricing for priority.","type":"rate_limit_error","code":"free_daily_busy"}}'
+    writeFileSync(quotaPath, JSON.stringify({
+      version: 1,
+      token_windows: { inferaft: { rolling_5h_limit: 2e6, daily_limit: 5e6, daily_reset_at: nowSec + 26000, blocked_until: nowSec + 26000, blocked_reason: `Rate limit atteint (HTTP 429) sur deepseek-v4.1-flash: ${busyMsg}`.slice(0, 120), buckets: {} } },
+    }))
+    const pacing = readQuotaPacing(quotaPath, nowMs)
+    assert.equal(pacing.tokenWindows.inferaft?.hardBlock, false)
+    assert.equal(knownResetMsForProvider(pacing, "inferaft", nowMs, `http_429 ${busyMsg}`), 0)
+    const { retryHook } = await setupGuard(t, { quotaStatePath: quotaPath, opencodeCooldownsPath: cooldownPath, routerStatePath: join(tmpDir, "router-state.json") })
+    await retryHook({ sessionID: "sess_inferaft_busy", agent: "worker", model: { providerID: "inferaft", id: "deepseek-v4.1-flash" }, error: { status: 429, message: busyMsg }, attempt: 1, decision: { retry: true, delay: 8000 } })
+    let persisted = {}
+    try { persisted = JSON.parse(readFileSync(cooldownPath, "utf8")) } catch {}
+    assert.equal(persisted.provider_cooldowns?.inferaft, undefined)
+    const modelUntil = persisted.model_cooldowns?.["inferaft/deepseek-v4.1-flash"]?.until || 0
+    assert.ok(modelUntil - nowSec <= 65, `expected short transient cooldown, got ${modelUntil - nowSec}s`)
+  })
+
   test("openrouter daily 429 cools until next UTC midnight", async (t) => {
     const tmpDir = makeTempDir(t)
     const cooldownPath = join(tmpDir, "opencode-cooldowns.json")

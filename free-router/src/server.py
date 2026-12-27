@@ -57,10 +57,11 @@ def __getattr__(name):
 
 
 class LLMCallError(RuntimeError):
-    def __init__(self, message: str, *, status_code: int | None = None, kind: str | None = None) -> None:
+    def __init__(self, message: str, *, status_code: int | None = None, kind: str | None = None, retry_after_s: float | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.kind = kind
+        self.retry_after_s = retry_after_s
 
 
 ENV_PATH = Path.home() / ".gemini" / "config" / "free-router.env"
@@ -1236,26 +1237,12 @@ def call_opencode(
                     kind=exc.kind,
                     latency_s=max(0.0, time.monotonic() - t0),
                     input_tokens=(len(prompt) // 3) + 200,
+                    retry_after_s=exc.retry_after_s,
                 )
             oc_prov = smart_router.provider_from_label(model)
             if oc_prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and (exc.status_code == 429 or exc.kind == "rate_limit"):
                 try:
-                    low_err = str(exc).lower()
-                    if common.is_concurrency_429(low_err):
-                        quota_tracker.record_token_window_429(
-                            oc_prov,
-                            str(exc)[:120],
-                            retry_after_s=5.0,
-                            cfg=cfg,
-                        )
-                    else:
-                        quota_tracker.record_token_window_429(
-                            oc_prov,
-                            str(exc)[:120],
-                            is_daily=any(t in low_err for t in ("daily", "per day", "5m tokens", "tokens a day")),
-                            is_rolling_5h=any(t in low_err for t in ("5-hour", "5 hour", "5h", "2m tokens")),
-                            cfg=cfg,
-                        )
+                    _record_token_window_429_for_error(oc_prov, exc, cfg=cfg)
                 except Exception as exc:
                     print(f"[free-router] WARN: failed to record 429 window for {oc_prov}: {exc}", file=sys.stderr)
             errors.append(str(exc))
@@ -1752,10 +1739,18 @@ def _raise_for_http_error(exc: urllib.error.HTTPError, eff_prov: str, model: str
             kind="payload_too_large",
         ) from exc
     if exc.code == 429:
+        retry_after_s = None
+        try:
+            raw_ra = exc.headers.get("Retry-After") if exc.headers else None
+            if raw_ra:
+                retry_after_s = quota_tracker.parse_reset_duration_s(raw_ra, time.time())
+        except Exception:
+            retry_after_s = None
         raise LLMCallError(
             f"Rate limit atteint (HTTP 429) sur {model}: {body}",
             status_code=429,
             kind="rate_limit",
+            retry_after_s=retry_after_s,
         ) from exc
     if exc.code == 402:
         raise LLMCallError(
@@ -1775,6 +1770,36 @@ def _raise_for_http_error(exc: urllib.error.HTTPError, eff_prov: str, model: str
         status_code=exc.code,
         kind=kind,
     ) from exc
+
+
+def _record_token_window_429_for_error(prov: str, exc: LLMCallError, cfg: dict | None = None) -> None:
+    low_err = str(exc).lower()
+    err_txt = str(exc)[:120]
+    ra = exc.retry_after_s if (exc.retry_after_s is not None and exc.retry_after_s > 0) else None
+    if common.is_concurrency_429(low_err):
+        quota_tracker.record_token_window_429(
+            prov,
+            err_txt,
+            retry_after_s=min(15.0, max(1.0, float(ra))) if ra is not None else 5.0,
+            cfg=cfg,
+        )
+    elif common.is_transient_capacity_429(low_err):
+        quota_tracker.record_token_window_429(
+            prov,
+            err_txt,
+            retry_after_s=min(60.0, max(5.0, float(ra))) if ra is not None else 15.0,
+            is_capacity=True,
+            cfg=cfg,
+        )
+    else:
+        quota_tracker.record_token_window_429(
+            prov,
+            err_txt,
+            retry_after_s=ra,
+            is_daily=common.is_daily_quota_429(low_err),
+            is_rolling_5h=common.is_rolling_5h_429(low_err),
+            cfg=cfg,
+        )
 
 
 def _extract_usage_tokens(data: dict) -> tuple[int, int]:
@@ -2414,25 +2439,11 @@ def call_openai_http(
                     latency_s=max(0.0, time.monotonic() - t0),
                     input_tokens=int(usage_out.get("in", 0) or 0) or est_input_tokens,
                     output_tokens=int(usage_out.get("out", 0) or 0),
+                    retry_after_s=exc.retry_after_s,
                 )
             if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and (exc.status_code == 429 or exc.kind == "rate_limit"):
                 try:
-                    low_err = str(exc).lower()
-                    if common.is_concurrency_429(low_err):
-                        quota_tracker.record_token_window_429(
-                            eff_prov_name,
-                            str(exc)[:120],
-                            retry_after_s=5.0,
-                            cfg=cfg,
-                        )
-                    else:
-                        quota_tracker.record_token_window_429(
-                            eff_prov_name,
-                            str(exc)[:120],
-                            is_daily=any(t in low_err for t in ("daily", "per day", "5m tokens", "tokens a day")),
-                            is_rolling_5h=any(t in low_err for t in ("5-hour", "5 hour", "5h", "2m tokens")),
-                            cfg=cfg,
-                        )
+                    _record_token_window_429_for_error(eff_prov_name, exc, cfg=cfg)
                 except Exception as exc:
                     print(f"[free-router] WARN: failed to record 429 window for {eff_prov_name}: {exc}", file=sys.stderr)
             errors.append(str(exc))
