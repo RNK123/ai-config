@@ -8,4 +8,4 @@ Type=oneshot
 ExecStart=%h/.local/bin/ai-config-sync --quiet --skip-if-dirty
 Nice=15
 IOSchedulingClass=idle
-TimeoutStartSec=120
+TimeoutStartSec=660

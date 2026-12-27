@@ -25,6 +25,19 @@ from typing import Any
 HOME = Path.home()
 HOME_STR = str(HOME)
 REPO_DIR = Path(__file__).resolve().parent.parent
+PY_UNIT_TEST_TIMEOUT_S = 90
+NODE_UNIT_TEST_TIMEOUT_S = 45
+LEAK_SCAN_TIMEOUT_S = 30
+_GIT_HOOK_ENV_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+)
 SRC_DIR = REPO_DIR / "free-router" / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
@@ -117,10 +130,21 @@ def _skip(name: str, detail: str = "") -> CheckResult:
     return CheckResult(name, "SKIP", _redact_secrets(detail))
 
 
-def _run(cmd: list[str], *, cwd: Path | None = None, timeout: float = 300.0) -> subprocess.CompletedProcess[str]:
+def _sanitized_test_env() -> dict[str, str]:
+    """Return os.environ without Git hook repo-override vars that could pollute temp repos."""
+    return {k: v for k, v in os.environ.items() if k not in _GIT_HOOK_ENV_VARS}
+
+
+def _run(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    timeout: float = 300.0,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         cmd, cwd=str(cwd) if cwd else None, shell=False, capture_output=True,
-        text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
+        text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, env=env,
     )
 
 
@@ -160,9 +184,10 @@ def check_unit_tests(skip: bool) -> CheckResult:
     tests_dir = REPO_DIR / "tests"
     if not tests_dir.is_dir():
         return _fail(name, [f"missing tests directory: {tests_dir}"])
+    test_env = _sanitized_test_env()
     try:
         r = _run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
-                 cwd=REPO_DIR, timeout=600)
+                 cwd=REPO_DIR, timeout=PY_UNIT_TEST_TIMEOUT_S, env=test_env)
         if r.returncode != 0:
             errors.append(f"python unittest rc={r.returncode}: {_tail(r.stderr or r.stdout)}")
     except subprocess.TimeoutExpired:
@@ -174,7 +199,8 @@ def check_unit_tests(skip: bool) -> CheckResult:
         errors.append("no node tests found: tests/test_*.mjs is empty")
     else:
         try:
-            r = _run(["node", "--test", *[str(p) for p in node_tests]], cwd=REPO_DIR, timeout=300)
+            r = _run(["node", "--test", *[str(p) for p in node_tests]],
+                     cwd=REPO_DIR, timeout=NODE_UNIT_TEST_TIMEOUT_S, env=test_env)
             if r.returncode != 0:
                 errors.append(f"node --test rc={r.returncode}: {_tail(r.stderr or r.stdout)}")
         except subprocess.TimeoutExpired:
@@ -543,16 +569,23 @@ def _extract_block(text: str, start_marker: str) -> str | None:
     return text[idx:]
 
 
-def _parse_boot_sec(path: Path) -> float | None:
+def _parse_systemd_sec(path: Path, key: str) -> float | None:
     if not path.is_file():
         return None
-    m = re.search(r"^\s*OnBootSec\s*=\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|m|min|h|hr)?\s*$",
-                  _read_text(path), re.M)
+    m = re.search(
+        rf"^\s*{re.escape(key)}\s*=\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|m|min|h|hr)?\s*$",
+        _read_text(path),
+        re.M,
+    )
     if not m:
         return None
     val = float(m.group(1)); unit = (m.group(2) or "s").lower()
     mult = {"ms": 0.001, "s": 1.0, "sec": 1.0, "m": 60.0, "min": 60.0, "h": 3600.0, "hr": 3600.0}[unit]
     return val * mult
+
+
+def _parse_boot_sec(path: Path) -> float | None:
+    return _parse_systemd_sec(path, "OnBootSec")
 
 
 def check_cross_layer() -> CheckResult:
@@ -733,6 +766,36 @@ def check_cross_layer() -> CheckResult:
                 got = (agents_t.get(role) or {}).get("model") if isinstance(agents_t.get(role), dict) else None
                 if got != model:
                     errors.append(f"agent default mismatch {role}: template={got!r} routes.ts={model!r}")
+    # Push / pre-push verify / systemd TimeoutStartSec alignment & pre-push GIT_* isolation
+    export_src = req("scripts/export-sync.py")
+    sync_svc_path = REPO_DIR / "systemd/ai-config-sync.service"
+    svc_timeout = _parse_systemd_sec(sync_svc_path, "TimeoutStartSec")
+    if svc_timeout is None:
+        errors.append("systemd/ai-config-sync.service TimeoutStartSec missing/unparseable")
+    if export_src is not None:
+        m_push = re.search(r"^\s*GIT_PUSH_TIMEOUT_S\s*=\s*(\d+(?:\.\d+)?)", export_src, re.M)
+        m_pull = re.search(r"^\s*GIT_PULL_TIMEOUT_S\s*=\s*(\d+(?:\.\d+)?)", export_src, re.M)
+        if not m_push or not m_pull:
+            errors.append("scripts/export-sync.py missing GIT_PUSH_TIMEOUT_S or GIT_PULL_TIMEOUT_S")
+        else:
+            push_s = float(m_push.group(1))
+            pull_s = float(m_pull.group(1))
+            min_push_s = PY_UNIT_TEST_TIMEOUT_S + NODE_UNIT_TEST_TIMEOUT_S + 2 * LEAK_SCAN_TIMEOUT_S + 30
+            if push_s < min_push_s:
+                errors.append(
+                    f"export-sync GIT_PUSH_TIMEOUT_S={push_s:g}s < verify/pre-push budget ({min_push_s:g}s)"
+                )
+            min_svc_s = 2 * push_s + pull_s + 60
+            if svc_timeout is not None and svc_timeout < min_svc_s:
+                errors.append(
+                    f"ai-config-sync.service TimeoutStartSec={svc_timeout:g}s < push/rebase/retry budget ({min_svc_s:g}s)"
+                )
+    pre_push_src = req("git-hooks/pre-push")
+    if pre_push_src is not None:
+        idx_unset = pre_push_src.find("unset GIT_DIR")
+        idx_verify = pre_push_src.find("verify-stack.py")
+        if idx_unset < 0 or (idx_verify >= 0 and idx_unset > idx_verify):
+            errors.append("git-hooks/pre-push must unset GIT_DIR before invoking verify-stack.py")
     return _fail(name, errors) if errors else _pass(name, "cross-layer rules audit OK")
 
 
@@ -879,7 +942,7 @@ def check_leak_scan() -> CheckResult:
     if not script.is_file():
         return _fail(name, ["missing scripts/export-sync.py"])
     try:
-        proc = _run([sys.executable, str(script), "--scan-only"], cwd=REPO_DIR, timeout=60)
+        proc = _run([sys.executable, str(script), "--scan-only"], cwd=REPO_DIR, timeout=LEAK_SCAN_TIMEOUT_S, env=_sanitized_test_env())
     except subprocess.TimeoutExpired:
         return _fail(name, ["export-sync --scan-only timed out"])
     combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"

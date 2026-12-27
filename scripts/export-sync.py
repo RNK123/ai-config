@@ -113,6 +113,12 @@ MIRRORED_DIRS = (
 )
 
 
+# Git subprocess timeouts (seconds), aligned with verify-stack.py and ai-config-sync.service.
+GIT_LOCAL_TIMEOUT_S = 60
+GIT_PULL_TIMEOUT_S = 120
+GIT_PUSH_TIMEOUT_S = 240
+
+
 def lock_file_path() -> Path:
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if runtime_dir:
@@ -892,13 +898,134 @@ def scan_repo_for_leaks(live_secrets: set[str]) -> list[str]:
     return findings
 
 
-def git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(REPO_DIR), *args],
-        text=True,
-        capture_output=True,
-        check=check,
+def _default_git_timeout(args: tuple[str, ...]) -> float:
+    subcmd = args[0] if args else ""
+    if subcmd == "push":
+        return GIT_PUSH_TIMEOUT_S
+    if subcmd in ("pull", "fetch"):
+        return GIT_PULL_TIMEOUT_S
+    return GIT_LOCAL_TIMEOUT_S
+
+
+def _coerce_text(raw: str | bytes | None) -> str:
+    if raw is None:
+        return ""
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return raw
+
+
+def git(*args: str, check: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    cmd = ["git", "-C", str(REPO_DIR), *args]
+    effective_timeout = _default_git_timeout(args) if timeout is None else timeout
+    try:
+        return subprocess.run(
+            cmd,
+            text=True,
+            capture_output=True,
+            check=check,
+            timeout=effective_timeout,
+        )
+    except subprocess.TimeoutExpired as exc:
+        if check:
+            raise
+        out = _coerce_text(exc.stdout)
+        err_prefix = _coerce_text(exc.stderr).strip()
+        label = " ".join(args[:2]) if args else "command"
+        timeout_msg = f"git {label} timed out after {effective_timeout:g}s"
+        err = f"{err_prefix}\n{timeout_msg}".strip() if err_prefix else timeout_msg
+        return subprocess.CompletedProcess(cmd, returncode=124, stdout=out, stderr=err)
+
+
+def _unpushed_commit_count() -> int:
+    """Return count of local commits ahead of upstream (or origin/<branch>), or 0 if none/untracked."""
+    if not (REPO_DIR / ".git").exists():
+        return 0
+    upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False)
+    if upstream.returncode == 0 and upstream.stdout.strip():
+        ref = upstream.stdout.strip()
+    else:
+        branch_res = git("rev-parse", "--abbrev-ref", "HEAD", check=False)
+        branch = branch_res.stdout.strip() if branch_res.returncode == 0 else ""
+        if not branch or branch == "HEAD":
+            return 0
+        ref = f"origin/{branch}"
+        verify = git("rev-parse", "--verify", "--quiet", ref, check=False)
+        if verify.returncode != 0:
+            return 0
+    cnt_res = git("rev-list", "--count", f"{ref}..HEAD", check=False)
+    if cnt_res.returncode != 0:
+        return 0
+    try:
+        return max(0, int(cnt_res.stdout.strip() or "0"))
+    except ValueError:
+        return 0
+
+
+def _is_non_rebaseable_push_failure(res: subprocess.CompletedProcess[str]) -> bool:
+    """Return True if retrying via pull --rebase cannot fix the push failure (timeout or local hook fail)."""
+    if res.returncode == 124:
+        return True
+    combined = f"{res.stderr or ''}\n{res.stdout or ''}"
+    return any(
+        marker in combined
+        for marker in (
+            "[pre-push]",
+            "pre-push hook declined",
+            "ABORT: Potential secret/PII leak",
+        )
     )
+
+
+def _push_origin_head(live_secrets: set[str]) -> int:
+    """Push HEAD to origin (never force-push); rebase once only on remote rejection."""
+    push_res = git("push", "origin", "HEAD", check=False)
+    if push_res.returncode == 0:
+        return 0
+    if _is_non_rebaseable_push_failure(push_res):
+        print(
+            f"[ERROR] git push failed (not rebasing; commit preserved locally for next sync):\n"
+            f"{push_res.stderr or push_res.stdout}",
+            file=sys.stderr,
+        )
+        return push_res.returncode
+
+    branch = git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
+    if not branch or branch == "HEAD":
+        print(
+            f"[ERROR] git push failed on detached HEAD; refusing automatic rebase:\n"
+            f"{push_res.stderr or push_res.stdout}",
+            file=sys.stderr,
+        )
+        return push_res.returncode
+
+    was_rebasing = _rebase_in_progress()
+    pull_res = git("pull", "--rebase", "origin", branch, check=False)
+    if pull_res.returncode != 0:
+        aborted_note = ""
+        if not was_rebasing and _rebase_in_progress():
+            git("rebase", "--abort", check=False)
+            aborted_note = " (aborted rebase)"
+        print(
+            f"[ERROR] git pull --rebase origin {branch} failed{aborted_note}:\n"
+            f"{pull_res.stderr or pull_res.stdout}",
+            file=sys.stderr,
+        )
+        return pull_res.returncode
+
+    rebase_findings = scan_repo_for_leaks(live_secrets)
+    if rebase_findings:
+        _print_leak_abort(rebase_findings, stage="post-rebase repository scan; push aborted")
+        return 2
+
+    push_res = git("push", "origin", "HEAD", check=False)
+    if push_res.returncode != 0:
+        print(
+            f"[ERROR] git push failed after rebase:\n{push_res.stderr or push_res.stdout}",
+            file=sys.stderr,
+        )
+        return push_res.returncode
+    return 0
 
 
 def _unquote_git_path(raw: str) -> str:
@@ -1040,6 +1167,7 @@ def main() -> int:
             return 2
         if args.dry_run:
             changes = compute_dry_run_changes(plan)
+            unpushed = _unpushed_commit_count()
             print(f"[DRY-RUN] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
             if not changes:
                 print("[DRY-RUN] 0 live-vs-repo changes (clean parity).")
@@ -1047,6 +1175,8 @@ def main() -> int:
                 print(f"[DRY-RUN] {len(changes)} planned file change(s):")
                 for line in changes:
                     print(f"  {line}")
+            if unpushed > 0:
+                print(f"[DRY-RUN] {unpushed} unpushed local commit(s) pending push to origin.")
             return 0
         block_reason = _git_preflight_block_reason(allow_dirty=args.allow_dirty)
         if block_reason:
@@ -1065,8 +1195,23 @@ def main() -> int:
         git("add", "-A")
         staged = git("diff", "--cached", "--name-only").stdout.splitlines()
         if not staged:
+            remotes = git("remote").stdout.splitlines() if (REPO_DIR / ".git").exists() else []
+            unpushed = _unpushed_commit_count() if "origin" in remotes else 0
+            if unpushed > 0 and not args.no_push:
+                rc = _push_origin_head(live_secrets)
+                if rc != 0:
+                    return rc
+                if not args.quiet:
+                    print(f"[OK] Pushed {unpushed} pending local commit(s) to origin (0 new file changes).")
+                return 0
             if not args.quiet:
-                print("[OK] ai-config already up to date (0 changes).")
+                if unpushed > 0 and args.no_push:
+                    print(
+                        f"[OK] ai-config already up to date (0 changes; "
+                        f"{unpushed} unpushed local commit(s) skipped due to --no-push)."
+                    )
+                else:
+                    print("[OK] ai-config already up to date (0 changes).")
             return 0
 
         msg = args.message or summarize_changes([f"M  {p}" for p in staged])
@@ -1085,44 +1230,9 @@ def main() -> int:
             print(f"[WARN] Committed locally ({msg}), but no 'origin' remote configured yet.")
             return 0
 
-        # Push cleanly (never force-push)
-        push_res = git("push", "origin", "HEAD", check=False)
-        if push_res.returncode != 0:
-            branch = git("rev-parse", "--abbrev-ref", "HEAD", check=False).stdout.strip()
-            if not branch or branch == "HEAD":
-                print(
-                    f"[ERROR] git push failed on detached HEAD; refusing automatic rebase:\n"
-                    f"{push_res.stderr or push_res.stdout}",
-                    file=sys.stderr,
-                )
-                return push_res.returncode
-
-            was_rebasing = _rebase_in_progress()
-            pull_res = git("pull", "--rebase", "origin", branch, check=False)
-            if pull_res.returncode != 0:
-                aborted_note = ""
-                if not was_rebasing and _rebase_in_progress():
-                    git("rebase", "--abort", check=False)
-                    aborted_note = " (aborted rebase)"
-                print(
-                    f"[ERROR] git pull --rebase origin {branch} failed{aborted_note}:\n"
-                    f"{pull_res.stderr or pull_res.stdout}",
-                    file=sys.stderr,
-                )
-                return pull_res.returncode
-
-            rebase_findings = scan_repo_for_leaks(live_secrets)
-            if rebase_findings:
-                _print_leak_abort(rebase_findings, stage="post-rebase repository scan; push aborted")
-                return 2
-
-            push_res = git("push", "origin", "HEAD", check=False)
-            if push_res.returncode != 0:
-                print(
-                    f"[ERROR] git push failed after rebase:\n{push_res.stderr or push_res.stdout}",
-                    file=sys.stderr,
-                )
-                return push_res.returncode
+        rc = _push_origin_head(live_secrets)
+        if rc != 0:
+            return rc
 
         if not args.quiet:
             print(f"[OK] Synced & pushed to origin: {msg} ({len(staged)} file(s))")
