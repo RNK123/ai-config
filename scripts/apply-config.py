@@ -54,11 +54,11 @@ DEVTOOL_RELEASES: dict[str, tuple[str, str]] = {
         "zip",
     ),
     "sccache": (
-        "https://github.com/mozilla/sccache/releases/download/v0.22.0/sccache-v0.22.0-x86_64-unknown-linux-musl.tar.gz",
+        "https://github.com/mozilla/sccache/releases/download/v0.23.0/sccache-v0.23.0-x86_64-unknown-linux-musl.tar.gz",
         "tar.gz",
     ),
     "mold": (
-        "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz",
+        "https://github.com/rui314/mold/releases/download/v3.1.0/mold-3.1.0-x86_64-linux.tar.gz",
         "mold",
     ),
     "blood-browser": (
@@ -583,6 +583,10 @@ DEVTOOL_SHA256: dict[str, str] = {
     "bfd": "24678737810d733349fb859d10bc9365d0c903a0b89f4a674df3fc1b7a86306d",
     "bjq": "8757312032b4f1be78102a0773683cab7369937d70bacd451622c1c1d7fa939e",
     "bdu": "f71f66a55a413dc58d6f110ac93d5b9003d0582fa21769a921f28d7a392589b9",
+    "rtk": "de84bd34266d0bcf78b7a33c94e603611ad29df3eacf8cc24cec411466d141c9",
+    "ast-grep": "d45e3e09868fe7feda84a8d3ea507529c651b5a251e4a39b628a4030180b02e1",
+    "sccache": "14a7dbbc66390341a5107c442d01e2c79b384d9730eaa5e480c7fbb75133fecb",
+    "mold": "9254744b9abdc64614d3a1fdd9b651344f5e41d2519e1a17dc41ff65a37bd76d",
 }
 _GH_RELEASE_RE = re.compile(
     r"^https://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)$"
