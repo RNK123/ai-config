@@ -1607,6 +1607,14 @@
       border: 1px solid var(--bd-2);
       font-size: 12px;
       color: var(--tx-2);
+      transition: border-color 0.12s ease, color 0.12s ease, background 0.12s ease;
+    }
+    .unconf-chip.has-tip { cursor: help; }
+    .unconf-chip.has-tip:hover, .unconf-chip.has-tip:focus-visible {
+      border-color: var(--bd-1);
+      color: var(--tx-1);
+      background: var(--bg-3, var(--bg-2));
+      outline: none;
     }
 
     .footer-bar {
@@ -3296,12 +3304,20 @@ function renderUnconfiguredPanel(unconfigured) {
       <div class="unconf-group">
         <div class="sys-k">${esc(g.label)} (${g.items.length})</div>
         <div class="unconf-chips">
-          ${g.items.map((p) => `
-            <span class="unconf-chip">
+          ${g.items.map((p) => {
+            const tip = p.note || p.budget_note || "";
+            return `
+            <span class="unconf-chip${tip ? " has-tip" : ""}"${tip ? `
+              data-tip-title="${esc(p.name)}"
+              data-tip-badge="${esc(p.tier_label || "")}"
+              data-tip-accent="${safeCssColor(p.accent, "#94a3b8")}"
+              data-tip="${esc(tip)}"
+              tabindex="0"
+              aria-label="${esc(p.name)} — ${esc(tip)}"` : ""}>
               <span class="dot dot-sm" style="background:${safeCssColor(p.accent, "#94a3b8")}"></span>
               <span>${esc(p.name)}</span>
-            </span>
-          `).join("")}
+            </span>`;
+          }).join("")}
         </div>
       </div>
     `).join("");
@@ -4114,6 +4130,13 @@ function bindEvents(snap) {
       }
     });
   });
+  rootEl.querySelectorAll(".unconf-chip[data-tip]").forEach((chip) => {
+    chip.addEventListener("mouseenter", (e) => showChipTooltip(chip, e));
+    chip.addEventListener("mousemove", (e) => positionTooltip(e.clientX, e.clientY));
+    chip.addEventListener("mouseleave", hideTooltip);
+    chip.addEventListener("focus", () => showChipTooltip(chip, null));
+    chip.addEventListener("blur", hideTooltip);
+  });
 }
 
 function highlightChartDay(dayIso) {
@@ -4159,6 +4182,29 @@ function showDayTooltip(e, rawDay, todayIso, provMap) {
   `;
   tooltipEl.classList.add("show");
   positionTooltip(e.clientX, e.clientY);
+}
+
+function showChipTooltip(chip, e) {
+  const title = chip?.dataset?.tipTitle || "";
+  const badge = chip?.dataset?.tipBadge || "";
+  const accent = safeCssColor(chip?.dataset?.tipAccent, "#94a3b8");
+  const tip = chip?.dataset?.tip || "";
+  if (!tip) return;
+  tooltipEl.innerHTML = `
+    <div class="tt-title" style="display:flex;align-items:center;gap:7px;">
+      <span class="dot dot-sm" style="background:${accent}"></span>
+      <span>${esc(title)}</span>
+      ${badge ? `<span class="tier-tag" style="margin-left:auto;">${esc(badge)}</span>` : ""}
+    </div>
+    <div style="color:var(--tx-2);line-height:1.45;">${esc(tip)}</div>
+  `;
+  tooltipEl.classList.add("show");
+  if (e === null) {
+    const r = chip.getBoundingClientRect();
+    positionTooltip(r.left + r.width / 2, r.top - 2);
+  } else {
+    positionTooltip(e.clientX, e.clientY);
+  }
 }
 
 function positionTooltip(x, y) {

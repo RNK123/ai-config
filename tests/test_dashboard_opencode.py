@@ -1719,6 +1719,25 @@ class DashboardHardeningTests(unittest.TestCase):
             ["#fff", "#38bdf8", "rgba(1, 2, 3, 0.5)", "var(--src-ag)", "#fallback", "#fallback", "#fallback"],
         )
 
+    def test_provider_meta_free_vs_paid_and_chip_tooltips(self) -> None:
+        meta = dash.PROVIDER_META
+        for paid_prov in ("cerebras", "sambanova", "ollama-cloud", "ovhcloud", "huggingface"):
+            self.assertIn(paid_prov, meta)
+            self.assertEqual(meta[paid_prov]["tier"], "paid", paid_prov)
+        for free_prov in ("amd-radeon", "cloudflare", "cohere", "llm7", "mistral", "modelscope"):
+            self.assertIn(free_prov, meta)
+            self.assertEqual(meta[free_prov]["tier"], "free", free_prov)
+        self.assertEqual(meta["openrouter_paid"]["tier"], "paid_cap")
+        self.assertNotIn("github-models", meta)
+        self.assertIn("github-models", dash.RETIRED_PROVIDERS)
+        for pid, entry in meta.items():
+            self.assertTrue(str(entry.get("note") or "").strip(), f"missing tooltip note for {pid}")
+
+        html = (REPO_ROOT / "antigravity/plugins/free-router-dashboard/ui/app.html").read_text(encoding="utf-8")
+        self.assertIn("function showChipTooltip(", html)
+        self.assertIn(".unconf-chip[data-tip]", html)
+        self.assertIn("data-tip-title=", html)
+
 
 if __name__ == "__main__":
     unittest.main()

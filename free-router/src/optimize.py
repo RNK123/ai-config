@@ -502,7 +502,7 @@ def _build_model_metadata(
     return meta
 
 
-_CAPPED_RPM_EXPLICIT = {"apinex", "routeway", "cheapllm", "gemini", "requesty", "mistral", "vercel", "ollama-cloud"}
+_CAPPED_RPM_EXPLICIT = {"apinex", "routeway", "cheapllm", "gemini", "requesty", "mistral", "vercel"}
 CAPPED_RPM_PROVIDERS = set(common.CAPPED_RPM_PROVIDERS) | _CAPPED_RPM_EXPLICIT
 # Derive high-RPM set from all known providers excluding capped ones (backward compatible).
 HIGH_RPM_PROVIDERS = set(getattr(common, "PROVIDER_POLICIES", {}).keys()) - CAPPED_RPM_PROVIDERS

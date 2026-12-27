@@ -50,7 +50,9 @@ class TestProviderPolicyRegistry(unittest.TestCase):
             "requesty": ("zero_price", "utc_midnight", 2),
             "mistral": ("all", "utc_midnight", 1),
             "vercel": ("credit_pool", "rolling_30d", 2),
-            "ollama-cloud": ("all", "monthly", 1),
+            "cohere": ("all", "monthly", None),
+            "cloudflare": ("all", "utc_midnight", None),
+            "modelscope": ("all", "utc_midnight", 2),
         }
         for prov, (fmode, rpol, conc) in expected.items():
             pol = policy.get_provider_policy(prov)
@@ -58,7 +60,12 @@ class TestProviderPolicyRegistry(unittest.TestCase):
             self.assertEqual(pol.get("reset_policy"), rpol, prov)
             self.assertEqual(pol.get("concurrency"), conc, prov)
             self.assertTrue(policy.is_auto_managed_provider(prov), prov)
-        self.assertFalse(policy.is_auto_managed_provider("openrouter_paid"))
+        for prov in ("ollama-cloud", "cerebras", "sambanova", "huggingface", "ovhcloud", "openrouter_paid"):
+            pol = policy.get_provider_policy(prov)
+            self.assertEqual(pol.get("free_mode"), "paid", prov)
+            self.assertFalse(policy.is_auto_managed_provider(prov), prov)
+        self.assertNotIn("github-models", policy.PROVIDER_POLICIES)
+        self.assertNotIn("github-models", policy.FREE_TIER_PROVIDERS)
 
     def test_normalize_catalog_model_id(self) -> None:
         self.assertEqual(policy.normalize_catalog_model_id("gemini", "models/gemini-2.5-flash"), "gemini-2.5-flash")
@@ -114,8 +121,9 @@ class TestProviderPolicyRegistry(unittest.TestCase):
             }
         }
         managed = policy.get_managed_free_providers(oc)
-        for p in ("nvidia", "gemini", "requesty", "mistral", "vercel", "ollama-cloud", "my-local", "custom-free"):
+        for p in ("nvidia", "gemini", "requesty", "mistral", "vercel", "my-local", "custom-free"):
             self.assertIn(p, managed)
+        self.assertNotIn("ollama-cloud", managed)
         self.assertNotIn("openrouter_paid", managed)
         self.assertNotIn("artificial-analysis", managed)
 

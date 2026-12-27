@@ -37,7 +37,7 @@ except Exception:  # pragma: no cover
 # Cost tiers (lower = preferred first for automatic routing)
 TIER_FREE = 0          # $0 free API pools (tokenlab, infron:free, apinex/free, groq, openrouter:free, routeway:free, cheapllm, opencode zen)
 TIER_LOCAL = 1         # Local zero-cost servers (ollama, lmstudio, localhost custom)
-TIER_FREE_TIER = 2     # Providers with generous free tiers (gemini, cerebras, nvidia, sambanova, mistral, huggingface, github-models)
+TIER_FREE_TIER = 2     # Providers with generous free tiers (gemini, nvidia, mistral, cloudflare, cohere, modelscope, amd-radeon, llm7)
 TIER_SUBSCRIPTION = 3  # Flat-rate subscriptions (opencode-go Eco/Pro)
 TIER_BUDGET = 4        # Low-cost direct APIs & user custom providers (deepseek, moonshot, zai, custom)
 TIER_PAID = 5          # Pay-per-token major APIs (openai, anthropic, xai, together, fireworks, perplexity, openrouter paid)
@@ -300,7 +300,7 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         base_url="https://api.cerebras.ai/v1",
         env_vars=("CEREBRAS_API_KEY",),
         aliases=("cerebras", "api.cerebras.ai"),
-        cost_tier=TIER_FREE_TIER,
+        cost_tier=TIER_PAID,
         default_rpm=15,
         max_registered_models=6,
         fallback_models=(
@@ -330,7 +330,7 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         base_url="https://api.sambanova.ai/v1",
         env_vars=("SAMBANOVA_API_KEY",),
         aliases=("sambanova", "api.sambanova.ai"),
-        cost_tier=TIER_FREE_TIER,
+        cost_tier=TIER_PAID,
         default_rpm=10,
         max_registered_models=6,
         fallback_models=(
@@ -379,7 +379,7 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         base_url="https://ollama.com/v1",
         env_vars=("OLLAMA_API_KEY", "OLLAMA_CLOUD_API_KEY"),
         aliases=("ollama-cloud", "ollama.com"),
-        cost_tier=TIER_FREE_TIER,
+        cost_tier=TIER_PAID,
         default_rpm=10,
         max_registered_models=8,
     ),
@@ -389,27 +389,12 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         base_url="https://router.huggingface.co/v1",
         env_vars=("HUGGINGFACE_API_KEY", "HF_TOKEN", "HUGGINGFACE_TOKEN"),
         aliases=("huggingface", "hf", "router.huggingface.co"),
-        cost_tier=TIER_FREE_TIER,
+        cost_tier=TIER_PAID,
         default_rpm=10,
         max_registered_models=6,
         fallback_models=(
             {"id": "Qwen/Qwen3-Coder-480B-A35B-Instruct", "name": "Qwen 3 Coder 480B (HF)", "ctx": 262_144, "vision": False},
             {"id": "deepseek-ai/DeepSeek-V3.2", "name": "DeepSeek V3.2 (HF)", "ctx": 131_072, "vision": False},
-        ),
-    ),
-    "github-models": ProviderSpec(
-        id="github-models",
-        name="GitHub Models",
-        base_url="https://models.inference.ai.azure.com",
-        env_vars=("GITHUB_MODELS_TOKEN",),
-        aliases=("github-models", "models.inference.ai.azure.com"),
-        cost_tier=TIER_FREE_TIER,
-        default_rpm=10,
-        max_registered_models=6,
-        fallback_models=(
-            {"id": "gpt-4.1", "name": "GPT-4.1 (GitHub Models)", "ctx": 1_000_000, "vision": True},
-            {"id": "gpt-4.1-mini", "name": "GPT-4.1 Mini (GitHub Models)", "ctx": 1_000_000, "vision": True},
-            {"id": "DeepSeek-V3-0324", "name": "DeepSeek V3 (GitHub Models)", "ctx": 131_072, "vision": False},
         ),
     ),
     # --- Budget direct APIs ---
