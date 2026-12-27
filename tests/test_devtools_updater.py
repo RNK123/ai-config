@@ -495,6 +495,32 @@ class PinSyncAndApplyUpgradeTests(unittest.TestCase):
                 self.assertEqual(live_uq.read_bytes(), b"NEW_UQ_BYTES")
                 self.assertEqual((home / ".local/bin/uq.prev").read_bytes(), b"OLD_UQ_BYTES")
 
+    def test_export_sync_scan_only_does_not_deadlock_under_sync_lock(self) -> None:
+        import fcntl
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td:
+            lock_file = Path(td) / "ai-config-sync.lock"
+            fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                env = {**os.environ, "XDG_RUNTIME_DIR": td}
+                res = subprocess.run(
+                    [sys.executable, str(SCRIPTS_DIR / "export-sync.py"), "--scan-only", "--quiet"],
+                    cwd=REPO_ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1009,58 +1009,58 @@ def main() -> int:
     parser.add_argument("-m", "--message", help="Custom git commit message")
     args = parser.parse_args()
 
+    # --scan-only is strictly read-only and may be invoked from git-hooks/pre-push
+    # while a parent sync/updater process already holds ai-config-sync.lock (LOCK_EX).
+    if args.scan_only:
+        live_secrets = collect_live_secrets()
+        findings = scan_repo_for_leaks(live_secrets)
+        if findings:
+            _print_leak_abort(findings, stage="full repository scan")
+            return 2
+        if not args.quiet:
+            print(f"[OK] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
+        return 0
+
     lock_path = lock_file_path()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
 
-        if not args.scan_only:
-            with _acquire_shared_maintenance_lock() as _mlf:
-                live_secrets = collect_live_secrets()
-                plan = build_export_plan()
-            pre_findings = scan_plan_for_leaks(plan, live_secrets)
-            if pre_findings:
-                _print_leak_abort(pre_findings, stage="pre-write in-memory scan; repo untouched")
-                return 2
-            repo_findings = scan_repo_for_leaks(live_secrets)
-            if repo_findings:
-                _print_leak_abort(repo_findings, stage="pre-write repository scan; repo untouched")
-                return 2
-            if args.dry_run:
-                changes = compute_dry_run_changes(plan)
-                print(f"[DRY-RUN] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
-                if not changes:
-                    print("[DRY-RUN] 0 live-vs-repo changes (clean parity).")
-                else:
-                    print(f"[DRY-RUN] {len(changes)} planned file change(s):")
-                    for line in changes:
-                        print(f"  {line}")
-                return 0
-            block_reason = _git_preflight_block_reason(allow_dirty=args.allow_dirty)
-            if block_reason:
-                level = "SKIP" if args.skip_if_dirty else "ABORT"
-                print(
-                    f"[{level}] ai-config-sync refused to modify repo: {block_reason}.",
-                    file=sys.stderr,
-                )
-                return 0 if args.skip_if_dirty else 3
-            apply_export_plan(plan)
-            post_findings = scan_repo_for_leaks(live_secrets)
-            if post_findings:
-                _print_leak_abort(post_findings, stage="post-write repository scan; nothing staged or committed")
-                return 2
-        else:
+        with _acquire_shared_maintenance_lock() as _mlf:
             live_secrets = collect_live_secrets()
-
-        if args.scan_only:
-            findings = scan_repo_for_leaks(live_secrets)
-            if findings:
-                _print_leak_abort(findings, stage="full repository scan")
-                return 2
-            if not args.quiet:
-                print(f"[OK] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
+            plan = build_export_plan()
+        pre_findings = scan_plan_for_leaks(plan, live_secrets)
+        if pre_findings:
+            _print_leak_abort(pre_findings, stage="pre-write in-memory scan; repo untouched")
+            return 2
+        repo_findings = scan_repo_for_leaks(live_secrets)
+        if repo_findings:
+            _print_leak_abort(repo_findings, stage="pre-write repository scan; repo untouched")
+            return 2
+        if args.dry_run:
+            changes = compute_dry_run_changes(plan)
+            print(f"[DRY-RUN] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
+            if not changes:
+                print("[DRY-RUN] 0 live-vs-repo changes (clean parity).")
+            else:
+                print(f"[DRY-RUN] {len(changes)} planned file change(s):")
+                for line in changes:
+                    print(f"  {line}")
             return 0
+        block_reason = _git_preflight_block_reason(allow_dirty=args.allow_dirty)
+        if block_reason:
+            level = "SKIP" if args.skip_if_dirty else "ABORT"
+            print(
+                f"[{level}] ai-config-sync refused to modify repo: {block_reason}.",
+                file=sys.stderr,
+            )
+            return 0 if args.skip_if_dirty else 3
+        apply_export_plan(plan)
+        post_findings = scan_repo_for_leaks(live_secrets)
+        if post_findings:
+            _print_leak_abort(post_findings, stage="post-write repository scan; nothing staged or committed")
+            return 2
 
         git("add", "-A")
         staged = git("diff", "--cached", "--name-only").stdout.splitlines()
