@@ -17,6 +17,7 @@ database (`~/.local/share/opencode/opencode.db`, override with
 from __future__ import annotations
 
 import contextlib
+import copy
 import datetime as _dt
 import json
 import os
@@ -43,6 +44,11 @@ APP_MIME = "text/html;profile=mcp-app"
 _CACHE_LOCK = threading.Lock()
 _TIMERS_LOCK = threading.Lock()
 _MODULES_LOCK = threading.Lock()
+_SNAPSHOT_LOCK = threading.Lock()
+_PRICING_MODULE_UNLOADED = object()
+_PRICING_MODULE_CACHE: Any = _PRICING_MODULE_UNLOADED
+_SNAPSHOT_CACHE: tuple[float, dict[str, Any]] | None = None
+_SNAPSHOT_CACHE_TTL_S = 2.0
 _SDK_CACHE: tuple[tuple[int, int], str] | None = None
 _OPENCODE_USAGE_CACHE: tuple[tuple[Any, ...], dict[str, Any]] | None = None
 _OPENCODE_USAGE_FAIL_CACHE: tuple[tuple[Any, ...], float, str] | None = None
@@ -477,6 +483,8 @@ def _validate_env_file_path(
     raw_path = Path(raw).expanduser()
     if ".." in raw_path.parts:
         raise ValueError(f"Invalid {env_name} override: path traversal rejected")
+    if raw_path.is_symlink():
+        raise ValueError(f'Invalid {env_name} override: symlink rejected')
     resolved = raw_path.resolve(strict=False)
     resolved_str = str(resolved)
     for prefix in _FORBIDDEN_ENV_PREFIXES:
@@ -1309,21 +1317,51 @@ def _load_modules() -> tuple[Any, Any, Any, Any, Any, Any]:
         return _MODULES_CACHE
 
 
+def _load_pricing_module() -> Any:
+    global _PRICING_MODULE_CACHE
+    with _MODULES_LOCK:
+        if _PRICING_MODULE_CACHE is not _PRICING_MODULE_UNLOADED:
+            return _PRICING_MODULE_CACHE
+        ds_pricing: Any = None
+        try:
+            _pricing_src = PLUGIN_ROOT.parents[2] / "free-router" / "src"
+            if not (FREE_ROUTER_DIR / "pricing.py").is_file() and _pricing_src.is_dir():
+                _ps = str(_pricing_src)
+                if _ps not in sys.path:
+                    sys.path.append(_ps)
+            import pricing as _pricing_mod
+
+            ds_pricing = _pricing_mod
+        except Exception:
+            ds_pricing = None
+        _PRICING_MODULE_CACHE = ds_pricing
+        return _PRICING_MODULE_CACHE
+
+
+def _invalidate_snapshot_cache() -> None:
+    global _SNAPSHOT_CACHE
+    with _SNAPSHOT_LOCK:
+        _SNAPSHOT_CACHE = None
+
+
+def _get_cached_app_snapshot() -> dict[str, Any]:
+    global _SNAPSHOT_CACHE
+    mono_now = time.monotonic()
+    with _SNAPSHOT_LOCK:
+        if _SNAPSHOT_CACHE is not None and mono_now - _SNAPSHOT_CACHE[0] < _SNAPSHOT_CACHE_TTL_S:
+            return copy.deepcopy(_SNAPSHOT_CACHE[1])
+    snap = build_dashboard_snapshot(refresh_quota=False)
+    with _SNAPSHOT_LOCK:
+        _SNAPSHOT_CACHE = (time.monotonic(), copy.deepcopy(snap))
+    return snap
+
+
 def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     """Assemble a complete, secret-free dashboard snapshot from free-router."""
     now = time.time()
     warnings: list[str] = []
     
-    ds_pricing = None
-    try:
-        _pricing_src = PLUGIN_ROOT.parents[2] / "free-router" / "src"
-        if not (FREE_ROUTER_DIR / "pricing.py").is_file() and _pricing_src.is_dir():
-            _ps = str(_pricing_src)
-            if _ps not in sys.path:
-                sys.path.append(_ps)
-        import pricing as ds_pricing
-    except Exception:
-        ds_pricing = None
+    ds_pricing = _load_pricing_module()
     ds_server, ds_router, ds_quota, ds_optimize, ds_oc_catalog, ds_common = _load_modules()
 
     cfg = ds_server.load_config()
@@ -2246,6 +2284,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(args, dict):
             args = {}
         if name == "open_free_router_dashboard":
+            _invalidate_snapshot_cache()
             refresh = bool(args.get("refresh", False))
             snap = build_dashboard_snapshot(refresh_quota=refresh)
             if args.get("provider"):
@@ -2261,13 +2300,18 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
                 "isError": False,
             }
         if name == "app_get_snapshot":
-            snap = build_dashboard_snapshot(refresh_quota=bool(args.get("refresh", False)))
+            if bool(args.get("refresh", False)):
+                _invalidate_snapshot_cache()
+                snap = build_dashboard_snapshot(refresh_quota=True)
+            else:
+                snap = _get_cached_app_snapshot()
             return {
                 "content": [{"type": "text", "text": "Snapshot updated."}],
                 "structuredContent": snap,
                 "isError": False,
             }
         if name == "app_refresh_quotas":
+            _invalidate_snapshot_cache()
             snap = build_dashboard_snapshot(refresh_quota=True)
             return {
                 "content": [{"type": "text", "text": "Live quotas refreshed."}],
@@ -2277,6 +2321,7 @@ def handle_tool_call(name: str, args: dict[str, Any]) -> dict[str, Any]:
         if name == "app_reset_cooldowns":
             _, ds_router, _, _, _, _ = _load_modules()
             ds_router.reset_cooldowns()
+            _invalidate_snapshot_cache()
             snap = build_dashboard_snapshot(refresh_quota=False)
             return {
                 "content": [{"type": "text", "text": "Cooldowns cleared."}],

@@ -1768,6 +1768,7 @@ const state = {
   busyRefresh: false,
   busyReset: false,
   lastClientSyncMs: 0,
+  renderedSnapSig: "",
   initialApplied: false,
   pendingRender: false,
   cdRefreshScheduled: false,
@@ -2239,6 +2240,7 @@ function flushPendingRender() {
     }
     const restoreId = document.activeElement?.id || "";
     state.pendingRender = false;
+    state.renderedSnapSig = snapshotDataSignature(state.snap);
     render();
     if (restoreId) {
       const nextEl = document.getElementById(restoreId);
@@ -2293,7 +2295,7 @@ function renderTopbar(snap) {
             <span>·</span>
             <span>${fmtInt(sum.configured_providers || 0)} APIs configurées</span>
             <span>·</span>
-            <span>synchro <span data-ago-ts="${esc(snap.snapshot_ts || 0)}">${esc(fmtAgo(snap.snapshot_ts))}</span></span>
+            <span>synchro <span id="sync-ago-ts" data-ago-ts="${esc(snap.snapshot_ts || 0)}">${esc(fmtAgo(snap.snapshot_ts))}</span></span>
           </div>
         </div>
       </div>
@@ -4251,8 +4253,24 @@ document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") flushPendingRender();
 });
 
+function snapshotDataSignature(snap) {
+  if (!snap || typeof snap !== "object") return "";
+  try {
+    return JSON.stringify(snap, (key, value) => {
+      if (key === "snapshot_ts" || key === "generated_at" || key === "collected_at") return undefined;
+      return value;
+    });
+  } catch {
+    return "";
+  }
+}
+
 function applySnapshot(snap, { fromBackground = false } = {}) {
   if (!snap || typeof snap !== "object") return;
+  const hadError = Boolean(state.error || state.netError);
+  const nextSig = snapshotDataSignature(snap);
+  const hasActiveCooldowns =
+    Array.isArray(snap.cooldowns) && snap.cooldowns.some((c) => Number(c?.remaining_s || 0) > 0);
   state.snap = snap;
   state.error = "";
   state.netError = "";
@@ -4269,12 +4287,31 @@ function applySnapshot(snap, { fromBackground = false } = {}) {
     }
   }
 
+  if (
+    fromBackground &&
+    !hadError &&
+    !state.pendingRender &&
+    state.renderedSnapSig &&
+    nextSig &&
+    nextSig === state.renderedSnapSig &&
+    !hasActiveCooldowns
+  ) {
+    const syncAgoEl = document.getElementById("sync-ago-ts");
+    if (syncAgoEl) {
+      syncAgoEl.dataset.agoTs = String(snap.snapshot_ts || 0);
+      syncAgoEl.textContent = fmtAgo(snap.snapshot_ts);
+    }
+    updateStaleSyncBadge();
+    return;
+  }
+
   if (fromBackground && isUserEditingControl()) {
     state.pendingRender = true;
     updateStaleSyncBadge();
     return;
   }
   state.pendingRender = false;
+  state.renderedSnapSig = nextSig;
   render();
 }
 

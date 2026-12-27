@@ -1738,6 +1738,112 @@ class DashboardHardeningTests(unittest.TestCase):
         self.assertIn(".unconf-chip[data-tip]", html)
         self.assertIn("data-tip-title=", html)
 
+    def test_validate_env_file_path_rejects_symlinks(self):
+        real_db = self.tmp / "real.db"
+        real_db.write_text("", encoding="utf-8")
+        link_db = self.tmp / "link.db"
+        link_db.symlink_to(real_db)
+        self.assertEqual(
+            dash._validate_env_file_path(str(real_db), env_name="OPENCODE_DB_PATH", allowed_suffixes=(".db",)),
+            real_db.resolve(),
+        )
+        with self.assertRaises(ValueError):
+            dash._validate_env_file_path(str(link_db), env_name="OPENCODE_DB_PATH", allowed_suffixes=(".db",))
+
+    def test_pricing_module_cache_and_app_get_snapshot_ttl(self):
+        orig_pricing_cache = dash._PRICING_MODULE_CACHE
+        orig_snapshot_cache = dash._SNAPSHOT_CACHE
+        try:
+            # Pricing module: second load must be served from cache (no is_file).
+            dash._PRICING_MODULE_CACHE = dash._PRICING_MODULE_UNLOADED
+            first_pricing = dash._load_pricing_module()
+
+            def _raise_on_is_file(*_args, **_kwargs):
+                raise AssertionError("Path.is_file called despite pricing cache hit")
+
+            with mock.patch.object(Path, "is_file", side_effect=_raise_on_is_file):
+                second_pricing = dash._load_pricing_module()
+            self.assertIs(first_pricing, second_pricing)
+
+            # App snapshot TTL cache + deep-copy isolation + invalidation.
+            dash._SNAPSHOT_CACHE = None
+            build_calls: list[bool] = []
+
+            def _fake_build(*_args, refresh_quota=False, **_kwargs):
+                build_calls.append(bool(refresh_quota))
+                n = len(build_calls)
+                return {
+                    "snapshot_ts": float(n),
+                    "summary": {"requests_today": n},
+                    "providers": [],
+                }
+
+            with mock.patch.object(dash, "build_dashboard_snapshot", side_effect=_fake_build):
+                result1 = dash.handle_tool_call("app_get_snapshot", {"refresh": False})
+                snap1 = result1["structuredContent"]
+                self.assertEqual(len(build_calls), 1)
+                self.assertEqual(build_calls, [False])
+                # Mutating the miss-returned snapshot must not pollute the cache.
+                snap1["summary"]["requests_today"] = 999999
+                snap1["mutated"] = True
+
+                result2 = dash.handle_tool_call("app_get_snapshot", {"refresh": False})
+                snap2 = result2["structuredContent"]
+                self.assertEqual(len(build_calls), 1)  # cache hit, no rebuild
+                self.assertEqual(snap2["summary"]["requests_today"], 1)
+                self.assertNotIn("mutated", snap2)
+                # Mutating a hit-returned snapshot must not pollute the cache either.
+                snap2["summary"]["requests_today"] = 888888
+                snap2["mutated2"] = True
+
+                result3 = dash.handle_tool_call("app_get_snapshot", {"refresh": False})
+                snap3 = result3["structuredContent"]
+                self.assertEqual(len(build_calls), 1)
+                self.assertEqual(snap3["summary"]["requests_today"], 1)
+                self.assertNotIn("mutated2", snap3)
+
+                # refresh=True invalidates then rebuilds with refresh_quota=True.
+                result4 = dash.handle_tool_call("app_get_snapshot", {"refresh": True})
+                snap4 = result4["structuredContent"]
+                self.assertEqual(build_calls, [False, True])
+                self.assertEqual(snap4["summary"]["requests_today"], 2)
+                self.assertIsNone(dash._SNAPSHOT_CACHE)
+
+                # Next refresh=False repopulates the cache.
+                result5 = dash.handle_tool_call("app_get_snapshot", {"refresh": False})
+                self.assertEqual(build_calls, [False, True, False])
+                self.assertEqual(result5["structuredContent"]["summary"]["requests_today"], 3)
+                self.assertIsNotNone(dash._SNAPSHOT_CACHE)
+
+                # app_refresh_quotas invalidates before rebuilding.
+                result6 = dash.handle_tool_call("app_refresh_quotas", {})
+                self.assertEqual(build_calls, [False, True, False, True])
+                self.assertEqual(result6["structuredContent"]["summary"]["requests_today"], 4)
+                self.assertIsNone(dash._SNAPSHOT_CACHE)
+        finally:
+            dash._PRICING_MODULE_CACHE = orig_pricing_cache
+            dash._SNAPSHOT_CACHE = orig_snapshot_cache
+
+    def test_ui_snapshot_signature_skips_unchanged_background_render(self):
+        html_path = REPO_ROOT / "antigravity/plugins/free-router-dashboard/ui/app.html"
+        html = html_path.read_text(encoding="utf-8")
+        self.assertIn("function snapshotDataSignature(", html)
+        self.assertIn('id="sync-ago-ts"', html)
+        match = re.search(r"function snapshotDataSignature\(.*?^\}", html, re.S | re.M)
+        self.assertIsNotNone(match)
+        assert match is not None
+        func = match.group(0)
+        js = (
+            func
+            + "\nconst a = {snapshot_ts: 1, generated_at: 'x', collected_at: 10, summary: {requests_today: 5}, today: '2026-12-27'};\n"
+            + "const b = {snapshot_ts: 2, generated_at: 'y', collected_at: 20, summary: {requests_today: 5}, today: '2026-12-27'};\n"
+            + "const c = {snapshot_ts: 2, generated_at: 'y', collected_at: 20, summary: {requests_today: 6}, today: '2026-12-27'};\n"
+            + "console.log(JSON.stringify([snapshotDataSignature(a) === snapshotDataSignature(b), snapshotDataSignature(a) === snapshotDataSignature(c)]));"
+        )
+        proc = subprocess.run(["node", "-e", js], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+        self.assertEqual(json.loads(proc.stdout.strip()), [True, False])
+
 
 if __name__ == "__main__":
     unittest.main()
