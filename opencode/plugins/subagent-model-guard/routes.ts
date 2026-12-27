@@ -170,6 +170,7 @@ export const VISION_ROUTES = [
   "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
   "tokenlab/MiniCPM-V-4.7-35B-A3B",
   "openrouter/nvidia/nemotron-3.5-super-vl:free",
+  "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
 ]
 
 export const MEGA_ROUTES = [
@@ -356,7 +357,7 @@ export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   architect: "opencode-go/kimi-k3.2-flash",
   general: "opencode-go/beam-contributor",
   explore: "opencode-go/iceman-contributor-free",
-  vision: "inferaft/deepseek-v4.1-flash",
+  vision: "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
   mega: "opencode-go/deepseek-v4.1-flash",
   boss: "opencode-go/kimi-k3.1-pro",
   fast: "opencode-go/iceman-contributor-free",

@@ -82,7 +82,7 @@
     "vision": {
       "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen renewing-free Inferaft vision route (explicit image modalities; avoids Zen free 429s).",
       "mode": "subagent",
-      "model": "inferaft/deepseek-v4.1-flash",
+      "model": "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
       "steps": 15,
       "permissions": [
         {
