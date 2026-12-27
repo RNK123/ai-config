@@ -759,21 +759,32 @@ def _heal_opencode_agents(
                 return lbl
         return ordered[0] if ordered else None
 
-    # Candidate pools respecting OpenCode policies (never groq; no routeway for standard coding)
-    non_groq_clean = [
+    import policy as _policy
+
+    def _is_renewing_free(lbl: str) -> bool:
+        try:
+            return _policy.provider_cost_bucket(lbl) == _policy.BUCKET_RENEWING_FREE
+        except Exception:
+            return not meta.get(lbl, {}).get("paid", True)
+
+    # Candidate pools respecting OpenCode policies (never groq; no routeway for standard coding;
+    # prefer BUCKET_RENEWING_FREE to match verify-stack opencode_model_invariant_errors)
+    all_non_groq_clean = [
         lbl for lbl, m in meta.items()
         if not m["paid"] and m["provider"] not in ("groq", "routeway") and not m["uncensored"] and _is_available(lbl)
     ]
+    non_groq_clean = [lbl for lbl in all_non_groq_clean if _is_renewing_free(lbl)] or all_non_groq_clean
     mega_pool = [lbl for lbl in non_groq_clean if meta[lbl]["ctx"] >= 900_000]
     vision_pool = [lbl for lbl in non_groq_clean if meta[lbl]["vision"]]
     fast_pool = [
         lbl for lbl in non_groq_clean
         if (profiles.get(lbl, {}).get("avg_latency_s") or 99.0) <= 15.0
     ] or non_groq_clean
-    uncensored_pool = [
+    all_uncensored_pool = [
         lbl for lbl, m in meta.items()
         if not m["paid"] and m["provider"] != "groq" and m["uncensored"] and _is_available(lbl)
     ]
+    uncensored_pool = [lbl for lbl in all_uncensored_pool if _is_renewing_free(lbl)] or all_uncensored_pool
 
     role_specs: list[tuple[str, list[str], Any]] = [
         ("boss", mega_pool or non_groq_clean, lambda p: 0.65 * (0.45 * p["agent"] + 0.35 * p["coding"] + 0.20 * p["overall"]) + 0.35 * (0.70 * p.get("pub_agent", 0.5) + 0.30 * p.get("pub_reasoning", p.get("pub_general", 0.5)))),

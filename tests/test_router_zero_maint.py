@@ -147,7 +147,7 @@ class TestPhase2Fixes(unittest.TestCase):
             # Outermost exit released the upgraded exclusive lock.
             probe(fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-    def test_heal_opencode_agents_prefers_non_zen_when_go_active(self):
+    def test_heal_opencode_agents_prefers_non_zen_renewing_free_when_go_active(self):
         import optimize
         opencode_data = {
             "model": "opencode-go/deepseek-v4.1-flash",
@@ -157,12 +157,16 @@ class TestPhase2Fixes(unittest.TestCase):
         meta = {
             "inferaft/deepseek-v4.1-flash": {"provider": "inferaft", "id": "deepseek-v4.1-flash", "ctx": 1000000, "vision": True, "uncensored": False, "paid": False},
             "opencode/muse-ember-1.1-free": {"provider": "opencode", "id": "muse-ember-1.1-free", "ctx": 1000000, "vision": True, "uncensored": False, "paid": False},
+            # BUCKET_SECONDARY_FREE must NOT be picked when BUCKET_RENEWING_FREE exists
             "gemini/gemini-3.1-flash-lite-preview": {"provider": "gemini", "id": "gemini-3.1-flash-lite-preview", "ctx": 1000000, "vision": True, "uncensored": False, "paid": False},
+            # Non-Zen BUCKET_RENEWING_FREE vision model must beat both secondary-free and Zen
+            "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {"provider": "requesty", "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "ctx": 1000000, "vision": True, "uncensored": False, "paid": False},
         }
         profiles = {
             "inferaft/deepseek-v4.1-flash": {"overall": 0.2, "coding": 0.2, "agent": 0.2, "analyze": 0.2, "avg_latency_s": 5.0, "consecutive_failures": 2, "latest_ok": False, "status": "unhealthy", "runtime_degraded": True},
             "opencode/muse-ember-1.1-free": {"overall": 0.95, "coding": 0.95, "agent": 0.9, "analyze": 0.9, "avg_latency_s": 4.0, "consecutive_failures": 0, "latest_ok": True, "status": "healthy"},
-            "gemini/gemini-3.1-flash-lite-preview": {"overall": 0.85, "coding": 0.85, "agent": 0.8, "analyze": 0.8, "avg_latency_s": 6.0, "consecutive_failures": 0, "latest_ok": True, "status": "healthy"},
+            "gemini/gemini-3.1-flash-lite-preview": {"overall": 0.99, "coding": 0.99, "agent": 0.99, "analyze": 0.99, "avg_latency_s": 2.0, "consecutive_failures": 0, "latest_ok": True, "status": "healthy"},
+            "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {"overall": 0.85, "coding": 0.85, "agent": 0.8, "analyze": 0.8, "avg_latency_s": 6.0, "consecutive_failures": 0, "latest_ok": True, "status": "healthy"},
         }
         changes = optimize._heal_opencode_agents(
             opencode_data,
@@ -173,7 +177,10 @@ class TestPhase2Fixes(unittest.TestCase):
             go_models=["opencode-go/deepseek-v4.1-flash", "opencode-go/muse-ember-1.1", "opencode-go/subq-savant-1.5"],
         )
         self.assertTrue(any("agents.vision" in c for c in changes), changes)
-        self.assertEqual(opencode_data["agents"]["vision"]["model"], "gemini/gemini-3.1-flash-lite-preview")
+        self.assertEqual(
+            opencode_data["agents"]["vision"]["model"],
+            "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        )
 
 
 if __name__ == '__main__':
