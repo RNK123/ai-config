@@ -356,7 +356,7 @@ export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   architect: "opencode-go/kimi-k3.2-flash",
   general: "opencode-go/beam-contributor",
   explore: "opencode-go/iceman-contributor-free",
-  vision: "opencode/hy4-flash-free",
+  vision: "opencode/muse-ember-1.1-free",
   mega: "opencode-go/deepseek-v4.1-flash",
   boss: "opencode-go/kimi-k3.1-pro",
   fast: "opencode-go/iceman-contributor-free",
