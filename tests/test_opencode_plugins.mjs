@@ -237,7 +237,11 @@ describe("subagent-model-guard/routes.ts invariants", () => {
     assert.equal(routes.GO_ECO_ROUTES.includes("opencode-go/subq-savant-1.4"), false)
     assert.ok(routes.VISION_ROUTES.includes("opencode-go/subq-savant-1.5"))
     assert.equal(routes.VISION_ROUTES.includes("opencode-go/subq-savant-1.4"), false)
-    assert.equal(routes.BUILTIN_AGENT_DEFAULTS.vision, "opencode/hy4-flash-free")
+    assert.ok(
+      routes.ZEN_FREE_ROUTES.includes(routes.BUILTIN_AGENT_DEFAULTS.vision) &&
+        routes.VISION_ROUTES.includes(routes.BUILTIN_AGENT_DEFAULTS.vision),
+      `BUILTIN_AGENT_DEFAULTS.vision must stay on a free Zen vision route (got ${routes.BUILTIN_AGENT_DEFAULTS.vision})`,
+    )
     const agentsMd = readFileSync(join(REPO_ROOT, "opencode", "AGENTS.md"), "utf8")
     assert.ok(agentsMd.includes("opencode-go/subq-savant-1.5") || agentsMd.includes("subq-savant-1.5"))
     assert.equal(agentsMd.includes("opencode-go/subq-savant-1.4"), false)
@@ -335,7 +339,11 @@ describe("subagent-model-guard/routes.ts invariants", () => {
     for (const role of ["fast", "explore"]) {
       assert.equal(templateAgents[role]?.model, "opencode-go/iceman-contributor-free", `${role} must stay off-quota`)
     }
-    assert.equal(templateAgents.vision?.model, "opencode/hy4-flash-free")
+    assert.ok(
+      routes.ZEN_FREE_ROUTES.includes(templateAgents.vision?.model) &&
+        routes.VISION_ROUTES.includes(templateAgents.vision?.model),
+      `vision must stay on a free Zen vision route (got ${templateAgents.vision?.model})`,
+    )
     assert.equal(templateAgents.uncensored?.model, "routeway/gemma-4-26b-a4b-it-chimerax:free")
     assert.ok(routes.GO_ECO_ROUTES.includes("opencode-go/deepseek-v4.1-flash"))
     assert.ok(routes.GO_PRO_ROUTES.includes("opencode-go/kimi-k3.2-flash"))

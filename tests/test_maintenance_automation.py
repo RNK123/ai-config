@@ -192,8 +192,9 @@ class GoCatalogSyncTests(unittest.TestCase):
 class RoutesDefaultAlignmentTests(unittest.TestCase):
     def test_optimize_style_agent_heal_keeps_routes_and_cross_layer_parity(self) -> None:
         routes_text = ROUTES_TS.read_text(encoding="utf-8")
+        cur_vision = routes_sync.parse_builtin_defaults(routes_text)["vision"]
         stale = routes_text.replace(
-            'vision: "opencode/hy4-flash-free"',
+            f'vision: "{cur_vision}"',
             'vision: "opencode-go/subq-savant-1.4"',
         )
         self.assertIn('vision: "opencode-go/subq-savant-1.4"', stale)
@@ -219,16 +220,23 @@ class RoutesDefaultAlignmentTests(unittest.TestCase):
     def test_align_routes_file_writes_live_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             routes_path = Path(tmp) / "routes.ts"
-            routes_path.write_text(ROUTES_TS.read_text(encoding="utf-8"), encoding="utf-8")
+            orig_text = ROUTES_TS.read_text(encoding="utf-8")
+            routes_path.write_text(orig_text, encoding="utf-8")
+            cur_vision = routes_sync.parse_builtin_defaults(orig_text)["vision"]
+            target_vision = (
+                "opencode/hy4-flash-free"
+                if cur_vision == "opencode/muse-ember-1.1-free"
+                else "opencode/muse-ember-1.1-free"
+            )
             notes = routes_sync.align_routes_file(
                 routes_path,
-                {"vision": "opencode/muse-ember-1.1-free", "worker": "opencode-go/beam-contributor"},
+                {"vision": target_vision, "worker": "opencode-go/beam-contributor"},
             )
             self.assertTrue(notes)
             parsed = routes_sync.parse_builtin_defaults(routes_path.read_text(encoding="utf-8"))
-            self.assertEqual(parsed["vision"], "opencode/muse-ember-1.1-free")
+            self.assertEqual(parsed["vision"], target_vision)
             self.assertIn(
-                "opencode/muse-ember-1.1-free",
+                target_vision,
                 routes_sync._array_entries(routes_path.read_text(encoding="utf-8"), "VISION_ROUTES"),
             )
 
