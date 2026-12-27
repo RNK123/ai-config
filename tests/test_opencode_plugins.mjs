@@ -344,7 +344,13 @@ describe("subagent-model-guard/routes.ts invariants", () => {
         routes.VISION_ROUTES.includes(templateAgents.vision?.model),
       `vision must stay on a free Zen vision route (got ${templateAgents.vision?.model})`,
     )
-    assert.equal(templateAgents.uncensored?.model, "routeway/gemma-4-26b-a4b-it-chimerax:free")
+    assert.ok(
+      routes.UNCENSORED_ROUTES.includes(templateAgents.uncensored?.model) &&
+        !routes.GO_ECO_ROUTES.includes(templateAgents.uncensored?.model) &&
+        !routes.GO_PRO_ROUTES.includes(templateAgents.uncensored?.model),
+      `uncensored must stay on an off-quota uncensored route (got ${templateAgents.uncensored?.model})`,
+    )
+    assert.equal(templateAgents.uncensored?.model, routes.BUILTIN_AGENT_DEFAULTS.uncensored)
     assert.ok(routes.GO_ECO_ROUTES.includes("opencode-go/deepseek-v4.1-flash"))
     assert.ok(routes.GO_PRO_ROUTES.includes("opencode-go/kimi-k3.2-flash"))
     assert.ok(routes.GO_PRO_ROUTES.includes("opencode-go/kimi-k3.1-pro"))
