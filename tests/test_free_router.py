@@ -337,6 +337,8 @@ class ServerStreamingTests(unittest.TestCase):
         }
         pool = ([("http://127.0.0.1:11434/v1", "local", "m1", "local/m1")], [])
         with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(router, "STATE_DIR", Path(td)),
             mock.patch.object(server, "_resolve_http_pools", return_value=pool),
             mock.patch.object(server, "load_opencode_providers", return_value={}),
             mock.patch.object(server, "_call_openai_once", side_effect=fake_call_once),
@@ -418,6 +420,8 @@ class ServerStreamingTests(unittest.TestCase):
             [],
         )
         with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(router, "STATE_DIR", Path(td)),
             mock.patch("server.time.monotonic", side_effect=lambda: clock[0]),
             mock.patch.object(server, "_resolve_http_pools", return_value=pool),
             mock.patch.object(server, "load_opencode_providers", return_value={}),
@@ -693,7 +697,9 @@ class ServerStreamingTests(unittest.TestCase):
             "DEEPSEEK_TOTAL_TIMEOUT": "120",
             "DEEPSEEK_GROQ_MAX_TPM": "0",
         }
-        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), mock.patch.object(
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            server.smart_router, "STATE_DIR", Path(td)
+        ), mock.patch("urllib.request.urlopen", side_effect=fake_urlopen), mock.patch.object(
             server, "_resolve_http_pools", return_value=pools
         ), mock.patch.object(
             server, "load_opencode_providers", return_value={}
@@ -759,6 +765,8 @@ class UpstreamBannerTests(unittest.TestCase):
             "DEEPSEEK_ASK_PRIMARY": "apinex/free/deepseek-v4.1-flash-1214",
         }
         with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(router, "STATE_DIR", Path(td)),
             mock.patch.object(server, "_resolve_http_pools", return_value=pool),
             mock.patch.object(server, "load_opencode_providers", return_value={}),
             mock.patch("urllib.request.urlopen", side_effect=[stub_resp, ok_resp]),

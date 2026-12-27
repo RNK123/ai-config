@@ -249,11 +249,15 @@ class TestMcpHardening(unittest.TestCase):
             captured_timeouts.append(timeout_s)
             return "ok"
 
-        with mock.patch.object(server, "_resolve_http_pools", return_value=(primaries, [])):
-            with mock.patch.object(server, "_call_openai_once", side_effect=fake_post):
-                reply, label = server.call_openai_http(
-                    [{"role": "user", "content": "hi"}], 256, cfg
-                )
+        with (
+            tempfile.TemporaryDirectory() as td,
+            mock.patch.object(server.smart_router, "STATE_DIR", Path(td)),
+            mock.patch.object(server, "_resolve_http_pools", return_value=(primaries, [])),
+            mock.patch.object(server, "_call_openai_once", side_effect=fake_post),
+        ):
+            reply, label = server.call_openai_http(
+                [{"role": "user", "content": "hi"}], 256, cfg
+            )
         self.assertEqual(reply, "ok")
         self.assertEqual(label, "p1/m1")
         self.assertEqual(len(captured_timeouts), 1)

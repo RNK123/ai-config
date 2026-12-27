@@ -368,7 +368,9 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             "DEEPSEEK_CONTENT_TTFT_TIMEOUT": "",
             "DEEPSEEK_GROQ_MAX_TPM": "0",
         }
-        with mock.patch.object(server, "_resolve_http_pools", return_value=pools), mock.patch.object(
+        with mock.patch.object(
+            server.smart_router, "STATE_DIR", Path(self.tmp.name)
+        ), mock.patch.object(server, "_resolve_http_pools", return_value=pools), mock.patch.object(
             server, "_call_openai_once", side_effect=fake_openai_once
         ), mock.patch.object(server, "load_opencode_providers", return_value={}):
             reply, label = server.call_openai_http(
