@@ -8,8 +8,6 @@
       "package": "$HOME/.config/opencode/plugins/refusal-fallback",
       "options": {
         "chain": [
-          "routeway/gemma-4-26b-a4b-it-chimerax:free",
-          "routeway/gemma-4-26b-a4b-it-darksoul:free",
           "infron/qwen/qwen4-35b-a3b-uncensored:free",
           "infron/z-ai/glm-5.3-flash-abliterated:free"
         ]
@@ -123,7 +121,7 @@
     "uncensored": {
       "description": "Authorized pentest/red-team only, when a standard model refuses or the task is genuinely sensitive. Free 1M abliterated.",
       "mode": "subagent",
-      "model": "routeway/gemma-4-26b-a4b-it-chimerax:free",
+      "model": "infron/qwen/qwen4-35b-a3b-uncensored:free",
       "steps": 5,
       "permissions": [
         {
