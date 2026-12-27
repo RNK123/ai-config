@@ -32,6 +32,10 @@ import common
 import go_sync
 import routes_sync
 import versions
+try:
+    import pricing as ds_pricing
+except Exception:  # pragma: no cover
+    ds_pricing = None
 
 try:
     import yaml  # type: ignore
@@ -439,15 +443,21 @@ def _pick_replacement_default(infron_live_free: list[str], zen_live: list[str] |
     return "tokenlab", "DeepSeek-V4.1-Flash"
 
 
-def _is_allowed_subagent_pair(pname: str, mid: str) -> bool:
+def _is_allowed_subagent_pair(
+    pname: str,
+    mid: str,
+    *,
+    oc_provider: dict[str, Any] | None = None,
+    model_meta: dict[str, Any] | None = None,
+) -> bool:
     """Return True for models eligible for dsh subagent allowedModels (free, non-Groq)."""
     if pname == "groq":
         return False
-    return common.is_free_provider_model(pname, mid)
+    return common.is_free_provider_model(pname, mid, oc_provider=oc_provider, model_meta=model_meta)
 
 
-def _is_free_entry(pname: str, mid: str, raw: dict[str, Any], oc_provider: Any = None) -> bool:
-    return common.is_catalog_entry_free(pname, mid, raw, oc_provider=oc_provider)
+def _is_free_entry(pname: str, mid: str, raw: dict[str, Any], oc_provider: Any = None, include_burn: bool = False) -> bool:
+    return common.is_catalog_entry_free(pname, mid, raw, oc_provider=oc_provider, include_burn=include_burn)
 
 
 def _qualify_new_candidates(
@@ -512,10 +522,31 @@ def _qualify_new_candidates(
             mid for mid, md in (pdata.get("models") or {}).items()
             if not (isinstance(md, dict) and md.get("status") == "deprecated")
         }
-        for mid, raw in sorted(catalogs[pname].items()):
+        pol = common.get_provider_policy(pname, pdata)
+        require_priced = bool(pol.get("require_priced_catalog")) and common.is_credit_pool_provider(pname, pdata)
+        if require_priced and ds_pricing is not None:
+            try:
+                selected = ds_pricing.select_credit_pool_candidates(
+                    pname,
+                    catalogs[pname],
+                    oc_provider=pdata,
+                    rolling_profiles=bench_profiles,
+                    price_history=ds_pricing.load_price_history(),
+                    max_candidates=max(16, max_qualify * 2),
+                )
+            except Exception:
+                selected = []
+            items_iter = [(c.get("model_id"), c.get("raw")) for c in (selected or []) if isinstance(c, dict)]
+            if not items_iter:
+                items_iter = sorted(catalogs[pname].items())
+        else:
+            items_iter = sorted(catalogs[pname].items())
+        for mid, raw in items_iter:
             if pname in blocked_providers:
                 break
-            if not _is_free_entry(pname, mid, raw, oc_provider=pdata):
+            if mid is None or raw is None:
+                continue
+            if not _is_free_entry(pname, mid, raw, oc_provider=pdata, include_burn=require_priced):
                 continue
             lbl = f"{pname}/{mid}"
             if mid in configured:
@@ -720,17 +751,7 @@ def _qualify_new_candidates(
                 qualified_http.append((pname, mid, raw, res))
                 notes.append(f"QUALIFIED new HTTP model {lbl} ({reason})")
             reason_low = reason.lower()
-            is_model_only_403 = reason_low.startswith("http_403") and any(
-                tok in reason_low
-                for tok in (
-                    "no_providers",
-                    "requires an active pro",
-                    "requires an enterprise",
-                    "not available on your plan",
-                    "model is not available",
-                    "does not have access to model",
-                )
-            )
+            is_model_only_403 = reason_low.startswith("http_403") and common.is_model_only_403_reason(reason_low)
             if (
                 reason_low.startswith(("http_401", "http_402"))
                 or (reason_low.startswith("http_403") and not is_model_only_403)
@@ -781,6 +802,116 @@ def _sync_free_configs(
     changes: list[str] = []
     oc_providers = opencode_data.get("provider") or {}
     c_providers, default_entry, subagent_entry = _cordis_sections(cordis_docs)
+
+    # Price & Discount Tracker: record live catalog pricing and react to drops/hikes.
+    if catalogs and ds_pricing is not None:
+        try:
+            price_report = ds_pricing.record_catalog_prices(catalogs, dry_run=dry_run)
+        except Exception:
+            price_report = {}
+        if isinstance(price_report, dict):
+            for evt in (price_report.get("drops") or []):
+                if not isinstance(evt, dict):
+                    continue
+                lbl = evt.get("label")
+                kind = str(evt.get("kind") or "")
+                change_pct = evt.get("change_pct")
+                if kind == "zero_promo":
+                    changes.append(f"ZERO PROMO {lbl}")
+                else:
+                    changes.append(f"PRICE DROP {lbl} ({change_pct}%)")
+            invalidate = price_report.get("invalidate_cache_labels") or []
+            if invalidate and not dry_run:
+                cache = ds_qualify.load_candidate_cache()
+                for lbl in invalidate:
+                    entry = cache.get(lbl)
+                    is_qualified = entry == "qualified" or (
+                        isinstance(entry, dict) and entry.get("status") == "qualified"
+                    )
+                    if not is_qualified:
+                        try:
+                            del cache[lbl]
+                        except Exception:
+                            pass
+                ds_qualify.save_candidate_cache(cache)
+            hike_turn_costs = {
+                str(h.get("label")): h.get("new_turn_cost_usd")
+                for h in (price_report.get("hikes") or [])
+                if isinstance(h, dict) and h.get("label")
+            }
+            for lbl in (price_report.get("demote_labels") or []):
+                if not isinstance(lbl, str) or "/" not in lbl:
+                    continue
+                pname, mid = lbl.split("/", 1)
+                oc_models = (oc_providers.get(pname) or {}).get("models") or {}
+                if mid not in oc_models:
+                    continue
+                md = oc_models.get(mid)
+                if isinstance(md, dict) and md.get("status") == "deprecated":
+                    continue
+                oc_pdata = oc_providers.get(pname) or {}
+                is_zero = pname in common.ZERO_PRICE_FREE_PROVIDERS or str(
+                    common.get_provider_policy(pname, oc_pdata).get("free_mode") or ""
+                ).strip().lower() == "zero_price"
+                is_cp = common.is_credit_pool_provider(pname, oc_pdata)
+                remove = False
+                if is_zero:
+                    remove = True
+                elif is_cp:
+                    pol = common.get_provider_policy(pname, oc_pdata)
+                    max_burn = float(pol.get("max_burn_turn_usd", 0.045))
+                    raw = (catalogs.get(pname) or {}).get(mid)
+                    pr = common.extract_raw_pricing_per_mtok(raw) if isinstance(raw, dict) else None
+                    tc = None
+                    if pr is not None:
+                        try:
+                            tc = ds_pricing.estimate_turn_cost_usd(pr[0], pr[1])
+                        except Exception:
+                            tc = None
+                    if tc is None:
+                        tc = hike_turn_costs.get(lbl)
+                    try:
+                        if tc is not None and float(tc) > max_burn:
+                            remove = True
+                    except (TypeError, ValueError):
+                        pass
+                if remove:
+                    oc_models.pop(mid, None)
+                    for k in list(env_models.keys()):
+                        if isinstance(env_models.get(k), list):
+                            env_models[k] = [x for x in env_models[k] if x != lbl]
+                    changes.append(f"PRICE HIKE DROP {lbl}")
+
+    # Sync real pricing into opencode.json for already-configured active models
+    # on priced providers (vercel, requesty, credit_pool, zero_price).
+    if catalogs:
+        for pname, pdata in list(oc_providers.items()):
+            if not isinstance(pdata, dict):
+                continue
+            oc_pdata = pdata
+            is_priced = (
+                pname in ("vercel", "requesty")
+                or common.is_credit_pool_provider(pname, oc_pdata)
+                or pname in common.ZERO_PRICE_FREE_PROVIDERS
+                or str(common.get_provider_policy(pname, oc_pdata).get("free_mode") or "").strip().lower() == "zero_price"
+            )
+            if not is_priced:
+                continue
+            oc_models = (oc_pdata.get("models") or {})
+            live = catalogs.get(pname) or {}
+            for mid, entry in list(oc_models.items()):
+                if not isinstance(entry, dict) or entry.get("status") == "deprecated":
+                    continue
+                raw = live.get(mid)
+                if not isinstance(raw, dict):
+                    continue
+                pr = common.extract_raw_pricing_per_mtok(raw)
+                if pr is None:
+                    continue
+                new_cost = {"input": round(pr[0], 4), "output": round(pr[1], 4)}
+                if entry.get("cost") != new_cost:
+                    if not dry_run:
+                        entry["cost"] = new_cost
     allowed_models: list[dict[str, str]] = (
         (subagent_entry.get("config") or {}).get("allowedModels") if subagent_entry else []
     ) or []
@@ -815,11 +946,17 @@ def _sync_free_configs(
             # Safety guardrail: never wipe a provider if API returned 0 live entries
             continue
 
-        oc_models = (oc_providers.get(pname) or {}).get("models") or {}
+        oc_prov_entry = oc_providers.get(pname) if isinstance(oc_providers.get(pname), dict) else None
+        oc_models = (oc_prov_entry or {}).get("models") or {}
         for mid, mdata in list(oc_models.items()):
             if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
                 continue
-            if not common.is_free_provider_model(pname, mid):
+            if not common.is_free_provider_model(
+                pname,
+                mid,
+                oc_provider=oc_prov_entry,
+                model_meta=mdata if isinstance(mdata, dict) else None,
+            ):
                 continue
             lbl = f"{pname}/{mid}"
             if mid not in live_pool:
@@ -841,7 +978,10 @@ def _sync_free_configs(
         for item in cp_models:
             mid = str(item.get("id") or "")
             lbl = f"{pname}/{mid}"
-            is_free_target = common.is_free_provider_model(pname, mid)
+            mmeta = oc_models.get(mid) if isinstance(oc_models.get(mid), dict) else None
+            is_free_target = common.is_free_provider_model(
+                pname, mid, oc_provider=oc_prov_entry, model_meta=mmeta
+            )
             if is_free_target and (mid not in live_pool or lbl in hard_dead_labels):
                 retired_labels.add(lbl)
                 changes.append(f"REMOVE {'hard-dead' if lbl in hard_dead_labels else 'retired'} {lbl} from cordis.patch.yml")
@@ -856,7 +996,10 @@ def _sync_free_configs(
                 if not lbl.startswith(f"{pname}/"):
                     continue
                 mid = lbl.split("/", 1)[1]
-                is_free_target = common.is_free_provider_model(pname, mid)
+                mmeta = oc_models.get(mid) if isinstance(oc_models.get(mid), dict) else None
+                is_free_target = common.is_free_provider_model(
+                    pname, mid, oc_provider=oc_prov_entry, model_meta=mmeta
+                )
                 if is_free_target and (mid not in live_pool or lbl in hard_dead_labels):
                     retired_labels.add(lbl)
 
@@ -952,24 +1095,41 @@ def _sync_free_configs(
         ):
             changes.append(f"SKIP superseded older version {lbl}")
             continue
-        oc_models = (oc_providers.get(pname) or {}).get("models") or {}
+        oc_prov_entry = oc_providers.get(pname)
+        if not isinstance(oc_prov_entry, dict):
+            oc_prov_entry = {}
+            if not dry_run:
+                oc_providers[pname] = oc_prov_entry
+        oc_models = oc_prov_entry.get("models")
+        if not isinstance(oc_models, dict):
+            oc_models = {}
+            if not dry_run:
+                oc_prov_entry["models"] = oc_models
         if mid not in oc_models or (isinstance(oc_models.get(mid), dict) and oc_models[mid].get("status") == "deprecated"):
             changes.append(f"ADD qualified {lbl} -> opencode.json")
             if not dry_run:
                 entry = {"name": meta["name"]}
-                oc_pdata = oc_providers.get(pname) or {}
-                if (
-                    pname in common.ZERO_PRICE_FREE_PROVIDERS
-                    or common.is_custom_free_provider(pname, oc_pdata)
-                    or common.is_raw_entry_zero_price(raw)
-                ):
+                oc_pdata = oc_prov_entry
+                if common.is_raw_entry_zero_price(raw) or pname in common.ZERO_PRICE_FREE_PROVIDERS:
                     entry["cost"] = {"input": 0, "output": 0}
+                elif common.is_credit_pool_provider(pname, oc_pdata):
+                    pr = common.extract_raw_pricing_per_mtok(raw)
+                    if pr is not None:
+                        entry["cost"] = {"input": round(pr[0], 4), "output": round(pr[1], 4)}
+                    if meta.get("ctx", 0) > 0:
+                        entry["limit"] = {"context": meta["ctx"], "output": meta["max_out"]}
+                elif common.is_custom_free_provider(pname, oc_pdata):
+                    pr = common.extract_raw_pricing_per_mtok(raw)
+                    if common.is_raw_entry_zero_price(raw) or pr is None:
+                        entry["cost"] = {"input": 0, "output": 0}
+                    else:
+                        entry["cost"] = {"input": round(pr[0], 4), "output": round(pr[1], 4)}
                 oc_models[mid] = entry
         existing_cp = {str(x.get("id") or "") for x in (c_providers.get(pname, {}).get("models") or [])}
         if mid not in existing_cp and pname in c_providers:
             changes.append(f"ADD qualified {lbl} -> cordis.patch.yml")
             if not dry_run:
-                c_providers[pname]["models"].append(
+                c_providers[pname].setdefault("models", []).append(
                     {
                         "id": mid,
                         "name": meta["name"],
@@ -1058,7 +1218,14 @@ def _sync_free_configs(
         existing_pairs = {(row.get("provider"), row.get("model")) for row in new_allowed}
         for lbl in added_http_labels:
             p, m = lbl.split("/", 1)
-            if _is_allowed_subagent_pair(p, m) and (p, m) not in existing_pairs:
+            oc_p = oc_providers.get(p) if isinstance(oc_providers.get(p), dict) else None
+            oc_m = (oc_p.get("models") or {}).get(m) if isinstance(oc_p, dict) else None
+            if _is_allowed_subagent_pair(
+                p,
+                m,
+                oc_provider=oc_p,
+                model_meta=oc_m if isinstance(oc_m, dict) else None,
+            ) and (p, m) not in existing_pairs:
                 new_allowed.append({"provider": p, "model": m})
                 existing_pairs.add((p, m))
         if not dry_run:
@@ -1409,7 +1576,20 @@ def _run_check_impl(
             parity_issues.append(f"only in opencode.json: {', '.join(only_oc)}")
         if only_cp:
             parity_issues.append(f"only in cordis.patch.yml: {', '.join(only_cp)}")
-    cp_allowed_expected = {(p, m) for p, m in cp_pairs if _is_allowed_subagent_pair(p, m)}
+    oc_provs_map = opencode_data.get("provider") or {}
+    cp_allowed_expected = {
+        (p, m)
+        for p, m in cp_pairs
+        if _is_allowed_subagent_pair(
+            p,
+            m,
+            oc_provider=oc_provs_map.get(p) if isinstance(oc_provs_map.get(p), dict) else None,
+            model_meta=((oc_provs_map.get(p) or {}).get("models") or {}).get(m)
+            if isinstance(oc_provs_map.get(p), dict)
+            and isinstance(((oc_provs_map.get(p) or {}).get("models") or {}).get(m), dict)
+            else None,
+        )
+    }
     if cp_allowed_expected != allowed_pairs:
         diff = sorted(f"{p}/{m}" for p, m in (cp_allowed_expected ^ allowed_pairs))
         parity_issues.append(f"cordis providers vs allowedModels mismatch: {', '.join(diff)}")
@@ -1456,11 +1636,20 @@ def _run_check_impl(
     new_other_rows: list[str] = []
     for pname in [p for p in _managed_rc if p not in common.FREE_TAG_PROVIDERS]:
         live = catalogs.get(pname) or {}
-        configured = set(((opencode_data.get("provider") or {}).get(pname) or {}).get("models") or {})
+        oc_prov_rc = ((opencode_data.get("provider") or {}).get(pname) or {})
+        configured = set((oc_prov_rc.get("models") or {}) if isinstance(oc_prov_rc, dict) else {})
+        is_cp_rc = common.is_credit_pool_provider(pname, oc_prov_rc if isinstance(oc_prov_rc, dict) else None)
         for mid in sorted(live):
             if mid in configured:
                 continue
-            if not common.is_free_provider_model(pname, mid):
+            raw_rc = live.get(mid)
+            if not _is_free_entry(
+                pname,
+                mid,
+                raw_rc if isinstance(raw_rc, dict) else {},
+                oc_provider=oc_prov_rc if isinstance(oc_prov_rc, dict) else None,
+                include_burn=is_cp_rc,
+            ):
                 continue
             low = mid.lower()
             if any(tok in low for tok in NOISE_SUBSTRINGS):

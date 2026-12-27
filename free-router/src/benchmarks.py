@@ -928,17 +928,32 @@ def lookup_public_scores(
     return raw_matched
 
 
-def _is_active_free_model(pname: str, mid: str) -> bool:
-    return common.is_free_provider_model(pname, mid)
+def _is_active_free_model(
+    pname: str,
+    mid: str,
+    *,
+    oc_provider: dict[str, Any] | None = None,
+    model_meta: dict[str, Any] | None = None,
+) -> bool:
+    return common.is_free_provider_model(
+        pname, mid, oc_provider=oc_provider, model_meta=model_meta
+    )
 
 
 def _collect_active_free_labels(opencode_data: dict[str, Any]) -> list[str]:
     labels: list[str] = []
     for pname, pdata in (opencode_data.get("provider") or {}).items():
+        if not isinstance(pdata, dict):
+            continue
         for mid, mdata in (pdata.get("models") or {}).items():
             if isinstance(mdata, dict) and mdata.get("status") == "deprecated":
                 continue
-            if not _is_active_free_model(pname, mid):
+            if not _is_active_free_model(
+                pname,
+                mid,
+                oc_provider=pdata,
+                model_meta=mdata if isinstance(mdata, dict) else None,
+            ):
                 continue
             labels.append(f"{pname}/{mid}")
     return labels

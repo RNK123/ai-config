@@ -301,18 +301,88 @@ def _local_providers_from_opencode(opencode_data: dict[str, Any] | None) -> froz
     return frozenset(out)
 
 
-def _is_paid_label(label: str, *, local_providers: set[str] | frozenset[str] | None = None) -> bool:
+_OC_PROVIDERS_CACHE: tuple[str, int, dict[str, Any]] | None = None
+
+
+def _load_opencode_providers_for_optimize() -> dict[str, Any]:
+    global _OC_PROVIDERS_CACHE
+    path = Path.home() / ".config" / "opencode" / "opencode.json"
+    if not path.is_file():
+        return {}
+    try:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns)
+        if _OC_PROVIDERS_CACHE is not None and _OC_PROVIDERS_CACHE[0] == key[0] and _OC_PROVIDERS_CACHE[1] == key[1]:
+            return _OC_PROVIDERS_CACHE[2]
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        providers = data.get("provider") if isinstance(data, dict) else None
+        out = providers if isinstance(providers, dict) else {}
+        _OC_PROVIDERS_CACHE = (key[0], key[1], out)
+        return out
+    except Exception:
+        return {}
+
+
+def _resolve_oc_provider_and_meta(
+    label: str,
+    *,
+    oc_providers: dict[str, Any] | None = None,
+    oc_provider: dict[str, Any] | None = None,
+    model_meta: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any]]:
+    normalized = (label or "").strip().lower()
+    prov, sep, model_id = normalized.partition("/")
+    if not sep:
+        prov, model_id = "tokenlab", normalized
+    if oc_providers is None:
+        oc_providers = _load_opencode_providers_for_optimize()
+    if not isinstance(oc_providers, dict):
+        oc_providers = {}
+    if oc_provider is None and prov in oc_providers and isinstance(oc_providers.get(prov), dict):
+        oc_provider = oc_providers.get(prov)
+    if model_meta is None and isinstance(oc_provider, dict):
+        models = oc_provider.get("models")
+        if isinstance(models, dict):
+            for mname, mmeta in models.items():
+                if str(mname).strip().lower() == model_id.strip().lower():
+                    model_meta = mmeta if isinstance(mmeta, dict) else None
+                    break
+    return oc_provider if isinstance(oc_provider, dict) else None, model_meta if isinstance(model_meta, dict) else None, oc_providers
+
+
+def _is_paid_label(
+    label: str,
+    *,
+    local_providers: set[str] | frozenset[str] | None = None,
+    oc_providers: dict[str, Any] | None = None,
+    oc_provider: dict[str, Any] | None = None,
+    model_meta: dict[str, Any] | None = None,
+) -> bool:
     normalized = (label or "").strip().lower()
     if not normalized:
         return False
     if normalized.startswith("opencode-go/"):
         return True
-    prov, sep, _ = normalized.partition("/")
+    prov, sep, model_id = normalized.partition("/")
+    if not sep:
+        prov, model_id = "tokenlab", normalized
     if sep and local_providers:
         local_set = {str(x).strip().lower() for x in local_providers}
         if prov in local_set:
             return False
-    return common.provider_cost_bucket(normalized) == common.BUCKET_PAID
+    oc_provider, model_meta, oc_providers = _resolve_oc_provider_and_meta(
+        normalized,
+        oc_providers=oc_providers,
+        oc_provider=oc_provider,
+        model_meta=model_meta,
+    )
+    if common.is_credit_pool_provider(prov, oc_provider):
+        is_free = common.is_free_provider_model(prov, model_id, oc_provider=oc_provider, model_meta=model_meta)
+        return not is_free
+    if oc_provider is not None and common.is_custom_free_provider(prov, oc_provider):
+        is_free = common.is_free_provider_model(prov, model_id, oc_provider=oc_provider, model_meta=model_meta)
+        return not is_free
+    return common.provider_cost_bucket(normalized, oc_provider=oc_provider, model_meta=model_meta) == common.BUCKET_PAID
 
 
 def _is_uncensored_label(label: str) -> bool:
@@ -713,13 +783,26 @@ _ANALYZE_PRIMARY_KEYS = frozenset({"DEEPSEEK_ANALYZE_PRIMARY", "DEEPSEEK_ANALYZE
 _ANALYZE_PRIMARY_EXCLUDED_PROVIDERS = frozenset({"apinex", "tokenlab"})
 
 
-def _cost_bucket_for_label(lbl: str, go_models_meta: dict | None = None) -> int:
+def _cost_bucket_for_label(
+    lbl: str,
+    go_models_meta: dict | None = None,
+    *,
+    oc_providers: dict[str, Any] | None = None,
+    oc_provider: dict[str, Any] | None = None,
+    model_meta: dict[str, Any] | None = None,
+) -> int:
     go_tier = None
-    if go_models_meta and lbl.startswith("opencode-go/"):
-        meta = go_models_meta.get(lbl.split("/", 1)[1])
+    if go_models_meta and (lbl or "").startswith("opencode-go/"):
+        meta = go_models_meta.get((lbl or "").split("/", 1)[1])
         if isinstance(meta, dict):
             go_tier = meta.get("tier")
-    return common.provider_cost_bucket(lbl, go_tier=go_tier)
+    oc_provider, model_meta, _ = _resolve_oc_provider_and_meta(
+        lbl,
+        oc_providers=oc_providers,
+        oc_provider=oc_provider,
+        model_meta=model_meta,
+    )
+    return common.provider_cost_bucket(lbl, go_tier=go_tier, oc_provider=oc_provider, model_meta=model_meta)
 
 
 def _merge_primary_go_models(

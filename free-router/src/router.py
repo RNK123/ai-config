@@ -761,6 +761,84 @@ def _provider_daily_count(state: dict[str, Any], prov: str, today: str) -> int:
     return 0
 
 
+def _load_opencode_providers() -> dict[str, Any]:
+    """Best-effort read of opencode.json provider map for credit-pool pricing checks."""
+    path = Path.home() / ".config" / "opencode" / "opencode.json"
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        providers = data.get("provider") if isinstance(data, dict) else None
+        return providers if isinstance(providers, dict) else {}
+    except Exception:
+        return {}
+
+
+def _credit_pool_model_allowed_in_router(
+    prov: str,
+    label: str,
+    pacing: dict[str, Any],
+    oc_providers: dict[str, Any] | None = None,
+) -> tuple[bool, bool]:
+    """Return (allowed, is_zero_cost) for a credit-pool model under current pacing."""
+    prov = (prov or "").strip().lower()
+    model_id = label.split("/", 1)[1] if "/" in label else label
+    oc_prov = (oc_providers or {}).get(prov) if isinstance(oc_providers, dict) else None
+    if not isinstance(oc_prov, dict):
+        oc_prov = None
+    models = (oc_prov or {}).get("models")
+    mid_norm = common.normalize_catalog_model_id(prov, model_id)
+    mid = mid_norm.strip().lower()
+    mdata = None
+    if isinstance(models, dict):
+        mdata = models.get(mid_norm) or models.get(model_id)
+        if mdata is None:
+            for mname, mmeta in models.items():
+                if str(mname).strip().lower() == mid:
+                    mdata = mmeta
+                    break
+    if not isinstance(mdata, dict):
+        mdata = None
+
+    if (
+        mid.endswith(":free")
+        or common.is_model_marked_free(mdata)
+        or mid in common.ZERO_PRICE_DEFAULT_FREE_MODELS.get(prov, frozenset())
+    ):
+        return True, True
+
+    if pacing.get("hard_block"):
+        return False, False
+
+    pool_cfg = common.get_credit_pool_config(prov, oc_prov)
+    pricing = common.extract_model_cost_per_mtok(mdata)
+    if pricing is None:
+        try:
+            import pricing as ds_pricing
+            pricing = ds_pricing.get_cached_model_pricing(prov, model_id)
+        except Exception:
+            pricing = None
+    if pricing is None:
+        return not bool(pool_cfg.get("require_priced_catalog")), False
+
+    turn_cost = common.estimate_turn_cost_usd(pricing[0], pricing[1])
+    if turn_cost <= 0.0:
+        return True, True
+
+    mode = str(pacing.get("mode") or "normal")
+    if mode == "conserve":
+        cap = float(pool_cfg["max_conserve_turn_usd"])
+    elif mode == "burn_heavy":
+        cap = float(pool_cfg["max_burn_turn_usd"]) * 1.25
+    elif mode == "burn":
+        cap = float(pool_cfg["max_burn_turn_usd"])
+    elif mode == "hard_block":
+        cap = 0.0
+    else:
+        cap = float(pool_cfg["max_normal_turn_usd"])
+    return turn_cost <= cap, False
+
+
 def _check_eligibility(
     state: dict[str, Any],
     label: str,
@@ -773,9 +851,20 @@ def _check_eligibility(
     hard_rpd_caps: dict[str, int] | None = None,
     pacing: dict[str, Any] | None = None,
     oc_cooldowns: dict[str, Any] | None = None,
+    oc_providers: dict[str, Any] | None = None,
 ) -> tuple[str, float]:
     """Return (status, retry_at_ts): 'eligible', 'rpd_demoted', 'hard_rpd_exceeded', or 'deferred'."""
-    if pacing and pacing.get("hard_block"):
+    cp_zero_budget_exempt = False
+    if pacing and pacing.get("is_credit_pool"):
+        cp_allowed, cp_is_zero = _credit_pool_model_allowed_in_router(
+            prov, label, pacing, oc_providers
+        )
+        if cp_is_zero:
+            cp_zero_budget_exempt = True
+        elif not cp_allowed:
+            return "hard_rpd_exceeded", 0.0
+
+    if pacing and pacing.get("hard_block") and not cp_zero_budget_exempt:
         return "hard_rpd_exceeded", 0.0
 
     if hard_rpd_caps is not None:
@@ -788,7 +877,7 @@ def _check_eligibility(
         return "deferred", cd
 
     defer_until = float((pacing or {}).get("defer_until") or 0.0)
-    if defer_until > now:
+    if defer_until > now and not (cp_zero_budget_exempt and pacing.get("hard_block")):
         return "deferred", defer_until
 
     rpm_cap = rpm_caps.get(prov)
@@ -799,7 +888,7 @@ def _check_eligibility(
             return "deferred", oldest + 60.0
 
     if is_primary:
-        if pacing and pacing.get("demote_primary"):
+        if pacing and pacing.get("demote_primary") and not cp_zero_budget_exempt:
             return "rpd_demoted", 0.0
         if not (pacing and pacing.get("lift_primary_rpd")):
             rpd_cap = primary_rpd_caps.get(prov)
@@ -832,6 +921,7 @@ def plan_and_claim_first(
     lock_path: Path = LOCK_PATH,
     now: float | None = None,
     quota_snapshot: dict[str, Any] | None = None,
+    oc_providers: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[str, bool, bool]], str | None]:
     """Build the ordered candidate plan and atomically claim the first candidate.
 
@@ -871,6 +961,11 @@ def plan_and_claim_first(
         q_snap = quota_tracker.get_quota_snapshot(cfg, refresh_async=True)
     else:
         q_snap = quota_snapshot
+    if oc_providers is None:
+        try:
+            oc_providers = _load_opencode_providers()
+        except Exception:
+            oc_providers = {}
 
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         today = _today_str(ts)
@@ -895,6 +990,7 @@ def plan_and_claim_first(
                 hard_rpd_caps=hard_rpd_caps,
                 pacing=pacing,
                 oc_cooldowns=oc_cooldowns,
+                oc_providers=oc_providers,
             )
             if status == "hard_rpd_exceeded":
                 continue
@@ -936,6 +1032,7 @@ def plan_and_claim_first(
                 hard_rpd_caps=hard_rpd_caps,
                 pacing=pacing,
                 oc_cooldowns=oc_cooldowns,
+                oc_providers=oc_providers,
             )
             if status == "hard_rpd_exceeded":
                 continue
@@ -990,6 +1087,7 @@ def try_claim_candidate(
     lock_path: Path = LOCK_PATH,
     now: float | None = None,
     quota_snapshot: dict[str, Any] | None = None,
+    oc_providers: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically verify eligibility (unless allow_deferred) and claim a subsequent attempt."""
     rpm_caps = _rpm_caps(cfg, quota_path=_quota_path_for(state_path))
@@ -1000,6 +1098,11 @@ def try_claim_candidate(
         q_snap = quota_tracker.get_quota_snapshot(cfg, refresh_async=True)
     else:
         q_snap = quota_snapshot
+    if oc_providers is None:
+        try:
+            oc_providers = _load_opencode_providers()
+        except Exception:
+            oc_providers = {}
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
         today = _today_str(ts)
         pacing = quota_tracker.get_provider_pacing(q_snap, prov, label, now=ts, cfg=cfg)
@@ -1015,6 +1118,7 @@ def try_claim_candidate(
             hard_rpd_caps=hard_rpd_caps,
             pacing=pacing,
             oc_cooldowns=_read_opencode_cooldowns(state_path, ts),
+            oc_providers=oc_providers,
         )
         if status == "hard_rpd_exceeded":
             return False

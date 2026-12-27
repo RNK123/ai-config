@@ -1031,29 +1031,13 @@ def generate_dynamic_routes(
     all_free_allowed = [lbl for lbl in free_routes if _is_healthy_pool_lbl(lbl)]
     all_candidates = list(dict.fromkeys(all_go_allowed + all_free_allowed))
 
-    def _pool_cost_rank(lbl: str) -> int:
-        low = lbl.lower()
-        if low.startswith("inferaft/"):
-            return 0
-        if low.startswith("opencode/") and low.endswith("-free"):
-            return 1
-        if lbl in go_eco:
-            preferred = (
-                "opencode-go/hy4-flash",
-                "opencode-go/deepseek-v4.1-flash",
-                "opencode-go/muse-ember-1.1",
-                "opencode-go/subq-savant-1.5",
-            )
-            return 2 if lbl in preferred else 3
-        if lbl in go_off_quota:
-            return 4
-        if low == "tokenlab/deepseek-v4.1-flash":
-            return 5
-        if lbl in go_pro:
-            return 6
-        if common is not None and common.provider_cost_bucket(lbl) == common.BUCKET_RENEWING_FREE:
-            return 1
-        return 5
+    def _pool_rank(lbl: str) -> int:
+        return _pool_cost_rank(
+            lbl,
+            go_eco=go_eco,
+            go_off_quota=go_off_quota,
+            go_pro=go_pro,
+        )
 
     # Role-specific suggestion pools with capability filtering and free/off-quota-first priority
     agents = ["boss", "worker", "architect", "vision", "mega", "fast", "uncensored", "summarizer", "reviewer", "compaction", "general", "explore"]
@@ -1061,11 +1045,11 @@ def generate_dynamic_routes(
     for ag in agents:
         if ag == "vision":
             filtered = [lbl for lbl in all_candidates if _caps_for(lbl)["vision"] and not _caps_for(lbl)["uncensored"]]
-            filtered.sort(key=lambda lbl: (_pool_cost_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (_pool_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=3)
         elif ag == "mega":
             filtered = [lbl for lbl in all_candidates if _caps_for(lbl)["ctx"] >= 500_000 and not _caps_for(lbl)["uncensored"]]
-            filtered.sort(key=lambda lbl: (0 if _caps_for(lbl)["ctx"] >= 900_000 else 1, _pool_cost_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (0 if _caps_for(lbl)["ctx"] >= 900_000 else 1, _pool_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=3)
         elif ag == "uncensored":
             unc = [lbl for lbl in all_free_allowed if _caps_for(lbl)["uncensored"]]
@@ -1073,15 +1057,15 @@ def generate_dynamic_routes(
             pool = _diversify(unc + [lbl for lbl in all_candidates if lbl not in unc], limit=8, max_per_prov=3)
         elif ag in ("fast", "explore", "summarizer", "compaction"):
             filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"] and _caps_for(lbl)["tier"] != "pro"]
-            filtered.sort(key=lambda lbl: (_pool_cost_rank(lbl), _quality_score(lbl, ag)[1], -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (_pool_rank(lbl), _quality_score(lbl, ag)[1], -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=2)
         elif ag in ("boss", "architect", "reviewer"):
             filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
-            filtered.sort(key=lambda lbl: (-_quality_score(lbl, ag)[0], _pool_cost_rank(lbl), lbl))
+            filtered.sort(key=lambda lbl: (-_quality_score(lbl, ag)[0], _pool_rank(lbl), lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=3)
         else:
             filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
-            filtered.sort(key=lambda lbl: (_pool_cost_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (_pool_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=2)
         if not pool:
             pool = _diversify(all_candidates, limit=8, max_per_prov=3)
@@ -1216,3 +1200,48 @@ def regenerate_budget_models_skill(catalog, env_cfg=None, *, skill_path=BUDGET_M
     if not dry_run:
         atomic_write_text(skill_path, text, mode=0o644)
     return changes
+
+
+def _pool_cost_rank(
+    lbl: str,
+    *,
+    go_eco: Any = None,
+    go_off_quota: Any = None,
+    go_pro: Any = None,
+) -> int:
+    """Return routing cost rank for a dynamic-route label (lower = preferred)."""
+    go_eco_set = set(go_eco or [])
+    go_off_quota_set = set(go_off_quota or [])
+    go_pro_set = set(go_pro or [])
+    low = str(lbl or "").strip().lower()
+    if low.startswith("inferaft/"):
+        return 0
+    if low.startswith("opencode/") and low.endswith("-free"):
+        return 1
+    if lbl in go_eco_set:
+        preferred = (
+            "opencode-go/hy4-flash",
+            "opencode-go/deepseek-v4.1-flash",
+            "opencode-go/muse-ember-1.1",
+            "opencode-go/subq-savant-1.5",
+        )
+        return 2 if lbl in preferred else 3
+    if lbl in go_off_quota_set:
+        return 4
+    if low == "tokenlab/deepseek-v4.1-flash":
+        return 5
+    if lbl in go_pro_set:
+        return 6
+    if common is not None and getattr(common, "provider_cost_bucket", None) is not None:
+        try:
+            if common.provider_cost_bucket(lbl) == common.BUCKET_RENEWING_FREE:
+                return 1
+        except Exception:
+            pass
+        try:
+            prov = low.split("/", 1)[0] if "/" in low else low
+            if common.is_credit_pool_provider(prov):
+                return 5
+        except Exception:
+            pass
+    return 5

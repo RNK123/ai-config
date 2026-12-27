@@ -25,6 +25,14 @@ import common
 import go_sync
 import routes_sync
 import versions
+try:
+    import pricing
+except Exception:  # pragma: no cover
+    pricing = None
+try:
+    import pricing as ds_pricing
+except Exception:  # pragma: no cover
+    ds_pricing = None
 
 # Cost tiers (lower = preferred first for automatic routing)
 TIER_FREE = 0          # $0 free API pools (tokenlab, infron:free, apinex/free, groq, openrouter:free, routeway:free, cheapllm, opencode zen)
@@ -362,7 +370,7 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         env_vars=("AI_GATEWAY_API_KEY", "VERCEL_AI_GATEWAY_API_KEY"),
         aliases=("vercel", "ai-gateway.vercel.sh"),
         cost_tier=TIER_FREE,
-        default_rpm=10,
+        default_rpm=15,
         max_registered_models=8,
     ),
     "ollama-cloud": ProviderSpec(
@@ -587,6 +595,8 @@ class ModelCandidate:
     reasoning_score: float = 0.55
     agent_score: float = 0.55
     live_verified: bool = False
+    pin: float | None = None
+    pout: float | None = None
 
     @property
     def label(self) -> str:
@@ -1218,6 +1228,15 @@ def _build_candidate(
     if isinstance(raw.get("created"), (int, float)):
         created = int(raw["created"])
 
+    pin_val = None
+    pout_val = None
+    try:
+        _pr = common.extract_raw_pricing_per_mtok(raw)
+        if _pr is not None:
+            pin_val, pout_val = _pr
+    except Exception:
+        pin_val, pout_val = None, None
+
     return ModelCandidate(
         provider=prov.id,
         model_id=model_id,
@@ -1236,6 +1255,8 @@ def _build_candidate(
         reasoning_score=rea,
         agent_score=agt,
         live_verified=live_verified,
+        pin=pin_val,
+        pout=pout_val,
     )
 
 
@@ -1323,15 +1344,58 @@ def discover_all_models(
 
     # Collect raw candidate ids first for a single batch public-benchmark lookup
     prelim: list[tuple[DiscoveredProvider, str, dict[str, Any], bool]] = []
+    cp_selection_limits: dict[str, int] = {}
     for p in http_provs:
         items, live = raw_by_prov.get(p.id, ([], False))
         seen_ids: set[str] = set()
+
+        # Credit-pool priced providers (e.g. vercel) use quality-per-dollar selection
+        # instead of strict zero_price filtering.
+        is_cp_priced = False
+        selected_ids: set[str] | None = None
+        try:
+            pol = common.get_provider_policy(p.id, None)
+            is_cp_priced = common.is_credit_pool_provider(p.id, None) and bool(pol.get("require_priced_catalog"))
+        except Exception:
+            is_cp_priced = False
+        if is_cp_priced and items:
+            raw_map = {}
+            for item in items:
+                raw_id = str(item.get("id") or item.get("name") or "")
+                if raw_id:
+                    raw_map[raw_id] = item
+            _pricing_mod = pricing if pricing is not None else ds_pricing
+            if _pricing_mod is not None:
+                try:
+                    selection_limit = max(12, p.max_registered_models * 2)
+                    selected = _pricing_mod.select_credit_pool_candidates(
+                        p.id,
+                        raw_map,
+                        oc_provider=None,
+                        public_cache=pub_cache,
+                        max_candidates=selection_limit,
+                    )
+                    selected_ids = set()
+                    for c in (selected or []):
+                        if not isinstance(c, dict):
+                            continue
+                        sid = c.get("model_id")
+                        if sid:
+                            selected_ids.add(_normalize_model_id(p.id, str(sid)))
+                            selected_ids.add(str(sid))
+                    if selected_ids:
+                        cp_selection_limits[p.id] = selection_limit
+                except Exception:
+                    selected_ids = None
+
         if items:
             for item in items:
                 mid = _normalize_model_id(p.id, str(item.get("id") or item.get("name") or ""))
                 if not mid or mid in seen_ids:
                     continue
                 if not _is_chat_model(p.id, mid, item):
+                    continue
+                if is_cp_priced and selected_ids is not None and mid not in selected_ids:
                     continue
                 # Respect free/zero-price/custom provider filtering so paid models
                 # on requesty/vercel (and custom free providers) are never picked up.
@@ -1413,6 +1477,8 @@ def discover_all_models(
         )
         # Keep existing registered models + top N newly discovered models
         keep_limit = max(p.max_registered_models, len(p.existing_models))
+        if pid in cp_selection_limits:
+            keep_limit = max(keep_limit, cp_selection_limits[pid])
         kept = bucket[:keep_limit]
         # Ensure at least one fast/cheap & one vision model from this provider if available
         kept_ids = {c.model_id for c in kept}
@@ -1568,6 +1634,16 @@ def _model_entry_for_opencode(c: ModelCandidate) -> dict[str, Any]:
         entry["limit"] = {"context": c.ctx, "output": min(65_536, max(8192, c.ctx // 8))}
     if c.vision:
         entry["modalities"] = {"input": ["text", "image"], "output": ["text"]}
+    try:
+        is_cp = common.is_credit_pool_provider(c.provider, None)
+        is_zero = c.provider in getattr(common, "ZERO_PRICE_FREE_PROVIDERS", ()) or str(
+            common.get_provider_policy(c.provider, None).get("free_mode") or ""
+        ).strip().lower() == "zero_price"
+    except Exception:
+        is_cp = False
+        is_zero = False
+    if (is_cp or is_zero) and c.pin is not None and c.pout is not None:
+        entry["cost"] = {"input": round(c.pin, 4), "output": round(c.pout, 4)}
     return entry
 
 
@@ -2163,6 +2239,33 @@ def _run_autoconfig_impl(
 
         if env_changed and not dry_run:
             common.atomic_write_text(fr_env_path, "\n".join(new_lines) + "\n", mode=0o600)
+
+    # Initialize live credit pools for any discovered credit_pool provider with credits_endpoint.
+    if not dry_run:
+        try:
+            import quota as ds_quota
+
+            final_oc = oc_data if "oc_data" in locals() and isinstance(oc_data, dict) else oc_data_for_bundle
+            oc_provs: dict[str, Any] = {}
+            if isinstance(final_oc, dict) and isinstance(final_oc.get("provider"), dict):
+                oc_provs = dict(final_oc["provider"])
+            has_cp = False
+            for pid, p in providers.items():
+                oc_pdata = oc_provs.get(pid)
+                if not isinstance(oc_pdata, dict):
+                    # Provider may have just been onboarded; synthesize config for policy/key checks.
+                    oc_pdata = {
+                        "options": {"baseURL": p.base_url, "apiKey": p.api_key},
+                    }
+                if common.is_credit_pool_provider(pid, oc_pdata):
+                    pol = common.get_provider_policy(pid, oc_pdata)
+                    if pol.get("credits_endpoint"):
+                        has_cp = True
+                        oc_provs.setdefault(pid, oc_pdata)
+            if has_cp:
+                ds_quota.refresh_credit_pools(force=True, opencode_providers=oc_provs)
+        except Exception:
+            pass
 
     return summary
 

@@ -65,7 +65,7 @@ PROVIDER_META: dict[str, dict[str, str]] = {
     "inferaft": {"name": "Inferaft", "tier": "free", "tier_label": "$0 · 5M tok/j", "accent": "#0EA5E9"},
     "infron": {"name": "Infron AI", "tier": "free", "tier_label": "$0 Free", "accent": "#06B6D4"},
     "apinex": {"name": "Apinex", "tier": "free", "tier_label": "$0 Free", "accent": "#10B981"},
-    "tokenlab": {"name": "TokenLab AMD", "tier": "free", "tier_label": "$0 Free", "accent": "#EF4444"},
+    "tokenlab": {"name": "TokenLab AMD", "tier": "free", "tier_label": "$5/mo Pool", "accent": "#EF4444"},
     "cheapllm": {"name": "CheapLLM", "tier": "free", "tier_label": "$0 Free", "accent": "#14B8A6"},
     "routeway": {"name": "Routeway", "tier": "free", "tier_label": "$0 Free", "accent": "#EC4899"},
     "opencode": {"name": "OpenCode Zen", "tier": "free", "tier_label": "$0 Zen", "accent": "#3B82F6"},
@@ -75,10 +75,10 @@ PROVIDER_META: dict[str, dict[str, str]] = {
     "nvidia": {"name": "NVIDIA NIM", "tier": "free", "tier_label": "$0 Free", "accent": "#84CC16"},
     "requesty": {"name": "Requesty", "tier": "free", "tier_label": "$0 Free", "accent": "#10B981"},
     "mistral": {"name": "Mistral AI", "tier": "free", "tier_label": "$0 Free", "accent": "#FB923C"},
-    "vercel": {"name": "Vercel AI Gateway", "tier": "free", "tier_label": "$0 · $5/mo", "accent": "#71717A"},
+    "vercel": {"name": "Vercel AI Gateway", "tier": "free", "tier_label": "$5/mo Pool", "accent": "#71717A"},
     "ollama-cloud": {"name": "Ollama Cloud", "tier": "free", "tier_label": "$0 Free", "accent": "#06B6D4"},
     "modelscope": {"name": "ModelScope", "tier": "free", "tier_label": "$0 Free", "accent": "#6366F1"},
-    "amd-radeon": {"name": "AMD Radeon Cloud", "tier": "free", "tier_label": "$0 · $10/j", "accent": "#EF4444"},
+    "amd-radeon": {"name": "AMD Radeon Cloud", "tier": "free", "tier_label": "$10/j Pool", "accent": "#EF4444"},
     "llm7": {"name": "LLM7.io", "tier": "free", "tier_label": "$0 Free", "accent": "#8B5CF6"},
     "cloudflare": {"name": "Cloudflare Workers AI", "tier": "free", "tier_label": "$0 Free", "accent": "#F97316"},
     "cohere": {"name": "Cohere", "tier": "free", "tier_label": "$0 Free", "accent": "#14B8A6"},
@@ -1185,13 +1185,18 @@ def merge_runtime_health(
     return merged
 
 
-def _provider_meta(prov: str, ds_common: Any = None) -> dict[str, str]:
+def _provider_meta(prov: str, ds_common: Any = None, oc_prov: dict[str, Any] | None = None) -> dict[str, str]:
     if prov in PROVIDER_META:
         return PROVIDER_META[prov]
-    pol = ds_common.get_provider_policy(prov) if ds_common and hasattr(ds_common, "get_provider_policy") else {}
+    pol = ds_common.get_provider_policy(prov, oc_prov) if ds_common and hasattr(ds_common, "get_provider_policy") else {}
     fmode = str(pol.get("free_mode") or "").lower()
     tier = "local" if fmode == "local" else ("paid" if fmode == "paid" else "free")
-    tier_label = "Local" if tier == "local" else ("$0 Free" if fmode in ("all", "tag", "zero_price", "gemini_free", "prefix_free", "suffix_free", "allowlist") else "API")
+    if fmode == "credit_pool":
+        pool_usd = float(pol.get("credit_pool_usd") or 0.0)
+        rp = str(pol.get("credit_reset_policy") or "monthly").lower()
+        tier_label = f"${pool_usd:g}/j Pool" if pool_usd > 0 and rp == "daily" else (f"${pool_usd:g}/mo Pool" if pool_usd > 0 else "Credit Pool")
+    else:
+        tier_label = "Local" if tier == "local" else ("$0 Free" if fmode in ("all", "tag", "zero_price", "gemini_free", "prefix_free", "suffix_free", "allowlist") else "API")
     return {
         "name": str(pol.get("display_name") or prov.replace("-", " ").replace("_", " ").title()),
         "tier": tier,
@@ -1308,6 +1313,17 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     """Assemble a complete, secret-free dashboard snapshot from free-router."""
     now = time.time()
     warnings: list[str] = []
+    
+    ds_pricing = None
+    try:
+        _pricing_src = PLUGIN_ROOT.parents[2] / "free-router" / "src"
+        if not (FREE_ROUTER_DIR / "pricing.py").is_file() and _pricing_src.is_dir():
+            _ps = str(_pricing_src)
+            if _ps not in sys.path:
+                sys.path.append(_ps)
+        import pricing as ds_pricing
+    except Exception:
+        ds_pricing = None
     ds_server, ds_router, ds_quota, ds_optimize, ds_oc_catalog, ds_common = _load_modules()
 
     cfg = ds_server.load_config()
@@ -1338,6 +1354,21 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
         warnings.append("OpenCode usage unavailable")
         oc_usage = _empty_opencode_usage()
     oc_models = oc_usage.get("models") or {}
+    
+    credit_pools_snap = (q_snap or {}).get("credit_pools") or {}
+    if not isinstance(credit_pools_snap, dict):
+        credit_pools_snap = {}
+    recent_drops: list[dict[str, Any]] = []
+    recent_hikes: list[dict[str, Any]] = []
+    
+    if ds_pricing is not None:
+        try:
+            p_events = ds_pricing.get_recent_price_events(now=now)
+            if isinstance(p_events, dict):
+                recent_drops = [e for e in (p_events.get("drops") or []) if isinstance(e, dict)]
+                recent_hikes = [e for e in (p_events.get("hikes") or []) if isinstance(e, dict)]
+        except Exception as exc:
+            print(f"[dashboard] price events error: {type(exc).__name__}: {exc}", file=sys.stderr)
     raw_stats = merge_opencode_model_stats(raw_stats, oc_models)
     oc_history = oc_usage.get("history") or {}
     oc_paris_model_history = oc_usage.get("paris_model_history") or {}
@@ -1575,6 +1606,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     if not isinstance(ag_model_history, dict):
         ag_model_history = {}
 
+    credit_pools_list: list[dict[str, Any]] = []
     # Build provider cards
     all_prov_ids = set(raw_providers.keys()) | configured_provs | set(prov_agg.keys())
     all_prov_ids -= NON_LLM_PROVIDERS
@@ -1593,11 +1625,15 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
     providers_out: list[dict[str, Any]] = []
     for prov in sorted(all_prov_ids):
         p_info = raw_providers.get(prov) or {}
-        meta = _provider_meta(prov, ds_common)
-        prov_pol = ds_common.get_provider_policy(prov) if hasattr(ds_common, "get_provider_policy") else {}
+        oc_prov = oc_providers.get(prov) if isinstance(oc_providers, dict) else None
+        meta = _provider_meta(prov, ds_common, oc_prov=oc_prov)
+        prov_pol = ds_common.get_provider_policy(prov, oc_prov) if hasattr(ds_common, "get_provider_policy") else {}
         agg = prov_agg.get(prov) or {}
         t_hist = today_hist.get(prov) or {}
         oc_t_hist = oc_today_hist.get(prov) or {}
+        _cp_check = getattr(ds_common, "is_credit_pool_provider", None) if ds_common else None
+        is_cp = bool(_cp_check and _cp_check(prov, oc_prov)) or (prov in credit_pools_snap)
+        prov_drops = [e for e in recent_drops if str(e.get("provider") or "").lower() == prov]
 
         pacing = ds_quota.get_provider_pacing(q_snap, prov, "", now=now)
         is_configured = prov in configured_provs
@@ -1670,6 +1706,53 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
                     },
                 }
 
+        if is_cp and ds_quota is not None and hasattr(ds_quota, "compute_credit_pool_pacing"):
+            cp_entry = credit_pools_snap.get(prov) if isinstance(credit_pools_snap, dict) else None
+            if cp_entry is None:
+                hdr_entry = headers_snap.get(prov) if isinstance(headers_snap, dict) else None
+                if isinstance(hdr_entry, dict) and hdr_entry.get("budget_remaining_usd") is not None:
+                    cp_entry = {
+                        "balance_usd": hdr_entry.get("budget_remaining_usd"),
+                        "limit_usd": hdr_entry.get("budget_limit_usd"),
+                        "source": "header",
+                    }
+            cp = ds_quota.compute_credit_pool_pacing(cp_entry, prov_pol, now)
+            cp_summary = {
+                "kind": "credit_pool",
+                "provider": prov,
+                "balance_usd": cp.get("balance_usd"),
+                "limit_usd": cp.get("limit_usd"),
+                "used_usd": cp.get("used_usd"),
+                "used_pct": cp.get("used_pct"),
+                "remaining_pct": cp.get("remaining_pct"),
+                "elapsed_pct": cp.get("elapsed_pct"),
+                "pace_cap_pct": cp.get("pace_cap_pct"),
+                "cycle_started_at": cp.get("cycle_started_at"),
+                "cycle_reset_at": cp.get("cycle_reset_at"),
+                "reset_policy": cp.get("reset_policy"),
+                "days_left": cp.get("days_left"),
+                "hours_left": cp.get("hours_left"),
+                "daily_budget_usd": cp.get("daily_budget_usd"),
+                "pacing_mode": cp.get("mode"),
+                "mode": cp.get("mode"),
+                "pace_limited": bool(cp.get("pace_limited")),
+                "hard_block": bool(cp.get("hard_block")),
+                "unlock_burn": bool(cp.get("unlock_burn")),
+                "unlock_heavy": bool(cp.get("unlock_heavy")),
+                "floor_usd": cp.get("floor_usd"),
+                "reason": str(cp.get("reason") or ""),
+                "fetched_at": (cp_entry or {}).get("fetched_at") if isinstance(cp_entry, dict) else None,
+                "source": (cp_entry or {}).get("source") or "" if isinstance(cp_entry, dict) else "",
+                "price_drops": prov_drops,
+            }
+            if live_quota is None:
+                live_quota = cp_summary
+            credit_pools_list.append(cp_summary)
+            if isinstance(pacing, dict):
+                for k in ("daily_budget_usd", "days_left", "balance_usd", "limit_usd"):
+                    if cp.get(k) is not None:
+                        pacing[k] = cp.get(k)
+
         hdr_entry = headers_snap.get(prov)
         rate_headers: dict[str, Any] | None = None
         if isinstance(hdr_entry, dict):
@@ -1734,6 +1817,7 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
                     "unlock_heavy": bool(pacing.get("unlock_heavy")),
                 },
                 "live_quota": live_quota,
+                "price_drops": prov_drops,
                 "rate_headers": rate_headers,
                 "budget_note": str(prov_pol.get("budget_note") or ""),
                 "reset_policy": str(prov_pol.get("reset_policy") or ""),
@@ -1962,6 +2046,9 @@ def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:
         },
         "cooldowns": cooldowns_out,
         "providers": providers_out,
+        "credit_pools": credit_pools_list,
+        "price_drops": recent_drops,
+        "price_hikes": recent_hikes,
         "models": models_out,
         "chains": chains_out,
         "history": history_days,

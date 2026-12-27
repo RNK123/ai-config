@@ -290,7 +290,94 @@ def _opencode_go_allowlist(cfg: dict | None = None) -> set[str]:
     return {m.strip().lower() for m in str(raw).split(",") if m.strip()}
 
 
-def _is_zero_cost_allowed(prov_or_base: str, model_id: str, cfg: dict | None = None) -> bool:
+def _is_credit_pool_model_allowed(
+    prov: str,
+    model_id: str,
+    cfg: dict | None = None,
+    *,
+    quota_snapshot: dict | None = None,
+    allow_burn_for_pool_load: bool = False,
+) -> tuple[bool, str]:
+    """Check whether a credit-pool model is allowed under live budget pacing + turn-cost caps."""
+    prov = (prov or "").strip().lower()
+    oc = load_opencode_providers()
+    oc_prov = oc.get(prov) if isinstance(oc, dict) else None
+    if not isinstance(oc_prov, dict):
+        oc_prov = None
+    pool_cfg = common.get_credit_pool_config(prov, oc_prov)
+
+    mid_norm = common.normalize_catalog_model_id(prov, model_id)
+    mid = mid_norm.strip().lower()
+    models = (oc_prov or {}).get("models")
+    mdata = None
+    if isinstance(models, dict):
+        mdata = models.get(mid_norm) or models.get(model_id)
+        if mdata is None:
+            for mname, mmeta in models.items():
+                if str(mname).strip().lower() == mid:
+                    mdata = mmeta
+                    break
+    if not isinstance(mdata, dict):
+        mdata = None
+
+    if (
+        mid.endswith(":free")
+        or common.is_model_marked_free(mdata)
+        or mid in common.ZERO_PRICE_DEFAULT_FREE_MODELS.get(prov, frozenset())
+    ):
+        return True, "zero_cost"
+
+    q_snap = quota_snapshot if quota_snapshot is not None else quota_tracker.read_quota_snapshot(cfg)
+    pacing = quota_tracker.get_provider_pacing(q_snap, prov, f"{prov}/{model_id}", cfg=cfg)
+    mode = str(pacing.get("mode") or "normal")
+    if not allow_burn_for_pool_load and pacing.get("hard_block"):
+        return False, "credit_pool_hard_block"
+
+    pricing = common.extract_model_cost_per_mtok(mdata)
+    if pricing is None:
+        try:
+            import pricing as ds_pricing
+            pricing = ds_pricing.get_cached_model_pricing(prov, model_id)
+        except Exception:
+            pricing = None
+    if pricing is None:
+        if pool_cfg.get("require_priced_catalog"):
+            return False, "unpriced_credit_pool_model"
+        return True, "credit_pool_unpriced_ok"
+
+    turn_cost = common.estimate_turn_cost_usd(pricing[0], pricing[1])
+    if turn_cost <= 0.0:
+        return True, "zero_cost"
+
+    max_conserve = float(pool_cfg["max_conserve_turn_usd"])
+    max_normal = float(pool_cfg["max_normal_turn_usd"])
+    max_burn = float(pool_cfg["max_burn_turn_usd"])
+    if allow_burn_for_pool_load:
+        cap = max_burn
+    elif mode == "burn_heavy":
+        cap = max_burn * 1.25
+    elif mode == "burn":
+        cap = max_burn
+    elif mode == "conserve":
+        cap = max_conserve
+    elif mode == "hard_block":
+        cap = 0.0
+    else:
+        cap = max_normal
+
+    if turn_cost <= cap:
+        return True, f"credit_pool_{mode}"
+    return False, f"turn_cost_{turn_cost:.5f}_gt_{mode}_cap_{cap:.5f}"
+
+
+def _is_zero_cost_allowed(
+    prov_or_base: str,
+    model_id: str,
+    cfg: dict | None = None,
+    *,
+    quota_snapshot: dict | None = None,
+    allow_burn_for_pool_load: bool = False,
+) -> bool:
     """Hard guardrail:
     - Infron AI: strictly $0 (:free only, never paid).
     - OpenRouter: :free always allowed; paid models allowed ONLY if in the ultra-cheap allowlist
@@ -333,6 +420,16 @@ def _is_zero_cost_allowed(prov_or_base: str, model_id: str, cfg: dict | None = N
                     if str(mname).strip().lower() == mid and common.is_model_marked_free(mmeta):
                         return True
         return False
+
+    cp_prov = common.resolve_credit_pool_provider(target, load_opencode_providers())
+    if cp_prov is not None:
+        return _is_credit_pool_model_allowed(
+            cp_prov,
+            model_id,
+            cfg=cfg,
+            quota_snapshot=quota_snapshot,
+            allow_burn_for_pool_load=allow_burn_for_pool_load,
+        )[0]
 
     if target in ZERO_COST_FREE_ONLY_PROVIDERS or any(h in target for h in ZERO_COST_FREE_ONLY_HOSTS):
         return mid.endswith(":free")
@@ -1065,7 +1162,10 @@ def _resolve_spec_list(raw_specs: str, cfg: dict, providers: dict) -> list[tuple
             key = str(opts.get("apiKey") or "")
             if _is_placeholder_key(key):
                 key = str(opts.get("_auto_apiKey") or "")
-            if not (_is_zero_cost_allowed(prov_name, model_id, cfg=cfg) and _is_zero_cost_allowed(base, model_id, cfg=cfg)):
+            if not (
+                _is_zero_cost_allowed(prov_name, model_id, cfg=cfg, allow_burn_for_pool_load=True)
+                and _is_zero_cost_allowed(base, model_id, cfg=cfg, allow_burn_for_pool_load=True)
+            ):
                 continue
             is_local = ds_autoconfig._is_local_url(base)
             if not base or (not is_local and _is_placeholder_key(key)):
@@ -1506,12 +1606,14 @@ def _read_openai_sse_with_deadline(
 
 
 def _raise_for_http_error(exc: urllib.error.HTTPError, eff_prov: str, model: str) -> None:
+    body = exc.read().decode("utf-8", errors="replace")[:400]
     if eff_prov:
         try:
-            quota_tracker.record_response_headers(eff_prov, exc.headers, status_code=exc.code)
+            quota_tracker.record_response_headers(
+                eff_prov, exc.headers, status_code=exc.code, error_body=body
+            )
         except Exception:
             pass
-    body = exc.read().decode("utf-8", errors="replace")[:400]
     if exc.code == 413:
         raise LLMCallError(
             f"Payload/TPM dépassé (HTTP 413) sur {model}: {body}",
@@ -2052,6 +2154,10 @@ def call_openai_http(
         )
 
     oc_providers = load_opencode_providers()
+    try:
+        q_snap = quota_tracker.read_quota_snapshot(cfg)
+    except Exception:
+        q_snap = {}
     errors = []
     for idx, (label, is_primary_slot, is_deferred_slot) in enumerate(plan):
         pre_claimed = bool(use_smart and idx == 0 and claimed_first == label)
@@ -2081,6 +2187,19 @@ def call_openai_http(
             attempt_max_tokens = min(attempt_max_tokens, avail)
         prov_name = label.split("/", 1)[0] if "/" in label else None
         eff_prov_name = smart_router.provider_from_label(label)
+        cp_prov = (
+            common.resolve_credit_pool_provider(prov_name or eff_prov_name, oc_providers)
+            or common.resolve_credit_pool_provider(base, oc_providers)
+        )
+        if cp_prov is not None:
+            cp_ok, cp_reason = _is_credit_pool_model_allowed(
+                cp_prov, model, cfg=cfg, quota_snapshot=q_snap
+            )
+            if not cp_ok:
+                if pre_claimed:
+                    smart_router.refund_claim(label)
+                errors.append(f"Credit-pool pacing ({label}): {cp_reason}")
+                continue
         if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
             fits, tw_reason = quota_tracker.can_fit_token_window(eff_prov_name, est_input_tokens, cfg=cfg)
             if not fits:

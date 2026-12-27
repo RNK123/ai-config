@@ -130,8 +130,10 @@ def should_skip_candidate(
             return "non_chat_gemini"
     if policy.NON_CHAT_MODEL_RE.search(model_id) or policy.NON_CHAT_MODEL_RE.search(model_id.split("/")[-1]):
         return "non_chat_model"
-    # For zero-price free providers, do not skip solely because not in default free models.
-    if provider not in common.ZERO_PRICE_FREE_PROVIDERS:
+    # For zero-price and credit-pool providers, candidate pricing is validated against live catalog
+    # metadata by `_is_free_entry`, not against a not-yet-configured `opencode.json` entry.
+    free_mode = str(pol.get("free_mode") or "").lower()
+    if provider not in common.ZERO_PRICE_FREE_PROVIDERS and free_mode != "credit_pool":
         if not common.is_free_provider_model(provider, model_id, oc_provider=oc_provider):
             return f"non_free_{provider}"
     # Routeway hosts many identical 62K uncensored Gemma-4-26B RP clones; avoid clutter once >=2 exist.

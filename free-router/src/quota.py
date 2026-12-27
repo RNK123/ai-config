@@ -62,6 +62,9 @@ TOKEN_WINDOW_MIN_REMAINING = 32_000
 OPENCODE_USAGE_SYNC_TTL_S = 20.0
 APINEX_402_BACKOFF_S = 18 * 3600.0
 HARD_LIMIT_FALLBACK_S = 3600.0
+CREDIT_POOL_TTL_S = 300.0
+CREDIT_POOL_ROLLING_CYCLE_S = 30 * 86400.0
+CREDIT_POOL_DAILY_CYCLE_S = 86400.0
 
 _REFRESH_LOCK = threading.Lock()
 _REFRESH_IN_FLIGHT = False
@@ -93,6 +96,7 @@ def _empty_quota_state() -> dict[str, Any]:
         "openrouter": {},
         "headers": {},
         "token_windows": {},
+        "credit_pools": {},
     }
 
 
@@ -796,9 +800,24 @@ def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
 
     status_code = int(entry.get("status_code") or 0)
     prov = str(entry.get("provider") or "").strip().lower()
+    vercel_403_account_wide = True
+    if prov == "vercel" and status_code == 403:
+        if "account_wide_403" in entry:
+            vercel_403_account_wide = bool(entry.get("account_wide_403"))
+        elif entry.get("error_body"):
+            if common.is_model_only_403_reason(str(entry.get("error_body"))):
+                vercel_403_account_wide = False
+            elif common.is_account_wide_403_reason(str(entry.get("error_body"))):
+                vercel_403_account_wide = True
+            else:
+                try:
+                    bal = entry.get("balance_usd")  # not in header entry usually
+                except Exception:
+                    bal = None
+                vercel_403_account_wide = True
     handled_402_403 = (
         (status_code == 402 and prov in ("apinex", "openrouter_paid", "opencode-go", "mistral", "ollama-cloud", "vercel"))
-        or (status_code == 403 and prov == "vercel")
+        or (status_code == 403 and prov == "vercel" and vercel_403_account_wide)
     )
     if handled_402_403:
         defer_until = 0.0
@@ -953,6 +972,7 @@ def _read_quota_unlocked(state_path: Path = QUOTA_STATE_PATH) -> dict[str, Any]:
             data.setdefault("opencode_go", {})
             data.setdefault("openrouter", {})
             data.setdefault("headers", {})
+            data.setdefault("credit_pools", {})
             tw = data.get("token_windows")
             if isinstance(tw, dict):
                 now_ts = time.time()
@@ -1317,6 +1337,21 @@ def resolve_known_reset_ts(
         if defer_until > ts:
             candidates.append(defer_until)
 
+    # Credit-pool providers
+    cp = (snapshot.get("credit_pools") or {}).get(p)
+    if isinstance(cp, dict):
+        cycle_reset = float(cp.get("cycle_reset_at") or 0.0)
+        floor = float(cp.get("floor_usd") or common.DEFAULT_CREDIT_POOL_FLOOR_USD)
+        balance = float(cp.get("balance_usd") or 999.0)
+        hard_block = bool(cp.get("hard_block"))
+        if cycle_reset > ts and (budget_like or hard_block or balance <= floor):
+            candidates.append(cycle_reset)
+        rp = str(cp.get("reset_policy") or "")
+        if rp in ("monthly", "rolling_30d") and (budget_like or "month" in text or (daily_like and not short_like)):
+            # if no cycle_reset_at candidate yet
+            if not any(c == cycle_reset for c in candidates):
+                candidates.append(_next_month_start_ts(ts))
+
     if p == "opencode-go":
         go = snapshot.get("opencode_go") if isinstance(snapshot.get("opencode_go"), dict) else {}
         named = ""
@@ -1381,8 +1416,9 @@ def resolve_known_reset_ts(
         elif reset_pol == "rolling_24h" and not candidates:
             candidates.append(ts + 86400.0)
 
-    if reset_pol == "monthly" and (budget_like or "month" in text or (daily_like and not short_like)):
-        candidates.append(_next_month_start_ts(ts))
+    if reset_pol in ("monthly", "rolling_30d") and (budget_like or "month" in text or (daily_like and not short_like)):
+        if not any(c > ts for c in candidates):
+            candidates.append(_next_month_start_ts(ts))
 
     future = [c for c in candidates if c > ts]
     if not future:
@@ -1491,6 +1527,10 @@ def refresh_quota_sync(
 ) -> dict[str, Any]:
     """Poll stale OpenCode Go & OpenRouter usage endpoints and persist snapshot."""
     now = time.time()
+    try:
+        refresh_credit_pools(cfg, force=force, state_path=state_path, lock_path=lock_path, timeout=timeout)
+    except Exception:
+        pass
     snap = _read_quota_unlocked(state_path)
 
     def _is_stale(section: dict[str, Any], ttl: float) -> bool:
@@ -1579,6 +1619,280 @@ def refresh_quota_sync(
     return snap
 
 
+def refresh_credit_pools(
+    cfg: dict[str, Any] | None = None,
+    *,
+    force: bool = False,
+    state_path: Path = QUOTA_STATE_PATH,
+    lock_path: Path = QUOTA_LOCK_PATH,
+    timeout: float = 5.0,
+    opencode_providers: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Live-refresh credit-pool provider state (credits endpoints, headers, daily)."""
+    now = time.time()
+    if opencode_providers is None:
+        try:
+            if OPENCODE_JSON_PATH.is_file():
+                raw = json.loads(OPENCODE_JSON_PATH.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    opencode_providers = raw.get("provider") or {}
+            else:
+                opencode_providers = {}
+        except Exception:
+            opencode_providers = {}
+    oc_providers = opencode_providers if isinstance(opencode_providers, dict) else {}
+
+    def _resolve_key(pname: str, pdata: dict[str, Any]) -> str:
+        opts = pdata.get("options") if isinstance(pdata.get("options"), dict) else {}
+        key = opts.get("apiKey") or opts.get("api_key") or opts.get("_auto_apiKey")
+        if _is_placeholder_key(str(key or "")):
+            key = ""
+        if not key:
+            key = os.environ.get("AI_GATEWAY_API_KEY") or os.environ.get("VERCEL_AI_GATEWAY_API_KEY") or ""
+        return str(key or "")
+
+    with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
+        data.setdefault("credit_pools", {})
+        data.setdefault("headers", {})
+        pools = data["credit_pools"]
+        headers = data["headers"]
+
+        for pname, pdata in oc_providers.items():
+            if not isinstance(pdata, dict):
+                continue
+            if not common.is_credit_pool_provider(pname, pdata):
+                continue
+            prov = str(pname).strip().lower()
+            pol = common.get_credit_pool_config(prov, pdata)
+            reset_policy = str(pol.get("credit_reset_policy") or "monthly").lower()
+            credits_endpoint = str(pol.get("credits_endpoint") or "").strip()
+            opts = pdata.get("options") if isinstance(pdata.get("options"), dict) else {}
+            base_url = str(opts.get("baseURL") or opts.get("baseUrl") or "").rstrip("/")
+            api_key = _resolve_key(prov, pdata)
+
+            prev_entry = pools.get(prov)
+            if not isinstance(prev_entry, dict):
+                prev_entry = {}
+
+            if credits_endpoint:
+                fetched = float(prev_entry.get("fetched_at") or 0.0)
+                last_err = float(prev_entry.get("last_error_at") or 0.0)
+                stale = bool(force) or (now - fetched) >= CREDIT_POOL_TTL_S
+                if (not force) and last_err > fetched and (now - last_err) < FAILURE_BACKOFF_S:
+                    stale = False
+                if stale:
+                    url = base_url + (credits_endpoint if credits_endpoint.startswith("/") else "/" + credits_endpoint)
+                    try:
+                        raw = _http_get_json(url, api_key, timeout=timeout)
+                    except Exception as exc:
+                        new_entry = dict(prev_entry)
+                        new_entry["provider"] = prov
+                        new_entry["last_error"] = f"{type(exc).__name__}: {str(exc)[:120]}"
+                        new_entry["last_error_at"] = round(now, 1)
+                        pools[prov] = new_entry
+                        continue
+
+                    data_raw = raw.get("data") if isinstance(raw.get("data"), dict) else raw
+                    if not isinstance(data_raw, dict):
+                        data_raw = raw
+
+                    def _num(v):
+                        try:
+                            return float(v)
+                        except (TypeError, ValueError):
+                            return None
+
+                    balance = _num(data_raw.get("balance"))
+                    if balance is None:
+                        balance = _num(data_raw.get("remaining"))
+                    if balance is None:
+                        balance = _num(data_raw.get("credit_balance"))
+                    used = _num(data_raw.get("total_used"))
+                    if used is None:
+                        used = _num(data_raw.get("used"))
+                    if used is None:
+                        used = _num(data_raw.get("credit_used"))
+                    limit = _num(data_raw.get("limit"))
+                    if limit is None:
+                        limit = _num(data_raw.get("credit_limit"))
+
+                    policy_pool_usd = float(pol.get("credit_pool_usd") or 5.0)
+                    if limit is None:
+                        if balance is not None and used is not None and (balance + used) > 0:
+                            limit = max(policy_pool_usd, round(balance + used, 4))
+                        else:
+                            limit = policy_pool_usd
+                    if balance is None:
+                        if used is not None:
+                            balance = max(0.0, limit - used)
+                        else:
+                            balance = limit
+                    if used is None:
+                        used = max(0.0, limit - balance)
+
+                    floor = float(pol.get("budget_hard_floor_usd") or common.DEFAULT_CREDIT_POOL_FLOOR_USD)
+
+                    # auto-manage cycle
+                    prev_used = prev_entry.get("last_total_used_usd")
+                    prev_balance = prev_entry.get("last_balance_usd")
+                    prev_reset = float(prev_entry.get("cycle_reset_at") or 0.0)
+                    prev_started = float(prev_entry.get("cycle_started_at") or 0.0)
+
+                    reset_cycle = False
+                    if prev_used is not None:
+                        try:
+                            if used + 0.005 < float(prev_used):
+                                reset_cycle = True
+                        except (TypeError, ValueError):
+                            pass
+                    if prev_balance is not None:
+                        try:
+                            if balance > float(prev_balance) + 0.25:
+                                reset_cycle = True
+                        except (TypeError, ValueError):
+                            pass
+                    if prev_reset > 0 and now >= prev_reset and balance > floor:
+                        reset_cycle = True
+
+                    if reset_cycle:
+                        cycle_started = 0.0
+                        cycle_reset = 0.0
+                    else:
+                        cycle_started = prev_started
+                        cycle_reset = prev_reset
+
+                    if cycle_started <= 0 and used > 0:
+                        cycle_started = now
+                    if cycle_started > 0:
+                        cycle_reset = cycle_started + CREDIT_POOL_ROLLING_CYCLE_S
+                    else:
+                        cycle_reset = 0.0
+
+                    entry = {
+                        "provider": prov,
+                        "source": "credits_endpoint",
+                        "limit_usd": limit,
+                        "balance_usd": balance,
+                        "used_usd": used,
+                        "cycle_started_at": cycle_started,
+                        "cycle_reset_at": cycle_reset,
+                        "fetched_at": round(now, 1),
+                        "last_total_used_usd": used,
+                        "last_balance_usd": balance,
+                        "last_error": "",
+                    }
+                    cp = compute_credit_pool_pacing(entry, pol, now)
+                    for k in ("mode", "rank", "hard_block", "pace_limited", "demote_primary", "lift_primary_rpd", "defer_until", "unlock_burn", "unlock_heavy", "used_pct", "remaining_pct", "elapsed_pct", "pace_cap_pct", "days_left", "hours_left", "daily_budget_usd", "reason", "is_credit_pool"):
+                        if k in cp:
+                            entry[k] = cp[k]
+                    pools[prov] = entry
+
+                    # auto-heal poisoned vercel 403
+                    if prov == "vercel" and balance > floor:
+                        hdr = headers.get(prov)
+                        if isinstance(hdr, dict) and int(hdr.get("status_code") or 0) == 403 and "card/activation" in str(hdr.get("reason") or "").lower():
+                            hdr["status_code"] = 200
+                            hdr["mode"] = "normal"
+                            hdr["reason"] = "ok (credits active)"
+
+            elif reset_policy == "header":
+                hdr = headers.get(prov)
+                if isinstance(hdr, dict) and (hdr.get("budget_limit_usd") is not None or hdr.get("budget_remaining_usd") is not None):
+                    limit = float(hdr.get("budget_limit_usd")) if hdr.get("budget_limit_usd") is not None else float(pol.get("credit_pool_usd") or 5.0)
+                    if hdr.get("budget_remaining_usd") is not None:
+                        balance = float(hdr.get("budget_remaining_usd"))
+                    else:
+                        balance = limit
+                    if hdr.get("budget_used_usd") is not None:
+                        used = float(hdr.get("budget_used_usd"))
+                    else:
+                        used = max(0.0, limit - balance)
+                    cycle_reset = float(hdr.get("budget_reset_at") or 0.0)
+                    cycle_started = float(prev_entry.get("cycle_started_at") or 0.0)
+                    if cycle_started <= 0 and used > 0:
+                        cycle_started = now
+                    if cycle_reset <= 0 and cycle_started > 0:
+                        cycle_reset = cycle_started + CREDIT_POOL_ROLLING_CYCLE_S
+                    entry = {
+                        "provider": prov,
+                        "source": "headers",
+                        "limit_usd": limit,
+                        "balance_usd": balance,
+                        "used_usd": used,
+                        "cycle_started_at": cycle_started,
+                        "cycle_reset_at": cycle_reset,
+                        "fetched_at": float(hdr.get("updated_at") or now),
+                    }
+                    cp = compute_credit_pool_pacing(entry, pol, now)
+                    for k in ("mode", "rank", "hard_block", "pace_limited", "demote_primary", "lift_primary_rpd", "defer_until", "unlock_burn", "unlock_heavy", "used_pct", "remaining_pct", "elapsed_pct", "pace_cap_pct", "days_left", "hours_left", "daily_budget_usd", "reason", "is_credit_pool"):
+                        if k in cp:
+                            entry[k] = cp[k]
+                    pools[prov] = entry
+
+            elif reset_policy == "daily":
+                hdr = headers.get(prov)
+                if isinstance(hdr, dict) and (hdr.get("budget_limit_usd") is not None or hdr.get("budget_remaining_usd") is not None):
+                    limit = float(hdr.get("budget_limit_usd")) if hdr.get("budget_limit_usd") is not None else float(pol.get("credit_pool_usd") or 5.0)
+                    if hdr.get("budget_remaining_usd") is not None:
+                        balance = float(hdr.get("budget_remaining_usd"))
+                    else:
+                        balance = limit
+                    if hdr.get("budget_used_usd") is not None:
+                        used = float(hdr.get("budget_used_usd"))
+                    else:
+                        used = max(0.0, limit - balance)
+                    cycle_reset = float(hdr.get("budget_reset_at") or _next_utc_midnight_ts(now))
+                    cycle_started = float(prev_entry.get("cycle_started_at") or 0.0)
+                    if cycle_started <= 0 and used > 0:
+                        cycle_started = now
+                    entry = {
+                        "provider": prov,
+                        "source": "headers",
+                        "limit_usd": limit,
+                        "balance_usd": balance,
+                        "used_usd": used,
+                        "cycle_started_at": cycle_started,
+                        "cycle_reset_at": cycle_reset,
+                        "fetched_at": float(hdr.get("updated_at") or now),
+                    }
+                    cp = compute_credit_pool_pacing(entry, pol, now)
+                    for k in ("mode", "rank", "hard_block", "pace_limited", "demote_primary", "lift_primary_rpd", "defer_until", "unlock_burn", "unlock_heavy", "used_pct", "remaining_pct", "elapsed_pct", "pace_cap_pct", "days_left", "hours_left", "daily_budget_usd", "reason", "is_credit_pool"):
+                        if k in cp:
+                            entry[k] = cp[k]
+                    pools[prov] = entry
+                else:
+                    entry = prev_entry if isinstance(prev_entry, dict) and prev_entry else {}
+                    if not entry:
+                        entry = {
+                            "provider": prov,
+                            "source": "policy_estimated",
+                            "limit_usd": float(pol.get("credit_pool_usd") or 5.0),
+                            "balance_usd": float(pol.get("credit_pool_usd") or 5.0),
+                            "used_usd": 0.0,
+                            "cycle_started_at": 0.0,
+                            "cycle_reset_at": _next_utc_midnight_ts(now),
+                            "fetched_at": round(now, 1),
+                            "last_error": "",
+                        }
+                    else:
+                        entry = dict(entry)
+                        if entry.get("fetched_day") != _utc_day_str(now):
+                            entry["balance_usd"] = entry.get("limit_usd", float(pol.get("credit_pool_usd") or 5.0))
+                            entry["used_usd"] = 0.0
+                            entry["cycle_reset_at"] = _next_utc_midnight_ts(now)
+                        entry["fetched_at"] = round(now, 1)
+                        entry["source"] = entry.get("source") or "policy_estimated"
+                    cp = compute_credit_pool_pacing(entry, pol, now)
+                    for k in ("mode", "rank", "hard_block", "pace_limited", "demote_primary", "lift_primary_rpd", "defer_until", "unlock_burn", "unlock_heavy", "used_pct", "remaining_pct", "elapsed_pct", "pace_cap_pct", "days_left", "hours_left", "daily_budget_usd", "reason", "is_credit_pool"):
+                        if k in cp:
+                            entry[k] = cp[k]
+                    entry["fetched_day"] = _utc_day_str(now)
+                    pools[prov] = entry
+
+        data["updated_at"] = round(now, 1)
+        return dict(data)
+
+
 def _trigger_async_refresh(
     cfg: dict[str, Any] | None,
     state_path: Path,
@@ -1643,7 +1957,18 @@ def get_quota_snapshot(
         or_stale = (ts - float(orr.get("fetched_at") or 0.0)) >= OPENROUTER_TTL_S and (
             ts - float(orr.get("last_error_at") or 0.0)
         ) >= FAILURE_BACKOFF_S
-        if go_stale or or_stale:
+        cp_stale = False
+        for prov, cp in (snap.get("credit_pools") or {}).items():
+            if not isinstance(cp, dict):
+                continue
+            if not common.get_credit_pool_config(prov).get("credits_endpoint"):
+                continue
+            fetched = float(cp.get("fetched_at") or 0.0)
+            last_err = float(cp.get("last_error_at") or 0.0)
+            if (ts - fetched) >= CREDIT_POOL_TTL_S and (ts - last_err) >= FAILURE_BACKOFF_S:
+                cp_stale = True
+                break
+        if go_stale or or_stale or cp_stale:
             _trigger_async_refresh(cfg, state_path, lock_path)
     return snap
 
@@ -1671,6 +1996,7 @@ def record_response_headers(
     headers: Any,
     *,
     status_code: int = 200,
+    error_body: str = "",
     state_path: Path = QUOTA_STATE_PATH,
     lock_path: Path = QUOTA_LOCK_PATH,
     now: float | None = None,
@@ -1783,9 +2109,30 @@ def record_response_headers(
             budget_rem,
         )
     )
+    # Resolve vercel 403 account-wide vs model-only
+    vercel_403_account_wide = False
+    if int(status_code) == 403 and prov == "vercel":
+        if common.is_model_only_403_reason(error_body):
+            vercel_403_account_wide = False
+        elif common.is_account_wide_403_reason(error_body):
+            vercel_403_account_wide = True
+        else:
+            try:
+                snap0 = _read_quota_unlocked(state_path)
+                cp0 = (snap0.get("credit_pools") or {}).get(prov)
+                bal = cp0.get("balance_usd") if isinstance(cp0, dict) else None
+                pol0 = common.get_credit_pool_config(prov)
+                floor0 = float(pol0.get("budget_hard_floor_usd") or common.DEFAULT_CREDIT_POOL_FLOOR_USD)
+                if bal is not None and float(bal) > floor0:
+                    vercel_403_account_wide = False
+                else:
+                    vercel_403_account_wide = True
+            except Exception:
+                vercel_403_account_wide = True
+
     account_wide_402 = (
         (int(status_code) == 402 and prov in ("apinex", "openrouter_paid", "opencode-go", "mistral", "ollama-cloud", "vercel"))
-        or (int(status_code) == 403 and prov == "vercel")
+        or (int(status_code) == 403 and prov == "vercel" and vercel_403_account_wide)
     )
     if not has_rate_headers and not account_wide_402:
         if 200 <= int(status_code) < 300:
@@ -1863,12 +2210,56 @@ def record_response_headers(
         entry["retry_after_s"] = round(retry_after_s, 1)
         entry["retry_after_at"] = round(ts + retry_after_s, 1)
 
+    entry["error_body"] = (error_body or "")[:500]
+    if prov == "vercel" and int(status_code) == 403:
+        entry["account_wide_403"] = bool(vercel_403_account_wide)
     pacing = compute_header_pacing(entry, ts)
     entry["mode"] = pacing["mode"]
     entry["reason"] = pacing["reason"]
 
     with _locked_quota_state(state_path=state_path, lock_path=lock_path) as data:
-        data.setdefault("headers", {})[prov] = entry
+        data.setdefault("headers", {})
+        data.setdefault("credit_pools", {})
+        data["headers"][prov] = entry
+        # sync credit_pools when budget headers recorded
+        if budget_lim is not None or budget_rem is not None:
+            prev_cp = data["credit_pools"].get(prov)
+            if not isinstance(prev_cp, dict):
+                prev_cp = {}
+            try:
+                limit = float(budget_lim) if budget_lim is not None else float(prev_cp.get("limit_usd") or common.get_credit_pool_config(prov).get("credit_pool_usd") or 5.0)
+            except (TypeError, ValueError):
+                limit = float(common.get_credit_pool_config(prov).get("credit_pool_usd") or 5.0)
+            if budget_rem is not None:
+                try:
+                    balance = float(budget_rem)
+                except (TypeError, ValueError):
+                    balance = limit
+            else:
+                balance = float(prev_cp.get("balance_usd")) if prev_cp.get("balance_usd") is not None else limit
+            used = max(0.0, limit - balance)
+            cycle_reset = float(entry.get("budget_reset_at") or 0.0)
+            cycle_started = float(prev_cp.get("cycle_started_at") or 0.0)
+            if cycle_started <= 0 and used > 0:
+                cycle_started = ts
+            if cycle_reset <= 0 and cycle_started > 0:
+                cycle_reset = cycle_started + CREDIT_POOL_ROLLING_CYCLE_S
+            cp_entry = {
+                "provider": prov,
+                "source": "headers",
+                "limit_usd": limit,
+                "balance_usd": balance,
+                "used_usd": used,
+                "cycle_started_at": cycle_started,
+                "cycle_reset_at": cycle_reset,
+                "fetched_at": float(entry.get("updated_at") or ts),
+            }
+            pol = common.get_credit_pool_config(prov)
+            cp = compute_credit_pool_pacing(cp_entry, pol, ts)
+            for k in ("mode", "rank", "hard_block", "pace_limited", "demote_primary", "lift_primary_rpd", "defer_until", "unlock_burn", "unlock_heavy", "used_pct", "remaining_pct", "elapsed_pct", "pace_cap_pct", "days_left", "hours_left", "daily_budget_usd", "reason", "is_credit_pool"):
+                if k in cp:
+                    cp_entry[k] = cp[k]
+            data["credit_pools"][prov] = cp_entry
         data["updated_at"] = round(ts, 1)
 
 
@@ -1979,6 +2370,247 @@ def is_opencode_go_off_quota(label: str) -> bool:
     except Exception:
         off_quota = OPENCODE_GO_OFF_QUOTA_MODELS
     return mid.strip().lower() in off_quota
+
+
+def compute_credit_pool_pacing(pool_entry: dict[str, Any] | None, policy: dict[str, Any] | None, now: float) -> dict[str, Any]:
+    """Unified linear pacing for any credit-pool provider (rolling_30d/monthly/daily/header)."""
+    entry = pool_entry if isinstance(pool_entry, dict) else {}
+    pol = policy if isinstance(policy, dict) else {}
+    # If policy is an oc_provider-like dict with options, unwrap not needed; keys are read directly.
+    provider = str(entry.get("provider") or "").strip().lower()
+
+    floor = float(pol.get("budget_hard_floor_usd") or common.DEFAULT_CREDIT_POOL_FLOOR_USD)
+    if "options" in pol and isinstance(pol.get("options"), dict):
+        # try policy from common if credit_pool_usd missing
+        pass
+
+    limit_raw = entry.get("limit_usd")
+    if limit_raw is None:
+        limit_raw = pol.get("credit_pool_usd")
+    try:
+        limit = max(0.01, float(limit_raw if limit_raw is not None else 5.0))
+    except (TypeError, ValueError):
+        limit = 5.0
+
+    balance_raw = entry.get("balance_usd")
+    used_raw = entry.get("used_usd")
+    try:
+        balance = float(balance_raw) if balance_raw is not None else None
+    except (TypeError, ValueError):
+        balance = None
+    try:
+        used = float(used_raw) if used_raw is not None else None
+    except (TypeError, ValueError):
+        used = None
+    if balance is None and used is not None:
+        balance = max(0.0, limit - used)
+    if balance is None:
+        balance = limit
+    if used is None:
+        used = max(0.0, limit - balance)
+    balance = float(balance)
+    used = float(used)
+
+    used_pct = round(min(100.0, max(0.0, (used / limit) * 100.0)), 2)
+    remaining_pct = round(max(0.0, min(100.0, (balance / limit) * 100.0)), 2)
+
+    reset_policy = str(pol.get("credit_reset_policy") or pol.get("reset_policy") or entry.get("reset_policy") or "monthly").strip().lower()
+    if not reset_policy:
+        reset_policy = "monthly"
+
+    now = float(now)
+    cycle_started_at = 0.0
+    cycle_reset_at = 0.0
+    cycle_s = CREDIT_POOL_ROLLING_CYCLE_S
+
+    header_expired = False
+
+    if reset_policy == "daily":
+        cycle_s = CREDIT_POOL_DAILY_CYCLE_S
+        entry_reset = float(entry.get("cycle_reset_at") or 0.0)
+        if entry_reset > now:
+            cycle_reset_at = entry_reset
+        else:
+            cycle_reset_at = _next_utc_midnight_ts(now)
+        cycle_started_at = cycle_reset_at - cycle_s
+    elif reset_policy == "monthly":
+        cycle_reset_at = _next_month_start_ts(now)
+        dt = _dt.datetime.fromtimestamp(now, tz=_dt.timezone.utc)
+        cycle_started_at = _dt.datetime(dt.year, dt.month, 1, tzinfo=_dt.timezone.utc).timestamp()
+        cycle_s = max(86400.0, cycle_reset_at - cycle_started_at)
+    elif reset_policy == "rolling_30d":
+        cycle_s = CREDIT_POOL_ROLLING_CYCLE_S
+        cs = entry.get("cycle_started_at")
+        if cs is not None and float(cs) > 0:
+            cycle_started_at = float(cs)
+            cycle_reset_at = float(entry.get("cycle_reset_at") or (cycle_started_at + cycle_s))
+            if cycle_reset_at <= now and balance > floor:
+                cycle_started_at = now
+                cycle_reset_at = now + cycle_s
+        else:
+            if used == 0:
+                cycle_started_at = 0.0
+                cycle_reset_at = now + cycle_s
+            else:
+                cycle_started_at = now
+                cycle_reset_at = now + cycle_s
+    elif reset_policy == "header":
+        cycle_reset_at = float(entry.get("cycle_reset_at") or 0.0)
+        if cycle_reset_at > now:
+            if (cycle_reset_at - now) <= 86400.0 and str(pol.get("reset_policy") or "") == "utc_midnight":
+                cycle_s = 86400.0
+            else:
+                cycle_s = CREDIT_POOL_ROLLING_CYCLE_S
+            cycle_started_at = float(entry.get("cycle_started_at") or (cycle_reset_at - cycle_s))
+        else:
+            if cycle_reset_at > 0 and cycle_reset_at <= now:
+                header_expired = True
+                balance = limit
+                used = 0.0
+                used_pct = 0.0
+                remaining_pct = 100.0
+                cycle_reset_at = 0.0
+            if cycle_reset_at <= 0:
+                cycle_reset_at = 0.0
+                cycle_s = CREDIT_POOL_ROLLING_CYCLE_S
+                cycle_started_at = 0.0
+
+    if cycle_s is None:
+        cycle_s = CREDIT_POOL_ROLLING_CYCLE_S
+    if cycle_started_at is None:
+        cycle_started_at = 0.0
+    if cycle_reset_at is None:
+        cycle_reset_at = now + cycle_s
+
+    if cycle_reset_at > now:
+        hours_left = max(0.0, (cycle_reset_at - now) / 3600.0)
+    else:
+        hours_left = cycle_s / 3600.0
+    days_left = round(hours_left / 24.0, 2)
+    cycle_hours = max(1.0, cycle_s / 3600.0)
+
+    if reset_policy == "rolling_30d" and not cycle_started_at:
+        elapsed_pct = 0.0
+    else:
+        if cycle_reset_at > now:
+            elapsed_pct = round(max(0.0, min(100.0, (1.0 - hours_left / cycle_hours) * 100.0)), 2)
+        else:
+            elapsed_pct = 0.0
+
+    pace_margin_pct = 12.0 if cycle_hours < 48.0 else 5.0
+    pace_cap_pct = round(min(100.0, elapsed_pct + pace_margin_pct), 2)
+    spendable_left = max(0.0, balance - floor)
+    if cycle_hours < 48.0:
+        daily_budget_usd = round(spendable_left, 4)
+    else:
+        daily_budget_usd = round(spendable_left / max(days_left, 0.25), 4)
+
+    # mode rules
+    mode = "normal"
+    hard_block = False
+    pace_limited = False
+    demote_primary = False
+    lift_primary_rpd = False
+    defer_until = 0.0
+    unlock_burn = False
+    unlock_heavy = False
+    rank = 0
+    reason = ""
+
+    if header_expired:
+        mode = "normal"
+        rank = 0
+        reason = f"on pace (${balance:.2f}/${limit:.2f} left, ${daily_budget_usd:.2f}/d, {days_left:.1f}d left)"
+    elif balance <= floor or used_pct >= 97.0:
+        mode = "hard_block"
+        hard_block = True
+        demote_primary = True
+        rank = 2
+        defer_until = cycle_reset_at if cycle_reset_at > now else 0.0
+        reason = f"credit pool exhausted (${balance:.2f}/${limit:.2f} <= ${floor:.2f} floor)"
+    else:
+        hard_reserve = False
+        if cycle_hours >= 48.0:
+            if used_pct >= 90.0 and hours_left > 48.0:
+                hard_reserve = True
+        else:
+            if used_pct >= 88.0 and hours_left > 3.0:
+                hard_reserve = True
+        if hard_reserve:
+            mode = "conserve"
+            pace_limited = True
+            demote_primary = True
+            rank = 1
+            reason = f"near reserve limit ({used_pct:.1f}% used, {days_left:.1f}d left)"
+        elif used_pct > pace_cap_pct:
+            mode = "conserve"
+            pace_limited = True
+            demote_primary = True
+            rank = 1
+            reason = f"ahead of linear pace ({used_pct:.1f}% used > {pace_cap_pct:.1f}% cap; ${daily_budget_usd:.2f}/d)"
+        else:
+            on_pace = used_pct <= elapsed_pct + 2.0
+            burn_heavy_cond = False
+            burn_cond = False
+            if on_pace:
+                daily = cycle_hours < 48.0
+                if daily:
+                    if hours_left <= 3.0 and remaining_pct >= 25.0:
+                        burn_heavy_cond = True
+                    if hours_left <= 6.0 and remaining_pct >= 35.0:
+                        burn_cond = True
+                else:
+                    if (hours_left <= 36.0 and remaining_pct >= 15.0) or (hours_left <= 72.0 and remaining_pct >= 35.0):
+                        burn_heavy_cond = True
+                    if (hours_left <= 72.0 and remaining_pct >= 15.0) or (hours_left <= 168.0 and remaining_pct >= 45.0):
+                        burn_cond = True
+            if burn_heavy_cond:
+                mode = "burn_heavy"
+                unlock_burn = True
+                unlock_heavy = True
+                lift_primary_rpd = True
+                rank = -1
+                reason = f"end-of-cycle surplus (${balance:.2f} left, {days_left:.1f}d left)"
+            elif burn_cond:
+                mode = "burn"
+                unlock_burn = True
+                unlock_heavy = False
+                lift_primary_rpd = True
+                rank = -1
+                reason = f"cycle surplus (${balance:.2f} left, {days_left:.1f}d left)"
+            else:
+                mode = "normal"
+                rank = 0
+                reason = f"on pace (${balance:.2f}/${limit:.2f} left, ${daily_budget_usd:.2f}/d, {days_left:.1f}d left)"
+
+    return {
+        "provider": provider,
+        "mode": mode,
+        "rank": rank,
+        "hard_block": hard_block,
+        "pace_limited": pace_limited,
+        "demote_primary": demote_primary,
+        "lift_primary_rpd": lift_primary_rpd,
+        "defer_until": defer_until,
+        "unlock_burn": unlock_burn,
+        "unlock_heavy": unlock_heavy,
+        "balance_usd": balance,
+        "limit_usd": limit,
+        "used_usd": used,
+        "floor_usd": floor,
+        "used_pct": used_pct,
+        "remaining_pct": remaining_pct,
+        "elapsed_pct": elapsed_pct,
+        "pace_cap_pct": pace_cap_pct,
+        "cycle_started_at": cycle_started_at,
+        "cycle_reset_at": cycle_reset_at,
+        "reset_policy": reset_policy,
+        "days_left": days_left,
+        "hours_left": hours_left,
+        "daily_budget_usd": daily_budget_usd,
+        "reason": reason,
+        "is_credit_pool": True,
+    }
 
 
 def get_provider_pacing(
@@ -2180,6 +2812,107 @@ def get_provider_pacing(
                 "reason": twp["reason"],
             }
 
+    # Credit-pool providers (vercel, tokenlab, amd-radeon, ...)
+    is_protected_non_cp = prov in ("infron", "openrouter", "openrouter_paid", "requesty") or (
+        prov in common.ZERO_COST_FREE_ONLY_PROVIDERS
+    )
+    is_cp = (
+        not is_protected_non_cp
+        and (common.is_credit_pool_provider(prov) or prov in (snapshot.get("credit_pools") or {}))
+        and str(common.get_credit_pool_config(prov).get("credit_reset_policy") or "").strip().lower()
+        not in ("header",)
+    )
+    if is_cp:
+        cp_entry = (snapshot.get("credit_pools") or {}).get(prov)
+        if not isinstance(cp_entry, dict):
+            hdrs0 = (snapshot.get("headers") or {}).get(prov)
+            if isinstance(hdrs0, dict) and (hdrs0.get("budget_remaining_usd") is not None or hdrs0.get("budget_limit_usd") is not None):
+                limit = float(hdrs0.get("budget_limit_usd") or common.get_credit_pool_config(prov).get("credit_pool_usd") or 5.0)
+                balance = float(hdrs0.get("budget_remaining_usd")) if hdrs0.get("budget_remaining_usd") is not None else limit
+                used = max(0.0, limit - balance)
+                cycle_reset = float(hdrs0.get("budget_reset_at") or 0.0)
+                cycle_started = 0.0
+                if used > 0:
+                    cycle_started = ts
+                if cycle_reset <= 0 and cycle_started > 0:
+                    cycle_reset = cycle_started + CREDIT_POOL_ROLLING_CYCLE_S
+                cp_entry = {
+                    "provider": prov,
+                    "source": "headers",
+                    "limit_usd": limit,
+                    "balance_usd": balance,
+                    "used_usd": used,
+                    "cycle_started_at": cycle_started,
+                    "cycle_reset_at": cycle_reset,
+                    "fetched_at": float(hdrs0.get("updated_at") or ts),
+                }
+        pol = common.get_credit_pool_config(prov)
+        if isinstance(cp_entry, dict) and cp_entry:
+            cp = compute_credit_pool_pacing(cp_entry, pol, ts)
+            hdr = (snapshot.get("headers") or {}).get(prov)
+            hdr_defer = 0.0
+            hdr_hard = False
+            if isinstance(hdr, dict):
+                hp0 = compute_header_pacing(hdr, ts)
+                hdr_defer = float(hp0.get("defer_until") or 0.0)
+                hdr_hard = bool(hp0.get("hard_block"))
+            mode = str(cp.get("mode") or "normal")
+            rank = int(cp.get("rank") or 0)
+            demote = bool(cp.get("demote_primary"))
+            pace_limited = bool(cp.get("pace_limited"))
+            hard_block = bool(cp.get("hard_block")) or hdr_hard
+            defer_until = float(cp.get("defer_until") or 0.0)
+            lift = bool(cp.get("lift_primary_rpd"))
+            unlock_burn = bool(cp.get("unlock_burn"))
+            unlock_heavy = bool(cp.get("unlock_heavy"))
+            if mode == "normal":
+                if hdr_defer > ts:
+                    defer_until = max(defer_until, hdr_defer)
+            if mode == "hard_block":
+                hard_block = True
+                rank = 2
+                demote = True
+                defer_until = max(defer_until, hdr_defer)
+            if mode == "conserve":
+                rank = 1
+                demote = True
+                pace_limited = True
+                if hdr_defer > ts:
+                    defer_until = max(defer_until, hdr_defer)
+            if mode in ("burn", "burn_heavy"):
+                rank = -1
+                lift = True
+                unlock_burn = True
+                unlock_heavy = (mode == "burn_heavy")
+            if isinstance(hdr, dict):
+                hp1 = compute_header_pacing(hdr, ts)
+                if hp1.get("mode") == "conserve" and float(hp1.get("defer_until") or 0.0) > ts:
+                    defer_until = max(defer_until, float(hp1.get("defer_until") or 0.0))
+                if hp1.get("hard_block"):
+                    hard_block = True
+            result = {
+                **default,
+                "mode": mode,
+                "rank": rank,
+                "lift_primary_rpd": lift,
+                "demote_primary": demote,
+                "hard_block": hard_block,
+                "defer_until": defer_until,
+                "unlock_reviewer": False,
+                "unlock_heavy": unlock_heavy,
+                "unlock_burn": unlock_burn,
+                "pace_limited": pace_limited,
+                "reason": str(cp.get("reason") or ""),
+                "balance_usd": cp.get("balance_usd"),
+                "limit_usd": cp.get("limit_usd"),
+                "used_usd": cp.get("used_usd"),
+                "daily_budget_usd": cp.get("daily_budget_usd"),
+                "days_left": cp.get("days_left"),
+                "cycle_reset_at": cp.get("cycle_reset_at"),
+                "is_credit_pool": True,
+            }
+            return result
+
     # Header-driven providers (groq, infron, tokenlab, routeway, apinex, ...)
     hdrs = (snapshot.get("headers") or {}).get(prov)
     if isinstance(hdrs, dict):
@@ -2263,8 +2996,11 @@ def format_quota_lines(snapshot: dict[str, Any] | None, *, now: float | None = N
             )
         lines.append(f"  - {prov:<13} {' | '.join(parts)}  [{twp['reason']}]")
 
+    cp_map = snapshot.get("credit_pools") or {}
     hdrs = snapshot.get("headers") or {}
     for prov in sorted(hdrs.keys()):
+        if isinstance(cp_map.get(prov), dict) and cp_map.get(prov):
+            continue
         entry = hdrs[prov]
         if not isinstance(entry, dict):
             continue
@@ -2289,6 +3025,30 @@ def format_quota_lines(snapshot: dict[str, Any] | None, *, now: float | None = N
             continue
         parts = [f"mode={hp['mode'].upper()}"] + metric_parts
         lines.append(f"  - {prov:<13} {' | '.join(parts)}  [{hp['reason']}]")
+
+    cp_map = snapshot.get("credit_pools") or {}
+    for prov in sorted(cp_map.keys()):
+        cp = cp_map.get(prov)
+        if not isinstance(cp, dict):
+            continue
+        try:
+            balance = float(cp.get("balance_usd")) if cp.get("balance_usd") is not None else 0.0
+        except (TypeError, ValueError):
+            balance = 0.0
+        try:
+            limit = float(cp.get("limit_usd")) if cp.get("limit_usd") is not None else 0.0
+        except (TypeError, ValueError):
+            limit = 0.0
+        try:
+            daily = float(cp.get("daily_budget_usd")) if cp.get("daily_budget_usd") is not None else 0.0
+        except (TypeError, ValueError):
+            daily = 0.0
+        days = cp.get("days_left", "?")
+        reason = cp.get("reason", "")
+        mode = str(cp.get("mode", "normal")).upper()
+        lines.append(
+            f"  - {prov:<13} mode={mode:<10} ${balance:.2f}/${limit:.2f} daily=${daily:.4f}/d {days}d left [{reason}]"
+        )
 
     if not lines:
         lines.append("  (no live quota snapshots yet — run `free-router quota --refresh`)")

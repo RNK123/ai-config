@@ -31,11 +31,45 @@ FREE_TIER_PROVIDERS: frozenset[str] = frozenset(
         "ovhcloud",
     }
 )
-ZERO_PRICE_FREE_PROVIDERS: frozenset[str] = frozenset({"requesty", "vercel"})
+ZERO_PRICE_FREE_PROVIDERS: frozenset[str] = frozenset({"requesty"})
 ZERO_PRICE_FREE_HOSTS: dict[str, tuple[str, ...]] = {
     "requesty": ("requesty.ai",),
-    "vercel": ("ai-gateway.vercel.sh",),
 }
+CREDIT_POOL_PROVIDERS: frozenset[str] = frozenset({"vercel", "tokenlab", "amd-radeon"})
+CREDIT_POOL_HOSTS: dict[str, tuple[str, ...]] = {
+    "vercel": ("ai-gateway.vercel.sh",),
+    "tokenlab": ("tokenlab.amd.com",),
+    "amd-radeon": ("radeon.amd.com", "tokenfactory.amd.com"),
+}
+DEFAULT_CREDIT_POOL_TURN_INPUT_TOKENS = 8000
+DEFAULT_CREDIT_POOL_TURN_OUTPUT_TOKENS = 1500
+DEFAULT_CREDIT_POOL_FLOOR_USD = 0.15
+DEFAULT_CREDIT_POOL_MAX_CONSERVE_TURN_USD = 0.002
+DEFAULT_CREDIT_POOL_MAX_NORMAL_TURN_USD = 0.015
+DEFAULT_CREDIT_POOL_MAX_BURN_TURN_USD = 0.045
+MODEL_ONLY_403_PATTERNS: tuple[str, ...] = (
+    "no_providers",
+    "requires an active pro",
+    "requires an enterprise",
+    "not available on your plan",
+    "model is not available",
+    "does not have access to model",
+    "free tier users do not have access",
+    "do not have access to this model",
+    "access denied to model",
+    "model access denied",
+)
+ACCOUNT_WIDE_403_PATTERNS: tuple[str, ...] = (
+    "credit card",
+    "valid card",
+    "add a card",
+    "payment method",
+    "verify your account",
+    "activate your account",
+    "account suspended",
+    "billing",
+    "card/activation",
+)
 ZERO_PRICE_DEFAULT_FREE_MODELS: dict[str, frozenset[str]] = {
     "requesty": frozenset(
         {
@@ -127,14 +161,23 @@ PROVIDER_POLICIES: dict[str, dict[str, Any]] = {
     },
     "tokenlab": {
         "display_name": "AMD TokenLab",
-        "free_mode": "all",
+        "free_mode": "credit_pool",
+        "cost_tier": "credit_pool",
+        "credit_pool_usd": 5.0,
+        "credit_reset_policy": "header",
+        "credits_endpoint": "",
+        "budget_hard_floor_usd": 0.15,
+        "max_conserve_turn_usd": 0.002,
+        "max_normal_turn_usd": 0.015,
+        "max_burn_turn_usd": 0.045,
+        "require_priced_catalog": False,
         "rpm": 10,
         "concurrency": 2,
         "reset_policy": "per_minute",
         "auto_qualify": True,
         "auto_bench": True,
         "auto_sync": True,
-        "budget_note": "AMD TokenLab shared free pool (10 RPM, max 2 concurrent).",
+        "budget_note": "AMD TokenLab: $5/mo renewing credit pool tracked via response budget headers (10 RPM, max 2 concurrent).",
     },
     "apinex": {
         "display_name": "APInex",
@@ -241,16 +284,25 @@ PROVIDER_POLICIES: dict[str, dict[str, Any]] = {
     },
     "vercel": {
         "display_name": "Vercel AI Gateway",
-        "free_mode": "zero_price",
-        "rpm": 10,
-        "primary_rpd": 100,
+        "free_mode": "credit_pool",
+        "cost_tier": "credit_pool",
+        "credit_pool_usd": 5.0,
+        "credit_reset_policy": "rolling_30d",
+        "credits_endpoint": "/credits",
+        "budget_hard_floor_usd": 0.15,
+        "max_conserve_turn_usd": 0.002,
+        "max_normal_turn_usd": 0.015,
+        "max_burn_turn_usd": 0.045,
+        "require_priced_catalog": True,
+        "rpm": 15,
+        "primary_rpd": 150,
         "concurrency": 2,
-        "reset_policy": "monthly",
+        "reset_policy": "rolling_30d",
         "auto_qualify": True,
         "auto_bench": True,
         "auto_sync": True,
-        "zero_cost_only": True,
-        "budget_note": "Vercel AI Gateway: $0 models + $5/mo monthly credits (requires card verification on Vercel dashboard).",
+        "zero_cost_only": False,
+        "budget_note": "Vercel AI Gateway: $5/mo rolling 30d free credits (paced like Go; $0 + value/dollar models auto-selected).",
     },
     "ollama-cloud": {
         "display_name": "Ollama Cloud",
@@ -279,14 +331,23 @@ PROVIDER_POLICIES: dict[str, dict[str, Any]] = {
     },
     "amd-radeon": {
         "display_name": "AMD Radeon Cloud",
-        "free_mode": "all",
+        "free_mode": "credit_pool",
+        "cost_tier": "credit_pool",
+        "credit_pool_usd": 10.0,
+        "credit_reset_policy": "daily",
+        "credits_endpoint": "",
+        "budget_hard_floor_usd": 0.25,
+        "max_conserve_turn_usd": 0.004,
+        "max_normal_turn_usd": 0.03,
+        "max_burn_turn_usd": 0.10,
+        "require_priced_catalog": False,
         "rpm": 15,
         "concurrency": 2,
         "reset_policy": "utc_midnight",
         "auto_qualify": True,
         "auto_bench": True,
         "auto_sync": True,
-        "budget_note": "AMD Radeon Cloud Token Factory: $10/day shared pool, resets daily.",
+        "budget_note": "AMD Radeon Cloud Token Factory: $10/day renewing credit pool, resets daily UTC.",
     },
     "llm7": {
         "display_name": "LLM7.io",
@@ -512,7 +573,23 @@ def _extract_custom_policy(oc_provider: dict[str, Any] | None) -> dict[str, Any]
     out = {**top_raw, **opt_raw}
     if (oc_provider.get("free") is True or opts.get("free") is True) and "cost_tier" not in out:
         out["cost_tier"] = "free"
-    for field in ("rpm", "primary_rpd", "hard_rpd", "concurrency", "max_tpm", "reset_policy", "free_mode"):
+    for field in (
+        "rpm",
+        "primary_rpd",
+        "hard_rpd",
+        "concurrency",
+        "max_tpm",
+        "reset_policy",
+        "free_mode",
+        "credit_pool_usd",
+        "credit_reset_policy",
+        "credits_endpoint",
+        "budget_hard_floor_usd",
+        "max_conserve_turn_usd",
+        "max_normal_turn_usd",
+        "max_burn_turn_usd",
+        "require_priced_catalog",
+    ):
         if field not in out and field in opts and opts[field] is not None:
             out[field] = opts[field]
     return out
@@ -537,7 +614,7 @@ def get_provider_policy(
             merged.setdefault("auto_qualify", True)
             merged.setdefault("auto_bench", True)
             merged.setdefault("auto_sync", True)
-        if custom.get("cost_tier") in ("free", "free_renewing", "free_tier", "free_tag", "zero_price", "local"):
+        if custom.get("cost_tier") in ("free", "free_renewing", "free_tier", "free_tag", "zero_price", "credit_pool", "local"):
             merged.setdefault("auto_qualify", True)
             merged.setdefault("auto_bench", True)
             merged.setdefault("auto_sync", True)
@@ -545,10 +622,24 @@ def get_provider_policy(
                 merged.setdefault("free_mode", "tag")
             elif custom.get("cost_tier") == "zero_price":
                 merged.setdefault("free_mode", "zero_price")
+            elif custom.get("cost_tier") == "credit_pool":
+                merged.setdefault("free_mode", "credit_pool")
             elif custom.get("cost_tier") == "local":
                 merged.setdefault("free_mode", "local")
             else:
                 merged.setdefault("free_mode", "all")
+        if str(merged.get("free_mode") or "").strip().lower() == "credit_pool":
+            merged.setdefault("cost_tier", "credit_pool")
+            merged.setdefault("auto_qualify", True)
+            merged.setdefault("auto_bench", True)
+            merged.setdefault("auto_sync", True)
+            merged.setdefault("credit_pool_usd", 5.0)
+            merged.setdefault("credit_reset_policy", "monthly")
+            merged.setdefault("budget_hard_floor_usd", DEFAULT_CREDIT_POOL_FLOOR_USD)
+            merged.setdefault("max_conserve_turn_usd", DEFAULT_CREDIT_POOL_MAX_CONSERVE_TURN_USD)
+            merged.setdefault("max_normal_turn_usd", DEFAULT_CREDIT_POOL_MAX_NORMAL_TURN_USD)
+            merged.setdefault("max_burn_turn_usd", DEFAULT_CREDIT_POOL_MAX_BURN_TURN_USD)
+            merged.setdefault("require_priced_catalog", False)
     return merged
 
 
@@ -573,11 +664,184 @@ def is_custom_free_provider(
         return True
     custom = _extract_custom_policy(oc_provider)
     tier = str(custom.get("cost_tier") or "").strip().lower()
-    if tier in ("free", "free_renewing", "free_tier", "free_tag", "zero_price", "local"):
+    if tier in ("free", "free_renewing", "free_tier", "free_tag", "zero_price", "credit_pool", "local"):
         return True
-    if custom.get("free_mode") in ("all", "tag", "zero_price", "local"):
+    if custom.get("free_mode") in ("all", "tag", "zero_price", "credit_pool", "local"):
         return True
     return False
+
+
+def is_model_only_403_reason(text: str) -> bool:
+    """Return True when an HTTP 403 reason/body indicates model-only access denial, not account block."""
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in MODEL_ONLY_403_PATTERNS)
+
+
+def is_account_wide_403_reason(text: str) -> bool:
+    """Return True when an HTTP 403 reason/body explicitly indicates account/card/billing activation block."""
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    return any(tok in low for tok in ACCOUNT_WIDE_403_PATTERNS)
+
+
+def is_credit_pool_provider(
+    provider: str,
+    oc_provider: dict[str, Any] | None = None,
+) -> bool:
+    """Return True if *provider* uses renewing credit_pool budget pacing."""
+    prov = (provider or "").strip().lower()
+    if not prov or prov in ("infron", "openrouter", "openrouter_paid", "requesty"):
+        return False
+    pol = get_provider_policy(prov, oc_provider)
+    return str(pol.get("free_mode") or "").strip().lower() == "credit_pool" or prov in CREDIT_POOL_PROVIDERS
+
+
+def resolve_credit_pool_provider(
+    prov_or_base: str,
+    oc_providers: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve a provider name or base URL to a credit_pool provider ID, or None."""
+    target = (prov_or_base or "").strip().lower()
+    if not target:
+        return None
+    oc_map = oc_providers if isinstance(oc_providers, dict) else {}
+    if target in ("infron", "openrouter", "openrouter_paid", "requesty"):
+        return None
+    if is_credit_pool_provider(target, oc_map.get(target)):
+        return target
+    for cp, hosts in CREDIT_POOL_HOSTS.items():
+        if any(h in target for h in hosts):
+            return cp
+    for pname, pdata in oc_map.items():
+        if not isinstance(pdata, dict):
+            continue
+        pnorm = str(pname).strip().lower()
+        if pnorm in ("infron", "openrouter", "openrouter_paid", "requesty"):
+            continue
+        opts = pdata.get("options") if isinstance(pdata.get("options"), dict) else {}
+        base = str(opts.get("baseURL") or opts.get("baseUrl") or "").strip().lower().rstrip("/")
+        if base and (target == base or base in target or target in base) and is_credit_pool_provider(pnorm, pdata):
+            return pnorm
+    return None
+
+
+def get_credit_pool_config(
+    provider: str,
+    oc_provider: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return normalized credit-pool budget parameters for *provider*."""
+    pol = get_provider_policy(provider, oc_provider)
+    pool_usd = float(pol.get("credit_pool_usd") or 5.0)
+    floor_usd = float(pol.get("budget_hard_floor_usd") or DEFAULT_CREDIT_POOL_FLOOR_USD)
+    max_conserve = float(pol.get("max_conserve_turn_usd") or DEFAULT_CREDIT_POOL_MAX_CONSERVE_TURN_USD)
+    max_normal = float(pol.get("max_normal_turn_usd") or DEFAULT_CREDIT_POOL_MAX_NORMAL_TURN_USD)
+    max_burn = float(pol.get("max_burn_turn_usd") or DEFAULT_CREDIT_POOL_MAX_BURN_TURN_USD)
+    return {
+        "credit_pool_usd": max(0.01, pool_usd),
+        "credit_reset_policy": str(pol.get("credit_reset_policy") or pol.get("reset_policy") or "monthly").strip().lower(),
+        "credits_endpoint": str(pol.get("credits_endpoint") or "").strip(),
+        "budget_hard_floor_usd": max(0.0, floor_usd),
+        "max_conserve_turn_usd": max(0.0, max_conserve),
+        "max_normal_turn_usd": max(max_conserve, max_normal),
+        "max_burn_turn_usd": max(max_normal, max_burn),
+        "require_priced_catalog": bool(pol.get("require_priced_catalog", False)),
+    }
+
+
+def _scale_price_to_per_mtok(val: float) -> float:
+    if val <= 0.0:
+        return 0.0
+    return val * 1_000_000.0 if val < 0.005 else val
+
+
+def extract_raw_pricing_per_mtok(raw: dict[str, Any] | None) -> tuple[float, float] | None:
+    """Extract (input_usd_per_1M, output_usd_per_1M) from a live /models JSON entry."""
+    if not isinstance(raw, dict):
+        return None
+    ip_raw: Any = None
+    op_raw: Any = None
+    if "input_price" in raw or "output_price" in raw:
+        ip_raw = raw.get("input_price")
+        op_raw = raw.get("output_price")
+    pricing = raw.get("pricing")
+    if isinstance(pricing, list) and pricing:
+        p0 = pricing[0] if isinstance(pricing[0], dict) else {}
+        if ip_raw is None:
+            ip_raw = p0.get("input_price", p0.get("prompt", p0.get("input")))
+        if op_raw is None:
+            op_raw = p0.get("output_price", p0.get("completion", p0.get("output")))
+    elif isinstance(pricing, dict):
+        if ip_raw is None and "prompt" in pricing:
+            ip_raw = pricing.get("prompt")
+        if op_raw is None and "completion" in pricing:
+            op_raw = pricing.get("completion")
+        if ip_raw is None and "input" in pricing:
+            ip_raw = pricing.get("input")
+        if op_raw is None and "output" in pricing:
+            op_raw = pricing.get("output")
+    cost = raw.get("cost")
+    if ip_raw is None and op_raw is None and isinstance(cost, dict) and ("input" in cost or "output" in cost):
+        ip_raw = cost.get("input")
+        op_raw = cost.get("output")
+    if ip_raw is None and op_raw is None:
+        return None
+    try:
+        pin_f = float(ip_raw if ip_raw is not None else 0.0)
+        pout_f = float(op_raw if op_raw is not None else 0.0)
+    except (TypeError, ValueError):
+        return None
+    if pin_f < 0.0 or pout_f < 0.0:
+        return None
+    return round(_scale_price_to_per_mtok(pin_f), 6), round(_scale_price_to_per_mtok(pout_f), 6)
+
+
+def extract_model_cost_per_mtok(model_meta: dict[str, Any] | None) -> tuple[float, float] | None:
+    """Extract (input_usd_per_1M, output_usd_per_1M) from an opencode.json model entry."""
+    if not isinstance(model_meta, dict):
+        return None
+    cost = model_meta.get("cost")
+    if not isinstance(cost, dict) or ("input" not in cost and "output" not in cost):
+        return None
+    try:
+        pin = float(cost.get("input", 0.0) or 0.0)
+        pout = float(cost.get("output", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if pin < 0.0 or pout < 0.0:
+        return None
+    return round(pin, 6), round(pout, 6)
+
+
+def estimate_turn_cost_usd(
+    pin_per_mtok: float,
+    pout_per_mtok: float,
+    *,
+    input_tokens: int = DEFAULT_CREDIT_POOL_TURN_INPUT_TOKENS,
+    output_tokens: int = DEFAULT_CREDIT_POOL_TURN_OUTPUT_TOKENS,
+) -> float:
+    """Estimate USD cost for a reference turn (default 8K input + 1.5K output tokens)."""
+    pin = max(0.0, float(pin_per_mtok))
+    pout = max(0.0, float(pout_per_mtok))
+    return round((input_tokens / 1_000_000.0) * pin + (output_tokens / 1_000_000.0) * pout, 6)
+
+
+def classify_credit_pool_tier(turn_cost_usd: float | None, pool_cfg: dict[str, Any]) -> str:
+    """Classify a model's turn cost into 'zero', 'ultra_cheap', 'normal', 'burn', 'too_expensive', or 'unknown'."""
+    if turn_cost_usd is None:
+        return "unknown"
+    tc = float(turn_cost_usd)
+    if tc <= 0.0:
+        return "zero"
+    if tc <= float(pool_cfg.get("max_conserve_turn_usd", DEFAULT_CREDIT_POOL_MAX_CONSERVE_TURN_USD)):
+        return "ultra_cheap"
+    if tc <= float(pool_cfg.get("max_normal_turn_usd", DEFAULT_CREDIT_POOL_MAX_NORMAL_TURN_USD)):
+        return "normal"
+    if tc <= float(pool_cfg.get("max_burn_turn_usd", DEFAULT_CREDIT_POOL_MAX_BURN_TURN_USD)):
+        return "burn"
+    return "too_expensive"
 
 
 def is_model_marked_free(mdata: dict[str, Any] | None) -> bool:
@@ -661,6 +925,7 @@ def is_auto_managed_provider(
         | LOCAL_FREE_PROVIDERS
         | FREE_TIER_PROVIDERS
         | ZERO_PRICE_FREE_PROVIDERS
+        | CREDIT_POOL_PROVIDERS
         | {"opencode", "opencode-go"}
     ):
         return True
@@ -725,6 +990,8 @@ def get_managed_free_providers(
             or prov in LOCAL_FREE_PROVIDERS
             or prov in FREE_TIER_PROVIDERS
             or prov in ZERO_PRICE_FREE_PROVIDERS
+            or prov in CREDIT_POOL_PROVIDERS
+            or is_credit_pool_provider(prov, pdata)
             or is_custom_free_provider(prov, pdata)
             or has_free_models
         ):
@@ -739,6 +1006,7 @@ def is_catalog_entry_free(
     raw: dict[str, Any] | None,
     *,
     oc_provider: dict[str, Any] | None = None,
+    include_burn: bool = False,
 ) -> bool:
     """Return True if a live /models catalog entry is eligible as a free chat LLM."""
     prov = (provider or "").strip().lower()
@@ -788,6 +1056,18 @@ def is_catalog_entry_free(
         if mid_low.endswith(":free"):
             return is_raw_entry_zero_price(entry) if (entry.get("pricing") or "input_price" in entry) else True
         return is_raw_entry_zero_price(entry)
+    if is_credit_pool_provider(prov, oc_provider) or free_mode == "credit_pool":
+        if NON_CHAT_MODEL_RE.search(mid) or NON_CHAT_MODEL_RE.search(mid.split("/")[-1]):
+            return False
+        if mid_low.endswith(":free") or is_raw_entry_zero_price(entry):
+            return is_raw_entry_zero_price(entry) if (entry.get("pricing") or "input_price" in entry) else True
+        pool_cfg = get_credit_pool_config(prov, oc_provider)
+        pr = extract_raw_pricing_per_mtok(entry)
+        if pr is None:
+            return not bool(pool_cfg.get("require_priced_catalog"))
+        tc = estimate_turn_cost_usd(pr[0], pr[1])
+        cap = float(pool_cfg["max_burn_turn_usd"]) if include_burn else float(pool_cfg["max_normal_turn_usd"])
+        return tc <= cap
     if prov == "gemini" or free_mode == "gemini_free":
         if GEMINI_NON_CHAT_RE.search(mid):
             return False
@@ -972,6 +1252,14 @@ def is_free_provider_model(
         if mid.endswith(":free") or is_model_marked_free(model_meta):
             return True
         return mid in ZERO_PRICE_DEFAULT_FREE_MODELS.get(prov, frozenset())
+    if is_credit_pool_provider(prov, oc_provider):
+        if mid.endswith(":free") or is_model_marked_free(model_meta) or mid in ZERO_PRICE_DEFAULT_FREE_MODELS.get(prov, frozenset()):
+            return True
+        pool_cfg = get_credit_pool_config(prov, oc_provider)
+        cost = extract_model_cost_per_mtok(model_meta)
+        if cost is not None:
+            return estimate_turn_cost_usd(cost[0], cost[1]) <= float(pool_cfg["max_burn_turn_usd"])
+        return not bool(pool_cfg.get("require_priced_catalog"))
     if prov in LOCAL_FREE_PROVIDERS or prov in FREE_TIER_PROVIDERS:
         return True
     if prov in ALL_FREE_PROVIDERS:
@@ -1037,6 +1325,10 @@ def provider_cost_bucket(
     if provider in ZERO_PRICE_FREE_PROVIDERS:
         if is_free_provider_model(provider, model_id, oc_provider=oc_provider, model_meta=model_meta):
             return BUCKET_RENEWING_FREE if provider in RENEWING_FREE_PROVIDERS else BUCKET_SECONDARY_FREE
+        return BUCKET_PAID
+    if is_credit_pool_provider(provider, oc_provider):
+        if is_free_provider_model(provider, model_id, oc_provider=oc_provider, model_meta=model_meta):
+            return BUCKET_SECONDARY_FREE
         return BUCKET_PAID
     if provider in RENEWING_FREE_PROVIDERS:
         return BUCKET_RENEWING_FREE if is_free_provider_model(provider, model_id, oc_provider=oc_provider, model_meta=model_meta) else BUCKET_PAID

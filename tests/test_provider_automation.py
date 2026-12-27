@@ -2,12 +2,17 @@
 """Unit tests for universal provider automation, quota learning, onboarding, and security hardening."""
 
 import contextlib
+import functools
+import importlib.machinery
 import importlib.util
 import json
+import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -21,6 +26,7 @@ import catalog  # noqa: E402
 import common  # noqa: E402
 import optimize  # noqa: E402
 import policy  # noqa: E402
+import pricing  # noqa: E402
 import qualify  # noqa: E402
 import quota  # noqa: E402
 import router  # noqa: E402
@@ -43,7 +49,7 @@ class TestProviderPolicyRegistry(unittest.TestCase):
             "gemini": ("gemini_free", "pacific_midnight", 2),
             "requesty": ("zero_price", "utc_midnight", 2),
             "mistral": ("all", "utc_midnight", 1),
-            "vercel": ("zero_price", "monthly", 2),
+            "vercel": ("credit_pool", "rolling_30d", 2),
             "ollama-cloud": ("all", "monthly", 1),
         }
         for prov, (fmode, rpol, conc) in expected.items():
@@ -533,6 +539,782 @@ class TestSecretScannerPathUnitsAndRedaction(unittest.TestCase):
             self.assertTrue((sd / "free-router-onboard.path").is_file())
             self.assertTrue((sd / "free-router-onboard.service").is_file())
             self.assertTrue((sd / "free-router-sync.timer").is_file())
+
+
+class TestCreditPoolPolicyAndProtectionInvariants(unittest.TestCase):
+    """Area 1: declarative credit-pool policies and strict protection of legacy $0 pools."""
+
+    def test_builtin_credit_pool_policies(self) -> None:
+        expected = {
+            "vercel": (5.0, "rolling_30d", "/credits"),
+            "tokenlab": (5.0, "header", ""),
+            "amd-radeon": (10.0, "daily", ""),
+        }
+        for prov, (pool_usd, reset_policy, endpoint) in expected.items():
+            pol = policy.get_provider_policy(prov)
+            self.assertEqual(pol.get("free_mode"), "credit_pool", prov)
+            self.assertEqual(pol.get("credit_pool_usd"), pool_usd, prov)
+            self.assertEqual(pol.get("credit_reset_policy"), reset_policy, prov)
+            self.assertEqual(pol.get("credits_endpoint"), endpoint, prov)
+            self.assertTrue(policy.is_credit_pool_provider(prov), prov)
+            cfg = policy.get_credit_pool_config(prov)
+            self.assertEqual(cfg["credit_pool_usd"], pool_usd, prov)
+            self.assertEqual(cfg["credit_reset_policy"], reset_policy, prov)
+            self.assertEqual(cfg["credits_endpoint"], endpoint, prov)
+        self.assertTrue(policy.get_provider_policy("vercel").get("require_priced_catalog"))
+
+    def test_custom_credit_pool_provider_overrides(self) -> None:
+        oc_provider = {
+            "freeRouter": {
+                "free_mode": "credit_pool",
+                "credit_pool_usd": 20.0,
+                "credit_reset_policy": "rolling_30d",
+                "max_normal_turn_usd": 0.02,
+            }
+        }
+        self.assertTrue(policy.is_credit_pool_provider("my-credit-gw", oc_provider))
+        pol = policy.get_provider_policy("my-credit-gw", oc_provider)
+        self.assertEqual(pol.get("credit_pool_usd"), 20.0)
+        self.assertEqual(pol.get("credit_reset_policy"), "rolling_30d")
+        self.assertEqual(pol.get("max_normal_turn_usd"), 0.02)
+        cfg = policy.get_credit_pool_config("my-credit-gw", oc_provider)
+        self.assertEqual(cfg["credit_pool_usd"], 20.0)
+        self.assertEqual(cfg["credit_reset_policy"], "rolling_30d")
+        self.assertEqual(cfg["max_normal_turn_usd"], 0.02)
+        self.assertAlmostEqual(cfg["max_burn_turn_usd"], max(0.02, policy.DEFAULT_CREDIT_POOL_MAX_BURN_TURN_USD))
+
+    def test_protected_zero_cost_providers_are_never_credit_pool(self) -> None:
+        fake_credit_pool = {"freeRouter": {"free_mode": "credit_pool", "credit_pool_usd": 99.0}}
+        self.assertEqual(policy.get_provider_policy("infron").get("free_mode"), "tag")
+        self.assertIn("infron", policy.ZERO_COST_FREE_ONLY_PROVIDERS)
+        self.assertEqual(policy.get_provider_policy("openrouter").get("free_mode"), "tag")
+        self.assertEqual(policy.get_provider_policy("requesty").get("free_mode"), "zero_price")
+        self.assertTrue(policy.get_provider_policy("requesty").get("zero_cost_only"))
+
+        for prov in ("infron", "openrouter", "openrouter_paid", "requesty"):
+            self.assertFalse(policy.is_credit_pool_provider(prov), prov)
+            self.assertFalse(policy.is_credit_pool_provider(prov, fake_credit_pool), prov)
+            self.assertFalse(common.is_credit_pool_provider(prov, fake_credit_pool), prov)
+
+        mock_oc = {
+            "requesty": {"models": {"anthropic/claude-opus-4": {"cost": {"input": 15, "output": 75}}}},
+        }
+        with mock.patch.object(server, "load_opencode_providers", return_value=mock_oc):
+            # Infron: :free only, non-:free blocked
+            self.assertTrue(server._is_zero_cost_allowed("infron", "vendor/model:free", {}))
+            self.assertFalse(server._is_zero_cost_allowed("infron", "vendor/model", {}))
+            # OpenRouter: :free allowed, non-:free blocked unless allowlisted
+            self.assertTrue(server._is_zero_cost_allowed("openrouter", "vendor/model:free", {}))
+            self.assertFalse(server._is_zero_cost_allowed("openrouter", "anthropic/claude-opus-4", {}))
+            self.assertTrue(
+                server._is_zero_cost_allowed(
+                    "openrouter",
+                    "anthropic/claude-opus-4",
+                    {"DEEPSEEK_OPENROUTER_PAID_ALLOWLIST": "anthropic/claude-opus-4"},
+                )
+            )
+            # Requesty: any non-$0 model blocked
+            self.assertTrue(server._is_zero_cost_allowed("requesty", "google/gemma-4-31b-it", {}))
+            self.assertFalse(server._is_zero_cost_allowed("requesty", "anthropic/claude-opus-4", {}))
+
+
+class TestCreditPoolPacingAndLiveRefresh(unittest.TestCase):
+    """Area 2: unified linear pacing, cycle management, live /credits refresh, and 403 healing."""
+
+    @staticmethod
+    def _entry(balance: float, limit: float, started_at: float, reset_at: float) -> dict:
+        return {
+            "provider": "vercel",
+            "limit_usd": limit,
+            "balance_usd": balance,
+            "used_usd": max(0.0, limit - balance),
+            "cycle_started_at": started_at,
+            "cycle_reset_at": reset_at,
+        }
+
+    def test_compute_credit_pool_pacing_all_modes_all_reset_policies(self) -> None:
+        day = 86400.0
+        now = 1_760_000_000.0
+        cases = [
+            # (provider, now, balance, limit, cycle_started_at, cycle_reset_at, expected_mode)
+            ("vercel", now, 0.10, 5.0, now - 10 * day, now + 20 * day, "hard_block"),
+            ("vercel", now, 2.00, 5.0, now - 10 * day, now + 20 * day, "conserve"),
+            ("vercel", now, 4.00, 5.0, now - 10 * day, now + 20 * day, "normal"),
+            ("vercel", now, 1.50, 5.0, now - 28 * day, now + 2 * day, "burn"),
+            ("vercel", now, 3.00, 5.0, now - 29 * day, now + 1 * day, "burn_heavy"),
+            ("tokenlab", now, 0.10, 5.0, now - 1 * day, now + 29 * day, "hard_block"),
+            ("tokenlab", now, 3.00, 5.0, now - 1 * day, now + 29 * day, "conserve"),
+            ("tokenlab", now, 4.70, 5.0, now - 1 * day, now + 29 * day, "normal"),
+            ("tokenlab", now, 1.50, 5.0, now - 28 * day, now + 2 * day, "burn"),
+            ("tokenlab", now, 4.00, 5.0, now - 29 * day, now + 1 * day, "burn_heavy"),
+        ]
+        # AMD Radeon has a daily reset: anchor `now` to specific UTC hours of the same day.
+        base_day = 1_760_000_000.0 - (1_760_000_000.0 % day)
+        for hour, balance, limit, expected_mode in (
+            (12, 0.10, 10.0, "hard_block"),
+            (12, 3.00, 10.0, "conserve"),
+            (12, 8.00, 10.0, "normal"),
+            (20, 8.00, 10.0, "burn"),
+            (22, 7.00, 10.0, "burn_heavy"),
+        ):
+            now_d = base_day + hour * 3600.0
+            reset_d = quota._next_utc_midnight_ts(now_d)
+            cases.append(("amd-radeon", now_d, balance, limit, reset_d - day, reset_d, expected_mode))
+
+        for prov, ts, bal, lim, started, reset, mode in cases:
+            with self.subTest(provider=prov, mode=mode):
+                pol = policy.get_credit_pool_config(prov)
+                cp = quota.compute_credit_pool_pacing(
+                    self._entry(bal, lim, started, reset), pol, ts
+                )
+                self.assertEqual(cp["mode"], mode, cp.get("reason"))
+                self.assertTrue(cp["is_credit_pool"])
+                self.assertEqual(cp["reset_policy"], pol["credit_reset_policy"])
+                self.assertAlmostEqual(cp["balance_usd"], bal)
+                if mode == "hard_block":
+                    self.assertTrue(cp["hard_block"])
+                    self.assertTrue(cp["demote_primary"])
+                elif mode == "conserve":
+                    self.assertTrue(cp["pace_limited"])
+                    self.assertTrue(cp["demote_primary"])
+                    self.assertEqual(cp["rank"], 1)
+                elif mode == "normal":
+                    self.assertFalse(cp["hard_block"])
+                    self.assertFalse(cp["pace_limited"])
+                    self.assertEqual(cp["rank"], 0)
+                elif mode == "burn":
+                    self.assertTrue(cp["unlock_burn"])
+                    self.assertFalse(cp["unlock_heavy"])
+                    self.assertEqual(cp["rank"], -1)
+                elif mode == "burn_heavy":
+                    self.assertTrue(cp["unlock_burn"])
+                    self.assertTrue(cp["unlock_heavy"])
+                    self.assertEqual(cp["rank"], -1)
+
+    def test_refresh_credit_pools_cycle_lifecycle_and_403_auto_heal(self) -> None:
+        now = 1_760_000_000.0
+        ocp = {"vercel": {"options": {"baseURL": "https://ai-gateway.vercel.sh/v1", "apiKey": "vck_live_unit_test"}}}
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "quota-state.json"
+            lp = Path(td) / ".quota-state.lock"
+            # Seed a stale poisoned vercel 403 block from headers.
+            sp.write_text(
+                json.dumps({"headers": {"vercel": {"status_code": 403, "reason": "http 403 card/activation required", "mode": "conserve", "updated_at": now}}, "credit_pools": {}}),
+                encoding="utf-8",
+            )
+            responses = iter([
+                {"balance": 4.2, "total_used": 0.8, "limit": 5.0},
+                {"balance": 3.6, "total_used": 1.4, "limit": 5.0},
+                {"balance": 4.7, "total_used": 0.3, "limit": 5.0},  # total_used drops -> cycle reset
+                {"balance": 5.0, "total_used": 1.4, "limit": 6.4},  # balance jumps up -> cycle reset
+            ])
+            with (
+                mock.patch.object(quota, "_http_get_json", side_effect=lambda *a, **kw: next(responses)),
+                mock.patch.object(quota.time, "time", return_value=now),
+            ):
+                quota.refresh_credit_pools(force=True, state_path=sp, lock_path=lp, opencode_providers=ocp)
+                snap = json.loads(sp.read_text(encoding="utf-8"))
+                first = snap["credit_pools"]["vercel"]
+                self.assertGreater(first["cycle_started_at"], 0.0)
+                self.assertEqual(first["cycle_reset_at"], first["cycle_started_at"] + quota.CREDIT_POOL_ROLLING_CYCLE_S)
+                self.assertAlmostEqual(first["balance_usd"], 4.2)
+                self.assertAlmostEqual(first["used_usd"], 0.8)
+                # Poisoned 403 block auto-healed when live balance > floor
+                self.assertEqual(snap["headers"]["vercel"]["status_code"], 200)
+                self.assertEqual(snap["headers"]["vercel"]["reason"], "ok (credits active)")
+
+                with mock.patch.object(quota.time, "time", return_value=now + 3600.0):
+                    quota.refresh_credit_pools(force=True, state_path=sp, lock_path=lp, opencode_providers=ocp)
+                snap2 = json.loads(sp.read_text(encoding="utf-8"))
+                second = snap2["credit_pools"]["vercel"]
+                self.assertEqual(second["cycle_started_at"], first["cycle_started_at"])
+                self.assertAlmostEqual(second["used_usd"], 1.4)
+
+                with mock.patch.object(quota.time, "time", return_value=now + 7200.0):
+                    quota.refresh_credit_pools(force=True, state_path=sp, lock_path=lp, opencode_providers=ocp)
+                snap3 = json.loads(sp.read_text(encoding="utf-8"))
+                third = snap3["credit_pools"]["vercel"]
+                self.assertEqual(third["cycle_started_at"], now + 7200.0)
+                self.assertAlmostEqual(third["used_usd"], 0.3)
+
+                with mock.patch.object(quota.time, "time", return_value=now + 10800.0):
+                    quota.refresh_credit_pools(force=True, state_path=sp, lock_path=lp, opencode_providers=ocp)
+                snap4 = json.loads(sp.read_text(encoding="utf-8"))
+                fourth = snap4["credit_pools"]["vercel"]
+                self.assertEqual(fourth["cycle_started_at"], now + 10800.0)
+                self.assertAlmostEqual(fourth["balance_usd"], 5.0)
+                self.assertAlmostEqual(fourth["used_usd"], 1.4)
+
+    def test_record_response_headers_vercel_model_only_vs_account_wide_403(self) -> None:
+        now = 1_760_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "quota-state.json"
+            lp = Path(td) / ".quota-state.lock"
+            sp.write_text(
+                json.dumps({"headers": {}, "credit_pools": {"vercel": {"balance_usd": 3.0, "limit_usd": 5.0, "used_usd": 2.0}}}),
+                encoding="utf-8",
+            )
+            rate_headers = {"x-ratelimit-limit-rpm": "15", "x-ratelimit-remaining-rpm": "14"}
+            # Model-only 403 must NOT hard-block the provider
+            quota.record_response_headers(
+                "vercel", rate_headers, status_code=403,
+                error_body='{"error":{"message":"Free tier users do not have access to this model."}}',
+                state_path=sp, lock_path=lp, now=now,
+            )
+            snap = json.loads(sp.read_text(encoding="utf-8"))
+            hdr = snap["headers"]["vercel"]
+            self.assertFalse(hdr.get("account_wide_403"))
+            self.assertFalse(quota.compute_header_pacing(hdr, now + 5.0)["hard_block"])
+
+            # Explicit account/card 403 MUST hard-block
+            quota.record_response_headers(
+                "vercel", rate_headers, status_code=403, error_body="Valid credit card required",
+                state_path=sp, lock_path=lp, now=now + 10.0,
+            )
+            snap2 = json.loads(sp.read_text(encoding="utf-8"))
+            hdr2 = snap2["headers"]["vercel"]
+            self.assertTrue(hdr2.get("account_wide_403"))
+            self.assertTrue(quota.compute_header_pacing(hdr2, now + 15.0)["hard_block"])
+
+            # HTTP 200 auto-clears the block
+            quota.record_response_headers(
+                "vercel", {}, status_code=200,
+                state_path=sp, lock_path=lp, now=now + 20.0,
+            )
+            snap3 = json.loads(sp.read_text(encoding="utf-8"))
+            hdr3 = snap3["headers"]["vercel"]
+            self.assertEqual(hdr3.get("status_code"), 200)
+            self.assertFalse(quota.compute_header_pacing(hdr3, now + 25.0)["hard_block"])
+
+
+class TestPriceDiscountTrackerAndValueSelection(unittest.TestCase):
+    """Area 3: live price tracking, value-per-dollar model selection, and opencode.json cost sync."""
+
+    def test_record_catalog_prices_events_and_persistence(self) -> None:
+        now = 1_760_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            hp = Path(td) / "price-history.json"
+            pricing.save_price_history(
+                {
+                    "version": 1,
+                    "updated_at": now - 3600.0,
+                    "models": {
+                        "vercel/cheap/drop-model": {
+                            "provider": "vercel", "model_id": "cheap/drop-model",
+                            "input_per_mtok": 1.0, "output_per_mtok": 4.0,
+                            "turn_cost_usd": 0.014, "baseline_turn_cost_usd": 0.014,
+                            "discount_pct": 0.0, "is_zero_promo": False,
+                            "last_change_at": now - 3600.0, "updated_at": now - 3600.0,
+                        },
+                        "vercel/cheap/promo-model": {
+                            "provider": "vercel", "model_id": "cheap/promo-model",
+                            "input_per_mtok": 0.5, "output_per_mtok": 2.0,
+                            "turn_cost_usd": 0.007, "baseline_turn_cost_usd": 0.007,
+                            "discount_pct": 0.0, "is_zero_promo": False,
+                            "last_change_at": now - 3600.0, "updated_at": now - 3600.0,
+                        },
+                        "vercel/cheap/hike-model": {
+                            "provider": "vercel", "model_id": "cheap/hike-model",
+                            "input_per_mtok": 0.25, "output_per_mtok": 0.95,
+                            "turn_cost_usd": 0.003425, "baseline_turn_cost_usd": 0.003425,
+                            "discount_pct": 0.0, "is_zero_promo": False,
+                            "last_change_at": now - 3600.0, "updated_at": now - 3600.0,
+                        },
+                        "vercel/cheap/promo-end-model": {
+                            "provider": "vercel", "model_id": "cheap/promo-end-model",
+                            "input_per_mtok": 0.0, "output_per_mtok": 0.0,
+                            "turn_cost_usd": 0.0, "baseline_turn_cost_usd": 0.01,
+                            "discount_pct": 100.0, "is_zero_promo": True,
+                            "last_change_at": now - 3600.0, "updated_at": now - 3600.0,
+                        },
+                    },
+                    "events": [],
+                },
+                hp,
+            )
+            catalogs = {
+                "vercel": {
+                    "cheap/drop-model": {"pricing": {"input": 0.5, "output": 2.0}},
+                    "cheap/promo-model": {"pricing": {"input": 0, "output": 0}},
+                    "cheap/hike-model": {"pricing": {"input": 0.6, "output": 2.4}},
+                    "cheap/promo-end-model": {"pricing": {"input": 0.3, "output": 1.2}},
+                }
+            }
+            report = pricing.record_catalog_prices(catalogs, now=now, history_path=hp)
+            self.assertEqual(
+                report["invalidate_cache_labels"],
+                ["vercel/cheap/drop-model", "vercel/cheap/promo-model"],
+            )
+            self.assertEqual(
+                report["demote_labels"],
+                ["vercel/cheap/hike-model", "vercel/cheap/promo-end-model"],
+            )
+            self.assertEqual(
+                sorted(e["kind"] for e in report["drops"]), ["price_drop", "zero_promo"]
+            )
+            self.assertEqual(sorted(e["kind"] for e in report["hikes"]), ["price_hike", "price_hike"])
+            self.assertTrue(hp.is_file())
+            hist = pricing.load_price_history(hp)
+            self.assertGreaterEqual(hist["models"]["vercel/cheap/drop-model"]["discount_pct"], 20.0)
+            self.assertTrue(hist["models"]["vercel/cheap/promo-model"]["is_zero_promo"])
+            recent = pricing.get_recent_price_events(now=now, history_path=hp)
+            self.assertEqual(len(recent["drops"]), 2)
+            self.assertEqual(len(recent["hikes"]), 2)
+            self.assertIn("vercel", pricing.get_recent_price_events(provider="vercel", now=now, history_path=hp)["drops"][0]["label"])
+
+    def test_select_credit_pool_candidates_ranking_tiers_and_filters(self) -> None:
+        raw_catalog = {
+            "zero/free-fast": {"pricing": {"input": 0, "output": 0}, "tags": ["tool-use"], "context_length": 200_000},
+            "ultra/glm-4.7-flashx": {"pricing": {"input": 0.06, "output": 0.40}, "tags": ["tool-use"], "context_length": 256_000},
+            "normal/deepseek-v3.1": {"pricing": {"input": 0.25, "output": 0.95}, "tags": ["tool-use"]},
+            "normal/pricey-model": {"pricing": {"input": 0.50, "output": 2.00}, "tags": ["tool-use"]},
+            "burn/gpt-5": {"pricing": {"input": 2, "output": 8}, "tags": ["tool-use"]},
+            "expensive/claude-opus-4": {"pricing": {"input": 15, "output": 75}, "tags": ["tool-use"]},
+            "deprecated/old-model": {"pricing": {"input": 0.01, "output": 0.02}, "deprecated": True, "tags": ["tool-use"]},
+            "embedding/text-embedding": {"type": "embedding", "pricing": {"input": 0, "output": 0}, "tags": ["tool-use"]},
+            "no-tools/chat-only": {"pricing": {"input": 0, "output": 0}, "tags": ["chat"]},
+        }
+        profiles = {
+            "vercel/normal/deepseek-v3.1": {"status": "active", "samples": 5, "overall": 82.0, "coding": 80.0},
+            "vercel/normal/pricey-model": {"status": "active", "samples": 5, "overall": 82.0, "coding": 80.0},
+            "vercel/burn/gpt-5": {"status": "active", "samples": 5, "overall": 94.0, "coding": 94.0},
+            "vercel/ultra/glm-4.7-flashx": {"status": "active", "samples": 5, "overall": 65.0, "coding": 65.0},
+        }
+        discounted_history = {
+            "models": {
+                "vercel/normal/deepseek-v3.1": {"discount_pct": 40.0, "is_zero_promo": False},
+            }
+        }
+        selected = pricing.select_credit_pool_candidates(
+            "vercel", raw_catalog, rolling_profiles=profiles,
+            price_history=discounted_history, public_cache={},
+        )
+        labels = [c["label"] for c in selected]
+        forbidden = (
+            "vercel/expensive/claude-opus-4",
+            "vercel/deprecated/old-model",
+            "vercel/embedding/text-embedding",
+            "vercel/no-tools/chat-only",
+        )
+        for lbl in forbidden:
+            self.assertNotIn(lbl, labels)
+        tiers = {c["tier"] for c in selected}
+        self.assertTrue({"zero", "ultra_cheap", "normal", "burn"}.issubset(tiers), tiers)
+        by_label = {c["label"]: c for c in selected}
+        # Cheaper equal-quality model wins within normal tier (quality per dollar)
+        self.assertLess(labels.index("vercel/normal/deepseek-v3.1"), labels.index("vercel/normal/pricey-model"))
+        # Discounted model receives a value-score boost
+        no_discount = pricing.select_credit_pool_candidates(
+            "vercel", raw_catalog, rolling_profiles=profiles, price_history={}, public_cache={},
+        )
+        nd_by_label = {c["label"]: c for c in no_discount}
+        self.assertGreater(
+            by_label["vercel/normal/deepseek-v3.1"]["value_score"],
+            nd_by_label["vercel/normal/deepseek-v3.1"]["value_score"],
+        )
+
+    def test_sync_free_configs_cost_writeback_cache_invalidation_and_hike_drop(self) -> None:
+        now = 1_760_000_000.0
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            oc_path = td_path / "opencode.json"
+            cordis_path = td_path / "cordis.patch.yml"
+            env_path = td_path / "free-router.env"
+            routes_path = td_path / "routes.ts"
+            dyn_path = td_path / "dynamic-routes.json"
+            hp = td_path / "price-history.json"
+            cp = td_path / "candidate-cache.json"
+
+            pricing.save_price_history(
+                {
+                    "version": 1,
+                    "updated_at": now - 3600.0,
+                    "models": {
+                        "vercel/cheap/drop-model": {
+                            "provider": "vercel", "model_id": "cheap/drop-model",
+                            "input_per_mtok": 1.0, "output_per_mtok": 4.0,
+                            "turn_cost_usd": 0.014, "baseline_turn_cost_usd": 0.014,
+                            "discount_pct": 0.0, "is_zero_promo": False,
+                            "last_change_at": now - 3600.0, "updated_at": now - 3600.0,
+                        },
+                        "vercel/cheap/cost-model": {
+                            "provider": "vercel", "model_id": "cheap/cost-model",
+                            "input_per_mtok": 1.0, "output_per_mtok": 4.0,
+                            "turn_cost_usd": 0.014, "baseline_turn_cost_usd": 0.014,
+                            "discount_pct": 0.0, "is_zero_promo": False,
+                            "last_change_at": now - 3600.0, "updated_at": now - 3600.0,
+                        },
+                        "vercel/cheap/hike-model": {
+                            "provider": "vercel", "model_id": "cheap/hike-model",
+                            "input_per_mtok": 0.25, "output_per_mtok": 0.95,
+                            "turn_cost_usd": 0.003425, "baseline_turn_cost_usd": 0.003425,
+                            "discount_pct": 0.0, "is_zero_promo": False,
+                            "last_change_at": now - 3600.0, "updated_at": now - 3600.0,
+                        },
+                    },
+                    "events": [],
+                },
+                hp,
+            )
+            qualify.save_candidate_cache(
+                {
+                    "vercel/cheap/drop-model": {"status": "rejected_http", "reason": "http 403"},
+                    "vercel/cheap/keep-qualified": {"status": "qualified"},
+                },
+                path=cp,
+            )
+            oc_path.write_text("{}", encoding="utf-8")
+            opencode_data = {
+                "provider": {
+                    "vercel": {
+                        "options": {"baseURL": "https://ai-gateway.vercel.sh/v1", "apiKey": "vck_unit_test"},
+                        "models": {
+                            "cheap/cost-model": {"name": "Cost Model"},
+                            "cheap/hike-model": {"name": "Hiked Model"},
+                        },
+                    }
+                }
+            }
+            catalogs = {
+                "vercel": {
+                    "cheap/drop-model": {"pricing": {"input": 0.5, "output": 2.0}},
+                    "cheap/cost-model": {"pricing": {"input": 0.25, "output": 0.95}},
+                    "cheap/hike-model": {"pricing": {"input": 5, "output": 25}},
+                }
+            }
+            env_models = {"VERCEL_FREE_MODELS": ["vercel/cheap/hike-model"]}
+            fake_pricing = SimpleNamespace(
+                record_catalog_prices=functools.partial(pricing.record_catalog_prices, history_path=hp),
+                estimate_turn_cost_usd=pricing.estimate_turn_cost_usd,
+                load_price_history=lambda: pricing.load_price_history(hp),
+                select_credit_pool_candidates=pricing.select_credit_pool_candidates,
+            )
+            orig_load_cache = qualify.load_candidate_cache
+            orig_save_cache = qualify.save_candidate_cache
+            with (
+                mock.patch.object(catalog, "OPENCODE_JSON", oc_path),
+                mock.patch.object(catalog, "CORDIS_YML", cordis_path),
+                mock.patch.object(catalog, "ENV_FILE", env_path),
+                mock.patch.object(catalog, "ROUTES_TS", routes_path),
+                mock.patch.object(catalog, "DYNAMIC_ROUTES_JSON", dyn_path),
+                mock.patch.object(catalog, "ds_pricing", fake_pricing),
+                mock.patch.object(qualify, "load_candidate_cache", side_effect=lambda *a, **kw: orig_load_cache(path=cp)),
+                mock.patch.object(qualify, "save_candidate_cache", side_effect=lambda d, *a, **kw: orig_save_cache(d, path=cp)),
+                mock.patch.object(optimize, "load_history", return_value={}),
+                mock.patch.object(catalog, "_load_go_models_for_sync", return_value={}),
+                mock.patch.object(catalog, "_qualify_new_candidates", return_value=([], [], [])),
+                mock.patch.object(catalog.routes_sync, "align_routes_with_opencode"),
+            ):
+                changes = catalog._sync_free_configs(
+                    opencode_data=opencode_data,
+                    cordis_header="",
+                    cordis_docs=[],
+                    catalogs=catalogs,
+                    errors={},
+                    zen_live=[],
+                    env_models=env_models,
+                    dry_run=False,
+                )
+
+            saved = json.loads(oc_path.read_text(encoding="utf-8"))
+            models = saved["provider"]["vercel"]["models"]
+            self.assertEqual(models["cheap/cost-model"]["cost"], {"input": 0.25, "output": 0.95})
+            self.assertNotIn("cheap/hike-model", models)
+            self.assertNotIn("vercel/cheap/hike-model", env_models["VERCEL_FREE_MODELS"])
+            self.assertTrue(any("PRICE DROP" in c for c in changes))
+            self.assertTrue(any("PRICE HIKE DROP" in c and "cheap/hike-model" in c for c in changes))
+            cache_after = qualify.load_candidate_cache(path=cp)
+            self.assertNotIn("vercel/cheap/drop-model", cache_after)
+            self.assertIn("vercel/cheap/keep-qualified", cache_after)
+
+
+class TestDynamicBudgetAwareGuardAndPaceAwareRouting(unittest.TestCase):
+    """Area 4: server-side per-model credit-pool budget guard and router pacing-aware plans."""
+
+    VERCEL_MODELS = {
+        "stealth/glyph-cluster": {"free": True},
+        "zai/glm-4.7-flashx": {"cost": {"input": 0.06, "output": 0.40}},
+        "deepseek/deepseek-v3.1": {"cost": {"input": 0.25, "output": 0.95}},
+        "openai/gpt-5": {"cost": {"input": 2, "output": 8}},
+        "anthropic/claude-opus-4": {"cost": {"input": 15, "output": 75}},
+    }
+
+    @classmethod
+    def _oc_providers(cls) -> dict:
+        return {
+            "vercel": {
+                "options": {"baseURL": "https://ai-gateway.vercel.sh/v1", "apiKey": "vck_unit_test"},
+                "models": cls.VERCEL_MODELS,
+            },
+            "requesty": {
+                "options": {"baseURL": "https://router.eu.requesty.ai/v1", "apiKey": "rqsty_unit_test"},
+                "models": {"google/gemma-4-31b-it": {"cost": {"input": 0, "output": 0}}},
+            },
+        }
+
+    @staticmethod
+    def _pool_snapshot(mode: str, now: float) -> dict:
+        day = 86400.0
+        scenarios = {
+            "normal": (4.00, now - 10 * day, now + 20 * day),
+            "conserve": (2.00, now - 10 * day, now + 20 * day),
+            "burn": (1.50, now - 28 * day, now + 2 * day),
+            "burn_heavy": (3.00, now - 29 * day, now + 1 * day),
+            "hard_block": (0.10, now - 10 * day, now + 20 * day),
+        }
+        balance, started, reset = scenarios[mode]
+        return {
+            "credit_pools": {
+                "vercel": {
+                    "provider": "vercel",
+                    "limit_usd": 5.0,
+                    "balance_usd": balance,
+                    "used_usd": round(5.0 - balance, 4),
+                    "cycle_started_at": started,
+                    "cycle_reset_at": reset,
+                    "fetched_at": now,
+                    "source": "credits_endpoint",
+                }
+            }
+        }
+
+    def test_server_dynamic_credit_pool_model_guard_all_modes(self) -> None:
+        now = time.time()
+        with (
+            mock.patch.object(server, "load_opencode_providers", return_value=self._oc_providers()),
+            mock.patch.object(pricing, "get_cached_model_pricing", return_value=None),
+        ):
+            def allowed(mode: str, mid: str) -> tuple[bool, str]:
+                q_snap = self._pool_snapshot(mode, now)
+                return server._is_credit_pool_model_allowed(
+                    "vercel", mid, {}, quota_snapshot=q_snap
+                )
+
+            # normal: $0 + value models allowed; burn-tier and expensive blocked; unpriced fails closed
+            self.assertEqual(allowed("normal", "stealth/glyph-cluster"), (True, "zero_cost"))
+            self.assertTrue(allowed("normal", "zai/glm-4.7-flashx")[0])
+            self.assertTrue(allowed("normal", "deepseek/deepseek-v3.1")[0])
+            self.assertFalse(allowed("normal", "openai/gpt-5")[0])
+            self.assertFalse(allowed("normal", "anthropic/claude-opus-4")[0])
+            self.assertEqual(allowed("normal", "unknown/unpriced"), (False, "unpriced_credit_pool_model"))
+            # _is_zero_cost_allowed must delegate to the same dynamic guard
+            self.assertFalse(
+                server._is_zero_cost_allowed(
+                    "vercel", "openai/gpt-5", {}, quota_snapshot=self._pool_snapshot("normal", now)
+                )
+            )
+
+            # conserve: $0 and ultra-cheap only (<= $0.002/turn)
+            self.assertTrue(allowed("conserve", "stealth/glyph-cluster")[0])
+            self.assertTrue(allowed("conserve", "zai/glm-4.7-flashx")[0])
+            self.assertFalse(allowed("conserve", "deepseek/deepseek-v3.1")[0])
+            self.assertFalse(allowed("conserve", "openai/gpt-5")[0])
+
+            # burn / burn_heavy: unlock burn tier, still reject $15/$75 Opus
+            for mode in ("burn", "burn_heavy"):
+                self.assertTrue(allowed(mode, "openai/gpt-5")[0], mode)
+                self.assertTrue(allowed(mode, "deepseek/deepseek-v3.1")[0], mode)
+                self.assertFalse(allowed(mode, "anthropic/claude-opus-4")[0], mode)
+
+            # hard_block: block all non-$0 models, still allow $0
+            self.assertTrue(allowed("hard_block", "stealth/glyph-cluster")[0])
+            self.assertFalse(allowed("hard_block", "zai/glm-4.7-flashx")[0])
+            self.assertFalse(allowed("hard_block", "deepseek/deepseek-v3.1")[0])
+            self.assertFalse(allowed("hard_block", "openai/gpt-5")[0])
+
+    def test_router_plan_and_claim_first_conserve_burn_and_hard_block(self) -> None:
+        now = time.time()
+        primaries = [
+            "requesty/google/gemma-4-31b-it",
+            "vercel/stealth/glyph-cluster",
+            "vercel/deepseek/deepseek-v3.1",
+            "vercel/zai/glm-4.7-flashx",
+            "vercel/openai/gpt-5",
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            sp = Path(td) / "router-state.json"
+            lp = Path(td) / ".router-state.lock"
+
+            def run_plan(mode: str) -> tuple[list[tuple[str, bool, bool]], str | None]:
+                return router.plan_and_claim_first(
+                    primaries, [], {},
+                    state_path=sp, lock_path=lp, now=now,
+                    quota_snapshot=self._pool_snapshot(mode, now),
+                    oc_providers=self._oc_providers(),
+                )
+
+            conserve_plan, conserve_claimed = run_plan("conserve")
+            labels = [p[0] for p in conserve_plan]
+            self.assertNotIn("vercel/deepseek/deepseek-v3.1", labels)
+            self.assertNotIn("vercel/openai/gpt-5", labels)
+            # $0 providers lead ahead of demoted ultra-cheap credit-pool models
+            self.assertIn("requesty/google/gemma-4-31b-it", labels[:2])
+            self.assertIn("vercel/stealth/glyph-cluster", labels[:2])
+            self.assertGreater(labels.index("vercel/zai/glm-4.7-flashx"), labels.index("requesty/google/gemma-4-31b-it"))
+            self.assertFalse(conserve_plan[labels.index("vercel/zai/glm-4.7-flashx")][1])
+            self.assertNotEqual(conserve_claimed, "vercel/zai/glm-4.7-flashx")
+
+            burn_plan, burn_claimed = run_plan("burn")
+            burn_primaries = [p[0] for p in burn_plan if p[1]]
+            self.assertIn("vercel/openai/gpt-5", burn_primaries)
+            self.assertIn("vercel/zai/glm-4.7-flashx", burn_primaries)
+            # rank=-1 promotes credit-pool models ahead of rank-0 $0 providers
+            self.assertTrue(burn_claimed and burn_claimed.startswith("vercel/"), burn_plan)
+            self.assertEqual(burn_primaries[0], burn_claimed)
+
+            # Reset router state so earlier claims don't affect hard_block ranking
+            sp.unlink(missing_ok=True)
+            hard_plan, hard_claimed = run_plan("hard_block")
+            hard_labels = [p[0] for p in hard_plan]
+            self.assertNotIn("vercel/deepseek/deepseek-v3.1", hard_labels)
+            self.assertNotIn("vercel/zai/glm-4.7-flashx", hard_labels)
+            self.assertNotIn("vercel/openai/gpt-5", hard_labels)
+            self.assertIn("requesty/google/gemma-4-31b-it", hard_labels)
+            self.assertIn("vercel/stealth/glyph-cluster", hard_labels)
+            self.assertIn(hard_claimed, ("requesty/google/gemma-4-31b-it", "vercel/stealth/glyph-cluster"))
+
+
+class TestDashboardCreditPoolSnapshot(unittest.TestCase):
+    """Area 5: dashboard snapshot exposes credit-pool live quota and recent price drops."""
+
+    def test_build_dashboard_snapshot_credit_pool_and_price_drops(self) -> None:
+        dashboard_server_path = REPO_ROOT / "antigravity/plugins/free-router-dashboard/bin/dashboard-server"
+        loader = importlib.machinery.SourceFileLoader("free_router_dashboard_c2_test", str(dashboard_server_path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        self.assertIsNotNone(spec)
+        dash = importlib.util.module_from_spec(spec)
+        loader.exec_module(dash)
+
+        now = time.time()
+        day = 86400.0
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            hp = td_path / "price-history.json"
+            # Baseline then >=20% price drop on a Vercel credit-pool model
+            baseline_catalog = {"vercel": {"deepseek/deepseek-v3.1": {"pricing": {"input": 1.0, "output": 4.0}}}}
+            dropped_catalog = {"vercel": {"deepseek/deepseek-v3.1": {"pricing": {"input": 0.25, "output": 0.95}}}}
+            pricing.record_catalog_prices(baseline_catalog, now=now - 3600.0, history_path=hp)
+            drop_report = pricing.record_catalog_prices(dropped_catalog, now=now, history_path=hp)
+            self.assertTrue(drop_report["drops"])
+
+            q_snap = {
+                "credit_pools": {
+                    "vercel": {
+                        "provider": "vercel",
+                        "source": "credits_endpoint",
+                        "limit_usd": 5.0,
+                        "balance_usd": 3.5,
+                        "used_usd": 1.5,
+                        "cycle_started_at": now - 10 * day,
+                        "cycle_reset_at": now + 20 * day,
+                        "fetched_at": now,
+                    }
+                },
+                "headers": {},
+                "token_windows": {},
+                "opencode_go": {},
+                "openrouter": {},
+            }
+            fake_server = SimpleNamespace(
+                load_config=lambda: {
+                    "OPENCODE_PRIMARY_MODELS": "vercel/deepseek/deepseek-v3.1",
+                    "OPENCODE_FALLBACK_MODELS": "",
+                    "DEEPSEEK_SMART_ROUTING": "1",
+                },
+                load_opencode_providers=lambda: {"vercel": {"options": {"baseURL": "https://ai-gateway.vercel.sh/v1"}}},
+                discover_local_provider_keys=lambda: {"vercel": "present"},
+            )
+            fake_router = SimpleNamespace(
+                provider_from_label=dash._dashboard_provider_from_label,
+                get_status_snapshot=lambda cfg, refresh_quota=False, quota_snapshot=None: {
+                    "today": time.strftime("%Y-%m-%d", time.gmtime(now)),
+                    "providers": {"vercel": {"today": 0, "rpm_60s": 0}},
+                    "cooldowns": {},
+                    "stats": {},
+                    "history": {},
+                },
+                get_runtime_health=lambda window_days=3, now=None: {},
+            )
+            fake_quota = SimpleNamespace(
+                get_quota_snapshot=lambda cfg, refresh=False, refresh_async=True: q_snap,
+                refresh_quota_sync=lambda cfg, force=True, timeout=6.0: q_snap,
+                get_provider_pacing=lambda snap, prov, label, now=None: quota.get_provider_pacing(snap, prov, label, now=now),
+                compute_credit_pool_pacing=quota.compute_credit_pool_pacing,
+                compute_header_pacing=quota.compute_header_pacing,
+                compute_token_window_pacing=quota.compute_token_window_pacing,
+            )
+            fake_optimize = SimpleNamespace(load_history=lambda: {"runs": []}, compute_rolling_profiles=lambda h: {})
+            with (
+                mock.patch.dict(os.environ, {"OPENCODE_DB_PATH": str(td_path / "opencode.db")}, clear=False),
+                mock.patch.object(
+                    dash, "_load_modules",
+                    return_value=(fake_server, fake_router, fake_quota, fake_optimize, None, common),
+                ),
+                mock.patch.object(dash, "_systemd_timers", return_value=[]),
+                mock.patch.object(dash, "FREE_ROUTER_DIR", td_path),
+                mock.patch.object(
+                    pricing, "get_recent_price_events",
+                    functools.partial(pricing.get_recent_price_events, history_path=hp),
+                ),
+            ):
+                snap = dash.build_dashboard_snapshot(refresh_quota=False)
+
+            card = next(p for p in snap["providers"] if p["id"] == "vercel")
+            live = card["live_quota"]
+            self.assertEqual(live["kind"], "credit_pool")
+            self.assertAlmostEqual(live["balance_usd"], 3.5)
+            self.assertAlmostEqual(live["limit_usd"], 5.0)
+            self.assertAlmostEqual(live["used_usd"], 1.5)
+            self.assertGreater(live["cycle_reset_at"], now)
+            self.assertGreater(live["days_left"], 0)
+            self.assertGreater(live["daily_budget_usd"], 0)
+            self.assertEqual(live["pacing_mode"], "normal")
+            self.assertTrue(live["price_drops"])
+            self.assertEqual(live["price_drops"][0]["label"], "vercel/deepseek/deepseek-v3.1")
+            self.assertTrue(snap["credit_pools"])
+            self.assertEqual(snap["credit_pools"][0]["provider"], "vercel")
+            self.assertTrue(snap["price_drops"])
+            self.assertEqual(snap["price_drops"][0]["label"], "vercel/deepseek/deepseek-v3.1")
+
+    def test_empty_models_dict_persist_batch_filter_and_quota_dedup(self) -> None:
+        raw_cat = {
+            "anthropic/claude-haiku-5.5-batch": {"type": "language", "tags": ["tool-use"], "pricing": {"input": 0.4, "output": 2.0}},
+            "openai/gpt-5.4-nano": {"type": "language", "tags": ["tool-use"], "pricing": {"input": 0.2, "output": 1.25}, "context_window": 400000},
+        }
+        picked = pricing.select_credit_pool_candidates("vercel", raw_cat, max_candidates=5)
+        self.assertEqual([c["label"] for c in picked], ["vercel/openai/gpt-5.4-nano"])
+        lines = quota.format_quota_lines({
+            "headers": {"tokenlab": {"remaining_requests": 29, "limit_requests": 30, "budget_remaining_usd": 1.5, "budget_limit_usd": 5.0, "updated_at": 1_800_000_000.0}},
+            "credit_pools": {"tokenlab": {"balance_usd": 1.5, "limit_usd": 5.0, "daily_budget_usd": 0.07, "days_left": 20.0, "mode": "conserve", "reason": "ahead"}},
+        }, now=1_800_000_010.0)
+        self.assertEqual(sum(1 for ln in lines if "tokenlab" in ln), 1)
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            oc_path = p / "opencode.json"
+            oc_path.write_text("{}", encoding="utf-8")
+            oc_data = {"provider": {"vercel": {"options": {"baseURL": "https://ai-gateway.vercel.sh/v1", "apiKey": "vck_t"}, "models": {}}}}
+            added = [("vercel", "openai/gpt-5.4-nano", raw_cat["openai/gpt-5.4-nano"], {"label": "vercel/openai/gpt-5.4-nano", "overall": 0.97})]
+            fake_pr = SimpleNamespace(record_catalog_prices=lambda *a, **k: {}, estimate_turn_cost_usd=pricing.estimate_turn_cost_usd)
+            with (
+                mock.patch.object(catalog, "OPENCODE_JSON", oc_path),
+                mock.patch.object(catalog, "CORDIS_YML", p / "cordis.yml"),
+                mock.patch.object(catalog, "ENV_FILE", p / "free-router.env"),
+                mock.patch.object(catalog, "ROUTES_TS", p / "routes.ts"),
+                mock.patch.object(catalog, "DYNAMIC_ROUTES_JSON", p / "dyn.json"),
+                mock.patch.object(catalog, "ds_pricing", fake_pr),
+                mock.patch.object(optimize, "load_history", return_value={}),
+                mock.patch.object(optimize, "upsert_single_result"),
+                mock.patch.object(catalog, "_load_go_models_for_sync", return_value={}),
+                mock.patch.object(catalog, "_qualify_new_candidates", return_value=(added, [], [])),
+                mock.patch.object(catalog.routes_sync, "align_routes_with_opencode"),
+            ):
+                catalog._sync_free_configs(
+                    opencode_data=oc_data, cordis_header="", cordis_docs=[],
+                    catalogs={"vercel": raw_cat}, errors={}, zen_live=[], env_models={}, dry_run=False, qualify_new=True,
+                )
+            saved = json.loads(oc_path.read_text(encoding="utf-8"))
+            self.assertIn("openai/gpt-5.4-nano", saved["provider"]["vercel"]["models"])
+            self.assertEqual(saved["provider"]["vercel"]["models"]["openai/gpt-5.4-nano"]["cost"], {"input": 0.2, "output": 1.25})
 
 
 if __name__ == "__main__":
