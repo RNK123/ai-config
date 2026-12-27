@@ -1051,6 +1051,7 @@ def _coerce_text(raw: str | bytes | None) -> str:
 def git(*args: str, check: bool = True, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
     cmd = ["git", "-C", str(REPO_DIR), *args]
     effective_timeout = _default_git_timeout(args) if timeout is None else timeout
+    env = {**os.environ, "LC_ALL": "C"}
     try:
         return subprocess.run(
             cmd,
@@ -1058,6 +1059,7 @@ def git(*args: str, check: bool = True, timeout: float | None = None) -> subproc
             capture_output=True,
             check=check,
             timeout=effective_timeout,
+            env=env,
         )
     except subprocess.TimeoutExpired as exc:
         if check:
@@ -1096,16 +1098,37 @@ def _unpushed_commit_count() -> int:
 
 
 def _is_non_rebaseable_push_failure(res: subprocess.CompletedProcess[str]) -> bool:
-    """Return True if retrying via pull --rebase cannot fix the push failure (timeout or local hook fail)."""
+    """Return True if retrying via pull --rebase cannot fix the push failure (timeout, hook, offline/network, TLS, or auth)."""
     if res.returncode == 124:
         return True
-    combined = f"{res.stderr or ''}\n{res.stdout or ''}"
+    combined = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
     return any(
         marker in combined
         for marker in (
             "[pre-push]",
             "pre-push hook declined",
-            "ABORT: Potential secret/PII leak",
+            "abort: potential secret/pii leak",
+            "could not resolve host",
+            "unable to access",
+            "failed to connect",
+            "connection refused",
+            "connection reset",
+            "network is unreachable",
+            "temporary failure in name resolution",
+            "name or service not known",
+            "ssl certificate problem",
+            "tls handshake timeout",
+            "server certificate verification failed",
+            "authentication failed",
+            "permission denied (publickey)",
+            "repository not found",
+            "could not read username",
+            "could not read password",
+            "invalid username or token",
+            "http 401",
+            "http 403",
+            "returned error: 401",
+            "returned error: 403",
         )
     )
 
@@ -1217,31 +1240,41 @@ def _rebase_in_progress() -> bool:
     return _git_path_exists("rebase-merge") or _git_path_exists("rebase-apply")
 
 
-def _git_preflight_block_reason(*, allow_dirty: bool = False) -> str | None:
-    """Return a human-readable block reason if the repo is unsafe for automated export-sync."""
+def _git_preflight_status(*, allow_dirty: bool = False) -> tuple[str | None, bool]:
+    """Return (reason, is_error) if the repo is unsafe for automated export-sync.
+
+    ``is_error=True`` marks hard git failures (e.g. broken worktree / ``git status`` error)
+    that must NEVER be silently swallowed by ``--skip-if-dirty``.
+    """
     if not (REPO_DIR / ".git").exists():
-        return None
+        return (None, False)
     if _git_path_exists("index.lock"):
-        return ".git/index.lock is present (another git operation is active)"
+        return (".git/index.lock is present (another git operation is active)", False)
     if _rebase_in_progress():
-        return "git rebase is currently in progress"
+        return ("git rebase is currently in progress", False)
     for op_file, label in (
         ("MERGE_HEAD", "git merge"),
         ("CHERRY_PICK_HEAD", "git cherry-pick"),
         ("REVERT_HEAD", "git revert"),
     ):
         if _git_path_exists(op_file):
-            return f"{label} is currently in progress"
+            return (f"{label} is currently in progress", False)
     head_res = git("rev-parse", "--abbrev-ref", "HEAD", check=False)
     if head_res.returncode == 0 and head_res.stdout.strip() in ("", "HEAD"):
-        return "repository is on a detached HEAD"
+        return ("repository is on a detached HEAD", False)
     if not allow_dirty:
         status_res = git("status", "--porcelain", check=False)
         if status_res.returncode != 0:
-            return f"git status failed ({status_res.stderr.strip() or status_res.returncode})"
+            return (f"git status failed ({status_res.stderr.strip() or status_res.returncode})", True)
         if status_res.stdout.strip():
-            return "uncommitted changes present in repository (pass --allow-dirty to override)"
-    return None
+            return ("uncommitted changes present in repository (pass --allow-dirty to override)", False)
+    return (None, False)
+
+
+def _git_preflight_block_reason(*, allow_dirty: bool = False) -> str | None:
+    """Return a human-readable block reason if the repo is unsafe for automated export-sync."""
+    reason, _is_error = _git_preflight_status(allow_dirty=allow_dirty)
+    return reason
 
 
 def _acquire_shared_maintenance_lock():
@@ -1287,6 +1320,21 @@ def main() -> int:
     with os.fdopen(fd, "r+") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
 
+        if args.skip_if_dirty and not args.dry_run:
+            early_reason, early_is_error = _git_preflight_status(allow_dirty=args.allow_dirty)
+            if early_reason:
+                if early_is_error:
+                    print(
+                        f"[ERROR] ai-config-sync preflight failed: {early_reason}.",
+                        file=sys.stderr,
+                    )
+                    return 4
+                print(
+                    f"[SKIP] ai-config-sync refused to modify repo: {early_reason}.",
+                    file=sys.stderr,
+                )
+                return 0
+
         with _acquire_shared_maintenance_lock() as _mlf:
             live_secrets = collect_live_secrets()
             plan = build_export_plan()
@@ -1311,8 +1359,14 @@ def main() -> int:
             if unpushed > 0:
                 print(f"[DRY-RUN] {unpushed} unpushed local commit(s) pending push to origin.")
             return 0
-        block_reason = _git_preflight_block_reason(allow_dirty=args.allow_dirty)
+        block_reason, is_error = _git_preflight_status(allow_dirty=args.allow_dirty)
         if block_reason:
+            if is_error:
+                print(
+                    f"[ERROR] ai-config-sync preflight failed: {block_reason}.",
+                    file=sys.stderr,
+                )
+                return 4
             level = "SKIP" if args.skip_if_dirty else "ABORT"
             print(
                 f"[{level}] ai-config-sync refused to modify repo: {block_reason}.",

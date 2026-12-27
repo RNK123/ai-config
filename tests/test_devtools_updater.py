@@ -504,7 +504,9 @@ class PinSyncAndApplyUpgradeTests(unittest.TestCase):
             fd = os.open(str(lock_file), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
-                env = {**os.environ, "XDG_RUNTIME_DIR": td}
+                fake_home = Path(td) / "home"
+                fake_home.mkdir(parents=True, exist_ok=True)
+                env = {**os.environ, "XDG_RUNTIME_DIR": td, "HOME": str(fake_home)}
                 res = subprocess.run(
                     [sys.executable, str(SCRIPTS_DIR / "export-sync.py"), "--scan-only", "--quiet"],
                     cwd=REPO_ROOT,

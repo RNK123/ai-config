@@ -1240,7 +1240,6 @@ def apply_free_router(tr: Tracker, *, force_templates: bool = False, discovered_
                     and key in _DYNAMIC_ENV_CHAIN_KEYS
                     and local_values.get(key)
                     and env_dst.is_file()
-                    and env_dst.stat().st_mtime > template_path.stat().st_mtime
                 ):
                     out_lines.append(f"{key}={local_values[key]}")
                 else:
@@ -1626,6 +1625,7 @@ def apply_bin(tr: Tracker) -> None:
 def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
     dst_dir = HOME / ".config/systemd/user"
     installed_activators: list[str] = []
+    installed_any = False
     sources = (
         (REPO_DIR / "free-router" / "systemd", "free-router-*"),
         (REPO_DIR / "systemd", "ai-config-*"),
@@ -1642,12 +1642,17 @@ def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
                     continue
                 content = expand_home(raw)
                 tr.write(dst_dir / unit.name, content)
-                if unit.suffix in (".timer", ".path"):
+                installed_any = True
+                # Never enable template units (e.g. ai-config-notify-failure@.service).
+                if unit.suffix in (".timer", ".path") and "@." not in unit.name:
                     installed_activators.append(unit.name)
 
-    if enable and installed_activators:
+    if enable and (installed_any or installed_activators):
         if tr.dry_run:
-            print(f"{tr.prefix}[SYSTEMD] would run daemon-reload and enable --now: {', '.join(installed_activators)}")
+            if installed_activators:
+                print(f"{tr.prefix}[SYSTEMD] would run daemon-reload and enable --now: {', '.join(installed_activators)}")
+            else:
+                print(f"{tr.prefix}[SYSTEMD] would run daemon-reload")
             return
         try:
             subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
@@ -1660,6 +1665,57 @@ def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
                 "but timers/paths were not enabled.",
                 file=sys.stderr,
             )
+
+
+def prune_stale_backups(tr: Tracker, *, max_age_days: int = 14) -> int:
+    """Safely prune stale managed *.bak files older than max_age_days, keeping the latest backup per base name."""
+    import time
+
+    cutoff = time.time() - max_age_days * 86400
+    managed_dirs = (
+        HOME / ".local/bin",
+        HOME / ".config/systemd/user",
+        HOME / ".gemini/config",
+    )
+    removed = 0
+    for d in managed_dirs:
+        if not d.is_dir():
+            continue
+        groups: dict[str, list[Path]] = {}
+        for entry in sorted(d.iterdir()):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            name = entry.name
+            if not name.endswith(".bak"):
+                continue
+            # Only manage backups corresponding to a live file in the same directory
+            base_name = name[:-4]
+            if not base_name or not (d / base_name).exists():
+                continue
+            groups.setdefault(base_name, []).append(entry)
+        for _base, files in groups.items():
+            # Keep the newest backup per base name; remove older backups beyond max_age_days.
+            try:
+                files_sorted = sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)
+            except OSError:
+                continue
+            for bak in files_sorted[1:]:
+                try:
+                    if bak.stat().st_mtime >= cutoff:
+                        continue
+                except OSError:
+                    continue
+                if tr.dry_run:
+                    print(f"{tr.prefix}[PRUNE] would remove stale backup: {bak}")
+                else:
+                    try:
+                        bak.unlink(missing_ok=True)
+                        print(f"[PRUNE] removed stale backup: {bak}")
+                    except OSError as exc:
+                        print(f"[WARN] failed to remove stale backup {bak}: {exc}", file=sys.stderr)
+                        continue
+                removed += 1
+    return removed
 
 
 # ---------------------------------------------------------------------------
@@ -1745,6 +1801,11 @@ def main() -> int:
         action="store_true",
         help="Upgrade already-installed devtools to pinned releases (atomic swap with .prev backup).",
     )
+    parser.add_argument(
+        "--prune-backups",
+        action="store_true",
+        help="Prune stale managed *.bak files older than 14 days (keeps latest backup per file).",
+    )
     args = parser.parse_args()
 
     components = parse_components(args.only)
@@ -1803,6 +1864,9 @@ def main() -> int:
                 )
                 for ch in changes:
                     print(f"{tr.prefix}  * {ch}")
+
+        if args.prune_backups or not tr.dry_run:
+            prune_stale_backups(tr, max_age_days=14)
 
     tr.summary()
     return 1 if tr.errors else 0

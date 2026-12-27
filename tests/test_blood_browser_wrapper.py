@@ -51,12 +51,12 @@ class BloodBrowserWrapperTests(unittest.TestCase):
             tmp = Path(tmp)
             secret = tmp / "secret.txt"
             secret.write_text("CANARY")
-            gemini_dir = Path.home() / ".gemini" / "config"
+            fake_home = tmp / "fake-home"
+            gemini_dir = fake_home / ".gemini" / "config"
+            gemini_dir.mkdir(parents=True, exist_ok=True)
             gemini_file = gemini_dir / "free-router.env"
-            gemini_existed = gemini_file.exists()
-            if not gemini_existed:
-                gemini_dir.mkdir(parents=True, exist_ok=True)
-                gemini_file.write_text("SECRET=1")
+            gemini_file.write_text("SECRET=1")
+            self.addCleanup(lambda: gemini_file.unlink(missing_ok=True))
 
             fake = tmp / "fake-bb"
             fake.write_text(
@@ -84,6 +84,7 @@ class BloodBrowserWrapperTests(unittest.TestCase):
             fake.chmod(0o755)
 
             env = dict(os.environ)
+            env["HOME"] = str(fake_home)
             env["BLOOD_BROWSER_BIN"] = str(fake)
             env["OPENCODE_GO_API_KEY"] = "leaked_secret"
             env["OPENROUTER_API_KEY"] = "leaked_or"
@@ -102,9 +103,6 @@ class BloodBrowserWrapperTests(unittest.TestCase):
             self.assertIn("BLOOD_BROWSER_TOKEN=tok123", out)
             self.assertIn("canary_readable=no", out)
             self.assertIn("host_secret_readable=no", out)
-
-            if not gemini_existed:
-                gemini_file.unlink(missing_ok=True)
 
     @unittest.skipUnless(_have_bwrap(), "bwrap not available")
     def test_sandbox_info_flag(self):

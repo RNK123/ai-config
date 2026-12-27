@@ -385,5 +385,263 @@ class TestShellAndSystemdHardening(unittest.TestCase):
             self.assertIn("mkdir -m 0700", text, f"{name} missing 0700 fallback lock dir")
 
 
+class Phase2InfraRegressionTests(unittest.TestCase):
+    def test_export_sync_lc_all_non_rebaseable_and_preflight_order(self) -> None:
+        es = _load_module("export_sync_p2", REPO_ROOT / "scripts/export-sync.py")
+        seen_env: dict[str, str] = {}
+
+        def fake_run(cmd, **kwargs):
+            seen_env.update(kwargs.get("env") or {})
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with mock.patch.object(es.subprocess, "run", side_effect=fake_run):
+            es.git("status", "--porcelain", check=False)
+        self.assertEqual(seen_env.get("LC_ALL"), "C")
+
+        for msg in (
+            "fatal: Could not resolve host: github.com",
+            "fatal: unable to access 'https://example.com/': Failed to connect",
+            "fatal: SSL certificate problem: unable to get local issuer certificate",
+            "fatal: Authentication failed for 'https://example.com/'",
+            "Permission denied (publickey).",
+        ):
+            self.assertTrue(
+                es._is_non_rebaseable_push_failure(subprocess.CompletedProcess(["git"], 128, "", msg)),
+                f"expected non-rebaseable for: {msg}",
+            )
+        self.assertFalse(
+            es._is_non_rebaseable_push_failure(
+                subprocess.CompletedProcess(["git"], 1, "", "! [rejected] main -> main (non-fast-forward)")
+            )
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"
+            (repo / ".git").mkdir(parents=True)
+            with mock.patch.object(es, "REPO_DIR", repo):
+                with mock.patch.object(
+                    es,
+                    "git",
+                    return_value=subprocess.CompletedProcess(["git"], 128, "", "fatal: not a git repository"),
+                ):
+                    reason, is_error = es._git_preflight_status()
+                    self.assertTrue(is_error)
+                    self.assertIn("git status failed", reason or "")
+
+                with mock.patch.object(
+                    es,
+                    "git",
+                    return_value=subprocess.CompletedProcess(["git"], 0, " M foo.py\n", ""),
+                ):
+                    reason, is_error = es._git_preflight_status()
+                    self.assertFalse(is_error)
+                    self.assertIn("uncommitted changes", reason or "")
+
+            # Verify --skip-if-dirty runs preflight BEFORE collect_live_secrets and returns 4 on hard error.
+            called = {"secrets": 0}
+            with (
+                mock.patch.object(es, "REPO_DIR", repo),
+                mock.patch.object(es, "lock_file_path", return_value=Path(td) / "sync.lock"),
+                mock.patch.object(es, "_git_preflight_status", return_value=("git status failed (broken)", True)),
+                mock.patch.object(
+                    es,
+                    "collect_live_secrets",
+                    side_effect=lambda: called.__setitem__("secrets", called["secrets"] + 1) or {},
+                ),
+                mock.patch.object(sys, "argv", ["export-sync.py", "--skip-if-dirty"]),
+                mock.patch("sys.stderr", io.StringIO()),
+            ):
+                rc = es.main()
+            self.assertEqual(rc, 4)
+            self.assertEqual(called["secrets"], 0)
+
+    def test_apply_config_env_chain_preserved_regardless_of_mtime(self) -> None:
+        ac = _load_module("apply_config_p2", REPO_ROOT / "scripts/apply-config.py")
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "repo"
+            env_dst = home / ".gemini/config/free-router.env"
+            tmpl = repo / "free-router/free-router.env.template"
+            env_dst.parent.mkdir(parents=True)
+            tmpl.parent.mkdir(parents=True)
+            chain_key = next(iter(ac._DYNAMIC_ENV_CHAIN_KEYS))
+            env_dst.write_text(f"{chain_key}=live/model-a,live/model-b\nSECRET_KEY=real-secret\n", encoding="utf-8")
+            tmpl.write_text(f"{chain_key}=template/default\nSECRET_KEY=YOUR_API_KEY\nNEW_KEY=default_val\n", encoding="utf-8")
+            # Force template mtime newer than live file.
+            os.utime(env_dst, (1000, 1000))
+            os.utime(tmpl, (2000, 2000))
+            tr = ac.Tracker(dry_run=False, no_backup=True)
+            with mock.patch.object(ac, "HOME", home), mock.patch.object(ac, "REPO_DIR", repo):
+                ac.apply_free_router(tr, force_templates=False, discovered_keys={})
+            result = env_dst.read_text(encoding="utf-8")
+            self.assertIn(f"{chain_key}=live/model-a,live/model-b", result)
+            self.assertIn("SECRET_KEY=real-secret", result)
+            self.assertIn("NEW_KEY=default_val", result)
+
+    def test_apply_systemd_skips_enable_on_template_unit_and_runs_daemon_reload(self) -> None:
+        ac = _load_module("apply_config_sd", REPO_ROOT / "scripts/apply-config.py")
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "repo"
+            (repo / "systemd").mkdir(parents=True)
+            (repo / "systemd/ai-config-notify-failure@.service").write_text("[Unit]\nDescription=notify %i\n", encoding="utf-8")
+            calls: list[list[str]] = []
+            tr = ac.Tracker(dry_run=False, no_backup=True)
+            with (
+                mock.patch.object(ac, "HOME", home),
+                mock.patch.object(ac, "REPO_DIR", repo),
+                mock.patch.object(ac.subprocess, "run", side_effect=lambda cmd, **kw: calls.append(list(cmd))),
+            ):
+                ac.apply_systemd(tr, enable=True)
+            self.assertTrue((home / ".config/systemd/user/ai-config-notify-failure@.service").is_file())
+            self.assertIn(["systemctl", "--user", "daemon-reload"], calls)
+            for cmd in calls:
+                self.assertNotIn("enable", cmd)
+
+    def test_update_devtools_https_max_bytes_retry_and_mold_idempotent_rollback(self) -> None:
+        import urllib.error
+
+        ud = _load_module("update_devtools_p2", REPO_ROOT / "scripts/update-devtools.py")
+        for bad in ("http://example.com/a", "file:///etc/passwd", ""):
+            with self.assertRaises(RuntimeError):
+                ud._require_https_url(bad, "test")
+        self.assertEqual(ud._require_https_url("https://example.com/a", "test"), "https://example.com/a")
+
+        class _BigResp:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n):
+                return self._chunks.pop(0) if self._chunks else b""
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "out.bin"
+            with mock.patch.object(ud, "_urlopen_with_retry", return_value=_BigResp([b"x" * 10, b"y" * 10])):
+                with self.assertRaises(RuntimeError):
+                    ud._download_file("https://example.com/big.bin", dest, max_bytes=12)
+            self.assertFalse(dest.exists())
+
+            attempts = {"n": 0}
+            slept: list[float] = []
+
+            def fake_urlopen(_req, timeout=25):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise urllib.error.HTTPError(
+                        "https://api.github.com/repos/x/y",
+                        429,
+                        "Too Many Requests",
+                        {"Retry-After": "999"},
+                        None,
+                    )
+                return _BigResp([b"{}"])
+
+            with (
+                mock.patch.object(ud.urllib.request, "urlopen", side_effect=fake_urlopen),
+                mock.patch.object(ud.time, "sleep", side_effect=lambda s: slept.append(s)),
+            ):
+                self.assertEqual(ud._http_json("https://api.github.com/repos/x/y"), {})
+            self.assertEqual(attempts["n"], 2)
+            self.assertEqual(slept, [ud._MAX_RATE_LIMIT_WAIT_S])
+
+            # Symmetric mold rollback stays idempotent on repeated calls.
+            home = Path(td) / "home"
+            opt_mold = home / ".local/opt/mold"
+            opt_prev = home / ".local/opt/mold.prev"
+            (opt_mold / "bin").mkdir(parents=True)
+            (opt_prev / "bin").mkdir(parents=True)
+            (opt_mold / "bin/mold").write_text("v2", encoding="utf-8")
+            (opt_mold / "bin/ld.mold").write_text("v2", encoding="utf-8")
+            (opt_prev / "bin/mold").write_text("v1", encoding="utf-8")
+            (opt_prev / "bin/ld.mold").write_text("v1", encoding="utf-8")
+            (home / ".local/bin").mkdir(parents=True)
+            with (
+                mock.patch.object(ud, "HOME", home),
+                mock.patch.object(ud, "save_state"),
+                mock.patch.object(ud, "write_adaptations_md"),
+            ):
+                ud.rollback_tool("mold", state={"tools": {"mold": {}}})
+                self.assertEqual((opt_mold / "bin/mold").read_text(encoding="utf-8"), "v1")
+                self.assertTrue(opt_prev.is_dir())
+                ud.rollback_tool("mold", state={"tools": {"mold": {}}})
+                self.assertEqual((opt_mold / "bin/mold").read_text(encoding="utf-8"), "v2")
+
+    def test_verify_stack_template_parity_and_failed_service_detection(self) -> None:
+        vs = _load_module("verify_stack_p2", REPO_ROOT / "scripts/verify-stack.py")
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "repo"
+            (repo / "free-router").mkdir(parents=True)
+            (repo / "free-router/free-router.env.template").write_text("KEY_A=1\nKEY_B=2\n", encoding="utf-8")
+            (home / ".gemini/config").mkdir(parents=True)
+            (home / ".gemini/config/free-router.env").write_text("KEY_A=super-secret-value\n", encoding="utf-8")
+            with mock.patch.object(vs, "HOME", home), mock.patch.object(vs, "REPO_DIR", repo):
+                res = vs.check_parity()
+            self.assertEqual(res.status, "FAIL")
+            joined = " ".join(res.errors)
+            self.assertIn("KEY_B", joined)
+            self.assertNotIn("super-secret-value", joined)
+
+            timer_dir = home / ".config/systemd/user"
+            timer_dir.mkdir(parents=True)
+            (timer_dir / "ai-config-sync.timer").write_text("[Timer]\n", encoding="utf-8")
+
+            def fake_run(cmd, **kwargs):
+                self.assertEqual((kwargs.get("env") or {}).get("LC_ALL"), "C")
+                if "is-system-running" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "running\n", "")
+                if "is-enabled" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "enabled\n", "")
+                if "show" in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, "ActiveState=failed\nResult=exit-code\n", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                mock.patch.object(vs, "HOME", home),
+                mock.patch.object(vs.shutil, "which", return_value="/usr/bin/systemctl"),
+                mock.patch.object(vs.subprocess, "run", side_effect=fake_run),
+            ):
+                sec = vs.check_security_and_timers()
+            self.assertEqual(sec.status, "FAIL")
+            self.assertIn("ai-config-sync.service", " ".join(sec.errors))
+
+    def test_hooks_systemd_and_wrappers_phase2(self) -> None:
+        self.assertTrue((REPO_ROOT / "systemd/ai-config-notify-failure@.service").is_file())
+        sync_unit = (REPO_ROOT / "systemd/ai-config-sync.service").read_text(encoding="utf-8")
+        upd_unit = (REPO_ROOT / "systemd/ai-config-devtools-update.service").read_text(encoding="utf-8")
+        self.assertIn("OnFailure=ai-config-notify-failure@%n.service", sync_unit)
+        self.assertIn("MemoryMax=768M", sync_unit)
+        self.assertIn("OnFailure=ai-config-notify-failure@%n.service", upd_unit)
+        self.assertIn("MemoryMax=512M", upd_unit)
+
+        pre_push = (REPO_ROOT / "git-hooks/pre-push").read_text(encoding="utf-8")
+        self.assertNotIn('export-sync.py" --scan-only', pre_push)
+        self.assertIn('candidate="$dir/hooks/$hook_name"', pre_push)
+
+        cg_sync = (REPO_ROOT / "git-hooks/codegraph-auto-sync.sh").read_text(encoding="utf-8")
+        self.assertIn("5242880", cg_sync)
+        self.assertIn("daemon.log", cg_sync)
+
+        for name in ("bg-build", "bench-run"):
+            res = subprocess.run(
+                [str(REPO_ROOT / "bin" / name), "--", "echo", "ok"],
+                env={**os.environ, "BG_BUILD_NO_LOCK": "1", "BENCH_RUN_NO_LOCK": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "ok")
+            text = (REPO_ROOT / "bin" / name).read_text(encoding="utf-8")
+            self.assertIn('-n "$RUNTIME_DIR"', text)
+            self.assertIn('/tmp/agy-perf-$(id -u).lock', text)
+
+
 if __name__ == "__main__":
     unittest.main()

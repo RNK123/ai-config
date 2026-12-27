@@ -880,6 +880,65 @@ def check_parity() -> CheckResult:
             if exec_preserve and dst.is_file() and os.access(src, os.X_OK) != os.access(dst, os.X_OK):
                 problems.append(f"exec-bit drift: {src} -> {dst}")
 
+    # Non-secret structural/key parity checks for template-merged configs (never prints secret values).
+    # Run before directory loops so template drift is never truncated behind problems[:20].
+    env_tmpl = REPO_DIR / "free-router/free-router.env.template"
+    env_live = HOME / ".gemini/config/free-router.env"
+    if env_tmpl.is_file() and env_live.is_file():
+        try:
+            tmpl_keys = set(_parse_env_file(env_tmpl).keys())
+            live_keys = set(_parse_env_file(env_live).keys())
+            missing_keys = sorted(tmpl_keys - live_keys)
+            if missing_keys:
+                problems.append(
+                    f"template key drift: free-router.env missing {len(missing_keys)} key(s): {', '.join(missing_keys[:8])}"
+                )
+        except OSError as exc:
+            problems.append(f"unreadable env parity pair: {exc}")
+
+    oc_tmpl = REPO_DIR / "opencode/opencode.json.template"
+    oc_live = HOME / ".config/opencode/opencode.json"
+    if oc_tmpl.is_file() and oc_live.is_file():
+        try:
+            tmpl_obj = json.loads(_read_text(oc_tmpl))
+            live_obj = json.loads(_read_text(oc_live))
+            if isinstance(tmpl_obj, dict) and isinstance(live_obj, dict):
+                missing_top = sorted(set(tmpl_obj.keys()) - set(live_obj.keys()))
+                if missing_top:
+                    problems.append(
+                        f"template key drift: opencode.json missing key(s): {', '.join(missing_top[:8])}"
+                    )
+        except (OSError, json.JSONDecodeError) as exc:
+            problems.append(f"invalid opencode.json parity check: {exc}")
+
+    for cordis_rel in ("dsh/cordis.patch.yml.template", "dsh/cordis.patch.yml"):
+        cordis_tmpl = REPO_DIR / cordis_rel
+        cordis_live = HOME / ".config/dsh/cordis.patch.yml"
+        if cordis_tmpl.is_file() and cordis_live.is_file():
+            try:
+                if not _read_text(cordis_live).strip():
+                    problems.append(f"empty live config: {cordis_live}")
+            except OSError as exc:
+                problems.append(f"unreadable cordis.patch.yml: {exc}")
+            break
+
+    mcp_tmpl = REPO_DIR / "antigravity/mcp_config.free-router.json"
+    mcp_live = HOME / ".gemini/antigravity/mcp_config.json"
+    if mcp_tmpl.is_file() and mcp_live.is_file():
+        try:
+            tmpl_mcp = json.loads(_read_text(mcp_tmpl))
+            live_mcp = json.loads(_read_text(mcp_live))
+            tmpl_servers = tmpl_mcp.get("mcpServers") if isinstance(tmpl_mcp, dict) else None
+            live_servers = live_mcp.get("mcpServers") if isinstance(live_mcp, dict) else None
+            if isinstance(tmpl_servers, dict) and isinstance(live_servers, dict):
+                missing_srv = sorted(set(tmpl_servers.keys()) - set(live_servers.keys()))
+                if missing_srv:
+                    problems.append(
+                        f"template key drift: mcp_config.json missing server(s): {', '.join(missing_srv[:8])}"
+                    )
+        except (OSError, json.JSONDecodeError) as exc:
+            problems.append(f"invalid mcp_config.json parity check: {exc}")
+
     compare_text("antigravity/GEMINI.md", HOME / ".gemini/config/GEMINI.md")
     compare_text("antigravity/agy-guard.json", HOME / ".gemini/config/agy-guard.json")
     compare_text("antigravity/hooks.json", HOME / ".gemini/config/hooks.json")
@@ -1105,6 +1164,7 @@ def check_security_and_timers() -> CheckResult:
     timer_note = "timers skipped (no systemd user bus)"
     systemctl = shutil.which("systemctl")
     if systemctl:
+        lc_env = {**os.environ, "LC_ALL": "C"}
         try:
             probe = subprocess.run(
                 [systemctl, "--user", "is-system-running"],
@@ -1112,6 +1172,7 @@ def check_security_and_timers() -> CheckResult:
                 text=True,
                 check=False,
                 timeout=10,
+                env=lc_env,
             )
             bus_ok = probe.returncode == 0 or probe.stdout.strip() in {"running", "degraded", "starting"}
         except subprocess.TimeoutExpired:
@@ -1131,6 +1192,7 @@ def check_security_and_timers() -> CheckResult:
                         text=True,
                         check=False,
                         timeout=10,
+                        env=lc_env,
                     )
                 except subprocess.TimeoutExpired:
                     errors.append(f"systemctl --user is-enabled {timer} timed out after 10s")
@@ -1140,6 +1202,33 @@ def check_security_and_timers() -> CheckResult:
                     errors.append(f"systemd user timer not enabled: {timer} (state={state or 'unknown'})")
                 else:
                     enabled_count += 1
+                # Also verify the backing .service unit has not failed.
+                if timer.endswith((".timer", ".path")):
+                    svc_name = timer.rsplit(".", 1)[0] + ".service"
+                    try:
+                        svc_res = subprocess.run(
+                            [systemctl, "--user", "show", svc_name, "--property=ActiveState,Result"],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            timeout=10,
+                            env=lc_env,
+                        )
+                    except subprocess.TimeoutExpired:
+                        errors.append(f"systemctl --user show {svc_name} timed out after 10s")
+                        continue
+                    if svc_res.returncode == 0:
+                        props: dict[str, str] = {}
+                        for line in (svc_res.stdout or "").splitlines():
+                            if "=" in line:
+                                k, v = line.split("=", 1)
+                                props[k.strip()] = v.strip()
+                        active_state = props.get("ActiveState", "")
+                        result_val = props.get("Result", "")
+                        if active_state == "failed" or result_val not in ("", "success"):
+                            errors.append(
+                                f"systemd user service failed: {svc_name} (ActiveState={active_state or 'unknown'}, Result={result_val or 'unknown'})"
+                            )
             timer_note = f"{enabled_count}/{len(timers)} timers enabled"
 
     if errors:

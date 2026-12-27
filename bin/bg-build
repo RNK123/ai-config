@@ -5,8 +5,16 @@
 set -euo pipefail
 
 if [[ $# -eq 0 ]]; then
-    echo "Usage: bg-build <command> [args...]" >&2
+    echo "Usage: bg-build [--] <command> [args...]" >&2
     exit 2
+fi
+
+if [[ "${1:-}" == "--" ]]; then
+    shift
+    if [[ $# -eq 0 ]]; then
+        echo "Usage: bg-build [--] <command> [args...]" >&2
+        exit 2
+    fi
 fi
 
 JOBS="${BG_BUILD_JOBS:-4}"
@@ -67,17 +75,17 @@ fi
 # to shared locking (still blocks against exclusive bench-run).
 if [[ "${BENCH_RUN_ACTIVE:-0}" != "1" && "${BG_BUILD_NO_LOCK:-0}" != "1" && "${BG_BUILD_LOCKED:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
     RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    if [[ -d "$RUNTIME_DIR" && -w "$RUNTIME_DIR" && ! -L "$RUNTIME_DIR" ]]; then
+    if [[ -n "$RUNTIME_DIR" && -d "$RUNTIME_DIR" && ! -L "$RUNTIME_DIR" && -w "$RUNTIME_DIR" ]]; then
         LOCK_FILE="${AGY_PERF_LOCK:-${RUNTIME_DIR}/agy-perf.lock}"
     else
-        _fallback_dir="/tmp/agy-perf-$(id -u)"
         if [[ -z "${AGY_PERF_LOCK:-}" ]]; then
+            _fallback_dir="/tmp/agy-perf-$(id -u)"
             mkdir -m 0700 -p "$_fallback_dir" 2>/dev/null || true
-            if [[ -d "$_fallback_dir" && ! -L "$_fallback_dir" && -O "$_fallback_dir" ]]; then
+            if [[ -d "$_fallback_dir" && ! -L "$_fallback_dir" && -O "$_fallback_dir" && -w "$_fallback_dir" ]]; then
                 chmod 0700 "$_fallback_dir" 2>/dev/null || true
                 LOCK_FILE="${_fallback_dir}/agy-perf.lock"
             else
-                LOCK_FILE="${RUNTIME_DIR}/agy-perf.lock"
+                LOCK_FILE="/tmp/agy-perf-$(id -u).lock"
             fi
         else
             LOCK_FILE="$AGY_PERF_LOCK"

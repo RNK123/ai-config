@@ -1,0 +1,11 @@
+[Unit]
+Description=Log and notify failure for %i
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'unit="$1"; state_dir="${XDG_STATE_HOME:-$HOME/.local/state}/ai-config"; log="$state_dir/failures.log"; mkdir -p "$state_dir" 2>/dev/null || true; ts="$(date -u +%%Y-%%m-%%dT%%H:%%M:%%SZ 2>/dev/null || echo unknown)"; printf "%%s FAILED unit=%%s\n" "$ts" "$unit" >> "$log" 2>/dev/null || true; if [ -f "$log" ]; then tmp="$log.tmp.$$"; tail -n 200 "$log" > "$tmp" 2>/dev/null && mv -f "$tmp" "$log" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true; fi; if command -v notify-send >/dev/null 2>&1; then notify-send --urgency=normal "ai-config failure" "$unit failed (see $log)" >/dev/null 2>&1 || true; fi; exit 0' -- %i
+MemoryMax=64M
+TimeoutStartSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077

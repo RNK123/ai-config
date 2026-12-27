@@ -2,12 +2,14 @@
 Description=Sanitize, leak-scan, and sync local AI config to ai-config Git repo
 After=network-online.target
 Wants=network-online.target
+OnFailure=ai-config-notify-failure@%n.service
 
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/ai-config-sync --quiet --skip-if-dirty
 Nice=15
 IOSchedulingClass=idle
+MemoryMax=768M
 TimeoutStartSec=660
 NoNewPrivileges=true
 PrivateTmp=true

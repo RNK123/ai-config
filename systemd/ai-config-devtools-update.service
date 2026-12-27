@@ -2,12 +2,14 @@
 Description=Auto-update pinned ai-config devtools with SHA-256 verification, staged smoke tests, and adaptation radar
 After=network-online.target
 Wants=network-online.target
+OnFailure=ai-config-notify-failure@%n.service
 
 [Service]
 Type=oneshot
 ExecStart=%h/.local/bin/ai-config-update-devtools --sync-pins --notify --quiet
 Nice=15
 IOSchedulingClass=idle
+MemoryMax=512M
 TimeoutStartSec=180
 NoNewPrivileges=true
 PrivateTmp=true

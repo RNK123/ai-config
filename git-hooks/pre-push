@@ -19,9 +19,25 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
       GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
       GIT_NAMESPACE GIT_PREFIX
 
-# Only gate ai-config repositories (identified by its verification + export scripts)
+# Only gate ai-config repositories (identified by its verification + export scripts).
+# verify-stack.py already invokes export-sync.py --scan-only internally.
 if [[ -f "$TOPLEVEL/scripts/verify-stack.py" && -f "$TOPLEVEL/scripts/export-sync.py" ]]; then
   echo "[pre-push] Running ai-config verification & leak scan..." >&2
-  python3 "$TOPLEVEL/scripts/verify-stack.py"
-  python3 "$TOPLEVEL/scripts/export-sync.py" --scan-only
+  python3 "$TOPLEVEL/scripts/verify-stack.py" </dev/null
 fi
+
+# Chain repo-local pre-push hook (matching post-commit/post-merge/post-checkout).
+hook_name="pre-push"
+git_dir="$(git rev-parse --git-dir 2>/dev/null || true)"
+git_common_dir="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+self_path="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+for dir in "$git_dir" "$git_common_dir"; do
+  [[ -z "$dir" ]] && continue
+  candidate="$dir/hooks/$hook_name"
+  [[ -x "$candidate" ]] || continue
+  local_path="$(readlink -f "$candidate" 2>/dev/null || echo "$candidate")"
+  if [[ "$local_path" != "$self_path" ]]; then
+    "$candidate" "$@" || exit $?
+    break
+  fi
+done

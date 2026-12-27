@@ -31,6 +31,20 @@ fi
 if command -v nice >/dev/null 2>&1; then
     sync_cmd=(nice -n 15 "${sync_cmd[@]}")
 fi
+daemon_log="$repo_root/.codegraph/daemon.log"
+if [[ -f "$daemon_log" ]]; then
+    log_size="$(wc -c < "$daemon_log" 2>/dev/null || echo 0)"
+    if [[ "$log_size" -gt 5242880 ]]; then
+        tmp_log="${daemon_log}.tmp.$$"
+        if tail -n 500 "$daemon_log" > "$tmp_log" 2>/dev/null; then
+            mv -f "$tmp_log" "$daemon_log" 2>/dev/null || rm -f "$tmp_log" 2>/dev/null || true
+        else
+            rm -f "$tmp_log" 2>/dev/null || true
+            : > "$daemon_log" 2>/dev/null || true
+        fi
+    fi
+fi
+
 lock_file="${git_dir:-$repo_root/.git}/.codegraph-auto-sync.lock"
 if command -v flock >/dev/null 2>&1; then
     (

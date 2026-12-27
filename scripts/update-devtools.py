@@ -27,7 +27,9 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import zipfile
@@ -43,6 +45,9 @@ ADAPT_MD = STATE_DIR / "devtools-adaptations.md"
 APPLY_CONFIG_PATH = REPO_DIR / "scripts/apply-config.py"
 USER_AGENT = "ai-config-update-devtools/1.0"
 MAX_HTTP_BYTES = 5 * 1024 * 1024
+MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024
+_HTTP_MAX_RETRIES = 3
+_MAX_RATE_LIMIT_WAIT_S = 30.0
 
 WATCHED_REPOS: tuple[str, ...] = ("anomalyco/blood",)
 
@@ -299,6 +304,66 @@ def _http_headers(*, github: bool = False) -> dict[str, str]:
     return headers
 
 
+def _require_https_url(url: str, label: str = "url") -> str:
+    """Fail closed unless url uses https:// with a non-empty host."""
+    cleaned = str(url or "").strip()
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise RuntimeError(f"refusing non-HTTPS {label}: {cleaned!r}")
+    return cleaned
+
+
+def _is_retryable_http_error(exc: urllib.error.HTTPError) -> bool:
+    if exc.code == 429:
+        return True
+    if exc.code == 403:
+        headers = exc.headers or {}
+        remaining = str(headers.get("X-RateLimit-Remaining") or headers.get("x-ratelimit-remaining") or "").strip()
+        retry_after = str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
+        if remaining == "0" or retry_after:
+            return True
+        reason = str(getattr(exc, "reason", "") or "").lower()
+        if "rate limit" in reason:
+            return True
+    return False
+
+
+def _retry_wait_seconds(exc: urllib.error.HTTPError, attempt: int) -> float:
+    """Compute capped retry delay honoring Retry-After and X-RateLimit-Reset."""
+    headers = exc.headers or {}
+    retry_after = str(headers.get("Retry-After") or headers.get("retry-after") or "").strip()
+    if retry_after:
+        try:
+            wait = float(retry_after)
+            return max(0.0, min(wait, _MAX_RATE_LIMIT_WAIT_S))
+        except ValueError:
+            pass
+    reset = str(headers.get("X-RateLimit-Reset") or headers.get("x-ratelimit-reset") or "").strip()
+    if reset:
+        try:
+            wait = float(reset) - time.time()
+            return max(0.0, min(wait, _MAX_RATE_LIMIT_WAIT_S))
+        except ValueError:
+            pass
+    return min(float(2 ** max(0, attempt)), _MAX_RATE_LIMIT_WAIT_S)
+
+
+def _urlopen_with_retry(req: urllib.request.Request, *, timeout: int):
+    for attempt in range(_HTTP_MAX_RETRIES + 1):
+        try:
+            return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            if attempt >= _HTTP_MAX_RETRIES or not _is_retryable_http_error(exc):
+                raise
+            wait = _retry_wait_seconds(exc, attempt)
+            try:
+                exc.close()
+            except Exception:
+                pass
+            time.sleep(wait)
+    raise RuntimeError("unreachable retry loop exit")
+
+
 def _read_bounded(resp: Any, max_bytes: int, url: str) -> bytes:
     """Read at most max_bytes+1 bytes and fail closed on oversized responses."""
     raw = resp.read(max_bytes + 1)
@@ -308,25 +373,40 @@ def _read_bounded(resp: Any, max_bytes: int, url: str) -> bytes:
 
 
 def _http_json(url: str, *, github: bool = False, timeout: int = 25, max_bytes: int = MAX_HTTP_BYTES) -> dict[str, Any]:
-    req = urllib.request.Request(url, headers=_http_headers(github=github))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = _read_bounded(resp, max_bytes, url).decode("utf-8")
+    safe_url = _require_https_url(url, "JSON URL")
+    req = urllib.request.Request(safe_url, headers=_http_headers(github=github))
+    with _urlopen_with_retry(req, timeout=timeout) as resp:
+        raw = _read_bounded(resp, max_bytes, safe_url).decode("utf-8")
     data = json.loads(raw)
     if not isinstance(data, dict):
-        raise RuntimeError(f"unexpected JSON payload from {url}")
+        raise RuntimeError(f"unexpected JSON payload from {safe_url}")
     return data
 
 
 def _http_text(url: str, *, github: bool = False, timeout: int = 25, max_bytes: int = MAX_HTTP_BYTES) -> str:
-    req = urllib.request.Request(url, headers=_http_headers(github=github))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return _read_bounded(resp, max_bytes, url).decode("utf-8", errors="replace")
+    safe_url = _require_https_url(url, "text URL")
+    req = urllib.request.Request(safe_url, headers=_http_headers(github=github))
+    with _urlopen_with_retry(req, timeout=timeout) as resp:
+        return _read_bounded(resp, max_bytes, safe_url).decode("utf-8", errors="replace")
 
 
-def _download_file(url: str, dest: Path, *, timeout: int = 120) -> None:
-    req = urllib.request.Request(url, headers=_http_headers(github=False))
-    with urllib.request.urlopen(req, timeout=timeout) as resp, dest.open("wb") as out:
-        shutil.copyfileobj(resp, out)
+def _download_file(url: str, dest: Path, *, timeout: int = 120, max_bytes: int = MAX_DOWNLOAD_BYTES) -> None:
+    safe_url = _require_https_url(url, "download URL")
+    req = urllib.request.Request(safe_url, headers=_http_headers(github=False))
+    total = 0
+    try:
+        with _urlopen_with_retry(req, timeout=timeout) as resp, dest.open("wb") as out:
+            while True:
+                chunk = resp.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise RuntimeError(f"download from {safe_url} exceeds max size ({max_bytes} bytes)")
+                out.write(chunk)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise
 
 
 def _parse_checksum_text(text: str, asset_name: str) -> str | None:
@@ -375,6 +455,7 @@ def fetch_latest(name: str, spec: dict[str, str]) -> dict[str, Any]:
         dl_url = str(matched.get("browser_download_url") or "").strip()
         if not dl_url:
             raise RuntimeError(f"missing download URL for {name} asset {asset_name}")
+        dl_url = _require_https_url(dl_url, f"{name} download URL")
 
         sha: str | None = None
         raw_digest = str(matched.get("digest") or "").strip()
@@ -396,12 +477,14 @@ def fetch_latest(name: str, spec: dict[str, str]) -> dict[str, Any]:
                 ck_url = str(asset.get("browser_download_url") or "").strip()
                 if aname in checksum_names and ck_url:
                     try:
-                        ck_text = _http_text(ck_url, github=False)
+                        safe_ck_url = _require_https_url(ck_url, f"{name} checksum URL")
+                        ck_text = _http_text(safe_ck_url, github=False)
                         parsed = _parse_checksum_text(ck_text, asset_name)
                         if parsed:
                             sha = parsed
                             break
-                    except Exception:
+                    except Exception as exc:
+                        print(f"[WARN] failed to fetch checksum {aname} for {name}: {exc}", file=sys.stderr)
                         continue
 
         if not sha or not _SHA256_RE.match(sha):
@@ -434,6 +517,7 @@ def fetch_latest(name: str, spec: dict[str, str]) -> dict[str, Any]:
             raise RuntimeError(f"missing Anomaly download URL for {name}")
         if dl_url.startswith("/"):
             dl_url = f"https://anoma.ly{dl_url}"
+        dl_url = _require_https_url(dl_url, f"{name} Anomaly download URL")
         sha = str(target.get("sha256") or "").strip().lower()
         if not _SHA256_RE.match(sha):
             raise RuntimeError(f"missing published SHA-256 for {name} ({version})")
@@ -706,6 +790,10 @@ def rollback_tool(name: str, state: dict[str, Any] | None = None) -> dict[str, A
                 if moved_cur and curr_tmp.exists():
                     os.replace(curr_tmp, opt_mold)
                 raise
+            # Symmetric swap: preserve previous active dir as mold.prev so repeated rollbacks stay idempotent.
+            if moved_cur and curr_tmp.exists():
+                os.replace(curr_tmp, prev)
+                moved_cur = False
             for link_name in ("mold", "ld.mold"):
                 _atomic_symlink(opt_mold / "bin" / link_name, bin_dir / link_name)
         finally:
