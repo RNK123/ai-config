@@ -1839,6 +1839,77 @@ class DashboardHardeningTests(unittest.TestCase):
                 self.assertEqual(dash._ai_config_health_warnings(now), [])
             self.assertEqual(dash._read_json_safe(state_dir / "devtools-state.json"), {})
 
+    def test_ai_config_health_warnings_xdg_and_update_devtools_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            xdg_root = Path(td)
+            state_dir = xdg_root / "ai-config"
+            state_dir.mkdir(parents=True, exist_ok=True)
+            (state_dir / "devtools-state.json").write_text(
+                json.dumps(
+                    {
+                        "tools": {
+                            "ast-grep": {"status": "blocked_smoke_failed"},
+                            "rtk": {"status": "blocked_checksum"},
+                            "fd": {"status": "ok", "ok": False},
+                            "rg": {"status": "ok", "ok": True},
+                        },
+                        "alerts": [
+                            {"severity": "high", "acked": False},
+                            {"severity": "medium", "acked": False},
+                            {"severity": "info", "acked": False},
+                            {"severity": "high", "acked": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            now = 1_767_000_000.0
+            with (
+                mock.patch.object(dash, "_AI_CONFIG_STATE_DIR", None),
+                mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg_root)}, clear=False),
+            ):
+                warns = dash._ai_config_health_warnings(now)
+            failed_warn = next((w for w in warns if "devtools failed" in w), "")
+            self.assertIn("ast-grep", failed_warn)
+            self.assertIn("rtk", failed_warn)
+            self.assertIn("fd", failed_warn)
+            self.assertNotIn("rg", failed_warn)
+            self.assertTrue(any("1 unacknowledged high/critical alert(s)" in w for w in warns), warns)
+
+    def test_ai_config_health_warnings_xdg_state_home_and_devtools_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            xdg_home = Path(td) / "xdg-state"
+            state_dir = xdg_home / "ai-config"
+            state_dir.mkdir(parents=True)
+            (state_dir / "devtools-state.json").write_text(
+                json.dumps(
+                    {
+                        "tools": {
+                            "ripgrep": {"status": "ok", "ok": True},
+                            "mold": {"status": "blocked_smoke_failed", "ok": False},
+                            "fd": {"status": "blocked_other", "ok": False},
+                            "bat": {"status": "ok", "ok": False},
+                            "delta": {"status": "ok", "ok": True},
+                        },
+                        "alerts": [
+                            {"tool": "mold", "severity": "high", "acked": False},
+                            {"tool": "fd", "severity": "medium", "acked": False},
+                            {"tool": "bat", "severity": "info", "acked": False},
+                            {"tool": "ripgrep", "severity": "critical", "acked": True},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.object(dash, "_AI_CONFIG_STATE_DIR", None), \
+                 mock.patch.dict(os.environ, {"XDG_STATE_HOME": str(xdg_home)}):
+                warns = dash._ai_config_health_warnings(time.time())
+            joined = " ".join(warns)
+            for name in ("mold", "fd", "bat"):
+                self.assertIn(name, joined)
+            self.assertNotIn("delta", joined)
+            self.assertIn("ai-config: 1 unacknowledged high/critical alert(s)", joined)
+
     def test_snapshot_cache_ttl_expiry(self) -> None:
         dash._invalidate_snapshot_cache()
         calls = []

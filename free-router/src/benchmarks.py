@@ -36,6 +36,7 @@ never unfairly penalized before public indexing.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import statistics
@@ -174,7 +175,8 @@ def _safe_float(val: Any, default: float = 0.0) -> float:
     try:
         if val is None:
             return default
-        return float(val)
+        out = float(val)
+        return out if math.isfinite(out) else default
     except (TypeError, ValueError):
         return default
 

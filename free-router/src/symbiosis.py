@@ -56,33 +56,40 @@ def _state_file_lock(target: Path, *, shared: bool = False) -> Iterator[None]:
             yield
         return
     key = str(lock_path.resolve())
-    held: dict[str, int] = getattr(_STATE_LOCK_TLS, "held", None)
+    held: dict[str, list[Any]] = getattr(_STATE_LOCK_TLS, "held", None)
     if held is None:
         held = {}
         _STATE_LOCK_TLS.held = held
-    if held.get(key, 0) > 0:
-        held[key] += 1
+    entry = held.get(key)
+    if entry is not None:
+        if not shared and entry[1]:
+            fcntl.flock(entry[0], fcntl.LOCK_EX)
+            entry[1] = False
+        entry[2] += 1
         try:
             yield
         finally:
-            held[key] -= 1
+            entry[2] -= 1
         return
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
-        held[key] = 1
-        try:
-            yield
-        finally:
-            held[key] -= 1
-            if held[key] <= 0:
-                held.pop(key, None)
+    except BaseException:
+        os.close(fd)
+        raise
+    entry = [fd, bool(shared), 1]
+    held[key] = entry
+    try:
+        yield
     finally:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        entry[2] -= 1
+        if entry[2] <= 0:
+            held.pop(key, None)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 try:
     import versions as versions

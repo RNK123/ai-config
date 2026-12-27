@@ -611,6 +611,31 @@ class Phase2InfraRegressionTests(unittest.TestCase):
             self.assertEqual(sec.status, "FAIL")
             self.assertIn("ai-config-sync.service", " ".join(sec.errors))
 
+    def test_verify_stack_parity_cordis_and_mcp_config(self) -> None:
+        vs = _load_module("verify_stack_p2_cordis_mcp", REPO_ROOT / "scripts/verify-stack.py")
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / "home"
+            repo = Path(td) / "repo"
+            (repo / "dsh").mkdir(parents=True)
+            (repo / "dsh/cordis.patch.yml.template").write_text("models: {}\n", encoding="utf-8")
+            (repo / "antigravity").mkdir(parents=True)
+            (repo / "antigravity/mcp_config.free-router.json").write_text(
+                json.dumps({"mcpServers": {"free-router": {"command": "free-router"}}}),
+                encoding="utf-8",
+            )
+            cordis_live = home / ".dsh/profiles/desktop/cordis.patch.yml"
+            cordis_live.parent.mkdir(parents=True)
+            cordis_live.write_text("   \n", encoding="utf-8")
+            mcp_live = home / ".gemini/config/mcp_config.json"
+            mcp_live.parent.mkdir(parents=True)
+            mcp_live.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+            with mock.patch.object(vs, "HOME", home), mock.patch.object(vs, "REPO_DIR", repo):
+                res = vs.check_parity()
+            self.assertEqual(res.status, "FAIL")
+            joined = " ".join(res.errors)
+            self.assertIn(f"empty live config: {cordis_live}", joined)
+            self.assertIn("template key drift: mcp_config.json missing server(s): free-router", joined)
+
     def test_hooks_systemd_and_wrappers_phase2(self) -> None:
         self.assertTrue((REPO_ROOT / "systemd/ai-config-notify-failure@.service").is_file())
         sync_unit = (REPO_ROOT / "systemd/ai-config-sync.service").read_text(encoding="utf-8")
@@ -619,6 +644,31 @@ class Phase2InfraRegressionTests(unittest.TestCase):
         self.assertIn("MemoryMax=768M", sync_unit)
         self.assertIn("OnFailure=ai-config-notify-failure@%n.service", upd_unit)
         self.assertIn("MemoryMax=512M", upd_unit)
+        export_src = (REPO_ROOT / "scripts/export-sync.py").read_text(encoding="utf-8")
+        self.assertIn('"ai-config-notify-failure@.service"', export_src)
+
+    def test_verify_stack_parity_real_cordis_and_mcp_paths(self) -> None:
+        vs = _load_module("verify_stack_real_paths", REPO_ROOT / "scripts/verify-stack.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            cordis_live = fake_home / ".dsh/profiles/desktop/cordis.patch.yml"
+            cordis_live.parent.mkdir(parents=True, exist_ok=True)
+            cordis_live.write_text("   \n", encoding="utf-8")
+            mcp_live = fake_home / ".gemini/config/mcp_config.json"
+            mcp_live.parent.mkdir(parents=True, exist_ok=True)
+            mcp_live.write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
+            with mock.patch.object(vs, "HOME", fake_home):
+                res = vs.check_parity()
+            self.assertEqual(res.status, "FAIL")
+            joined = res.final_detail
+            self.assertIn("cordis.patch.yml", joined)
+            self.assertIn("mcp_config.json", joined)
+
+        import re
+        export_src = (REPO_ROOT / "scripts/export-sync.py").read_text(encoding="utf-8")
+        systemd_tuples = re.findall(r"for unit_name in \(([^)]*)\):", export_src, re.S)
+        ai_cfg_tuple = next((t for t in systemd_tuples if '"ai-config-sync.service"' in t), "")
+        self.assertIn('"ai-config-notify-failure@.service"', ai_cfg_tuple)
 
         pre_push = (REPO_ROOT / "git-hooks/pre-push").read_text(encoding="utf-8")
         self.assertNotIn('export-sync.py" --scan-only', pre_push)

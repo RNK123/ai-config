@@ -194,7 +194,18 @@ function maybePruneStateDir(nowMs = Date.now()) {
         const st = fs.statSync(fullPath);
         if (!st.isFile()) continue;
         const ageMs = nowMs - st.mtimeMs;
-        if ((isJson && ageMs > STATE_TTL_MS) || (isLock && ageMs > LOCK_STALE_MS)) {
+        const isStaleJson = isJson && ageMs > STATE_TTL_MS;
+        let isStaleLock = false;
+        if (isLock && ageMs > LOCK_STALE_MS) {
+          const info = readLockInfo(fullPath);
+          const pid = Number.parseInt(String(info?.raw || '').split(':')[0], 10);
+          if (Number.isInteger(pid) && pid > 0) {
+            isStaleLock = !isPidAlive(pid);
+          } else {
+            isStaleLock = ageMs > Math.max(LOCK_STALE_MS * 20, 10 * 60_000);
+          }
+        }
+        if (isStaleJson || isStaleLock) {
           fs.unlinkSync(fullPath);
         }
       } catch {
@@ -525,7 +536,7 @@ const HARD_SAFETY_PATTERNS = [
   /force push/i,
   /destructive|broad recursive permission|pipe-to-shell/i,
   /circuit-breaker/i,
-  /session-lock|lock contention|failed to acquire lock/i,
+  /session-lock|lock contention|failed to acquire lock|session state lock/i,
 ];
 
 export function classifyGuardResult(mode, toolName, res) {

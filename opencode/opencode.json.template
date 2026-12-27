@@ -80,9 +80,9 @@
       ]
     },
     "vision": {
-      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen Go Eco vision route (avoids Zen free 429s while Go is active).",
+      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen renewing-free Inferaft vision route (explicit image modalities; avoids Zen free 429s).",
       "mode": "subagent",
-      "model": "opencode-go/subq-savant-1.5",
+      "model": "inferaft/deepseek-v4.1-flash",
       "steps": 15,
       "permissions": [
         {

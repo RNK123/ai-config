@@ -1213,12 +1213,20 @@ def _provider_meta(prov: str, ds_common: Any = None, oc_prov: dict[str, Any] | N
     }
 
 
-_AI_CONFIG_STATE_DIR = Path.home() / ".local" / "state" / "ai-config"
+_AI_CONFIG_STATE_DIR: Path | None = None
+
+
+def _ai_config_state_dir() -> Path:
+    if _AI_CONFIG_STATE_DIR is not None:
+        return _AI_CONFIG_STATE_DIR
+    xdg = os.environ.get("XDG_STATE_HOME", "").strip()
+    base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+    return base / "ai-config"
 
 
 def _ai_config_health_warnings(now: float) -> list[str]:
     warnings: list[str] = []
-    state_dir = _AI_CONFIG_STATE_DIR
+    state_dir = _ai_config_state_dir()
     try:
         devtools_path = state_dir / "devtools-state.json"
         if devtools_path.is_file():
@@ -1233,7 +1241,11 @@ def _ai_config_health_warnings(now: float) -> list[str]:
                     for name, info in raw_tools.items():
                         if isinstance(info, dict):
                             status = str(info.get("status") or "").lower()
-                            if status in ("failed", "error") or info.get("ok") is False:
+                            if (
+                                status in ("failed", "error", "blocked_smoke_failed")
+                                or status.startswith("blocked_")
+                                or info.get("ok") is False
+                            ):
                                 failed_tools.append(str(name))
                 if failed_tools:
                     sample = ", ".join(dict.fromkeys(failed_tools))[:80]
@@ -1244,12 +1256,12 @@ def _ai_config_health_warnings(now: float) -> list[str]:
                         a
                         for a in raw_alerts
                         if isinstance(a, dict)
-                        and str(a.get("severity") or "").lower() == "critical"
+                        and str(a.get("severity") or "").lower() in ("critical", "high")
                         and not a.get("acked")
                         and not a.get("acknowledged")
                     ]
                     if unacked:
-                        warnings.append(f"ai-config: {len(unacked)} unacknowledged critical alert(s)")
+                        warnings.append(f"ai-config: {len(unacked)} unacknowledged high/critical alert(s)")
     except Exception:
         pass
     try:

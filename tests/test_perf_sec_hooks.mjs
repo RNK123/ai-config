@@ -466,3 +466,54 @@ test('P1: appendTelemetryEvent rotates up to 3 backup files (.1, .2, .3)', (t) =
   assert.ok(fs.readFileSync(`${file}.2`, 'utf8').startsWith('gen-3:'));
   assert.ok(fs.readFileSync(`${file}.3`, 'utf8').startsWith('gen-2:'));
 });
+
+test('P2: classifyGuardResult marks session state lock busy denial as hardSafety', () => {
+  const res = classifyGuardResult('PreToolUse', 'run_command', {
+    decision: 'deny',
+    reason: '[rule-guard] Session state lock is busy; retry this call.',
+  });
+  assert.equal(res.hardSafety, true);
+  assert.equal(res.rule, 'lock_timeout');
+});
+
+test('P2: maybePruneStateDir keeps stale live-PID locks and removes dead/orphan locks', (t) => {
+  const { env, tmp } = isolatedEnv(t);
+  const sDir = stateDirFor(tmp);
+  fs.mkdirSync(sDir, { recursive: true });
+  const stampPath = path.join(sDir, '.last-prune');
+  fs.rmSync(stampPath, { force: true });
+
+  const liveLock = path.join(sDir, 'live-pid.lock');
+  const deadLock = path.join(sDir, 'dead-pid.lock');
+  const orphanLock = path.join(sDir, 'orphan.lock');
+  const staleMs = Date.now() - 60_000;
+  const veryOldMs = Date.now() - 20 * 60_000;
+  fs.writeFileSync(liveLock, `${process.pid}:${Date.now()}:live\n`, { mode: 0o600 });
+  let deadPid = process.pid + 100_000;
+  while (true) {
+    try {
+      process.kill(deadPid, 0);
+      deadPid += 1;
+    } catch (err) {
+      if (err?.code === 'EPERM') deadPid += 1;
+      else break;
+    }
+  }
+  fs.writeFileSync(deadLock, `${deadPid}:${Date.now()}:dead\n`, { mode: 0o600 });
+  fs.writeFileSync(orphanLock, 'no-pid\n', { mode: 0o000 });
+  fs.utimesSync(liveLock, new Date(staleMs), new Date(staleMs));
+  fs.utimesSync(deadLock, new Date(staleMs), new Date(staleMs));
+  fs.utimesSync(orphanLock, new Date(veryOldMs), new Date(veryOldMs));
+
+  const small = path.join(tmp, 'small.txt');
+  fs.writeFileSync(small, 'a\nb\n');
+  const res = runHook(
+    'PreToolUse',
+    { hookEventName: 'PreToolUse', conversationId: 'rg-prune-check', cwd: tmp, toolCall: { name: 'read_file', args: { Path: small } } },
+    env
+  );
+  assert.equal(res.status, 0, `hook should fail-open: ${res.stderr}`);
+  assert.ok(fs.existsSync(liveLock), 'stale-mtime live-PID lock must be kept');
+  assert.equal(fs.existsSync(deadLock), false, 'dead-PID lock must be pruned');
+  assert.equal(fs.existsSync(orphanLock), false, 'no-PID/orphan lock must be pruned');
+});

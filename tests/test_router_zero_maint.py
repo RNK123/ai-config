@@ -113,6 +113,40 @@ class TestPhase2Fixes(unittest.TestCase):
         self.assertEqual(meta["opencode/muse-ember-1.1-free"]["ctx"], 512000)
         self.assertEqual(meta["opencode/muse-ember-1.1-free"]["vision"], False)
 
+    # 6. benchmarks._safe_float non-finite rejection
+    def test_benchmarks_safe_float_rejects_nonfinite(self):
+        import benchmarks
+        for bad in ('inf', '-inf', 'nan', float('inf'), float('-inf'), float('nan'), None, 'bad'):
+            self.assertEqual(benchmarks._safe_float(bad, 0.25), 0.25, repr(bad))
+        for good, expected in (('1.5', 1.5), (42, 42.0), ('-0.25', -0.25), (0, 0.0)):
+            self.assertEqual(benchmarks._safe_float(good, 0.25), expected)
+
+    # 7. symbiosis._state_file_lock shared -> exclusive upgrade
+    def test_symbiosis_state_file_lock_upgrades_shared_to_exclusive(self):
+        import fcntl
+        import symbiosis
+        target = self.tmp_path / 'state.json'
+        lock_path = target.parent / '.state.json.lock'
+
+        def probe(lock_op):
+            fd = os.open(str(lock_path), os.O_RDONLY)
+            try:
+                fcntl.flock(fd, lock_op)
+            finally:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+
+        with patch.object(symbiosis, 'common', None):
+            with symbiosis._state_file_lock(target, shared=True):
+                probe(fcntl.LOCK_SH | fcntl.LOCK_NB)
+                with symbiosis._state_file_lock(target, shared=False):
+                    with self.assertRaises(BlockingIOError):
+                        probe(fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Outermost exit released the upgraded exclusive lock.
+            probe(fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     if __name__ == '__main__':
         unittest.main()
 

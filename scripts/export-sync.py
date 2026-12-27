@@ -789,6 +789,7 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
         "ai-config-sync.timer",
         "ai-config-devtools-update.service",
         "ai-config-devtools-update.timer",
+        "ai-config-notify-failure@.service",
     ):
         unit_src = systemd_dir / unit_name
         if unit_src.is_file() and not unit_src.is_symlink():

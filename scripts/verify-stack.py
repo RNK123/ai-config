@@ -913,7 +913,7 @@ def check_parity() -> CheckResult:
 
     for cordis_rel in ("dsh/cordis.patch.yml.template", "dsh/cordis.patch.yml"):
         cordis_tmpl = REPO_DIR / cordis_rel
-        cordis_live = HOME / ".config/dsh/cordis.patch.yml"
+        cordis_live = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
         if cordis_tmpl.is_file() and cordis_live.is_file():
             try:
                 if not _read_text(cordis_live).strip():
@@ -923,7 +923,7 @@ def check_parity() -> CheckResult:
             break
 
     mcp_tmpl = REPO_DIR / "antigravity/mcp_config.free-router.json"
-    mcp_live = HOME / ".gemini/antigravity/mcp_config.json"
+    mcp_live = HOME / ".gemini/config/mcp_config.json"
     if mcp_tmpl.is_file() and mcp_live.is_file():
         try:
             tmpl_mcp = json.loads(_read_text(mcp_tmpl))
