@@ -912,6 +912,96 @@ def _stamp_claim(state: dict[str, Any], label: str, prov: str, now: float, today
     state.setdefault("last_used", {})[label] = now
 
 
+MAX_GO_BURN_PROMOTED_ECO = 4
+MAX_GO_BURN_PROMOTED_PRO = 2
+GO_PROMOTE_ROLLING_CAP_PCT = 65.0
+GO_PROMOTE_NORMAL_ROLLING_CAP_PCT = 50.0
+GO_PROMOTE_NORMAL_SURPLUS_MARGIN_PCT = 5.0
+
+
+def _go_burn_promotion_rank(
+    label: str,
+    pacing: dict[str, Any],
+    q_snap: dict[str, Any] | None,
+    now: float,
+) -> tuple[int, str] | None:
+    """Return (pacing_rank, tier) to dynamically promote a metered opencode-go model.
+
+    Strictly guarantees the monthly subscription lasts until reset:
+    - Never promotes Go heavy/reviewer or unknown tiers (eco/pro only).
+    - Never promotes during peak multiplier hours (peak_multiplier > 1.0) or stale snapshots.
+    - Never promotes when rolling 5h >= 65% or monthly usage is ahead of linear pace.
+    - In `burn`/`burn_heavy`: promotes eco at rank -1 (pro at 0 in burn, -1 in burn_heavy).
+    - In `normal`: gently rotates eco at rank 0 only when >=5% behind BOTH monthly and weekly linear pace.
+    """
+    if provider_from_label(label) != "opencode-go" or quota_tracker.is_opencode_go_off_quota(label):
+        return None
+    if pacing.get("hard_block") or pacing.get("demote_primary") or pacing.get("mode") == "conserve":
+        return None
+    if float(pacing.get("peak_multiplier", 1.0) or 1.0) > 1.0:
+        return None
+    go = q_snap.get("opencode_go") if isinstance(q_snap, dict) and isinstance(q_snap.get("opencode_go"), dict) else None
+    if not go:
+        return None
+    fetched = float(go.get("fetched_at") or 0.0)
+    if fetched <= 0.0 or (now - fetched) > 7200.0:
+        return None
+    if go.get("rate_limited") or go.get("pace_limited"):
+        return None
+    try:
+        import opencode_catalog as _oc_cat
+        info = _oc_cat.get_go_model_info(label)
+    except Exception:
+        info = None
+    tier = str((info or {}).get("tier") or "").strip().lower()
+    if tier not in ("eco", "pro"):
+        return None
+
+    rolling = go.get("rolling") if isinstance(go.get("rolling"), dict) else {}
+    weekly = go.get("weekly") if isinstance(go.get("weekly"), dict) else {}
+    monthly = go.get("monthly") if isinstance(go.get("monthly"), dict) else {}
+    r_pct = float(rolling.get("percent") or 0.0)
+    w_pct = float(weekly.get("percent") or 0.0)
+    m_pct = float(monthly.get("percent") or 0.0)
+    if r_pct >= GO_PROMOTE_ROLLING_CAP_PCT:
+        return None
+
+    m_h = monthly.get("hours_left")
+    w_h = weekly.get("hours_left")
+    m_elapsed = (
+        max(0.0, min(100.0, (1.0 - (float(m_h) / common.GO_MONTHLY_CYCLE_HOURS)) * 100.0))
+        if m_h is not None
+        else None
+    )
+    w_elapsed = (
+        max(0.0, min(100.0, (1.0 - (float(w_h) / common.GO_WEEKLY_CYCLE_HOURS)) * 100.0))
+        if w_h is not None
+        else None
+    )
+    mode = str(pacing.get("mode") or "normal")
+    if mode in ("burn", "burn_heavy") and int(pacing.get("rank", 0)) < 0:
+        if m_elapsed is not None and m_pct > m_elapsed:
+            return None
+        if m_pct >= 88.0 and (m_h is None or float(m_h) > 36.0):
+            return None
+        if tier == "eco":
+            return (-1, tier)
+        return (-1 if mode == "burn_heavy" else 0, tier)
+
+    if (
+        mode == "normal"
+        and tier == "eco"
+        and r_pct < GO_PROMOTE_NORMAL_ROLLING_CAP_PCT
+        and m_elapsed is not None
+        and w_elapsed is not None
+        and m_pct < 85.0
+        and m_pct <= (m_elapsed - GO_PROMOTE_NORMAL_SURPLUS_MARGIN_PCT)
+        and w_pct <= (w_elapsed - GO_PROMOTE_NORMAL_SURPLUS_MARGIN_PCT)
+    ):
+        return (0, tier)
+    return None
+
+
 def plan_and_claim_first(
     primary_labels: list[str],
     fallback_labels: list[str],
@@ -1012,11 +1102,12 @@ def plan_and_claim_first(
             else:
                 deferred_primary.append(((retry_at, idx), lbl))
 
-        eligible_primary.sort(key=lambda item: item[0])
         deferred_primary.sort(key=lambda item: item[0])
 
         eligible_fallback_scored: list[tuple[tuple[int, tuple[float, int], int], str]] = []
         deferred_fallback: list[tuple[tuple[float, int], str]] = []
+        promoted_go_eco = 0
+        promoted_go_pro = 0
         for idx, lbl in enumerate(fallbacks):
             prov = provider_from_label(lbl)
             pacing = quota_tracker.get_provider_pacing(q_snap, prov, lbl, now=ts, cfg=cfg)
@@ -1039,10 +1130,48 @@ def plan_and_claim_first(
             if status == "eligible":
                 health_tier, err_rate, streak = _model_health(state, lbl, now=ts)
                 degraded_key = (0.0, 0) if health_tier == 0 else (err_rate, streak)
+                promo = _go_burn_promotion_rank(lbl, pacing, q_snap, ts) if health_tier == 0 else None
+                if promo is not None:
+                    promo_rank, promo_tier = promo
+                    cap_ok = (
+                        (promo_tier == "eco" and promoted_go_eco < MAX_GO_BURN_PROMOTED_ECO)
+                        or (promo_tier == "pro" and promoted_go_pro < MAX_GO_BURN_PROMOTED_PRO)
+                    )
+                    if cap_ok:
+                        p_status, _ = _check_eligibility(
+                            state,
+                            lbl,
+                            prov,
+                            ts,
+                            today,
+                            rpm_caps,
+                            rpd_caps,
+                            is_primary=True,
+                            hard_rpd_caps=hard_rpd_caps,
+                            pacing=pacing,
+                            oc_cooldowns=oc_cooldowns,
+                            oc_providers=oc_providers,
+                        )
+                        if p_status == "eligible":
+                            if promo_tier == "eco":
+                                promoted_go_eco += 1
+                            else:
+                                promoted_go_pro += 1
+                            promo_score = (
+                                0,
+                                (0.0, 0),
+                                promo_rank,
+                                _provider_rpm_count(state, prov),
+                                float(last_used.get(lbl, 0.0)),
+                                len(primaries) + idx,
+                            )
+                            eligible_primary.append((promo_score, lbl))
+                            continue
                 eligible_fallback_scored.append(((health_tier, degraded_key, idx), lbl))
             else:
                 deferred_fallback.append(((retry_at, idx), lbl))
 
+        eligible_primary.sort(key=lambda item: item[0])
         eligible_fallback_scored.sort(key=lambda item: item[0])
         eligible_fallback = [lbl for _, lbl in eligible_fallback_scored]
         deferred_fallback.sort(key=lambda item: item[0])

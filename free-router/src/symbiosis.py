@@ -426,6 +426,9 @@ def _evaluate_runtime_health(rh) -> tuple[float, bool, float, int, int, int]:
     elif total >= 4 and err_rate > 0.25:
         mult = max(0.55, 1.0 - (err_rate - 0.25) * 1.0)
         degraded_flag = err_rate >= 0.65
+    elif total >= 3 and err_n == total:
+        mult = 0.45
+        degraded_flag = True
     if streak >= 3:
         mult = min(mult, 0.60)
         if streak >= 4:

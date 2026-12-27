@@ -68,7 +68,7 @@ const MAX_ANALYZED_CUMULATIVE_LINES = 350;
 const HIGH_CTX_MAX_READ_LINES = 110;
 const HIGH_CTX_CUMULATIVE_LINES = 130;
 const HIGH_CTX_ANALYZED_CUMULATIVE_LINES = 220;
-const HIGH_CTX_THRESHOLD = 185_000;
+const HIGH_CTX_THRESHOLD = 130_000;
 const MULTI_FILE_WINDOW_MS = 10 * 60 * 1000;
 const MULTI_FILE_MIN_SLICE = 40;
 const NARROW_SURGICAL_SLICE_MAX = 60;
@@ -610,7 +610,7 @@ function evaluateReadBudget(state, opts, nowMs) {
   const isLargeFile = lineCount > LARGE_FILE_MIN_LINES;
   const isMultiEligible = lineCount > MULTI_FILE_MIN_LINES;
   const highCtx = Number(state.lastCtxTokens || 0) >= HIGH_CTX_THRESHOLD;
-  const ctxNote = highCtx ? ' (tightened because context >= 185K)' : '';
+  const ctxNote = highCtx ? ' (tightened because context >= 130K)' : '';
 
   state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
   state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
