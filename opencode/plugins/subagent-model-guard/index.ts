@@ -1552,7 +1552,7 @@ export default {
       if (!sessionID) return true
       const cached = primaryCache.get(sessionID)
       if (cached !== undefined) return cached
-      if (parentSessionOf.has(sessionID) || childToActive.has(sessionID) || recentlyEndedChildren.has(sessionID)) {
+      if (parentSessionOf.has(sessionID) || childToActive.has(sessionID)) {
         return false
       }
       if (typeof ctx?.session?.get !== "function") return true
@@ -1566,6 +1566,7 @@ export default {
         const parentID = stringOrEmpty(session.parentID ?? session.parentId ?? session.parent?.id)
         if (parentID) setBounded(parentSessionOf, sessionID, parentID)
         const primary = !parentID
+        if (primary) recentlyEndedChildren.delete(sessionID)
         setBounded(primaryCache, sessionID, primary)
         return primary
       } catch (error) {
@@ -2721,8 +2722,13 @@ export default {
           return
         }
         // Record end in case execute.after binds this child slightly later,
-        // but never record known primary/parent sessions as ended children.
-        if (primaryCache.get(sessionID) !== true && !activeByParent.has(sessionID)) {
+        // but only while an unbound active spawn actually exists, and never
+        // record known primary/parent sessions as ended children.
+        if (
+          primaryCache.get(sessionID) !== true &&
+          !activeByParent.has(sessionID) &&
+          active.some((e) => !e.childSession)
+        ) {
           recentlyEndedChildren.set(sessionID, Date.now())
         }
         // A parent session going idle does NOT mean its children stopped

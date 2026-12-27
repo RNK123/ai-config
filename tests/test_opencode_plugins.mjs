@@ -613,6 +613,37 @@ describe("plugin behavior smoke tests", () => {
     dispose2()
   })
 
+  test("subagent-model-guard does not poison primary session as subagent when idle fires before first spawn", async () => {
+    let beforeHook, idleHook
+    const dispose = await subagentModelGuard.setup({
+      options: { enabled: true, configPath: TEMPLATE_PATH, dynamicRoutes: false, dynamicQuota: false, useSharedState: false },
+      session: {
+        get: async ({ sessionID }) =>
+          sessionID === "sess_child" ? { id: sessionID, parentID: "sess_primary_restart" } : { id: sessionID, parentID: null },
+        hook: async (name, fn) => {
+          if (name === "experimental.idle") idleHook = fn
+          return { dispose() {} }
+        },
+      },
+      tool: {
+        hook: async (name, fn) => {
+          if (name === "execute.before") beforeHook = fn
+          return { dispose() {} }
+        },
+      },
+    })
+    idleHook({ sessionID: "sess_primary_restart" })
+    await assert.doesNotReject(() =>
+      beforeHook({ tool: "subagent", sessionID: "sess_primary_restart", messageID: "m1", input: { agent: "worker", model: "tokenlab/DeepSeek-V4.1-Flash" } }),
+    )
+    idleHook({ sessionID: "sess_child" })
+    await assert.rejects(
+      () => beforeHook({ tool: "subagent", sessionID: "sess_child", messageID: "m2", input: { agent: "worker", model: "tokenlab/DeepSeek-V4.1-Flash" } }),
+      /Spawn imbriqué refusé/,
+    )
+    dispose()
+  })
+
   test("subagent-model-guard dynamically accepts newly discovered Go Eco routes from dynamic-routes.json", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-routes-"))
     try {
