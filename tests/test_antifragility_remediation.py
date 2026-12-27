@@ -298,10 +298,14 @@ class TestAntiFragilityRemediation(unittest.TestCase):
             repo = Path(td) / "repo"
             repo.mkdir()
             import subprocess
-            subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            subprocess.run(["git", "init"], cwd=repo, env=clean_env, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, env=clean_env, check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, env=clean_env, check=True, capture_output=True)
+            subprocess.run(["git", "config", "core.hooksPath", "/dev/null"], cwd=repo, env=clean_env, check=True, capture_output=True)
             (repo / "a.txt").write_text("x")
-            subprocess.run(["git", "add", "a.txt"], cwd=repo, check=True, capture_output=True)
-            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "add", "a.txt"], cwd=repo, env=clean_env, check=True, capture_output=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, env=clean_env, check=True, capture_output=True)
             (repo / "a.txt").write_text("dirty")
             (repo / ".git" / "index.lock").write_text("")
             spec = importlib.util.spec_from_file_location("export_sync", REPO_ROOT / "scripts" / "export-sync.py")

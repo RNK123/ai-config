@@ -215,13 +215,15 @@ class TestMcpHardening(unittest.TestCase):
 
         # Invalid UTF-8 bytes in git diff output must not raise UnicodeDecodeError
         with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run(["git", "init", "-q", tmp], check=True)
-            subprocess.run(["git", "-C", tmp, "config", "user.email", "t@example.com"], check=True)
-            subprocess.run(["git", "-C", tmp, "config", "user.name", "Test"], check=True)
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            subprocess.run(["git", "init", "-q", tmp], env=clean_env, check=True)
+            subprocess.run(["git", "-C", tmp, "config", "user.email", "t@example.com"], env=clean_env, check=True)
+            subprocess.run(["git", "-C", tmp, "config", "user.name", "Test"], env=clean_env, check=True)
+            subprocess.run(["git", "-C", tmp, "config", "core.hooksPath", "/dev/null"], env=clean_env, check=True)
             f = Path(tmp) / "data.txt"
             f.write_bytes(b"line1\n")
-            subprocess.run(["git", "-C", tmp, "add", "data.txt"], check=True)
-            subprocess.run(["git", "-C", tmp, "commit", "-q", "-m", "init"], check=True)
+            subprocess.run(["git", "-C", tmp, "add", "data.txt"], env=clean_env, check=True)
+            subprocess.run(["git", "-C", tmp, "commit", "-q", "-m", "init"], env=clean_env, check=True)
             f.write_bytes(b"line1\n\xff\xfe\xfd bad-utf8\n")
 
             out = cli.read_git_diff(cwd=tmp)

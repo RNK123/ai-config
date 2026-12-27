@@ -42,8 +42,11 @@ function makeLines(n, prefix = 'line') {
 
 function initTempGitRepo(dir) {
   fs.mkdirSync(dir, { recursive: true });
+  const cleanEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')),
+  );
   const git = (...args) =>
-    execFileSync('git', args, { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
+    execFileSync('git', args, { cwd: dir, env: cleanEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   git('init');
   git('config', 'user.name', 'Test User');
   git('config', 'user.email', 'test@example.com');
