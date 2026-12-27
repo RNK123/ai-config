@@ -97,6 +97,25 @@ def _decayed_streak(
     return eff_streak, quiet_s
 
 
+def _update_latency_samples(entry: dict[str, Any], latency_s: float, cap: int = 20) -> None:
+    """Append positive latency sample (bounded ring), updating max_s and nearest-rank p95_s."""
+    lat = float(latency_s or 0.0)
+    if lat <= 0.0:
+        return
+    samples = [
+        float(x) for x in (entry.get("lat_samples") or [])
+        if isinstance(x, (int, float)) and float(x) > 0.0
+    ]
+    samples.append(round(lat, 3))
+    if len(samples) > cap:
+        samples = samples[-cap:]
+    entry["lat_samples"] = samples
+    entry["max_s"] = round(max(float(entry.get("max_s", 0.0) or 0.0), lat), 3)
+    s = sorted(samples)
+    idx = max(0, min(len(s) - 1, ((95 * len(s) + 99) // 100) - 1))
+    entry["p95_s"] = round(s[idx], 3)
+
+
 def _model_health(state: dict[str, Any], label: str, now: float | None = None) -> tuple[int, float, int]:
     """Return (health_tier, smoothed_err_rate, streak) for reliability-aware routing.
 
@@ -122,6 +141,13 @@ def _model_health(state: dict[str, Any], label: str, now: float | None = None) -
         tier = 1
     else:
         tier = 0
+    total = ok + err
+    p95_s = float(st.get("p95_s", 0.0) or 0.0)
+    sum_s_est = float(st.get("avg_s", 0.0) or 0.0) * ok
+    err_s = float(st.get("err_s", 0.0) or 0.0)
+    wasted_ratio = (err_s / (sum_s_est + err_s)) if (sum_s_est + err_s) > 0.0 else 0.0
+    if total >= 3 and (p95_s >= 60.0 or wasted_ratio >= 0.5):
+        tier = min(3, tier + 1)
     return tier, round(err_rate, 3), streak
 
 
@@ -177,6 +203,10 @@ def _bump_model_history(
     latency_s: float = 0.0,
     in_tok: int = 0,
     out_tok: int = 0,
+    err_s: float = 0.0,
+    err_in_tok: int = 0,
+    err_out_tok: int = 0,
+    max_s: float = 0.0,
 ) -> None:
     if not day or not label:
         return
@@ -193,6 +223,14 @@ def _bump_model_history(
         row["in_tok"] = int(row.get("in_tok", 0)) + int(in_tok)
     if out_tok > 0:
         row["out_tok"] = int(row.get("out_tok", 0)) + int(out_tok)
+    if err_s > 0.0:
+        row["err_s"] = round(float(row.get("err_s", 0.0)) + float(err_s), 2)
+    if err_in_tok > 0:
+        row["err_in_tok"] = int(row.get("err_in_tok", 0)) + int(err_in_tok)
+    if err_out_tok > 0:
+        row["err_out_tok"] = int(row.get("err_out_tok", 0)) + int(err_out_tok)
+    if max_s > 0.0:
+        row["max_s"] = round(max(float(row.get("max_s", 0.0) or 0.0), float(max_s)), 3)
 
 
 def _bump_history(
@@ -1335,13 +1373,23 @@ def record_success(
         stats["ok"] = ok_count
         stats["avg_s"] = round(latency_s if ok_count == 1 else (0.7 * prev_avg + 0.3 * latency_s), 2)
         stats["last_ok"] = round(ts, 1)
+        _update_latency_samples(stats, latency_s)
         success_ts = ts
         if in_tok:
             stats["in_tok"] = int(stats.get("in_tok", 0)) + in_tok
         if out_tok:
             stats["out_tok"] = int(stats.get("out_tok", 0)) + out_tok
         _bump_history(state, _today_str(ts), provider_from_label(label), ok=1, in_tok=in_tok, out_tok=out_tok)
-        _bump_model_history(state, _today_str(ts), label, ok=1, latency_s=latency_s, in_tok=in_tok, out_tok=out_tok)
+        _bump_model_history(
+            state,
+            _today_str(ts),
+            label,
+            ok=1,
+            latency_s=latency_s,
+            in_tok=in_tok,
+            out_tok=out_tok,
+            max_s=latency_s,
+        )
     _clear_opencode_cooldown_on_success(
         state_path,
         label,
@@ -1561,6 +1609,9 @@ def record_failure(
     *,
     status_code: int | None = None,
     kind: str | None = None,
+    latency_s: float = 0.0,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
     state_path: Path = STATE_PATH,
     lock_path: Path = LOCK_PATH,
     now: float | None = None,
@@ -1714,8 +1765,27 @@ def record_failure(
         stats["err"] = total_err
         stats["last_err"] = round(ts, 1)
         stats["last_err_reason"] = reason
+        err_lat = max(0.0, float(latency_s or 0.0))
+        err_in = max(0, int(input_tokens or 0))
+        err_out = max(0, int(output_tokens or 0))
+        if err_lat > 0.0:
+            stats["err_s"] = round(float(stats.get("err_s", 0.0) or 0.0) + err_lat, 2)
+            _update_latency_samples(stats, err_lat)
+        if err_in > 0:
+            stats["err_in_tok"] = int(stats.get("err_in_tok", 0) or 0) + err_in
+        if err_out > 0:
+            stats["err_out_tok"] = int(stats.get("err_out_tok", 0) or 0) + err_out
         _bump_history(state, _today_str(ts), prov, err=1)
-        _bump_model_history(state, _today_str(ts), label, err=1)
+        _bump_model_history(
+            state,
+            _today_str(ts),
+            label,
+            err=1,
+            err_s=err_lat,
+            err_in_tok=err_in,
+            err_out_tok=err_out,
+            max_s=err_lat,
+        )
 
         should_auto_sync = False
         if (
@@ -1793,10 +1863,25 @@ def get_runtime_health(
             for label, row in bucket.items():
                 if not isinstance(row, dict):
                     continue
-                cur = agg.setdefault(label, {"ok": 0.0, "err": 0.0, "sum_s": 0.0})
+                cur = agg.setdefault(
+                    label,
+                    {
+                        "ok": 0.0,
+                        "err": 0.0,
+                        "sum_s": 0.0,
+                        "err_s": 0.0,
+                        "err_in_tok": 0.0,
+                        "err_out_tok": 0.0,
+                        "max_s": 0.0,
+                    },
+                )
                 cur["ok"] += float(row.get("ok", 0) or 0)
                 cur["err"] += float(row.get("err", 0) or 0)
                 cur["sum_s"] += float(row.get("sum_s", 0.0) or 0.0)
+                cur["err_s"] += float(row.get("err_s", 0.0) or 0.0)
+                cur["err_in_tok"] += float(row.get("err_in_tok", 0) or 0)
+                cur["err_out_tok"] += float(row.get("err_out_tok", 0) or 0)
+                cur["max_s"] = max(cur["max_s"], float(row.get("max_s", 0.0) or 0.0))
 
     failures = state.get("model_failures") or {}
     cooldowns = state.get("model_cooldowns") or {}
@@ -1806,23 +1891,32 @@ def get_runtime_health(
     out: dict[str, dict[str, Any]] = {}
     for label in all_labels:
         source = "rolling"
+        st = stats.get(label) if isinstance(stats, dict) else None
+        st_dict = st if isinstance(st, dict) else {}
         if label in agg:
             ok = int(agg[label]["ok"])
             err = int(agg[label]["err"])
-            avg_s = round(agg[label]["sum_s"] / ok, 2) if ok > 0 else 0.0
+            sum_s = float(agg[label]["sum_s"])
+            avg_s = round(sum_s / ok, 2) if ok > 0 else 0.0
+            err_s = round(float(agg[label]["err_s"]), 2)
+            err_tok = int(agg[label]["err_in_tok"] + agg[label]["err_out_tok"])
+            hist_max_s = float(agg[label]["max_s"])
         else:
-            st = stats.get(label) if isinstance(stats, dict) else None
-            if isinstance(st, dict):
-                last_act = max(float(st.get("last_ok", 0.0) or 0.0), float(st.get("last_err", 0.0) or 0.0))
+            if st_dict:
+                last_act = max(float(st_dict.get("last_ok", 0.0) or 0.0), float(st_dict.get("last_err", 0.0) or 0.0))
                 if last_act >= cutoff_ts:
-                    ok = int(st.get("ok", 0) or 0)
-                    err = int(st.get("err", 0) or 0)
-                    avg_s = float(st.get("avg_s", 0.0) or 0.0)
+                    ok = int(st_dict.get("ok", 0) or 0)
+                    err = int(st_dict.get("err", 0) or 0)
+                    avg_s = float(st_dict.get("avg_s", 0.0) or 0.0)
+                    sum_s = avg_s * ok
+                    err_s = round(float(st_dict.get("err_s", 0.0) or 0.0), 2)
+                    err_tok = int(st_dict.get("err_in_tok", 0) or 0) + int(st_dict.get("err_out_tok", 0) or 0)
+                    hist_max_s = float(st_dict.get("max_s", 0.0) or 0.0)
                     source = "stats_bootstrap"
                 else:
-                    ok, err, avg_s = 0, 0, 0.0
+                    ok, err, avg_s, sum_s, err_s, err_tok, hist_max_s = 0, 0, 0.0, 0.0, 0.0, 0, 0.0
             else:
-                ok, err, avg_s = 0, 0, 0.0
+                ok, err, avg_s, sum_s, err_s, err_tok, hist_max_s = 0, 0, 0.0, 0.0, 0.0, 0, 0.0
 
         total = ok + err
         streak = int(failures.get(label, 0) or 0) if isinstance(failures, dict) else 0
@@ -1831,12 +1925,21 @@ def get_runtime_health(
         if total == 0 and streak == 0 and not in_cd:
             continue
         err_rate = round(err / total, 4) if total > 0 else (1.0 if streak > 0 else 0.0)
+        p95_s = round(float(st_dict.get("p95_s", 0.0) or 0.0), 3)
+        max_s = round(max(hist_max_s, float(st_dict.get("max_s", 0.0) or 0.0)), 3)
+        total_time = sum_s + err_s
+        wasted_time_ratio = round(err_s / total_time, 4) if total_time > 0.0 else 0.0
         out[label] = {
             "ok": ok,
             "err": err,
             "total": total,
             "err_rate": err_rate,
             "avg_s": avg_s,
+            "err_s": err_s,
+            "err_tok": err_tok,
+            "p95_s": p95_s,
+            "max_s": max_s,
+            "wasted_time_ratio": wasted_time_ratio,
             "fail_streak": streak,
             "in_cooldown": in_cd,
             "cooldown_reason": str(cd.get("reason", "")) if in_cd and isinstance(cd, dict) else "",

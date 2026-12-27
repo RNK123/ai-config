@@ -434,6 +434,10 @@ def _evaluate_runtime_health(rh) -> tuple[float, bool, float, int, int, int]:
         if streak >= 4:
             degraded_flag = True
             mult = min(mult, 0.40)
+    p95_s = float(rh.get("p95_s", 0.0) or 0.0)
+    wasted_time_ratio = float(rh.get("wasted_time_ratio", 0.0) or 0.0)
+    if total >= 3 and (p95_s >= 60.0 or wasted_time_ratio >= 0.5):
+        mult = min(mult, 0.72)
     mult = max(0.05, min(1.0, mult))
     return mult, degraded_flag, err_rate, total, streak, err_n
 

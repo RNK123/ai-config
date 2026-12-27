@@ -1004,7 +1004,14 @@ def get_agent_job_status(args: dict) -> dict:
     return {"content": [{"type": "text", "text": text}], "isError": str(job.get("status") or "") == "failed"}
 
 
-def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bool = False, timeout_override: int | None = None) -> tuple[str, str]:
+def call_opencode(
+    messages: list,
+    cfg: dict,
+    cwd: str = "/tmp",
+    auto_approve: bool = False,
+    timeout_override: int | None = None,
+    exclude_models: set[str] | None = None,
+) -> tuple[str, str]:
     opencode_bin = cfg["OPENCODE_BIN"]
     if not Path(opencode_bin).is_file():
         found = shutil.which("opencode")
@@ -1034,6 +1041,12 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
         m.strip() for m in (cfg.get("OPENCODE_FALLBACK_MODELS") or "").split(",")
         if m.strip() and _is_opencode_model_allowed(m.strip(), cfg=cfg)
     ]
+    if exclude_models:
+        excl = {str(x).strip() for x in exclude_models if str(x).strip()}
+        fp = [m for m in primary_models if m not in excl]
+        ff = [m for m in fallback_models if m not in excl]
+        if fp or ff:
+            primary_models, fallback_models = fp, ff
 
     smart = str(cfg.get("DEEPSEEK_SMART_ROUTING", "1")).strip().lower() not in ("0", "false", "no", "off")
     if smart and primary_models:
@@ -1096,7 +1109,14 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
                     continue
                 text = _run_opencode_once(opencode_bin, model, prompt, cwd, auto_approve, attempt_timeout, cfg=cfg)
             if smart:
-                smart_router.record_success(model, time.monotonic() - t0)
+                est_in_oc = (len(prompt) // 3) + 200
+                est_out_oc = max(1, len(text) // 4)
+                smart_router.record_success(
+                    model,
+                    time.monotonic() - t0,
+                    input_tokens=est_in_oc,
+                    output_tokens=est_out_oc,
+                )
             oc_prov = smart_router.provider_from_label(model)
             if oc_prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
                 try:
@@ -1114,7 +1134,14 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
             return text, model
         except LLMCallError as exc:
             if smart:
-                smart_router.record_failure(model, str(exc), status_code=exc.status_code, kind=exc.kind)
+                smart_router.record_failure(
+                    model,
+                    str(exc),
+                    status_code=exc.status_code,
+                    kind=exc.kind,
+                    latency_s=max(0.0, time.monotonic() - t0),
+                    input_tokens=(len(prompt) // 3) + 200,
+                )
             oc_prov = smart_router.provider_from_label(model)
             if oc_prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and (exc.status_code == 429 or exc.kind == "rate_limit"):
                 try:
@@ -1139,7 +1166,12 @@ def call_opencode(messages: list, cfg: dict, cwd: str = "/tmp", auto_approve: bo
             errors.append(str(exc))
         except RuntimeError as exc:
             if smart:
-                smart_router.record_failure(model, str(exc))
+                smart_router.record_failure(
+                    model,
+                    str(exc),
+                    latency_s=max(0.0, time.monotonic() - t0),
+                    input_tokens=(len(prompt) // 3) + 200,
+                )
             errors.append(str(exc))
     raise RuntimeError("Tous les modèles OpenCode ont échoué: " + " | ".join(errors))
 
@@ -2058,6 +2090,7 @@ def call_openai_http(
     per_attempt_timeout_override: int | None = None,
     reasoning_effort: str | None = None,
     allow_paid: bool = True,
+    exclude_models: set[str] | None = None,
 ) -> tuple[str, str]:
     per_attempt_timeout = max(10, int(per_attempt_timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "75") or "75"))
     total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "180") or "180"))
@@ -2090,6 +2123,12 @@ def call_openai_http(
     if not allow_paid:
         primaries = [item for item in primaries if smart_router.provider_from_label(item[3]) != "openrouter_paid"]
         fallbacks = [item for item in fallbacks if smart_router.provider_from_label(item[3]) != "openrouter_paid"]
+    if exclude_models:
+        excl = {str(x).strip() for x in exclude_models if str(x).strip()}
+        fp = [item for item in primaries if item[3] not in excl]
+        ff = [item for item in fallbacks if item[3] not in excl]
+        if fp or ff:
+            primaries, fallbacks = fp, ff
     est_input_tokens = _estimate_messages_tokens(messages)
     min_out = 2048 if chain_key == "DEEPSEEK_DRAFT_MODELS" else 1024
 
@@ -2263,7 +2302,13 @@ def call_openai_http(
         except LLMCallError as exc:
             if use_smart:
                 smart_router.record_failure(
-                    label, str(exc), status_code=exc.status_code, kind=exc.kind
+                    label,
+                    str(exc),
+                    status_code=exc.status_code,
+                    kind=exc.kind,
+                    latency_s=max(0.0, time.monotonic() - t0),
+                    input_tokens=int(usage_out.get("in", 0) or 0) or est_input_tokens,
+                    output_tokens=int(usage_out.get("out", 0) or 0),
                 )
             if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and (exc.status_code == 429 or exc.kind == "rate_limit"):
                 try:
@@ -2284,11 +2329,17 @@ def call_openai_http(
                             cfg=cfg,
                         )
                 except Exception as exc:
-                    print(f"[free-router] WARN: failed to record 429 window for {oc_prov}: {exc}", file=sys.stderr)
+                    print(f"[free-router] WARN: failed to record 429 window for {eff_prov_name}: {exc}", file=sys.stderr)
             errors.append(str(exc))
         except RuntimeError as exc:
             if use_smart:
-                smart_router.record_failure(label, str(exc))
+                smart_router.record_failure(
+                    label,
+                    str(exc),
+                    latency_s=max(0.0, time.monotonic() - t0),
+                    input_tokens=int(usage_out.get("in", 0) or 0) or est_input_tokens,
+                    output_tokens=int(usage_out.get("out", 0) or 0),
+                )
             errors.append(str(exc))
     raise RuntimeError("Tous les modèles configurés ont échoué: " + " | ".join(errors))
 
@@ -2302,9 +2353,12 @@ def call_llm(
     per_attempt_timeout_override: int | None = None,
     reasoning_effort: str | None = None,
     allow_paid: bool = True,
+    exclude_models: set[str] | None = None,
 ) -> tuple[str, str]:
     cfg = load_config()
     if cfg["DEEPSEEK_BACKEND"].lower() == "opencode":
+        if exclude_models:
+            return call_opencode(messages, cfg, exclude_models=exclude_models)
         return call_opencode(messages, cfg)
     return call_openai_http(
         messages,
@@ -2316,6 +2370,7 @@ def call_llm(
         per_attempt_timeout_override=per_attempt_timeout_override,
         reasoning_effort=reasoning_effort,
         allow_paid=allow_paid,
+        exclude_models=exclude_models,
     )
 
 
@@ -2326,6 +2381,12 @@ PROTECTED_SECRET_REL_PATHS = (
     ".dsh/.credentials.yaml",
     ".config/antigravity/byok-secrets.json",
     ".netrc",
+    ".aws/credentials",
+    ".kube/config",
+    ".gnupg/secring.gpg",
+    ".docker/config.json",
+    ".npmrc",
+    ".pypirc",
 )
 
 
@@ -2349,6 +2410,10 @@ def _is_protected_secret_path(path: Path) -> bool:
     except OSError:
         resolved = raw
     ssh_dirs = {home / ".ssh", (home / ".ssh").resolve(strict=False)}
+    gnupg_priv_dirs = {
+        home / ".gnupg" / "private-keys-v1.d",
+        (home / ".gnupg" / "private-keys-v1.d").resolve(strict=False),
+    }
     protected_targets = set()
     for rel in PROTECTED_SECRET_REL_PATHS:
         protected_targets.add(home / rel)
@@ -2357,6 +2422,8 @@ def _is_protected_secret_path(path: Path) -> bool:
         if cand in protected_targets:
             return True
         if str(cand) in _SYSTEM_SECRET_PATHS:
+            return True
+        if cand in gnupg_priv_dirs or cand.parent in gnupg_priv_dirs:
             return True
         name_lower = cand.name.lower()
         if (name_lower == ".env" or name_lower.startswith(".env.")) and name_lower not in _ENV_ALLOWED_NAMES:
@@ -2418,6 +2485,29 @@ def strip_outer_code_fence(text: str) -> str:
     return m.group(1) if m else text
 
 
+CRITIC_SYSTEM_PROMPT = (
+    "You are an independent adversarial code reviewer and critic. "
+    "Hunt aggressively for real bugs, security flaws, auth/path bypasses, concurrency races, "
+    "resource leaks, regressions, and unhandled edge cases. "
+    "Skip praise and style nits unless they hide a bug. "
+    "Respond concisely using exact tags: [BLOCKER], [HIGH], [NIT] (each citing file/line or symbol + concrete fix), "
+    "and end with exactly one line: [VERDICT: PASS] or [VERDICT: CHANGES_REQUESTED]."
+)
+
+
+def build_critic_prompt(prompt: str, context_label: str = "diff") -> str:
+    """Wrap raw review content in an adversarial critic prompt."""
+    label = (context_label or "diff").strip() or "diff"
+    body = (prompt or "").strip()
+    return (
+        f"Perform an independent adversarial review of the following {label}.\n"
+        "Verify invariants, failure paths, error handling, boundary conditions, and security boundaries.\n"
+        "If no real defect exists, explain briefly what you checked and output [VERDICT: PASS].\n"
+        "Otherwise list every defect tagged [BLOCKER], [HIGH], or [NIT] and output [VERDICT: CHANGES_REQUESTED].\n\n"
+        f"{body}"
+    )
+
+
 TOOLS = [
     {
         "name": "free_ask",
@@ -2432,6 +2522,15 @@ TOOLS = [
                 "system": {"type": "string", "description": "Optional system instruction."},
                 "max_tokens": {"type": "integer", "description": "Max output tokens (default 4096)."},
                 "allow_paid": {"type": "boolean", "description": "Allow fallback to paid OpenRouter models (default false)."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["default", "critic"],
+                    "description": "Optional mode: 'critic' runs an independent adversarial review.",
+                },
+                "exclude_model": {
+                    "type": "string",
+                    "description": "Optional model label to exclude from candidates (e.g. for independent critic review).",
+                },
             },
             "required": ["prompt"],
         },
@@ -2588,25 +2687,36 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
         max_bytes = MAX_CONTEXT_BYTES_CLI if cfg["DEEPSEEK_BACKEND"].lower() == "opencode" else MAX_CONTEXT_BYTES_HTTP
 
         if name in ("free_ask", "deepseek_ask"):
+            mode = str(args.get("mode") or "default").strip().lower()
             messages = []
-            if args.get("system"):
-                messages.append({"role": "system", "content": str(args["system"])})
-            messages.append({"role": "user", "content": str(args["prompt"])})
+            if mode == "critic":
+                sys_parts = [CRITIC_SYSTEM_PROMPT]
+                if args.get("system"):
+                    sys_parts.append(str(args["system"]))
+                messages.append({"role": "system", "content": "\n\n".join(sys_parts)})
+                messages.append({"role": "user", "content": build_critic_prompt(str(args["prompt"]))})
+            else:
+                if args.get("system"):
+                    messages.append({"role": "system", "content": str(args["system"])})
+                messages.append({"role": "user", "content": str(args["prompt"])})
             ask_effort_raw = (cfg.get("DEEPSEEK_ASK_REASONING_EFFORT", "low") or "low").strip().lower()
             ask_effort = None if ask_effort_raw in ("", "off") else ask_effort_raw
             allow_paid_ask = bool(args.get("allow_paid", False)) or (
                 str(cfg.get("DEEPSEEK_ALLOW_PAID_ASK", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
                 in ("1", "true", "yes", "on")
             )
-            reply, model_used = call_llm(
-                messages,
-                max_tokens=max(2048, int(args.get("max_tokens") or 4096)),
-                chain_key="DEEPSEEK_ASK_MODELS",
-                primary_key="DEEPSEEK_ASK_PRIMARY",
-                allow_reasoning_fallback=False,
-                reasoning_effort=ask_effort,
-                allow_paid=allow_paid_ask,
-            )
+            call_kwargs = {
+                "max_tokens": max(2048, int(args.get("max_tokens") or 4096)),
+                "chain_key": "DEEPSEEK_ASK_MODELS",
+                "primary_key": "DEEPSEEK_ASK_PRIMARY",
+                "allow_reasoning_fallback": False,
+                "reasoning_effort": ask_effort,
+                "allow_paid": allow_paid_ask,
+            }
+            exclude_raw = str(args.get("exclude_model") or "").strip()
+            if exclude_raw:
+                call_kwargs["exclude_models"] = {exclude_raw}
+            reply, model_used = call_llm(messages, **call_kwargs)
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
         if name in ("free_analyze_files", "deepseek_analyze_files"):

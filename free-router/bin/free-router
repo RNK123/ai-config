@@ -208,6 +208,75 @@ def cmd_ask(ns: argparse.Namespace) -> None:
     dispatch("free_ask", args)
 
 
+REVIEW_SYSTEM_PROMPT = (
+    "You are an independent, adversarial senior code reviewer. Review the supplied diff/files "
+    "critically and concretely: hunt for security holes (shell injection, path traversal, "
+    "unsafe deserialization), correctness bugs, race conditions, resource leaks (unclosed files, "
+    "unreleased locks), and missing error handling. Cite exact file/line or hunk locations. "
+    "Do NOT rewrite the whole file and do NOT run tools. Lead with the concrete defects found, "
+    "then a short verdict. Be specific and terse; no filler praise."
+)
+
+
+def cmd_review(ns: argparse.Namespace) -> None:
+    import server as ds_server
+
+    use_diff = bool(getattr(ns, "diff", False))
+    use_staged = bool(getattr(ns, "staged", False)) or bool(getattr(ns, "cached", False))
+    diff_range = getattr(ns, "diff_range", None)
+    files = list(getattr(ns, "files", None) or [])
+
+    # Default to the working-tree git diff when nothing else was requested.
+    if not use_staged and not diff_range and not files:
+        use_diff = True
+
+    sections: list[str] = []
+    diff_text = ""
+    if use_diff or use_staged or diff_range:
+        diff_text = read_git_diff(
+            staged_only=use_staged,
+            diff_range=diff_range,
+            cwd=getattr(ns, "cwd", None),
+        )
+        if diff_text:
+            sections.append(f"```diff\n{diff_text}\n```")
+
+    file_text = ""
+    if files:
+        paths = [resolve_path(p) for p in files]
+        try:
+            file_text = ds_server.read_files_bundle(paths, max_bytes=MAX_INPUT_FILE_BYTES, line_numbers=True)
+        except Exception as exc:
+            sys.stderr.write(f"free-router: failed to read files for review: {exc}\n")
+            sys.exit(2)
+        if file_text:
+            sections.append(file_text)
+
+    if not sections:
+        sys.stderr.write(
+            "free-router: nothing to review (git diff is empty and no files were provided).\n"
+        )
+        sys.exit(1)
+
+    instruction = getattr(ns, "instruction", None)
+    header = (
+        "Perform an independent adversarial review of the following change(s).\n"
+        "List concrete defects (with locations), then give an overall verdict."
+    )
+    body = "\n\n".join(sections)
+    prompt = f"{header}\n\n{body}"
+    if instruction:
+        prompt = f"{instruction}\n\n{prompt}"
+
+    args = {"prompt": prompt, "system": REVIEW_SYSTEM_PROMPT, "max_tokens": ns.max_tokens, "mode": "critic"}
+    exclude_model = getattr(ns, "exclude_model", None)
+    if exclude_model:
+        args["exclude_model"] = exclude_model
+    if getattr(ns, "allow_paid", False):
+        args["allow_paid"] = True
+    dispatch("free_ask", args)
+
+
 def cmd_status(_ns: argparse.Namespace) -> None:
     import router as ds_router
     import server as ds_server
@@ -240,7 +309,20 @@ def cmd_status(_ns: argparse.Namespace) -> None:
     if snap["stats"]:
         print("\nModel stats:")
         for lbl, st in snap["stats"].items():
-            print(f"  - {lbl:<56} ok={st.get('ok', 0):<4} err={st.get('err', 0):<3} avg={st.get('avg_s', 0.0)}s")
+            extra = ""
+            try:
+                p95 = float(st.get("p95_s", 0) or 0)
+            except (TypeError, ValueError):
+                p95 = 0.0
+            if p95 > 0:
+                extra += f" p95={st['p95_s']}s"
+            try:
+                err_s = float(st.get("err_s", 0) or 0)
+            except (TypeError, ValueError):
+                err_s = 0.0
+            if err_s > 0:
+                extra += f" err_s={st['err_s']}s"
+            print(f"  - {lbl:<56} ok={st.get('ok', 0):<4} err={st.get('err', 0):<3} avg={st.get('avg_s', 0.0)}s{extra}")
 
 
 def cmd_quota(ns: argparse.Namespace) -> None:
@@ -294,6 +376,7 @@ def cmd_bench(ns: argparse.Namespace) -> None:
         output=ns.output,
         quick=ns.quick,
         include_opencode=ns.include_opencode,
+        include_real_tasks=bool(getattr(ns, "real_tasks", False)),
     )
     if rc == 0 and ns.record_history:
         import json
@@ -488,8 +571,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--output", help="Output JSON path (default: ~/.gemini/config/free-router/bench-results.json)")
     p_bench.add_argument("--quick", action="store_true", help="Run 2-task quick mode (bugfix + codegen)")
     p_bench.add_argument("--include-opencode", action="store_true", help="Also benchmark OpenCode Zen opencode/*-free models")
+    p_bench.add_argument("--real-tasks", action="store_true", help="Also run the real-world tasks (adversarial diff review + policy fix)")
     p_bench.add_argument("--record-history", action="store_true", help="Append results into rolling bench-history.json")
     p_bench.set_defaults(func=cmd_bench)
+
+    p_review = sub.add_parser(
+        "review",
+        help="Independent adversarial critic review of git diffs or files",
+    )
+    p_review.add_argument("--diff", action="store_true", help="Review the current working-tree git diff (default)")
+    p_review.add_argument("--staged", action="store_true", help="Review the staged git diff (--cached)")
+    p_review.add_argument("--cached", action="store_true", help="Alias for --staged")
+    p_review.add_argument("--diff-range", help="Review a git revision range (e.g. main..HEAD or HEAD~3..HEAD)")
+    p_review.add_argument("-C", "--cwd", help="Repository directory for --diff/--staged/--diff-range")
+    p_review.add_argument("--files", nargs="+", help="Additional file paths to review")
+    p_review.add_argument("-i", "--instruction", help="Extra review instruction")
+    p_review.add_argument("--exclude-model", help="Exclude a specific model from the review chain")
+    p_review.add_argument("--max-tokens", type=int, default=4096)
+    p_review.add_argument("--allow-paid", action="store_true", help="Allow fallback to paid OpenRouter models")
+    p_review.set_defaults(func=cmd_review)
 
     p_opt = sub.add_parser(
         "optimize",

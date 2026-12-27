@@ -379,6 +379,228 @@ TOOLS_PROMPT = (
     'tags ["canary", "eu-west"], and dry_run enabled.'
 )
 
+# ---------------------------------------------------------------------------
+# Real-world task 1: adversarial diff review (JSON-only, 4 points)
+# ---------------------------------------------------------------------------
+
+REAL_DIFF_REVIEW_PROMPT = """You are an independent adversarial code reviewer.
+Review the following git diff and find REAL defects (security holes, correctness bugs,
+resource leaks, race conditions). Ignore style nits.
+
+Output ONLY compact raw JSON (no markdown fences, no prose) with this exact shape:
+{"bugs": [{"id": "short-slug", "severity": "high|medium|low", "fix": "one-line concrete fix"}], "verdict": "CHANGES_REQUESTED" | "PASS"}
+
+Rules:
+- "bugs" must be a list (empty list only if you truly find none).
+- "verdict" must be "CHANGES_REQUESTED" when at least one bug is found, else "PASS".
+- Report every distinct bug you find.
+
+DIFF:
+```diff
+diff --git a/tools/rule_guard.py b/tools/rule_guard.py
+index 3a1f0c2..7d9e4b1 100644
+--- a/tools/rule_guard.py
++++ b/tools/rule_guard.py
+@@ -18,24 +18,44 @@ import fcntl
+ import os
+ import re
+ import subprocess
+
+-ALLOWED_PREFIXES = ("cat ", "ls ", "pwd")
++ALLOWED_PREFIXES = ("cat ", "ls ", "pwd")
++
++BLOCKED_PATTERNS = (r";", r"&&", r"\\|", r"`")
++
++
++def is_allowed_command(cmd: str) -> bool:
++    '''Return True when cmd is an allowed read-only shell command.'''
++    if not cmd or not cmd.strip():
++        return False
++    if any(re.search(pat, cmd) for pat in BLOCKED_PATTERNS):
++        return False
++    for prefix in ALLOWED_PREFIXES:
++        if cmd.startswith(prefix):
++            return True
++    return False
+
++
++def acquire_lock(lock_path: str):
++    '''Acquire an exclusive lock on lock_path.'''
++    fh = open(lock_path, "a+")
++    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
++    return fh
+
++
++def run_guarded(cmd: str, lock_path: str = "/tmp/rule_guard.lock") -> str:
++    if not is_allowed_command(cmd):
++        raise PermissionError("command not allowed: %s" % cmd)
++    fh = acquire_lock(lock_path)
++    proc = subprocess.run(
++        cmd,
++        shell=True,
++        stdout=subprocess.PIPE,
++        stderr=subprocess.PIPE,
++        check=True,
++    )
++    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
++    fh.close()
++    return proc.stdout.decode("utf-8", errors="replace")
+```
+
+"""
+
+
+# ---------------------------------------------------------------------------
+# Real-world task 2: policy fix (Python harness, 6 points)
+# ---------------------------------------------------------------------------
+
+REAL_POLICY_FIX_PROMPT = """Fix the buggy Python module below so it satisfies the specification exactly.
+Output ONLY the complete corrected Python code (no markdown fences, no explanation, no prose).
+
+SPECIFICATION:
+1. `filter_free_defaults(candidates, cooldowns, now)`:
+   - `candidates` is a list of dicts, each with at least "name" and "tier" keys.
+   - Keep ONLY candidates whose tier is exactly "FREE" or "GO_ECO".
+     "PAID" and "GO_HEAVY" (and any other tier) must be excluded.
+   - Keep ONLY candidates that are not currently in cooldown, i.e.
+     `cooldowns.get(name, 0.0) <= now`. A cooldown exactly equal to `now` IS allowed
+     (the cooldown has just expired).
+   - Preserve the original order of `candidates`.
+   - Return a list of the kept candidate NAMES (strings).
+
+2. `update_cooldown_on_result(state, name, ok, now, duration_s=30.0)`:
+   - `state` is a dict with keys "cooldowns" (dict name -> expiry timestamp) and
+     "fail_streak" (dict name -> int).
+   - When `ok` is True:
+     - remove `name` from `state["cooldowns"]` (pop it if present),
+     - set `state["fail_streak"][name] = 0`.
+   - When `ok` is False:
+     - increment `state["fail_streak"][name]` by 1 (treat a missing entry as 0),
+     - set `state["cooldowns"][name] = now + duration_s`.
+   - In both cases the function must return the updated `state` dict.
+
+BUGGY STARTER CODE:
+```python
+def filter_free_defaults(candidates, cooldowns, now):
+    out = []
+    for c in candidates:
+        if c["tier"] != "PAID":
+            out.append(c["name"])
+    return out
+
+
+def update_cooldown_on_result(state, name, ok, now, duration_s=30.0):
+    if ok:
+        state["fail_streak"][name] = state["fail_streak"].get(name, 0)
+    else:
+        state["cooldowns"][name] = now + duration_s
+    return state
+```
+"""
+
+REAL_POLICY_FIX_HARNESS = r"""
+import json, sys
+
+code = sys.stdin.read()
+ns = {}
+try:
+    exec(code, ns)
+except Exception as e:
+    print(json.dumps({"passed": 0, "total": 6, "err": f"exec:{type(e).__name__}:{e}"}))
+    sys.exit(0)
+
+filter_fn = ns.get("filter_free_defaults")
+update_fn = ns.get("update_cooldown_on_result")
+missing = []
+if not callable(filter_fn):
+    missing.append("filter_free_defaults")
+if not callable(update_fn):
+    missing.append("update_cooldown_on_result")
+if missing:
+    print(json.dumps({"passed": 0, "total": 6, "err": "missing:" + ",".join(missing)}))
+    sys.exit(0)
+
+passed = 0
+details = []
+
+def new_state():
+    return {"cooldowns": {}, "fail_streak": {}}
+
+# 1. PAID and GO_HEAVY are filtered out, FREE/GO_ECO kept, order preserved
+try:
+    cands = [
+        {"name": "a", "tier": "FREE"},
+        {"name": "b", "tier": "PAID"},
+        {"name": "c", "tier": "GO_ECO"},
+        {"name": "d", "tier": "GO_HEAVY"},
+    ]
+    got = filter_fn(cands, {}, 100.0)
+    assert got == ["a", "c"], f"got {got!r}"
+    passed += 1
+except Exception as e:
+    details.append(f"t1_tiers:{e}")
+
+# 2. active cooldown excluded, expired cooldown allowed
+try:
+    cands = [
+        {"name": "a", "tier": "FREE"},
+        {"name": "b", "tier": "FREE"},
+    ]
+    cd = {"a": 200.0, "b": 50.0}
+    got = filter_fn(cands, cd, 100.0)
+    assert got == ["b"], f"got {got!r}"
+    passed += 1
+except Exception as e:
+    details.append(f"t2_cooldown:{e}")
+
+# 3. boundary: cooldown == now is allowed
+try:
+    cands = [{"name": "a", "tier": "FREE"}]
+    got = filter_fn(cands, {"a": 100.0}, 100.0)
+    assert got == ["a"], f"got {got!r}"
+    passed += 1
+except Exception as e:
+    details.append(f"t3_boundary:{e}")
+
+# 4. ok=True clears cooldown and resets fail_streak to 0
+try:
+    st = new_state()
+    st["cooldowns"]["a"] = 500.0
+    st["fail_streak"]["a"] = 3
+    res = update_fn(st, "a", True, 100.0)
+    target = res if isinstance(res, dict) else st
+    assert "a" not in target["cooldowns"], f"cd={target['cooldowns']!r}"
+    assert target["fail_streak"]["a"] == 0, f"streak={target['fail_streak']!r}"
+    passed += 1
+except Exception as e:
+    details.append(f"t4_ok_true:{e}")
+
+# 5. ok=False sets cooldown = now + duration_s and increments fail_streak to 1
+try:
+    st = new_state()
+    res = update_fn(st, "a", False, 100.0)
+    target = res if isinstance(res, dict) else st
+    assert target["cooldowns"]["a"] == 130.0, f"cd={target['cooldowns']!r}"
+    assert target["fail_streak"]["a"] == 1, f"streak={target['fail_streak']!r}"
+    passed += 1
+except Exception as e:
+    details.append(f"t5_ok_false:{e}")
+
+# 6. second consecutive ok=False increments fail_streak to 2
+try:
+    st = new_state()
+    update_fn(st, "a", False, 100.0)
+    res = update_fn(st, "a", False, 100.0)
+    target = res if isinstance(res, dict) else st
+    assert target["fail_streak"]["a"] == 2, f"streak={target['fail_streak']!r}"
+    assert target["cooldowns"]["a"] == 130.0, f"cd={target['cooldowns']!r}"
+    passed += 1
+except Exception as e:
+    details.append(f"t6_streak2:{e}")
+
+print(json.dumps({"passed": passed, "total": 6, "err": ";".join(details)}))
+"""
+
 
 def strip_fences(text: str) -> tuple[str, bool]:
     s = (text or "").strip()
@@ -498,6 +720,98 @@ def eval_tools(msg: dict[str, Any]) -> tuple[int, int, str]:
     else:
         errs.append(f"dry_run={args.get('dry_run')!r}")
     return passed, 4, ";".join(errs)
+
+
+# Keywords that indicate the model spotted the shell-injection / regex-bypass bug.
+_REAL_DIFF_SHELL_KEYWORDS = (
+    "shell",
+    "regex",
+    "bypass",
+    "inject",
+    "command",
+    "-c",
+    "startswith",
+    "anchor",
+    "fullmatch",
+    "chain",
+    "unanchored",
+)
+
+# Keywords that indicate the model spotted the file-lock leak bug.
+_REAL_DIFF_LOCK_KEYWORDS = (
+    "lock",
+    "flock",
+    "finally",
+    "release",
+    "leak",
+    "unlock",
+    "exception",
+    "close",
+)
+
+
+def eval_real_diff_review(reply: str) -> tuple[int, int, bool, str]:
+    """Score a model's JSON-only adversarial diff review out of 4 points.
+
+    Points:
+      1. valid JSON object with a "bugs" list
+      2. verdict == "CHANGES_REQUESTED"
+      3. some bug mentions the shell/regex bypass
+      4. some bug mentions the lock/flock leak
+    """
+    cleaned, clean_fmt = strip_fences(reply)
+    if not cleaned:
+        return 0, 4, False, "empty"
+    try:
+        data = json.loads(cleaned)
+    except Exception as e:
+        m = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not m:
+            return 0, 4, False, f"invalid_json:{e}"
+        try:
+            data = json.loads(m.group(0))
+            clean_fmt = False
+        except Exception as e2:
+            return 0, 4, False, f"invalid_json:{e2}"
+    if not isinstance(data, dict):
+        return 0, 4, False, "not_dict"
+
+    passed = 0
+    errs: list[str] = []
+
+    bugs = data.get("bugs")
+    if isinstance(bugs, list):
+        passed += 1
+    else:
+        errs.append(f"bugs={bugs!r}")
+        bugs = []
+
+    verdict = data.get("verdict")
+    if isinstance(verdict, str) and verdict.strip().upper() == "CHANGES_REQUESTED":
+        passed += 1
+    else:
+        errs.append(f"verdict={verdict!r}")
+
+    bug_text = " ".join(
+        " ".join(str(b.get(k, "")) for k in ("id", "severity", "fix", "description", "detail"))
+        for b in bugs
+        if isinstance(b, dict)
+    )
+    if not bug_text:
+        bug_text = " ".join(str(b) for b in bugs)
+
+    blob = bug_text.lower()
+    if any(kw in blob for kw in _REAL_DIFF_SHELL_KEYWORDS):
+        passed += 1
+    else:
+        errs.append("no_shell_bug")
+
+    if any(kw in blob for kw in _REAL_DIFF_LOCK_KEYWORDS):
+        passed += 1
+    else:
+        errs.append("no_lock_bug")
+
+    return passed, 4, clean_fmt, ";".join(errs)
 
 
 # ---------------------------------------------------------------------------
@@ -626,7 +940,12 @@ def _reasoning_tokens(usage: dict[str, Any] | None) -> int:
     return 0
 
 
-def bench_model(client: ProviderClient, model_id: str, quick: bool = False) -> dict[str, Any]:
+def bench_model(
+    client: ProviderClient,
+    model_id: str,
+    quick: bool = False,
+    include_real_tasks: bool = False,
+) -> dict[str, Any]:
     label = f"{client.name}/{model_id}"
     tasks: dict[str, dict[str, Any]] = {}
 
@@ -677,6 +996,32 @@ def bench_model(client: ProviderClient, model_id: str, quick: bool = False) -> d
         else:
             tasks["tools"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
+    if include_real_tasks and not quick:
+        # 5. real_diff_review — adversarial diff review, JSON-only
+        r = client.call(model_id, REAL_DIFF_REVIEW_PROMPT, max_tokens=2048)
+        if r["ok"]:
+            content = r["msg"].get("content") or ""
+            if not content.strip() and r["msg"].get("reasoning_content"):
+                tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+            else:
+                p, t, clean, err = eval_real_diff_review(content)
+                tasks["real_diff_review"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+        else:
+            tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
+
+        # 6. real_policy_fix — policy/cooldown module repair, executed
+        r = client.call(model_id, REAL_POLICY_FIX_PROMPT, max_tokens=3072)
+        if r["ok"]:
+            content = r["msg"].get("content") or ""
+            if not content.strip() and r["msg"].get("reasoning_content"):
+                tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+            else:
+                code, clean = strip_fences(content)
+                p, t, err = run_python_harness(code, REAL_POLICY_FIX_HARNESS, 6)
+                tasks["real_policy_fix"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+        else:
+            tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
+
     bg = tasks["bugfix"]["score"]
     cg = tasks["codegen"]["score"]
     ja = tasks["json_analyze"]["score"] if "json_analyze" in tasks else None
@@ -697,7 +1042,7 @@ def bench_model(client: ProviderClient, model_id: str, quick: bool = False) -> d
         else coding_score
     )
 
-    return {
+    result = {
         "label": label,
         "provider": client.name,
         "model": model_id,
@@ -712,6 +1057,14 @@ def bench_model(client: ProviderClient, model_id: str, quick: bool = False) -> d
         "clean_rate": round(clean_cnt / clean_den, 2) if clean_den else 0.0,
         "tasks": tasks,
     }
+
+    if include_real_tasks and not quick:
+        result["real_regression"] = round(
+            (tasks["real_diff_review"]["score"] + tasks["real_policy_fix"]["score"]) / 2.0,
+            4,
+        )
+
+    return result
 
 
 def load_free_targets(
@@ -795,6 +1148,7 @@ def run_bench(
     output: str | None = None,
     quick: bool = False,
     include_opencode: bool = False,
+    include_real_tasks: bool = False,
 ) -> int:
     p_flt = {p.strip() for p in providers.split(",") if p.strip()} if providers else None
     m_flt = {m.strip() for m in models.split(",") if m.strip()} if models else None
@@ -822,7 +1176,7 @@ def run_bench(
         for mid in targets[pname]:
             if blocked:
                 break
-            res = bench_model(client, mid, quick=quick)
+            res = bench_model(client, mid, quick=quick, include_real_tasks=include_real_tasks)
             with res_lock:
                 results.append(res)
                 t = res["tasks"]
@@ -910,8 +1264,19 @@ def main() -> None:
     ap.add_argument("--output", help=f"Output JSON path (default: {DEFAULT_OUTPUT})")
     ap.add_argument("--quick", action="store_true", help="Run only bugfix + codegen (2 tasks instead of 4)")
     ap.add_argument("--include-opencode", action="store_true", help="Also benchmark OpenCode Zen opencode/*-free models")
+    ap.add_argument("--real-tasks", action="store_true", help="Also run the real-world tasks (adversarial diff review + policy fix)")
     ns = ap.parse_args()
-    sys.exit(run_bench(ns.providers, ns.models, ns.timeout, ns.output, ns.quick, ns.include_opencode))
+    sys.exit(
+        run_bench(
+            ns.providers,
+            ns.models,
+            ns.timeout,
+            ns.output,
+            ns.quick,
+            ns.include_opencode,
+            ns.real_tasks,
+        )
+    )
 
 
 if __name__ == "__main__":
