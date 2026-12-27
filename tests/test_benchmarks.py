@@ -336,14 +336,18 @@ class ScoringAndFallbackTests(unittest.TestCase):
                 mock.patch.object(
                     benchmarks,
                     "_fetch_arena_board",
-                    side_effect=lambda config, _field: {
-                        "text_style_control": ({"arena-m": 1400.0}, None),
-                        "webdev": ({}, "TimeoutError: webdev"),
-                        "agent": ({"agent-m": 0.1}, None),
-                    }[config],
+                    side_effect=lambda config, _field, category="overall": {
+                        ("text_style_control", "overall"): ({"arena-m": 1400.0}, None),
+                        ("text_style_control", "coding"): ({"arena-code-m": 1300.0}, None),
+                        ("text_style_control", "hard_prompts"): ({"arena-hard-m": 1350.0}, None),
+                        ("webdev", "overall"): ({}, "TimeoutError: webdev"),
+                        ("agent", "overall"): ({"agent-m": 0.1}, None),
+                        ("vision_style_control", "overall"): ({"arena-vision-m": 1200.0}, None),
+                    }[(config, category)],
                 ),
                 mock.patch.object(benchmarks, "_fetch_terminalbench", return_value=({"tb-m": 33.0}, None)),
                 mock.patch.object(benchmarks, "_fetch_bughunt", return_value=({}, "URLError: down")),
+                mock.patch.object(benchmarks, "_fetch_aicodingdaily", return_value=({"acd-m": {"total": 80.0, "coding": 70.0, "agent": 60.0, "edge": 75.0, "penalty": 1.0, "complete": 6, "harness": "OpenCode"}}, None)),
             ):
                 merged = benchmarks.refresh_public_benchmarks(force=True, path=path)
 
@@ -351,7 +355,11 @@ class ScoringAndFallbackTests(unittest.TestCase):
         self.assertEqual(merged["swebench"]["old-swe"], 40.0)
         self.assertEqual(merged["aider"]["aider-m"], 66.0)
         self.assertEqual(merged["arena_text"]["arena-m"], 1400.0)
+        self.assertEqual(merged["arena_coding"]["arena-code-m"], 1300.0)
+        self.assertEqual(merged["arena_hard"]["arena-hard-m"], 1350.0)
         self.assertEqual(merged["arena_agent"]["agent-m"], 0.1)
+        self.assertEqual(merged["arena_vision"]["arena-vision-m"], 1200.0)
+        self.assertIn("acd-m", merged["aicodingdaily"])
         self.assertEqual(merged["terminalbench"]["tb-m"], 33.0)
         self.assertEqual(merged["errors"]["swebench"], "TimeoutError: swe")
         self.assertEqual(merged["errors"]["arena_webdev"], "TimeoutError: webdev")
@@ -359,7 +367,7 @@ class ScoringAndFallbackTests(unittest.TestCase):
         self.assertNotIn("artificial_analysis", merged["errors"])
 
         pub = benchmarks.lookup_public_scores(
-            ["openrouter/z-ai/glm-5.3:free", "arena-m", "tb-m"],
+            ["openrouter/z-ai/glm-5.3:free", "arena-m", "tb-m", "arena-code-m", "arena-hard-m", "arena-vision-m", "acd-m"],
             cache=merged,
         )
         self.assertTrue(pub["openrouter/z-ai/glm-5.3:free"]["matched"])
@@ -368,6 +376,10 @@ class ScoringAndFallbackTests(unittest.TestCase):
             self.assertLessEqual(row["pub_general"], 1.0)
             self.assertGreaterEqual(row["pub_coding"], 0.0)
             self.assertLessEqual(row["pub_coding"], 1.0)
+            self.assertGreaterEqual(row["pub_reasoning"], 0.0)
+            self.assertLessEqual(row["pub_reasoning"], 1.0)
+            self.assertGreaterEqual(row["pub_vision"], 0.0)
+            self.assertLessEqual(row["pub_vision"], 1.0)
 
 
 if __name__ == "__main__":

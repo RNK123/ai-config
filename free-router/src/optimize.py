@@ -719,16 +719,16 @@ def _heal_opencode_agents(
     ]
 
     role_specs: list[tuple[str, list[str], Any]] = [
-        ("boss", mega_pool or non_groq_clean, lambda p: 0.65 * (0.45 * p["agent"] + 0.35 * p["coding"] + 0.20 * p["overall"]) + 0.35 * p.get("pub_agent", 0.5)),
-        ("worker", mega_pool or non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.30 * p["agent"] + 0.20 * p["overall"]) + 0.35 * p.get("pub_coding", 0.5)),
+        ("boss", mega_pool or non_groq_clean, lambda p: 0.65 * (0.45 * p["agent"] + 0.35 * p["coding"] + 0.20 * p["overall"]) + 0.35 * (0.70 * p.get("pub_agent", 0.5) + 0.30 * p.get("pub_reasoning", p.get("pub_general", 0.5)))),
+        ("worker", mega_pool or non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.30 * p["agent"] + 0.20 * p["overall"]) + 0.35 * (0.60 * p.get("pub_coding", 0.5) + 0.40 * p.get("pub_agent", 0.5))),
         ("general", mega_pool or non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.30 * p["agent"] + 0.20 * p["overall"]) + 0.35 * p.get("pub_coding", 0.5)),
-        ("mega", mega_pool or non_groq_clean, lambda p: 0.65 * (0.55 * p["analyze"] + 0.45 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
+        ("mega", mega_pool or non_groq_clean, lambda p: 0.65 * (0.55 * p["analyze"] + 0.45 * p["overall"]) + 0.35 * p.get("pub_reasoning", p.get("pub_general", 0.5))),
         ("summarizer", mega_pool or non_groq_clean, lambda p: 0.65 * (0.60 * p["analyze"] + 0.40 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
-        ("architect", non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.35 * p["reasoning"] + 0.15 * p["overall"]) + 0.35 * p.get("pub_coding", 0.5)),
+        ("architect", non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.35 * p["reasoning"] + 0.15 * p["overall"]) + 0.35 * (0.50 * p.get("pub_coding", 0.5) + 0.50 * p.get("pub_reasoning", p.get("pub_general", 0.5)))),
         ("compaction", non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.50 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
         ("explore", non_groq_clean, lambda p: 0.65 * (0.50 * p["coding"] + 0.50 * p["overall"]) + 0.35 * p.get("pub_coding", 0.5)),
         ("fast", fast_pool, lambda p: 0.65 * (0.50 * p["overall"] + 0.50 * p["coding"]) + 0.35 * p.get("pub_general", 0.5)),
-        ("vision", vision_pool or non_groq_clean, lambda p: 0.65 * (0.55 * p["coding"] + 0.45 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
+        ("vision", vision_pool or non_groq_clean, lambda p: 0.65 * (0.55 * p["coding"] + 0.45 * p["overall"]) + 0.35 * p.get("pub_vision", p.get("pub_general", 0.5))),
         ("uncensored", uncensored_pool, lambda p: 0.65 * (0.50 * p["coding"] + 0.50 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
     ]
 
@@ -933,6 +933,8 @@ def optimize_configs(
         prof["pub_general"] = float(ps.get("pub_general", 0.50))
         prof["pub_coding"] = float(ps.get("pub_coding", 0.50))
         prof["pub_agent"] = float(ps.get("pub_agent", 0.50))
+        prof["pub_reasoning"] = float(ps.get("pub_reasoning", prof["pub_general"]))
+        prof["pub_vision"] = float(ps.get("pub_vision", prof["pub_general"]))
         prof["pub_matched"] = bool(ps.get("matched", False))
 
     go_models_meta = oc_cat.get("go_models") if isinstance(oc_cat, dict) else None
@@ -1019,10 +1021,10 @@ def optimize_configs(
     agent_live = lambda p: 0.45 * p["agent"] + 0.40 * p["coding"] + 0.15 * p["overall"]
 
     # Hybrid ranking scores: 65% live rolling endpoint quality + 35% public benchmark strength
-    # (AA + SWE + Aider + Arena human preference + Terminal-Bench + Bug Hunt)
-    ask_score = lambda p: 0.65 * ask_live(p) + 0.35 * p.get("pub_general", 0.50)
+    # (AA + SWE + Aider + Arena text/coding/hard/webdev/agent/vision + Terminal-Bench + Bug Hunt + AI Coding Daily)
+    ask_score = lambda p: 0.65 * ask_live(p) + 0.35 * (0.65 * p.get("pub_reasoning", p.get("pub_general", 0.50)) + 0.35 * p.get("pub_general", 0.50))
     draft_score = draft_rank_score
-    analyze_score = lambda p: 0.65 * analyze_live(p) + 0.35 * p.get("pub_general", 0.50)
+    analyze_score = lambda p: 0.65 * analyze_live(p) + 0.35 * (0.70 * p.get("pub_reasoning", p.get("pub_general", 0.50)) + 0.30 * p.get("pub_general", 0.50))
     agent_score = lambda p: 0.65 * agent_live(p) + 0.35 * p.get("pub_agent", 0.50)
     fallback_score = lambda p: 0.65 * p["overall"] + 0.35 * p.get("pub_general", 0.50)
 

@@ -131,11 +131,11 @@ def _model_score(label: str, profiles: dict[str, Any] | None, pub_scores: dict[s
     pub = (pub_scores or {}).get(label) if isinstance(pub_scores, dict) else None
     vals: list[float] = []
     if isinstance(prof, dict):
-        for key in ("overall", "coding", "pub_coding", "pub_general"):
+        for key in ("overall", "coding", "pub_coding", "pub_general", "pub_reasoning"):
             if isinstance(prof.get(key), (int, float)):
                 vals.append(float(prof[key]))
     if isinstance(pub, dict):
-        for key in ("pub_coding", "pub_general", "pub_agent"):
+        for key in ("pub_coding", "pub_general", "pub_agent", "pub_reasoning"):
             if isinstance(pub.get(key), (int, float)):
                 vals.append(float(pub[key]))
     if not vals:
@@ -576,7 +576,8 @@ def select_dynamic_go_primaries(
         rr = float(prof.get("runtime_reliability", 1.0) or 1.0)
         if role in ("analyze", "mega"):
             live = float(prof.get("analyze", prof.get("overall", 0.72)) or 0.72)
-            pub = float(prof.get("pub_general", ps.get("pub_general", 0.50)) or 0.50)
+            pub_fallback = float(prof.get("pub_general", ps.get("pub_general", 0.50)) or 0.50)
+            pub = float(prof.get("pub_reasoning", ps.get("pub_reasoning", pub_fallback)) or pub_fallback)
         elif role == "draft":
             live = float(prof.get("coding", prof.get("overall", 0.72)) or 0.72)
             pub = float(prof.get("pub_coding", ps.get("pub_coding", 0.50)) or 0.50)

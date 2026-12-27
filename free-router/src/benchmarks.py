@@ -8,11 +8,16 @@ Fetches and caches (24h TTL) independent public benchmarks from:
 3. Aider Polyglot Leaderboard (`polyglot_leaderboard.yml`)
    -> Multi-language real-world code editing pass rate (%)
 4. LMArena / Arena AI (`lmarena-ai/leaderboard-dataset` on Hugging Face)
-   -> Blind human preference: text_style_control, Code Arena (webdev), Agent Arena
+   -> Blind human preference: text_style_control (overall, coding, hard_prompts),
+      Code/WebDev Arena (webdev), Agent Arena (agent), Vision Arena (vision_style_control)
 5. Terminal-Bench 4.1 official Harbor leaderboard
    -> Real Linux terminal / sysadmin / agent task accuracy (%)
 6. Bug Hunt Bench (`bughunt.productcompass.pm/data/benchmark.json`)
    -> 105 real planted bugs graded blind (fixed / 105)
+7. AI Coding Daily Leaderboard (`aicodingdaily.com/mcp/leaderboard` MCP JSON-RPC)
+   -> 9 real existing repos (Python, React-TS, Laravel, Go, Rust unsafe, Bug Fixing,
+      90-min Improve-Speed optimization) with multi-run consistency penalties,
+      tested directly in OpenCode / Antigravity / Claude Code / Codex CLI harnesses
 
 The Artificial Analysis free-tier payload exposes headline indices only.
 Per-eval Terminal-Bench fields (`terminalbench_v4_1`, `terminalbench_hard`, ...)
@@ -64,7 +69,7 @@ ARENA_FILTER_URL = (
     "https://datasets-server.huggingface.co/filter"
     f"?dataset={quote(ARENA_DATASET, safe='')}"
     "&config={config}&split=latest"
-    "&where=%22category%22%3D%27overall%27"
+    "&where=%22category%22%3D%27{category}%27"
     "&offset={offset}&length=100"
 )
 ARENA_ROWS_URL = (
@@ -79,6 +84,7 @@ BUGHHUNT_URLS = (
     "https://bughunt.productcompass.pm/data/benchmark.json",
     "https://raw.githubusercontent.com/phuryn/bug-hunt-bench/main/data/benchmark.json",
 )
+AICODINGDAILY_MCP_URL = "https://aicodingdaily.com/mcp/leaderboard"
 AA_TERMINALBENCH_KEYS = (
     "terminalbench_v4_1",
     "terminalbench_v4_0",
@@ -222,6 +228,56 @@ def _http_post_json(url: str, payload: dict[str, Any], timeout: float = 20.0) ->
         data=body,
         method="POST",
     )
+
+
+def _http_post_json_response(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 24.0,
+    retries: int = 2,
+) -> tuple[str, dict[str, str]]:
+    hdrs = {
+        "User-Agent": USER_AGENT,
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if headers:
+        hdrs.update(headers)
+    body = json.dumps(payload).encode("utf-8")
+    last_exc: Exception | None = None
+    for attempt in range(max(1, retries)):
+        req = urllib.request.Request(url, headers=hdrs, data=body, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                resp_headers = {str(k).lower(): str(v) for k, v in resp.headers.items()}
+                return resp.read().decode("utf-8", errors="replace"), resp_headers
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code not in (429, 500, 502, 503, 504) or attempt + 1 >= retries:
+                raise
+        except Exception as exc:
+            last_exc = exc
+            if attempt + 1 >= retries:
+                raise
+        time.sleep(0.35 * (attempt + 1))
+    raise last_exc or RuntimeError("http post failed")
+
+
+def _parse_mcp_body(raw: str) -> dict[str, Any]:
+    """Parse either plain JSON or Streamable HTTP SSE (`data: {...}`) MCP payload."""
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    if text.startswith("{"):
+        return json.loads(text)
+    for line in text.splitlines():
+        if line.startswith("data:"):
+            candidate = line[5:].strip()
+            if candidate.startswith("{"):
+                return json.loads(candidate)
+    return {}
 
 
 def canonicalize_slug(text: str) -> str:
@@ -460,10 +516,15 @@ def _fetch_aider() -> tuple[dict[str, float], str | None]:
     return scores, None
 
 
-def _hf_page_rows(config: str, offset: int) -> tuple[list[dict[str, Any]], int]:
-    """Fetch one Arena leaderboard page, preferring the overall-category filter."""
+def _hf_page_rows(config: str, offset: int, category: str = "overall") -> tuple[list[dict[str, Any]], int]:
+    """Fetch one Arena leaderboard page, preferring the category filter."""
     try:
-        payload = json.loads(_http_get(ARENA_FILTER_URL.format(config=config, offset=offset), timeout=24.0))
+        payload = json.loads(
+            _http_get(
+                ARENA_FILTER_URL.format(config=config, category=quote(category, safe=""), offset=offset),
+                timeout=24.0,
+            )
+        )
         rows = [r.get("row") or {} for r in (payload.get("rows") or []) if isinstance(r, dict)]
         return rows, int(payload.get("num_rows_total") or 0)
     except Exception:
@@ -471,25 +532,29 @@ def _hf_page_rows(config: str, offset: int) -> tuple[list[dict[str, Any]], int]:
         rows = []
         for item in payload.get("rows") or []:
             row = item.get("row") if isinstance(item, dict) else None
-            if isinstance(row, dict) and str(row.get("category") or "overall") == "overall":
+            if isinstance(row, dict) and str(row.get("category") or "overall") == category:
                 rows.append(row)
         return rows, int(payload.get("num_rows_total") or 0)
 
 
-def _fetch_arena_board(config: str, field: str) -> tuple[dict[str, float], str | None]:
+def _fetch_arena_board(
+    config: str,
+    field: str,
+    category: str = "overall",
+) -> tuple[dict[str, float], str | None]:
     scores: dict[str, float] = {}
     try:
         offset = 0
         total = None
         pages = 0
         while pages < 12:
-            rows, total_n = _hf_page_rows(config, offset)
+            rows, total_n = _hf_page_rows(config, offset, category)
             if total is None:
                 total = total_n
             if not rows:
                 break
             for row in rows:
-                if str(row.get("category") or "overall") != "overall":
+                if str(row.get("category") or "overall") != category:
                     continue
                 raw = row.get(field)
                 if raw is None:
@@ -509,7 +574,7 @@ def _fetch_arena_board(config: str, field: str) -> tuple[dict[str, float], str |
     except Exception as exc:
         return {}, f"{type(exc).__name__}: {str(exc)[:100]}"
     if not scores:
-        return {}, f"empty {config} leaderboard"
+        return {}, f"empty {config}[{category}] leaderboard"
     return scores, None
 
 
@@ -598,16 +663,204 @@ def _fetch_bughunt() -> tuple[dict[str, float], str | None]:
     return scores, None
 
 
+def _score_aicodingdaily_row(row: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize one AI Coding Daily leaderboard row with missing-project and bias guards."""
+    raw_total = row.get("total_score")
+    if raw_total is None:
+        return None
+    try:
+        total_raw = float(raw_total)
+    except Exception:
+        return None
+    if total_raw <= 0.0:
+        return None
+
+    penalty = max(0.0, float(row.get("consistency_penalty") or 0.0))
+    ps = row.get("project_scores") if isinstance(row.get("project_scores"), dict) else {}
+
+    def _pfloat(key: str) -> float | None:
+        v = ps.get(key)
+        if v is None:
+            return None
+        try:
+            return float(v)
+        except Exception:
+            return None
+
+    laravel = _pfloat("12-Laravel Code Quality")      # max 10
+    react_ts = _pfloat("13-React-TS Code Quality")    # max 10
+    python_q = _pfloat("19-Python Code Quality")      # max 20
+    speed_opt = _pfloat("23-Improve-Speed")           # max 20 (open-ended, observed max ~16)
+    bug_fix = _pfloat("27-Bug Fixing Test")           # max 20
+    edge_raw = row.get("edge_case_score")
+    try:
+        edge_score = float(edge_raw) if edge_raw is not None else None
+    except Exception:
+        edge_score = None
+
+    # Guard against older models missing a newly-added 20-pt project recorded as 0.0
+    # (e.g. GPT-6.2-Astra / DeepSeek-V4.1-Flash-1017 with 27-Bug Fixing Test = 0.0).
+    if total_raw >= 45.0:
+        if bug_fix is not None and bug_fix <= 0.0:
+            bug_fix = None
+        if python_q is not None and python_q <= 0.0:
+            python_q = None
+        if speed_opt is not None and speed_opt <= 0.0:
+            speed_opt = None
+
+    components = [
+        (laravel, 10.0),
+        (react_ts, 10.0),
+        (python_q, 20.0),
+        (speed_opt, 20.0),
+        (bug_fix, 20.0),
+        (edge_score, 20.0),
+    ]
+    tested_sum = sum(v for v, _ in components if v is not None)
+    tested_max = sum(mx for v, mx in components if v is not None)
+    complete_count = sum(1 for v, _ in components if v is not None)
+    if tested_max >= 50.0:
+        total_pct = max(0.0, min(100.0, ((tested_sum - penalty) / tested_max) * 100.0))
+    else:
+        total_pct = max(0.0, min(100.0, total_raw))
+
+    # Reliability multiplier: penalize high cross-run variance smoothly (max -12%)
+    rel_mult = 1.0 - min(0.12, penalty / 40.0)
+
+    def _wavg(items: list[tuple[float, float | None, float]]) -> float | None:
+        parts = [(w, min(100.0, max(0.0, (val / mx) * 100.0))) for w, val, mx in items if val is not None]
+        if not parts:
+            return None
+        tw = sum(w for w, _ in parts)
+        return sum(w * v for w, v in parts) / tw
+
+    # De-biased coding score: emphasizes BugFix + Python + Edge-cases + React-TS over PHP/Laravel
+    coding_raw = _wavg([
+        (2.5, bug_fix, 20.0),
+        (2.0, python_q, 20.0),
+        (2.0, edge_score, 20.0),
+        (1.5, react_ts, 10.0),
+        (1.0, laravel, 10.0),
+    ])
+    # Agent score: emphasizes 90-min Improve-Speed + Edge-cases + BugFix, scaled by reliability
+    agent_raw = _wavg([
+        (3.0, speed_opt, 16.0),
+        (2.5, edge_score, 20.0),
+        (2.0, bug_fix, 20.0),
+    ])
+    edge_pct = min(100.0, max(0.0, (edge_score / 20.0) * 100.0)) if edge_score is not None else None
+    coding_pct = round(max(0.0, min(100.0, (coding_raw if coding_raw is not None else total_pct) * rel_mult)), 2)
+    agent_pct = round(max(0.0, min(100.0, (agent_raw if agent_raw is not None else total_pct) * rel_mult)), 2)
+    edge_adj = round(max(0.0, min(100.0, edge_pct * rel_mult)), 2) if edge_pct is not None else None
+
+    return {
+        "total": round(total_pct, 2),
+        "coding": coding_pct,
+        "agent": agent_pct,
+        "edge": edge_adj,
+        "bugfix": round((bug_fix / 20.0) * 100.0, 2) if bug_fix is not None else None,
+        "speed_opt": round((speed_opt / 20.0) * 100.0, 2) if speed_opt is not None else None,
+        "penalty": round(penalty, 2),
+        "complete": complete_count,
+        "harness": str(row.get("harness") or "").strip(),
+        "effort": str(row.get("effort_level") or "").strip(),
+    }
+
+
+def _fetch_aicodingdaily() -> tuple[dict[str, dict[str, Any]], str | None]:
+    """Fetch AI Coding Daily leaderboard via its public HTTP MCP JSON-RPC endpoint."""
+    try:
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-11-25",
+                "capabilities": {},
+                "clientInfo": {"name": "free-router-benchmarks", "version": "1.0"},
+            },
+        }
+        _, init_hdrs = _http_post_json_response(AICODINGDAILY_MCP_URL, init_payload, timeout=20.0)
+        session_id = init_hdrs.get("mcp-session-id")
+        call_hdrs = {"Mcp-Session-Id": session_id} if session_id else None
+        call_payload = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "query-leaderboard",
+                "arguments": {
+                    "limit": 200,
+                    "include_project_scores": True,
+                    "include_older_models": True,
+                },
+            },
+        }
+        raw_resp, _ = _http_post_json_response(
+            AICODINGDAILY_MCP_URL,
+            call_payload,
+            headers=call_hdrs,
+            timeout=24.0,
+        )
+        rpc = _parse_mcp_body(raw_resp)
+        result = rpc.get("result") if isinstance(rpc, dict) else None
+        if not isinstance(result, dict):
+            return {}, "malformed aicodingdaily MCP response"
+        board = result.get("structuredContent") if isinstance(result.get("structuredContent"), dict) else None
+        if board is None:
+            for item in result.get("content") or []:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    board = json.loads(item["text"])
+                    break
+        rows = (board or {}).get("rows") if isinstance(board, dict) else None
+        if not isinstance(rows, list):
+            return {}, "empty aicodingdaily rows"
+    except Exception as exc:
+        return {}, f"{type(exc).__name__}: {str(exc)[:100]}"
+
+    def _rank_key(entry: dict[str, Any]) -> tuple[int, int, float]:
+        is_oc = 1 if entry.get("harness", "").lower() == "opencode" else 0
+        return (is_oc, int(entry.get("complete") or 0), float(entry.get("total") or 0.0))
+
+    scores: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        name = str(row.get("model_name") or row.get("model") or "").strip()
+        slug = extract_public_model_slug(name)
+        if not slug or len(slug) < 3:
+            continue
+        entry = _score_aicodingdaily_row(row)
+        if entry is None:
+            continue
+        keys = _index_keys_for_slug(slug)
+        if slug.startswith(("opus-", "sonnet-", "haiku-", "fable-")):
+            alias = f"claude-{slug}"
+            if alias not in keys:
+                keys.append(alias)
+        for key in keys:
+            prev = scores.get(key)
+            if prev is None or _rank_key(entry) > _rank_key(prev):
+                scores[key] = entry
+    if not scores:
+        return {}, "empty aicodingdaily leaderboard"
+    return scores, None
+
+
 def _cache_has_sources(existing: dict[str, Any]) -> bool:
     return bool(
         existing.get("aa_models")
         or existing.get("swebench")
         or existing.get("aider")
         or existing.get("arena_text")
+        or existing.get("arena_coding")
+        or existing.get("arena_hard")
         or existing.get("arena_webdev")
         or existing.get("arena_agent")
+        or existing.get("arena_vision")
         or existing.get("terminalbench")
         or existing.get("bughunt")
+        or existing.get("aicodingdaily")
     )
 
 
@@ -626,23 +879,31 @@ def refresh_public_benchmarks(*, force: bool = False, path: Path = CACHE_PATH) -
         return existing
 
     aa_key = _load_aa_api_key()
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         f_aa = pool.submit(_fetch_artificial_analysis, aa_key)
         f_swe = pool.submit(_fetch_swebench)
         f_aid = pool.submit(_fetch_aider)
-        f_txt = pool.submit(_fetch_arena_board, "text_style_control", "rating")
-        f_web = pool.submit(_fetch_arena_board, "webdev", "rating")
-        f_agt = pool.submit(_fetch_arena_board, "agent", "score")
+        f_txt = pool.submit(_fetch_arena_board, "text_style_control", "rating", "overall")
+        f_cod = pool.submit(_fetch_arena_board, "text_style_control", "rating", "coding")
+        f_hrd = pool.submit(_fetch_arena_board, "text_style_control", "rating", "hard_prompts")
+        f_web = pool.submit(_fetch_arena_board, "webdev", "rating", "overall")
+        f_agt = pool.submit(_fetch_arena_board, "agent", "score", "overall")
+        f_vis = pool.submit(_fetch_arena_board, "vision_style_control", "rating", "overall")
         f_tb = pool.submit(_fetch_terminalbench)
         f_bh = pool.submit(_fetch_bughunt)
+        f_acd = pool.submit(_fetch_aicodingdaily)
         aa_models, aa_meta, aa_err = f_aa.result()
         swe_scores, swe_err = f_swe.result()
         aider_scores, aider_err = f_aid.result()
         arena_text, arena_text_err = f_txt.result()
+        arena_coding, arena_coding_err = f_cod.result()
+        arena_hard, arena_hard_err = f_hrd.result()
         arena_webdev, arena_webdev_err = f_web.result()
         arena_agent, arena_agent_err = f_agt.result()
+        arena_vision, arena_vision_err = f_vis.result()
         tb_scores, tb_err = f_tb.result()
         bh_scores, bh_err = f_bh.result()
+        acd_scores, acd_err = f_acd.result()
 
     # Keep previous data per source if a transient network glitch happened
     merged = {
@@ -653,10 +914,14 @@ def refresh_public_benchmarks(*, force: bool = False, path: Path = CACHE_PATH) -
         "swebench": swe_scores if swe_scores else existing.get("swebench", {}),
         "aider": aider_scores if aider_scores else existing.get("aider", {}),
         "arena_text": arena_text if arena_text else existing.get("arena_text", {}),
+        "arena_coding": arena_coding if arena_coding else existing.get("arena_coding", {}),
+        "arena_hard": arena_hard if arena_hard else existing.get("arena_hard", {}),
         "arena_webdev": arena_webdev if arena_webdev else existing.get("arena_webdev", {}),
         "arena_agent": arena_agent if arena_agent else existing.get("arena_agent", {}),
+        "arena_vision": arena_vision if arena_vision else existing.get("arena_vision", {}),
         "terminalbench": tb_scores if tb_scores else existing.get("terminalbench", {}),
         "bughunt": bh_scores if bh_scores else existing.get("bughunt", {}),
+        "aicodingdaily": acd_scores if acd_scores else existing.get("aicodingdaily", {}),
         "errors": {
             k: v
             for k, v in (
@@ -664,10 +929,14 @@ def refresh_public_benchmarks(*, force: bool = False, path: Path = CACHE_PATH) -
                 ("swebench", swe_err),
                 ("aider", aider_err),
                 ("arena_text", arena_text_err),
+                ("arena_coding", arena_coding_err),
+                ("arena_hard", arena_hard_err),
                 ("arena_webdev", arena_webdev_err),
                 ("arena_agent", arena_agent_err),
+                ("arena_vision", arena_vision_err),
                 ("terminalbench", tb_err),
                 ("bughunt", bh_err),
+                ("aicodingdaily", acd_err),
             )
             if v
         },
@@ -771,16 +1040,27 @@ def lookup_public_scores(
     max_aider = max([75.0, *[float(v) for v in aider_map.values()]]) if aider_map else 85.0
 
     arena_text: dict[str, float] = data.get("arena_text") or {}
+    arena_coding: dict[str, float] = data.get("arena_coding") or {}
+    arena_hard: dict[str, float] = data.get("arena_hard") or {}
     arena_web: dict[str, float] = data.get("arena_webdev") or {}
     arena_agent: dict[str, float] = data.get("arena_agent") or {}
+    arena_vision: dict[str, float] = data.get("arena_vision") or {}
     text_min, text_max = _map_bounds(arena_text, default_min=1000.0, default_max=1500.0)
+    coding_min, coding_max = _map_bounds(arena_coding, default_min=1000.0, default_max=1550.0)
+    hard_min, hard_max = _map_bounds(arena_hard, default_min=1000.0, default_max=1550.0)
     web_min, web_max = _map_bounds(arena_web, default_min=1000.0, default_max=1800.0)
     agent_min, agent_max = _map_bounds(arena_agent, default_min=-0.30, default_max=0.35)
+    vis_min, vis_max = _map_bounds(arena_vision, default_min=1000.0, default_max=1500.0)
 
     tb_map: dict[str, float] = data.get("terminalbench") or {}
     max_tb = max([40.0, *[float(v) for v in tb_map.values()]]) if tb_map else 70.0
     bh_map: dict[str, float] = data.get("bughunt") or {}
     max_bh = max([40.0, *[float(v) for v in bh_map.values()]]) if bh_map else 65.0
+    acd_map: dict[str, dict[str, Any]] = data.get("aicodingdaily") or {}
+    max_acd_total = max([85.0, *[float(r.get("total") or 0.0) for r in acd_map.values() if isinstance(r, dict)]]) if acd_map else 95.0
+    max_acd_code = max([85.0, *[float(r.get("coding") or 0.0) for r in acd_map.values() if isinstance(r, dict)]]) if acd_map else 95.0
+    max_acd_agent = max([80.0, *[float(r.get("agent") or 0.0) for r in acd_map.values() if isinstance(r, dict)]]) if acd_map else 95.0
+    max_acd_edge = max([85.0, *[float(r.get("edge") or 0.0) for r in acd_map.values() if isinstance(r, dict) and r.get("edge") is not None]]) if acd_map else 100.0
 
     try:
         import opencode_catalog as _oc_cat
@@ -791,6 +1071,8 @@ def lookup_public_scores(
     raw_matched: dict[str, dict[str, Any]] = {}
     matched_gen_vals: list[float] = []
     matched_code_vals: list[float] = []
+    matched_reason_vals: list[float] = []
+    matched_vis_vals: list[float] = []
 
     for lbl in labels:
         cands = _candidate_slugs_for_label(lbl, canonical_map=canonical_map)
@@ -798,34 +1080,41 @@ def lookup_public_scores(
         swe_slug, swe_val = _lookup_dict(cands, swe_map)
         aid_slug, aid_val = _lookup_dict(cands, aider_map)
         txt_slug, txt_val = _lookup_dict(cands, arena_text)
+        acode_slug, acode_val = _lookup_dict(cands, arena_coding)
+        ahard_slug, ahard_val = _lookup_dict(cands, arena_hard)
         web_slug, web_val = _lookup_dict(cands, arena_web)
         agt_slug, agt_val = _lookup_dict(cands, arena_agent)
+        vis_slug, vis_val = _lookup_dict(cands, arena_vision)
         tb_slug, tb_val = _lookup_dict(cands, tb_map)
         bh_slug, bh_val = _lookup_dict(cands, bh_map)
+        acd_slug, acd_row = _lookup_dict(cands, acd_map)
 
         sources: list[str] = []
         gen_parts: list[tuple[float, float]] = []
         code_parts: list[tuple[float, float]] = []
         agent_parts: list[tuple[float, float]] = []
+        reason_parts: list[tuple[float, float]] = []
 
         if isinstance(aa_row, dict):
             sources.append(f"AA:{aa_slug}")
             if aa_row.get("intel") is not None:
                 v = min(1.0, float(aa_row["intel"]) / max_intel)
-                gen_parts.append((0.50, v))
-                code_parts.append((0.15, v))
-                agent_parts.append((0.12, v))
+                gen_parts.append((0.45, v))
+                code_parts.append((0.12, v))
+                agent_parts.append((0.10, v))
+                reason_parts.append((0.48, v))
             if aa_row.get("eng") is not None:
                 v = min(1.0, float(aa_row["eng"]) / max_eng)
-                gen_parts.append((0.15, v))
-                code_parts.append((0.20, v))
-                agent_parts.append((0.18, v))
+                gen_parts.append((0.12, v))
+                code_parts.append((0.18, v))
+                agent_parts.append((0.16, v))
+                reason_parts.append((0.22, v))
             if aa_row.get("code") is not None:
                 v = min(1.0, float(aa_row["code"]) / max_code)
-                code_parts.append((0.22, v))
+                code_parts.append((0.20, v))
             if aa_row.get("agent") is not None:
                 v = min(1.0, float(aa_row["agent"]) / max_agent)
-                agent_parts.append((0.40, v))
+                agent_parts.append((0.38, v))
             if tb_val is None and aa_row.get("tb") is not None:
                 tb_val = float(aa_row["tb"])
                 tb_slug = aa_slug
@@ -834,44 +1123,72 @@ def lookup_public_scores(
         if swe_val is not None:
             sources.append(f"SWE:{swe_slug}")
             v = min(1.0, float(swe_val) / max_swe)
-            code_parts.append((0.42, v))
-            agent_parts.append((0.28, v))
-            gen_parts.append((0.12, v))
+            code_parts.append((0.40, v))
+            agent_parts.append((0.26, v))
+            gen_parts.append((0.10, v))
 
         if aid_val is not None:
             sources.append(f"Aider:{aid_slug}")
             v = min(1.0, float(aid_val) / max_aider)
-            code_parts.append((0.30, v))
+            code_parts.append((0.28, v))
             gen_parts.append((0.08, v))
 
         if txt_val is not None:
             sources.append(f"Arena:{txt_slug}")
             v = _norm_ratio(float(txt_val), text_max, text_min)
-            gen_parts.append((0.45, v))
+            gen_parts.append((0.40, v))
+            reason_parts.append((0.18, v))
+
+        if acode_val is not None:
+            sources.append(f"ArenaCode:{acode_slug}")
+            v = _norm_ratio(float(acode_val), coding_max, coding_min)
+            code_parts.append((0.38, v))
+            reason_parts.append((0.15, v))
+
+        if ahard_val is not None:
+            sources.append(f"ArenaHard:{ahard_slug}")
+            v = _norm_ratio(float(ahard_val), hard_max, hard_min)
+            gen_parts.append((0.25, v))
+            reason_parts.append((0.45, v))
 
         if web_val is not None:
             sources.append(f"CodeArena:{web_slug}")
             v = _norm_ratio(float(web_val), web_max, web_min)
-            code_parts.append((0.48, v))
+            code_parts.append((0.28, v))
 
         if agt_val is not None:
             sources.append(f"AgentArena:{agt_slug}")
             v = _norm_ratio(float(agt_val), agent_max, agent_min)
-            agent_parts.append((0.40, v))
+            agent_parts.append((0.38, v))
+
+        if vis_val is not None:
+            sources.append(f"VisionArena:{vis_slug}")
 
         if tb_val is not None:
             if not any(s.startswith("AA-TB:") for s in sources):
                 sources.append(f"TB:{tb_slug}")
             v = min(1.0, float(tb_val) / max_tb)
-            agent_parts.append((0.45, v))
-            code_parts.append((0.22, v))
+            agent_parts.append((0.42, v))
+            code_parts.append((0.20, v))
 
         if bh_val is not None:
             sources.append(f"BugHunt:{bh_slug}")
             v = min(1.0, float(bh_val) / max_bh)
-            code_parts.append((0.58, v))
+            code_parts.append((0.50, v))
             agent_parts.append((0.22, v))
             gen_parts.append((0.10, v))
+            reason_parts.append((0.15, v))
+
+        if isinstance(acd_row, dict):
+            sources.append(f"ACD:{acd_slug}")
+            if acd_row.get("total") is not None:
+                gen_parts.append((0.10, min(1.0, float(acd_row["total"]) / max_acd_total)))
+            if acd_row.get("coding") is not None:
+                code_parts.append((0.28, min(1.0, float(acd_row["coding"]) / max_acd_code)))
+            if acd_row.get("agent") is not None:
+                agent_parts.append((0.30, min(1.0, float(acd_row["agent"]) / max_acd_agent)))
+            if acd_row.get("edge") is not None:
+                reason_parts.append((0.20, min(1.0, float(acd_row["edge"]) / max_acd_edge)))
 
         def _blend(parts: list[tuple[float, float]]) -> float | None:
             if not parts:
@@ -886,11 +1203,23 @@ def lookup_public_scores(
         p_agent = _blend(agent_parts)
         if p_agent is None:
             p_agent = p_code
+        p_reason = _blend(reason_parts)
+        if p_reason is None:
+            p_reason = p_gen
+        if vis_val is not None:
+            v_vis = _norm_ratio(float(vis_val), vis_max, vis_min)
+            p_vis = round(0.80 * v_vis + 0.20 * (p_gen if p_gen is not None else v_vis), 4)
+        else:
+            p_vis = p_gen
 
         if p_gen is not None:
             matched_gen_vals.append(p_gen)
         if p_code is not None:
             matched_code_vals.append(p_code)
+        if p_reason is not None:
+            matched_reason_vals.append(p_reason)
+        if vis_val is not None and p_vis is not None:
+            matched_vis_vals.append(p_vis)
 
         raw_matched[lbl] = {
             "matched": bool(sources),
@@ -898,6 +1227,8 @@ def lookup_public_scores(
             "pub_general": p_gen,
             "pub_coding": p_code,
             "pub_agent": p_agent,
+            "pub_reasoning": p_reason,
+            "pub_vision": p_vis,
             "aa_intel": aa_row.get("intel") if isinstance(aa_row, dict) else None,
             "aa_eng": aa_row.get("eng") if isinstance(aa_row, dict) else None,
             "aa_code": aa_row.get("code") if isinstance(aa_row, dict) else None,
@@ -905,16 +1236,27 @@ def lookup_public_scores(
             "swe_pct": swe_val,
             "aider_pct": aid_val,
             "arena_text": txt_val,
+            "arena_coding": acode_val,
+            "arena_hard": ahard_val,
             "arena_webdev": web_val,
             "arena_agent": agt_val,
+            "arena_vision": vis_val,
             "tb_pct": tb_val,
             "bughunt_fixed": bh_val,
+            "acd_total": acd_row.get("total") if isinstance(acd_row, dict) else None,
+            "acd_coding": acd_row.get("coding") if isinstance(acd_row, dict) else None,
+            "acd_agent": acd_row.get("agent") if isinstance(acd_row, dict) else None,
+            "acd_edge": acd_row.get("edge") if isinstance(acd_row, dict) else None,
+            "acd_penalty": acd_row.get("penalty") if isinstance(acd_row, dict) else None,
+            "acd_harness": acd_row.get("harness") if isinstance(acd_row, dict) else None,
         }
 
     # Conservative neutral prior = median of matched models capped at 0.50
     # so unmatched models never artificially outrank proven strong models.
     neutral_gen = min(0.50, round(statistics.median(matched_gen_vals), 4)) if matched_gen_vals else 0.50
     neutral_code = min(0.50, round(statistics.median(matched_code_vals), 4)) if matched_code_vals else neutral_gen
+    neutral_reason = min(0.50, round(statistics.median(matched_reason_vals), 4)) if matched_reason_vals else neutral_gen
+    neutral_vis = min(0.50, round(statistics.median(matched_vis_vals), 4)) if matched_vis_vals else neutral_gen
 
     for lbl, row in raw_matched.items():
         if row["pub_general"] is None:
@@ -923,7 +1265,11 @@ def lookup_public_scores(
             row["pub_coding"] = neutral_code
         if row["pub_agent"] is None:
             row["pub_agent"] = neutral_code
-        for key in ("pub_general", "pub_coding", "pub_agent"):
+        if row["pub_reasoning"] is None:
+            row["pub_reasoning"] = neutral_reason
+        if row["pub_vision"] is None:
+            row["pub_vision"] = neutral_vis
+        for key in ("pub_general", "pub_coding", "pub_agent", "pub_reasoning", "pub_vision"):
             row[key] = min(1.0, max(0.0, float(row[key])))
     return raw_matched
 
@@ -974,9 +1320,15 @@ def run_benchmarks_report(*, force: bool = False) -> int:
     )
     print(f"  SWE-bench Verified+Multi : {len(cache.get('swebench') or {})} model families")
     print(f"  Aider Polyglot           : {len(cache.get('aider') or {})} model entries")
-    print(f"  Arena text/web/agent     : {len(cache.get('arena_text') or {})}/{len(cache.get('arena_webdev') or {})}/{len(cache.get('arena_agent') or {})}")
+    print(
+        f"  Arena txt/cod/hrd/w/a/v  : "
+        f"{len(cache.get('arena_text') or {})}/{len(cache.get('arena_coding') or {})}/"
+        f"{len(cache.get('arena_hard') or {})}/{len(cache.get('arena_webdev') or {})}/"
+        f"{len(cache.get('arena_agent') or {})}/{len(cache.get('arena_vision') or {})}"
+    )
     print(f"  Terminal-Bench 4.1       : {len(cache.get('terminalbench') or {})} model entries")
     print(f"  Bug Hunt Bench           : {len(cache.get('bughunt') or {})} model entries")
+    print(f"  AI Coding Daily          : {len(cache.get('aicodingdaily') or {})} model entries")
     if cache.get("errors"):
         print(f"  Source warnings          : {cache['errors']}")
 
@@ -992,7 +1344,7 @@ def run_benchmarks_report(*, force: bool = False) -> int:
     print(f"\nMatched active free models ({len(matched)}/{len(pub)}):")
     print(
         f"  {'Model':<46} {'AA-II':>5} {'SWE':>5} {'Aider':>5} {'Arena':>6} "
-        f"{'TB':>5} {'Bugs':>5} {'PubCode':>7} {'Sources'}"
+        f"{'TB':>5} {'Bugs':>5} {'ACD':>5} {'PubCode':>7} {'Sources'}"
     )
     for lbl, r in matched:
         ii = f"{r['aa_intel']:.0f}" if r["aa_intel"] is not None else "-"
@@ -1001,8 +1353,9 @@ def run_benchmarks_report(*, force: bool = False) -> int:
         ar = f"{r['arena_text']:.0f}" if r.get("arena_text") is not None else "-"
         tb = f"{r['tb_pct']:.0f}%" if r.get("tb_pct") is not None else "-"
         bh = f"{r['bughunt_fixed']:.0f}" if r.get("bughunt_fixed") is not None else "-"
+        acd = f"{r['acd_total']:.0f}" if r.get("acd_total") is not None else "-"
         print(
-            f"  {lbl:<46} {ii:>5} {sw:>5} {ai:>5} {ar:>6} {tb:>5} {bh:>5} "
+            f"  {lbl:<46} {ii:>5} {sw:>5} {ai:>5} {ar:>6} {tb:>5} {bh:>5} {acd:>5} "
             f"{r['pub_coding']*100:6.1f}% {', '.join(r['sources'])}"
         )
     return 0
