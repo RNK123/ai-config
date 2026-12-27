@@ -679,7 +679,7 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
         add_file("dsh/cordis.patch.yml.template", sanitize_cordis_patch_yml(cordis))
 
     # 5) Resource/benchmark wrappers & sync/verify wrappers
-    for tool in ("bg-build", "bench-run", "ai-config-sync", "ai-config-verify"):
+    for tool in ("bg-build", "bench-run", "blood-browser", "ai-config-sync", "ai-config-verify"):
         src = HOME / ".local/bin" / tool
         if src.is_file() and not src.is_symlink():
             add_file(f"bin/{tool}", sanitize_text_file(src), executable=True)

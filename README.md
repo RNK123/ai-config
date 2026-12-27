@@ -12,7 +12,7 @@ antigravity/
   agy-guard.json               Quota-guard configuration
   hooks.json                   Lifecycle hooks (RTK, rule-guard, fast-syntax-check)
   hooks/                       PreToolUse/PreInvocation/PostToolUse hook scripts
-  skills/                      On-demand skills (swarm-routing, budget-models)
+  skills/                      On-demand skills (swarm-routing, budget-models, blood-browser)
   mcp_config.free-router.json  MCP server entries (free-router + codegraph)
   plugins.json                 Reference manifest of public plugin remotes
 
@@ -41,6 +41,7 @@ dsh/
 bin/
   bg-build                     Background build wrapper
   bench-run                    Benchmark runner
+  blood-browser                bwrap-sandboxed headless browser wrapper
   ai-config-sync               Sanitize + scan + git sync wrapper
   ai-config-verify             Full stack verification wrapper
 
@@ -83,7 +84,7 @@ python3 scripts/apply-config.py --only rtk
 python3 scripts/apply-config.py --enable-systemd
 ```
 
-`apply-config.py` merges template values into your existing configs using atomic writes (`0600` from creation on secret files) and refuses to overwrite malformed local JSON. It installs `bin/{bg-build,bench-run,ai-config-sync,ai-config-verify}`, `rtk` config (`--only rtk` or via `devtools`), and `systemd/` units (`free-router-*` and `ai-config-sync.{service,timer}`); `--enable-systemd` reloads `systemd --user` and enables/starts all installed timers. Downloaded devtool release archives are extracted with strict path/symlink validation, verified against published SHA-256 digests when available (failing on mismatch), and `mold` is swapped atomically with rollback. It also automatically installs [CodeGraph](https://github.com/colbymchenry/codegraph) (100% local SQLite code graph, telemetry disabled, `.codegraph/` added to global Git ignore) and wires it into Antigravity & OpenCode; agents then auto-index any medium/large Git repo (50–5,000 tracked files) on first use without touching `git status`.
+`apply-config.py` merges template values into your existing configs using atomic writes (`0600` from creation on secret files) and refuses to overwrite malformed local JSON. It installs `bin/{bg-build,bench-run,blood-browser,ai-config-sync,ai-config-verify}`, `rtk` config (`--only rtk` or via `devtools`), and `systemd/` units (`free-router-*` and `ai-config-sync.{service,timer}`); `--enable-systemd` reloads `systemd --user` and enables/starts all installed timers. Downloaded devtool release archives are extracted with strict path/symlink validation, verified against published SHA-256 digests when available (failing on mismatch), and `mold` is swapped atomically with rollback. It also automatically installs [CodeGraph](https://github.com/colbymchenry/codegraph) (100% local SQLite code graph, telemetry disabled, `.codegraph/` added to global Git ignore) and wires it into Antigravity & OpenCode; agents then auto-index any medium/large Git repo (50–5,000 tracked files) on first use without touching `git status`.
 
 Note: the local Antigravity MCP UI plugin `free-router-dashboard` is mirrored in `antigravity/plugins/free-router-dashboard/` and deployed to `~/.gemini/config/plugins/free-router-dashboard/` by `apply-config.py` (`antigravity/plugins.json` tracks external public plugin remotes such as `antigravity-quota-guard`).
 

@@ -61,6 +61,10 @@ DEVTOOL_RELEASES: dict[str, tuple[str, str]] = {
         "https://github.com/rui314/mold/releases/download/v3.0.0/mold-3.0.0-x86_64-linux.tar.gz",
         "mold",
     ),
+    "blood-browser": (
+        "https://github.com/context-dot-dev/blood-browser/releases/download/v0.1.6/blood-browser-linux-x64.gz",
+        "gzip-libexec",
+    ),
 }
 MANAGED_GIT_HOOKS = ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout", "pre-push")
 
@@ -552,7 +556,9 @@ def _find_tool(name: str) -> str | None:
     return shutil.which(name)
 
 
-DEVTOOL_SHA256: dict[str, str] = {}
+DEVTOOL_SHA256: dict[str, str] = {
+    "blood-browser": "c52c18d774cefbaadb336acdbe8b1c207fb3da7f9a5f716e1abca138408acf13",
+}
 _GH_RELEASE_RE = re.compile(
     r"^https://github\.com/([^/]+)/([^/]+)/releases/download/([^/]+)/([^/]+)$"
 )
@@ -740,7 +746,11 @@ def _atomic_symlink(target: Path, link: Path) -> None:
 
 
 def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
-    existing = _find_tool(name)
+    libexec_target = HOME / ".local/libexec" / name / name
+    if kind == "gzip-libexec":
+        existing = str(libexec_target) if (libexec_target.is_file() and os.access(libexec_target, os.X_OK)) else None
+    else:
+        existing = _find_tool(name)
     if existing:
         print(f"{tr.prefix}[UNCHANGED] {name} ({existing})")
         tr.unchanged += 1
@@ -749,10 +759,12 @@ def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
         print(f"{tr.prefix}[SKIP] {name}: auto-install only supports linux/x86_64", file=sys.stderr)
         return
     if tr.dry_run:
-        print(f"{tr.prefix}[INSTALL] {name} -> {HOME / '.local/bin' / name}")
+        dst_preview = libexec_target if kind == "gzip-libexec" else (HOME / ".local/bin" / name)
+        print(f"{tr.prefix}[INSTALL] {name} -> {dst_preview}")
         tr.created += 1
         return
 
+    import gzip
     import tarfile
     import tempfile
     import urllib.request
@@ -785,14 +797,21 @@ def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
                 return
             extract_dir = tmp_path / "ext"
             extract_dir.mkdir()
-            if kind == "zip":
+            if kind == "gzip-libexec":
+                raw_bin = extract_dir / name
+                with gzip.open(archive, "rb") as gz, raw_bin.open("wb") as out:
+                    shutil.copyfileobj(gz, out)
+                copy_file_preserve(raw_bin, libexec_target, executable=True)
+            elif kind == "zip":
                 with zipfile.ZipFile(archive) as zf:
                     _safe_extract_zip(zf, extract_dir)
             else:
                 with tarfile.open(archive, "r:gz") as tf:
                     _safe_extract_tar(tf, extract_dir)
 
-            if kind == "mold":
+            if kind == "gzip-libexec":
+                pass
+            elif kind == "mold":
                 roots = [p for p in extract_dir.iterdir() if p.is_dir()]
                 if not roots:
                     raise RuntimeError("unexpected mold archive layout")
@@ -1507,7 +1526,7 @@ def apply_dsh(tr: Tracker) -> None:
 def apply_bin(tr: Tracker) -> None:
     src_dir = REPO_DIR / "bin"
     dst_dir = HOME / ".local/bin"
-    for name in ("bg-build", "bench-run", "ai-config-sync", "ai-config-verify"):
+    for name in ("bg-build", "bench-run", "blood-browser", "ai-config-sync", "ai-config-verify"):
         src = src_dir / name
         if src.is_file() and not src.is_symlink():
             tr.copy(src, dst_dir / name, executable=True)

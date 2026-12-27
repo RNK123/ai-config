@@ -796,7 +796,7 @@ def check_parity() -> CheckResult:
     else:
         problems.append("missing repo dir: opencode/plugins")
 
-    for tool in ("bg-build", "bench-run", "ai-config-sync", "ai-config-verify"):
+    for tool in ("bg-build", "bench-run", "blood-browser", "ai-config-sync", "ai-config-verify"):
         src = REPO_DIR / "bin" / tool
         if not src.is_file():
             problems.append(f"missing repo bin: bin/{tool}")

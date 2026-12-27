@@ -1,0 +1,402 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+RAW_BIN="${BLOOD_BROWSER_BIN:-$HOME/.local/libexec/blood-browser/blood-browser}"
+
+if [[ ! -x "$RAW_BIN" ]]; then
+    printf 'blood-browser: real binary not found or not executable: %s\n' "$RAW_BIN" >&2
+    printf 'Run: python3 ~/.gemini/antigravity/scratch/ai-config/scripts/apply-config.py --only devtools\n' >&2
+    exit 127
+fi
+
+NO_NET=0
+UNSAFE_NO_SANDBOX=0
+FWD_ARGS=()
+OUT_IDX=()
+OUT_HOST=()
+OUT_BASE=()
+IN_ARGS=()
+STAGE_OUT=""
+
+cleanup() {
+    if [[ -n "${STAGE_OUT:-}" && -d "$STAGE_OUT" ]]; then
+        rm -rf -- "$STAGE_OUT"
+    fi
+}
+
+atomic_deliver() {
+    local src="$1" dst="$2" dst_dir tmp
+    if [[ -L "$src" || ! -f "$src" ]]; then
+        printf 'blood-browser: refusing unsafe staged output: %s\n' "$src" >&2
+        return 1
+    fi
+    dst_dir="$(dirname -- "$dst")"
+    if [[ -L "$dst" || -d "$dst" ]]; then
+        printf 'blood-browser: refusing to overwrite symlink/dir: %s\n' "$dst" >&2
+        return 1
+    fi
+    tmp="$(mktemp "$dst_dir/.blood-browser.XXXXXX")"
+    if ! cp -- "$src" "$tmp"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+    chmod 0644 -- "$tmp" 2>/dev/null || true
+    if ! mv -f -- "$tmp" "$dst"; then
+        rm -f -- "$tmp"
+        return 1
+    fi
+}
+
+build_base_bwrap_args() {
+    BWRAP_ARGS=(
+        --unshare-user
+        --unshare-pid
+        --unshare-ipc
+        --unshare-uts
+        --unshare-cgroup-try
+        --cap-drop ALL
+        --die-with-parent
+        --new-session
+        --clearenv
+    )
+    if (( NO_NET == 1 )); then
+        BWRAP_ARGS+=(--unshare-net)
+    fi
+    BWRAP_ARGS+=(
+        --setenv PATH /usr/bin:/bin
+        --setenv HOME /tmp/bb-home
+        --setenv TMPDIR /tmp
+        --setenv XDG_CACHE_HOME /tmp/bb-home/.cache
+        --setenv XDG_CONFIG_HOME /tmp/bb-home/.config
+        --setenv LANG C.UTF-8
+        --setenv LC_ALL C.UTF-8
+    )
+    local v d f rf
+    for v in TZ HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy no_proxy all_proxy BLOOD_BROWSER_TOKEN BLOOD_BROWSER_SEARCH_URL; do
+        if [[ -n "${!v:-}" ]]; then
+            BWRAP_ARGS+=(--setenv "$v" "${!v}")
+        fi
+    done
+    BWRAP_ARGS+=(--ro-bind /usr /usr)
+    for d in lib lib64 bin sbin; do
+        if [[ -L "/$d" ]]; then
+            BWRAP_ARGS+=(--symlink "$(readlink "/$d")" "/$d")
+        elif [[ -d "/$d" ]]; then
+            BWRAP_ARGS+=(--ro-bind "/$d" "/$d")
+        fi
+    done
+    BWRAP_ARGS+=(
+        --proc /proc
+        --dev /dev
+        --tmpfs /tmp
+        --dir /tmp/bb-home
+        --dir /tmp/bb-home/.cache
+        --dir /tmp/bb-home/.config
+        --chdir /tmp
+    )
+    for f in /etc/resolv.conf /etc/localtime; do
+        rf="$(readlink -f -- "$f" 2>/dev/null || true)"
+        if [[ -n "$rf" && -r "$rf" && -f "$rf" ]]; then
+            BWRAP_ARGS+=(--ro-bind "$rf" "$f")
+        fi
+    done
+    for f in /etc/hosts /etc/nsswitch.conf /etc/gai.conf /etc/services /etc/protocols; do
+        if [[ -r "$f" ]]; then
+            BWRAP_ARGS+=(--ro-bind "$f" "$f")
+        fi
+    done
+    for d in /etc/ssl /etc/ca-certificates /etc/fonts; do
+        if [[ -d "$d" ]]; then
+            BWRAP_ARGS+=(--ro-bind "$d" "$d")
+        fi
+    done
+    BWRAP_ARGS+=(--ro-bind "$RAW_BIN" /opt/blood-browser/blood-browser)
+}
+
+# parse wrapper flags
+i=0
+args=("$@")
+n=${#args[@]}
+while (( i < n )); do
+    a="${args[$i]}"
+    if [[ "$a" == "--" ]]; then
+        FWD_ARGS+=("${args[@]:i}")
+        i=$n
+        break
+    fi
+    case "$a" in
+        --sandbox-info)
+            if ! command -v bwrap >/dev/null 2>&1; then
+                printf 'blood-browser: bwrap not found\n' >&2
+                exit 126
+            fi
+            NO_NET=1
+            build_base_bwrap_args
+            ver="$(bwrap "${BWRAP_ARGS[@]}" -- /opt/blood-browser/blood-browser --version 2>/dev/null | head -n1 || true)"
+            printf 'binary=%s\n' "$RAW_BIN"
+            printf 'version=%s\n' "$ver"
+            printf 'bwrap=%s\n' "$(command -v bwrap)"
+            printf 'sandbox=bwrap\n'
+            exit 0
+            ;;
+        --no-net)
+            NO_NET=1
+            i=$((i+1))
+            ;;
+        --no-net=*|--unsafe-no-sandbox=*)
+            printf 'blood-browser: unexpected value for wrapper flag: %s\n' "$a" >&2
+            exit 2
+            ;;
+        --unsafe-no-sandbox)
+            UNSAFE_NO_SANDBOX=1
+            i=$((i+1))
+            ;;
+        *)
+            FWD_ARGS+=("$a")
+            i=$((i+1))
+            ;;
+    esac
+done
+
+if (( NO_NET == 1 && UNSAFE_NO_SANDBOX == 1 )); then
+    printf 'blood-browser: --no-net cannot combine with --unsafe-no-sandbox\n' >&2
+    exit 2
+fi
+
+if (( UNSAFE_NO_SANDBOX == 1 )); then
+    printf '[blood-browser] WARNING: running unsandboxed (--unsafe-no-sandbox)\n' >&2
+    exec "$RAW_BIN" "${FWD_ARGS[@]}"
+fi
+
+# require bwrap
+if ! command -v bwrap >/dev/null 2>&1; then
+    printf 'blood-browser: bwrap not found; cannot sandbox\n' >&2
+    exit 126
+fi
+
+# blocked flags + marshalling in sandbox mode
+# We'll parse FWD_ARGS to build new FWD_ARGS2
+NEW_FWD=()
+i=0
+n=${#FWD_ARGS[@]}
+STAGED_PATH=""
+IN_COUNT=0
+
+# helper to stage output (sets STAGED_PATH in current shell — do not call in subshell)
+stage_output() {
+    local path="$1"
+    if [[ "$path" == "-" ]]; then
+        STAGED_PATH="-"
+        return
+    fi
+    if [[ -z "$path" || -d "$path" || -L "$path" ]]; then
+        printf 'blood-browser: invalid output path: %s\n' "$path" >&2
+        exit 3
+    fi
+    local parent
+    parent="$(dirname -- "$path")"
+    if [[ ! -d "$parent" ]]; then
+        printf 'blood-browser: parent dir missing for output: %s\n' "$path" >&2
+        exit 3
+    fi
+    if [[ -z "$STAGE_OUT" ]]; then
+        STAGE_OUT="$(mktemp -d "${TMPDIR:-/tmp}/blood-browser-out.XXXXXX")"
+        chmod 700 "$STAGE_OUT"
+        trap cleanup EXIT
+    fi
+    local idx=${#OUT_IDX[@]}
+    local base
+    base="$(basename -- "$path")"
+    OUT_IDX+=("$idx")
+    OUT_HOST+=("$path")
+    OUT_BASE+=("$base")
+    STAGED_PATH="/out/out${idx}_${base}"
+}
+
+stage_input() {
+    local path="$1"
+    local real_in base
+    real_in="$(readlink -f -- "$path" 2>/dev/null || true)"
+    if [[ -z "$real_in" || ! -f "$real_in" ]]; then
+        printf 'blood-browser: input file not found: %s\n' "$path" >&2
+        exit 3
+    fi
+    local idx="$IN_COUNT"
+    IN_COUNT=$((IN_COUNT + 1))
+    base="$(basename -- "$real_in")"
+    local sandbox_path="/in/in${idx}_${base}"
+    IN_ARGS+=(--ro-bind "$real_in" "$sandbox_path")
+    STAGED_PATH="$sandbox_path"
+}
+
+seen_subcmd=0
+expect_run_file=0
+
+while (( i < n )); do
+    a="${FWD_ARGS[$i]}"
+    if [[ "$a" == "--" ]]; then
+        NEW_FWD+=("${FWD_ARGS[@]:i}")
+        i=$n
+        break
+    fi
+
+    # blocked flags
+    case "$a" in
+        --allow-local-files|--allow-local-files=*)
+            printf 'blood-browser: blocked flag %s (use --unsafe-no-sandbox for trusted local workflows)\n' "${a%%=*}" >&2
+            exit 2 ;;
+        --user-data-dir|--user-data-dir=*|--download-dir|--download-dir=*|--cookie-jar|--cookie-jar=*)
+            printf 'blood-browser: blocked flag %s (use --unsafe-no-sandbox for trusted local workflows)\n' "${a%%=*}" >&2
+            exit 2 ;;
+    esac
+
+    # output flags
+    case "$a" in
+        -o|--output)
+            if (( i+1 >= n )); then
+                printf 'blood-browser: missing path for %s\n' "$a" >&2
+                exit 2
+            fi
+            p="${FWD_ARGS[$((i+1))]}"
+            stage_output "$p"
+            NEW_FWD+=("$a" "$STAGED_PATH")
+            i=$((i+2))
+            continue
+            ;;
+        --output=*|--print-to-pdf=*)
+            flag="${a%%=*}"
+            p="${a#*=}"
+            stage_output "$p"
+            NEW_FWD+=("$flag=$STAGED_PATH")
+            i=$((i+1))
+            continue
+            ;;
+        --print-to-pdf)
+            if (( i+1 >= n )); then
+                printf 'blood-browser: missing path for %s\n' "$a" >&2
+                exit 2
+            fi
+            p="${FWD_ARGS[$((i+1))]}"
+            stage_output "$p"
+            NEW_FWD+=("$a" "$STAGED_PATH")
+            i=$((i+2))
+            continue
+            ;;
+    esac
+
+    # input flags
+    case "$a" in
+        --ca-file|--token-file|--cookie-file)
+            if (( i+1 >= n )); then
+                printf 'blood-browser: missing path for %s\n' "$a" >&2
+                exit 2
+            fi
+            p="${FWD_ARGS[$((i+1))]}"
+            stage_input "$p"
+            NEW_FWD+=("$a" "$STAGED_PATH")
+            i=$((i+2))
+            continue
+            ;;
+        --ca-file=*|--token-file=*|--cookie-file=*)
+            flag="${a%%=*}"
+            p="${a#*=}"
+            stage_input "$p"
+            NEW_FWD+=("$flag=$STAGED_PATH")
+            i=$((i+1))
+            continue
+            ;;
+    esac
+
+    # positional run file marshalling
+    if [[ "$a" != -* ]]; then
+        if (( seen_subcmd == 0 )); then
+            seen_subcmd=1
+            if [[ "$a" == "run" ]]; then
+                expect_run_file=1
+            fi
+            NEW_FWD+=("$a")
+            i=$((i+1))
+            continue
+        fi
+        if (( expect_run_file == 1 )); then
+            expect_run_file=0
+            if [[ -f "$a" ]]; then
+                stage_input "$a"
+                NEW_FWD+=("$STAGED_PATH")
+                i=$((i+1))
+                continue
+            fi
+        fi
+    fi
+
+    NEW_FWD+=("$a")
+    i=$((i+1))
+done
+
+if (( ${#NEW_FWD[@]} > 0 )); then
+    FWD_ARGS=("${NEW_FWD[@]}")
+else
+    FWD_ARGS=()
+fi
+
+# build bwrap args
+build_base_bwrap_args
+if (( ${#IN_ARGS[@]} > 0 )); then
+    BWRAP_ARGS+=(--dir /in)
+    BWRAP_ARGS+=("${IN_ARGS[@]}")
+fi
+if [[ -n "$STAGE_OUT" ]]; then
+    BWRAP_ARGS+=(--bind "$STAGE_OUT" /out)
+fi
+if (( ${#FWD_ARGS[@]} > 0 )); then
+    BWRAP_ARGS+=(-- /opt/blood-browser/blood-browser "${FWD_ARGS[@]}")
+else
+    BWRAP_ARGS+=(-- /opt/blood-browser/blood-browser)
+fi
+
+if [[ -z "$STAGE_OUT" ]]; then
+    exec bwrap "${BWRAP_ARGS[@]}"
+fi
+
+rc=0
+bwrap "${BWRAP_ARGS[@]}" || rc=$?
+
+# deliver outputs safely (no symlink escape, no glob metacharacter injection)
+deliver_rc=0
+out_count=${#OUT_IDX[@]}
+for (( k=0; k<out_count; k++ )); do
+    idx="${OUT_IDX[$k]}"
+    host_path="${OUT_HOST[$k]}"
+    base="${OUT_BASE[$k]}"
+    host_dir="$(dirname -- "$host_path")"
+    if [[ "$base" == *"{n}"* ]]; then
+        pre="${base%%\{n\}*}"
+        suf="${base#*\{n\}}"
+        want_pre="out${idx}_${pre}"
+        want_suf="${suf}"
+        shopt -s nullglob
+        for f in "$STAGE_OUT"/*; do
+            [[ ! -L "$f" && -f "$f" ]] || continue
+            fname="$(basename -- "$f")"
+            if [[ "$fname" == "$want_pre"* && "$fname" == *"$want_suf" ]] && (( ${#fname} >= ${#want_pre} + ${#want_suf} )); then
+                mid="${fname:${#want_pre}:$(( ${#fname} - ${#want_pre} - ${#want_suf} ))}"
+                if ! atomic_deliver "$f" "$host_dir/${pre}${mid}${suf}"; then
+                    deliver_rc=3
+                fi
+            fi
+        done
+        shopt -u nullglob
+    else
+        staged="$STAGE_OUT/out${idx}_${base}"
+        if [[ -e "$staged" || -L "$staged" ]]; then
+            if ! atomic_deliver "$staged" "$host_path"; then
+                deliver_rc=3
+            fi
+        fi
+    fi
+done
+
+if (( rc == 0 && deliver_rc != 0 )); then
+    exit "$deliver_rc"
+fi
+exit "$rc"
