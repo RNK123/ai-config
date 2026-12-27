@@ -44,14 +44,17 @@ bin/
   blood-browser                bwrap-sandboxed headless browser wrapper
   ai-config-sync               Sanitize + scan + git sync wrapper
   ai-config-verify             Full stack verification wrapper
+  ai-config-update-devtools    Adaptive devtools auto-updater (staged smoke tests + rollback)
 
 scripts/
   export-sync.py               Sanitize, leak-scan, commit, push
   apply-config.py              Secret-preserving installer/updater
   verify-stack.py              Cross-layer parity, invariants & health verifier
+  update-devtools.py           Staged smoke-tested devtool updater + pin sync + rollback
 
 systemd/
   ai-config-sync.{service,timer}  Optional automatic sanitized Git sync
+  ai-config-devtools-update.{service,timer}  Daily devtools auto-update + adaptation radar
 ```
 
 ## Zero-leak guarantees
@@ -84,7 +87,7 @@ python3 scripts/apply-config.py --only rtk
 python3 scripts/apply-config.py --enable-systemd
 ```
 
-`apply-config.py` merges template values into your existing configs using atomic writes (`0600` from creation on secret files) and refuses to overwrite malformed local JSON. It installs `bin/{bg-build,bench-run,blood-browser,ai-config-sync,ai-config-verify}`, `rtk` config (`--only rtk` or via `devtools`, alongside SHA-256-pinned offline Blood CLIs `uq`, `bgrep`, `bfd`, `bjq`, `bdu` installed side-by-side), and `systemd/` units (`free-router-*` and `ai-config-sync.{service,timer}`); `--enable-systemd` reloads `systemd --user` and enables/starts all installed timers. Downloaded devtool release archives are extracted with strict path/symlink validation, verified against published SHA-256 digests when available (failing on mismatch), and `mold` is swapped atomically with rollback. It also automatically installs [CodeGraph](https://github.com/colbymchenry/codegraph) (100% local SQLite code graph, telemetry disabled, `.codegraph/` added to global Git ignore) and wires it into Antigravity & OpenCode; agents then auto-index any medium/large Git repo (50–5,000 tracked files) on first use without touching `git status`.
+`apply-config.py` merges template values into your existing configs using atomic writes (`0600` from creation on secret files) and refuses to overwrite malformed local JSON. It installs `bin/{bg-build,bench-run,blood-browser,ai-config-sync,ai-config-verify,ai-config-update-devtools}`, `rtk` config (`--only rtk` or via `devtools`, alongside SHA-256-pinned offline Blood CLIs `uq`, `bgrep`, `bfd`, `bjq`, `bdu` installed side-by-side), and `systemd/` units (`free-router-*`, `ai-config-sync.{service,timer}`, and `ai-config-devtools-update.{service,timer}`); `--enable-systemd` reloads `systemd --user` and enables/starts all installed timers. Use `--upgrade-devtools` for atomic pinned upgrades with `.prev` backups. Downloaded devtool release archives are extracted with strict path/symlink validation, verified against published SHA-256 digests when available (failing on mismatch), and `mold` is swapped atomically with rollback. It also automatically installs [CodeGraph](https://github.com/colbymchenry/codegraph) (100% local SQLite code graph, telemetry disabled, `.codegraph/` added to global Git ignore) and wires it into Antigravity & OpenCode; agents then auto-index any medium/large Git repo (50–5,000 tracked files) on first use without touching `git status`. The daily `ai-config-devtools-update` timer runs `ai-config-update-devtools --sync-pins --notify`, which re-verifies upstream SHA-256 digests, smoke-tests each staged binary before an atomic live swap (`.prev` backup + `--rollback`), raises flag-drift/adaptation alerts, and auto-bumps the pins in `scripts/apply-config.py` only after the offline test suite passes.
 
 Note: the local Antigravity MCP UI plugin `free-router-dashboard` is mirrored in `antigravity/plugins/free-router-dashboard/` and deployed to `~/.gemini/config/plugins/free-router-dashboard/` by `apply-config.py` (`antigravity/plugins.json` tracks external public plugin remotes such as `antigravity-quota-guard`).
 

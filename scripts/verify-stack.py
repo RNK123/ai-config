@@ -679,6 +679,38 @@ def check_cross_layer() -> CheckResult:
                                     errors.append(
                                         f"timer OnCalendar stagger <15m: free-router-bench vs {tname} (diff={diff}m)"
                                     )
+    devtools_timer_path = REPO_DIR / "systemd/ai-config-devtools-update.timer"
+    if not devtools_timer_path.is_file():
+        errors.append("ai-config-devtools-update.timer missing")
+    else:
+        devtools_text = _read_text(devtools_timer_path)
+        dt_cal = re.search(r"^\s*OnCalendar\s*=\s*(.+)$", devtools_text, re.M)
+        if not dt_cal:
+            errors.append("ai-config-devtools-update.timer OnCalendar missing/unparseable")
+        else:
+            dt_time_match = re.search(r"(\d{2}):(\d{2})(?::\d{2})?\s*$", dt_cal.group(1))
+            if not dt_time_match:
+                errors.append(f"ai-config-devtools-update.timer OnCalendar time unparseable: {dt_cal.group(1).strip()}")
+            else:
+                devtools_min = int(dt_time_match.group(1)) * 60 + int(dt_time_match.group(2))
+                for tname, tpath in (
+                    ("free-router-sync", REPO_DIR / "free-router/systemd/free-router-sync.timer"),
+                    ("ai-config-sync", REPO_DIR / "systemd/ai-config-sync.timer"),
+                    ("free-router-bench", REPO_DIR / "free-router/systemd/free-router-bench.timer"),
+                ):
+                    if not tpath.is_file():
+                        continue
+                    om = re.search(r"^\s*OnCalendar\s*=.*?([0-9,]+):(\d{2})(?::\d{2})?\s*$", _read_text(tpath), re.M)
+                    if om:
+                        target_m = int(om.group(2))
+                        for h_str in om.group(1).split(","):
+                            if h_str.isdigit():
+                                other_min = int(h_str) * 60 + target_m
+                                diff = min(abs(devtools_min - other_min), 1440 - abs(devtools_min - other_min))
+                                if diff < 15:
+                                    errors.append(
+                                        f"timer OnCalendar stagger <15m: ai-config-devtools-update vs {tname} (diff={diff}m)"
+                                    )
     # opencode template agents vs routes.ts BUILTIN_AGENT_DEFAULTS
     tmpl_raw = req("opencode/opencode.json.template")
     routes = req("opencode/plugins/subagent-model-guard/routes.ts")
@@ -796,14 +828,14 @@ def check_parity() -> CheckResult:
     else:
         problems.append("missing repo dir: opencode/plugins")
 
-    for tool in ("bg-build", "bench-run", "blood-browser", "ai-config-sync", "ai-config-verify"):
+    for tool in ("bg-build", "bench-run", "blood-browser", "ai-config-sync", "ai-config-verify", "ai-config-update-devtools"):
         src = REPO_DIR / "bin" / tool
         if not src.is_file():
             problems.append(f"missing repo bin: bin/{tool}")
         else:
             compare_verbatim(src, HOME / ".local/bin" / tool, exec_bit=True)
 
-    for src_dir_rel, pattern in (("free-router/systemd", "free-router-*"), ("systemd", "ai-config-sync.*")):
+    for src_dir_rel, pattern in (("free-router/systemd", "free-router-*"), ("systemd", "ai-config-*")):
         sdir = REPO_DIR / src_dir_rel
         if not sdir.is_dir():
             problems.append(f"missing repo dir: {src_dir_rel}")
@@ -986,6 +1018,7 @@ def check_security_and_timers() -> CheckResult:
         "free-router-bench.timer",
         "free-router-onboard.path",
         "ai-config-sync.timer",
+        "ai-config-devtools-update.timer",
     )
     timer_note = "timers skipped (no systemd user bus)"
     systemctl = shutil.which("systemctl")
@@ -1029,7 +1062,20 @@ def check_security_and_timers() -> CheckResult:
 
     if errors:
         return _fail(name, errors)
-    return _pass(name, f"{checked_files} sensitive live file(s) 0600-safe; {timer_note}")
+    detail = f"{checked_files} sensitive live file(s) 0600-safe; {timer_note}"
+    state_file = HOME / ".local" / "state" / "ai-config" / "devtools-state.json"
+    if state_file.is_file():
+        try:
+            data = json.loads(_read_text(state_file))
+        except Exception:
+            data = None
+        if isinstance(data, dict):
+            alerts = data.get("alerts")
+            if isinstance(alerts, list):
+                unread = sum(1 for a in alerts if isinstance(a, dict) and not a.get("acked"))
+                if unread > 0:
+                    detail += f"; {unread} devtools adaptation alert(s)"
+    return _pass(name, detail)
 
 
 # ---------------------------------------------------------------------------

@@ -719,7 +719,7 @@ def _verify_sha256(archive: Path, expected: str) -> str:
     return actual
 
 
-def _atomic_replace_dir(src_dir: Path, dst_dir: Path) -> None:
+def _atomic_replace_dir(src_dir: Path, dst_dir: Path, *, keep_prev: bool = False) -> None:
     """Atomically install src_dir at dst_dir via sibling staging + os.replace with rollback."""
     import uuid
 
@@ -740,7 +740,19 @@ def _atomic_replace_dir(src_dir: Path, dst_dir: Path) -> None:
                 os.replace(backup, dst_dir)
             raise
         if moved_old:
-            if backup.is_dir() and not backup.is_symlink():
+            if keep_prev:
+                prev = dst_dir.with_name(f"{dst_dir.name}.prev")
+                old_prev: Path | None = None
+                if prev.exists() or prev.is_symlink():
+                    old_prev = dst_dir.parent / f".{dst_dir.name}.prev_old.{os.getpid()}.{token}"
+                    os.replace(prev, old_prev)
+                os.replace(backup, prev)
+                if old_prev is not None:
+                    if old_prev.is_dir() and not old_prev.is_symlink():
+                        shutil.rmtree(old_prev, ignore_errors=True)
+                    else:
+                        old_prev.unlink(missing_ok=True)
+            elif backup.is_dir() and not backup.is_symlink():
                 shutil.rmtree(backup, ignore_errors=True)
             else:
                 backup.unlink(missing_ok=True)
@@ -770,13 +782,13 @@ def _atomic_symlink(target: Path, link: Path) -> None:
                 pass
 
 
-def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
+def _install_release_tool(name: str, url: str, kind: str, tr: Tracker, *, upgrade: bool = False) -> None:
     libexec_target = HOME / ".local/libexec" / name / name
     if kind == "gzip-libexec":
         existing = str(libexec_target) if (libexec_target.is_file() and os.access(libexec_target, os.X_OK)) else None
     else:
         existing = _find_tool(name)
-    if existing:
+    if existing and not upgrade:
         print(f"{tr.prefix}[UNCHANGED] {name} ({existing})")
         tr.unchanged += 1
         return
@@ -785,8 +797,12 @@ def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
         return
     if tr.dry_run:
         dst_preview = libexec_target if kind == "gzip-libexec" else (HOME / ".local/bin" / name)
-        print(f"{tr.prefix}[INSTALL] {name} -> {dst_preview}")
-        tr.created += 1
+        action = "UPGRADE" if (existing and upgrade) else "INSTALL"
+        print(f"{tr.prefix}[{action}] {name} -> {dst_preview}")
+        if existing and upgrade:
+            tr.updated += 1
+        else:
+            tr.created += 1
         return
 
     import gzip
@@ -797,7 +813,8 @@ def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
 
     bin_dir = HOME / ".local/bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    print(f"[INSTALL] Downloading {name} from {url} ...")
+    action = "UPGRADE" if (existing and upgrade) else "INSTALL"
+    print(f"[{action}] Downloading {name} from {url} ...")
     try:
         expected_sha = _fetch_release_sha256(name, url)
         with tempfile.TemporaryDirectory() as tmp:
@@ -826,6 +843,8 @@ def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
                 raw_bin = extract_dir / name
                 with gzip.open(archive, "rb") as gz, raw_bin.open("wb") as out:
                     shutil.copyfileobj(gz, out)
+                if upgrade and libexec_target.is_file() and not libexec_target.is_symlink():
+                    copy_file_preserve(libexec_target, libexec_target.with_name(f"{libexec_target.name}.prev"), executable=True)
                 copy_file_preserve(raw_bin, libexec_target, executable=True)
             elif kind == "zip":
                 with zipfile.ZipFile(archive) as zf:
@@ -841,20 +860,26 @@ def _install_release_tool(name: str, url: str, kind: str, tr: Tracker) -> None:
                 if not roots:
                     raise RuntimeError("unexpected mold archive layout")
                 opt_mold = HOME / ".local/opt/mold"
-                _atomic_replace_dir(roots[0], opt_mold)
+                _atomic_replace_dir(roots[0], opt_mold, keep_prev=upgrade)
                 for link_name in ("mold", "ld.mold"):
                     _atomic_symlink(opt_mold / "bin" / link_name, bin_dir / link_name)
             else:
                 matches = [p for p in extract_dir.rglob(name) if p.is_file()]
                 if not matches:
                     raise RuntimeError(f"binary '{name}' not found in archive")
-                copy_file_preserve(matches[0], bin_dir / name, executable=True)
-        tr.created += 1
+                dst_bin = bin_dir / name
+                if upgrade and dst_bin.is_file() and not dst_bin.is_symlink():
+                    copy_file_preserve(dst_bin, bin_dir / f"{name}.prev", executable=True)
+                copy_file_preserve(matches[0], dst_bin, executable=True)
+        if existing and upgrade:
+            tr.updated += 1
+        else:
+            tr.created += 1
     except Exception as exc:
         tr.record_error(f"{name} install failed: {exc}")
 
 
-def apply_rtk(tr: Tracker) -> None:
+def apply_rtk(tr: Tracker, *, upgrade: bool = False) -> None:
     """Install lean RTK config and rtk binary."""
     rtk_cfg_src = REPO_DIR / "rtk" / "config.toml"
     if rtk_cfg_src.is_file():
@@ -863,18 +888,18 @@ def apply_rtk(tr: Tracker) -> None:
 
     rtk_entry = DEVTOOL_RELEASES.get("rtk")
     if rtk_entry:
-        _install_release_tool("rtk", rtk_entry[0], rtk_entry[1], tr)
+        _install_release_tool("rtk", rtk_entry[0], rtk_entry[1], tr, upgrade=upgrade)
 
 
-def apply_devtools(tr: Tracker, *, include_rtk: bool = True) -> None:
+def apply_devtools(tr: Tracker, *, include_rtk: bool = True, upgrade: bool = False) -> None:
     """Install lean RTK config and user-space CLI optimizers (rtk, ast-grep, sccache, mold, blood-browser, uq, bgrep, bfd, bjq, bdu)."""
     if include_rtk:
-        apply_rtk(tr)
+        apply_rtk(tr, upgrade=upgrade)
 
     for name, (url, kind) in DEVTOOL_RELEASES.items():
         if name == "rtk":
             continue
-        _install_release_tool(name, url, kind, tr)
+        _install_release_tool(name, url, kind, tr, upgrade=upgrade)
 
 
 # ---------------------------------------------------------------------------
@@ -1551,7 +1576,14 @@ def apply_dsh(tr: Tracker) -> None:
 def apply_bin(tr: Tracker) -> None:
     src_dir = REPO_DIR / "bin"
     dst_dir = HOME / ".local/bin"
-    for name in ("bg-build", "bench-run", "blood-browser", "ai-config-sync", "ai-config-verify"):
+    for name in (
+        "bg-build",
+        "bench-run",
+        "blood-browser",
+        "ai-config-sync",
+        "ai-config-verify",
+        "ai-config-update-devtools",
+    ):
         src = src_dir / name
         if src.is_file() and not src.is_symlink():
             tr.copy(src, dst_dir / name, executable=True)
@@ -1567,7 +1599,7 @@ def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
     installed_activators: list[str] = []
     sources = (
         (REPO_DIR / "free-router" / "systemd", "free-router-*"),
-        (REPO_DIR / "systemd", "ai-config-sync.*"),
+        (REPO_DIR / "systemd", "ai-config-*"),
     )
     for src_dir, pattern in sources:
         if not src_dir.is_dir():
@@ -1679,6 +1711,11 @@ def main() -> int:
         action="store_true",
         help="Allow unverified remote installers (CodeGraph install.sh) and release archives lacking a published SHA-256.",
     )
+    parser.add_argument(
+        "--upgrade-devtools",
+        action="store_true",
+        help="Upgrade already-installed devtools to pinned releases (atomic swap with .prev backup).",
+    )
     args = parser.parse_args()
 
     components = parse_components(args.only)
@@ -1695,9 +1732,9 @@ def main() -> int:
             if comp == "codegraph":
                 apply_codegraph(tr)
             elif comp == "rtk":
-                apply_rtk(tr)
+                apply_rtk(tr, upgrade=args.upgrade_devtools)
             elif comp == "devtools":
-                apply_devtools(tr, include_rtk=not rtk_already)
+                apply_devtools(tr, include_rtk=not rtk_already, upgrade=args.upgrade_devtools)
             elif comp == "git-hooks":
                 apply_git_hooks(tr)
             elif comp == "antigravity":
