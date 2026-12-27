@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -185,28 +186,46 @@ def check_unit_tests(skip: bool) -> CheckResult:
     if not tests_dir.is_dir():
         return _fail(name, [f"missing tests directory: {tests_dir}"])
     test_env = _sanitized_test_env()
-    try:
-        r = _run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
-                 cwd=REPO_DIR, timeout=PY_UNIT_TEST_TIMEOUT_S, env=test_env)
-        if r.returncode != 0:
-            errors.append(f"python unittest rc={r.returncode}: {_tail(r.stderr or r.stdout)}")
-    except subprocess.TimeoutExpired:
-        errors.append("python unittest timed out")
-    except OSError as exc:
-        errors.append(f"python unittest failed to run: {exc}")
     node_tests = sorted(tests_dir.glob("test_*.mjs"))
-    if not node_tests:
-        errors.append("no node tests found: tests/test_*.mjs is empty")
-    else:
+
+    def _python_unit_errors() -> list[str]:
+        py_errors: list[str] = []
+        try:
+            r = _run([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py"],
+                     cwd=REPO_DIR, timeout=PY_UNIT_TEST_TIMEOUT_S, env=test_env)
+            if r.returncode != 0:
+                py_errors.append(f"python unittest rc={r.returncode}: {_tail(r.stderr or r.stdout)}")
+        except subprocess.TimeoutExpired:
+            py_errors.append("python unittest timed out")
+        except OSError as exc:
+            py_errors.append(f"python unittest failed to run: {exc}")
+        return py_errors
+
+    def _node_unit_errors() -> list[str]:
+        node_errors: list[str] = []
+        if not node_tests:
+            node_errors.append("no node tests found: tests/test_*.mjs is empty")
+            return node_errors
         try:
             r = _run(["node", "--test", *[str(p) for p in node_tests]],
                      cwd=REPO_DIR, timeout=NODE_UNIT_TEST_TIMEOUT_S, env=test_env)
             if r.returncode != 0:
-                errors.append(f"node --test rc={r.returncode}: {_tail(r.stderr or r.stdout)}")
+                node_errors.append(f"node --test rc={r.returncode}: {_tail(r.stderr or r.stdout)}")
         except subprocess.TimeoutExpired:
-            errors.append("node --test timed out")
+            node_errors.append("node --test timed out")
         except OSError as exc:
-            errors.append(f"node --test failed to run: {exc}")
+            node_errors.append(f"node --test failed to run: {exc}")
+        return node_errors
+
+    if node_tests:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            py_fut = pool.submit(_python_unit_errors)
+            node_fut = pool.submit(_node_unit_errors)
+            errors.extend(py_fut.result())
+            errors.extend(node_fut.result())
+    else:
+        errors.extend(_python_unit_errors())
+        errors.extend(_node_unit_errors())
     return _fail(name, errors) if errors else _pass(name, "python unittest + node --test passed")
 
 
@@ -1222,18 +1241,29 @@ def main(argv: list[str] | None = None) -> int:
         else check_live_config(policy, quota)
     )
 
-    checks: list[CheckResult] = [
-        check_unit_tests(args.skip_tests),
-        check_dashboard(),
-        live_cfg_res,
-        check_cross_layer(),
-        check_parity(),
-        check_mcp_schema_parity(),
-        check_cli_smoke(),
-        check_security_and_timers(),
-        check_leak_scan(),
-        check_live_ping(args.live_ping, policy),
-    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        fut_unit_tests = pool.submit(check_unit_tests, args.skip_tests)
+        fut_dashboard = pool.submit(check_dashboard)
+        fut_cross_layer = pool.submit(check_cross_layer)
+        fut_parity = pool.submit(check_parity)
+        fut_mcp_schema_parity = pool.submit(check_mcp_schema_parity)
+        fut_cli_smoke = pool.submit(check_cli_smoke)
+        fut_security_and_timers = pool.submit(check_security_and_timers)
+        fut_leak_scan = pool.submit(check_leak_scan)
+        fut_live_ping = pool.submit(check_live_ping, args.live_ping, policy)
+
+        checks: list[CheckResult] = [
+            fut_unit_tests.result(),
+            fut_dashboard.result(),
+            live_cfg_res,
+            fut_cross_layer.result(),
+            fut_parity.result(),
+            fut_mcp_schema_parity.result(),
+            fut_cli_smoke.result(),
+            fut_security_and_timers.result(),
+            fut_leak_scan.result(),
+            fut_live_ping.result(),
+        ]
 
     passed = sum(1 for c in checks if c.status == "PASS")
     failed = sum(1 for c in checks if c.status == "FAIL")

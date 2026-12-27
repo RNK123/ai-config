@@ -18,5 +18,5 @@ for dir in "$git_dir" "$git_common_dir"; do
 done
 
 helper="$(dirname "$self_path")/codegraph-auto-sync.sh"
-[[ -x "$helper" ]] && "$helper" || true
+[[ -x "$helper" ]] && CODEGRAPH_SYNC_GIT_DIR="$git_dir" "$helper" || true
 exit 0

@@ -295,11 +295,43 @@ def copy_file_preserve(src: Path, dst: Path, *, executable: bool = False) -> Non
                 pass
 
 
+def _is_regular_non_symlink(path: Path) -> bool:
+    """Return True only for an existing regular file that is not a symlink."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _chmod_nofollow(path: Path, mode: int) -> None:
+    """Change file mode without following symlinks."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
 def files_identical(a: Path, b: Path) -> bool:
-    if a.is_symlink() or b.is_symlink() or not a.is_file() or not b.is_file():
+    try:
+        st_a = os.lstat(a)
+        st_b = os.lstat(b)
+    except OSError:
+        return False
+    if not (stat.S_ISREG(st_a.st_mode) and stat.S_ISREG(st_b.st_mode)):
+        return False
+    if st_a.st_size != st_b.st_size:
         return False
     try:
-        return a.read_bytes() == b.read_bytes()
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                ca = fa.read(65536)
+                cb = fb.read(65536)
+                if ca != cb:
+                    return False
+                if not ca:
+                    return True
     except OSError:
         return False
 
@@ -389,7 +421,7 @@ class Tracker:
         if path.is_symlink():
             self.record_error(f"refusing to write through symlink: {path}")
             return
-        exists = path.is_file()
+        exists = _is_regular_non_symlink(path)
         target_mode = mode if mode is not None else (0o755 if executable else 0o644)
         if exists:
             current = read_text_safe(path)
@@ -405,7 +437,7 @@ class Tracker:
                     print(f"{self.prefix}[CHMOD] {path} ({oct(actual_mode)} -> {oct(target_mode)})")
                     self.updated += 1
                     if not self.dry_run:
-                        path.chmod(target_mode)
+                        _chmod_nofollow(path, target_mode)
                     return
                 self._record("unchanged", path)
                 return
@@ -423,7 +455,7 @@ class Tracker:
         if not src.is_file():
             print(f"{self.prefix}[WARN] source not found: {src}", file=sys.stderr)
             return
-        if dst.is_file() and files_identical(src, dst):
+        if _is_regular_non_symlink(dst) and files_identical(src, dst):
             try:
                 expected_mode = 0o755 if executable else stat.S_IMODE(src.stat().st_mode)
                 actual_mode = stat.S_IMODE(dst.stat().st_mode)
@@ -433,7 +465,7 @@ class Tracker:
                 print(f"{self.prefix}[CHMOD] {dst} ({oct(actual_mode)} -> {oct(expected_mode)})")
                 self.updated += 1
                 if not self.dry_run:
-                    dst.chmod(expected_mode)
+                    _chmod_nofollow(dst, expected_mode)
                 return
             self._record("unchanged", dst)
             return
@@ -1033,7 +1065,7 @@ def apply_antigravity(tr: Tracker) -> None:
     # mcp_config.free-router.json -> merge into mcp_config.json
     src = src_dir / "mcp_config.free-router.json"
     dst = dst_dir / "mcp_config.json"
-    if src.is_file():
+    if _is_regular_non_symlink(src):
         try:
             template = json.loads(read_text_safe(src) or "{}")
         except json.JSONDecodeError:
@@ -1047,24 +1079,18 @@ def apply_antigravity(tr: Tracker) -> None:
 
         # Load existing local mcp_config.json — NEVER wipe secrets on malformed JSON
         existing: dict[str, Any] = {}
-        if dst.is_file():
+        if _is_regular_non_symlink(dst):
             raw_existing = read_text_safe(dst)
             if raw_existing is None:
-                print(f"{tr.prefix}[ERROR] failed to read {dst}; refusing to overwrite.", file=sys.stderr)
+                tr.record_error(f"failed to read {dst}; refusing to overwrite.")
                 return
             try:
                 parsed = json.loads(raw_existing)
             except json.JSONDecodeError as exc:
-                print(
-                    f"{tr.prefix}[ERROR] malformed JSON in {dst} ({exc}); refusing to overwrite.",
-                    file=sys.stderr,
-                )
+                tr.record_error(f"malformed JSON in {dst} ({exc}); refusing to overwrite.")
                 return
             if not isinstance(parsed, dict):
-                print(
-                    f"{tr.prefix}[ERROR] expected JSON object in {dst}; refusing to overwrite.",
-                    file=sys.stderr,
-                )
+                tr.record_error(f"expected JSON object in {dst}; refusing to overwrite.")
                 return
             existing = parsed
 
@@ -1074,10 +1100,7 @@ def apply_antigravity(tr: Tracker) -> None:
         elif isinstance(raw_servers, dict):
             existing_servers = raw_servers
         else:
-            print(
-                f"{tr.prefix}[ERROR] expected 'mcpServers' object in {dst}; refusing to overwrite.",
-                file=sys.stderr,
-            )
+            tr.record_error(f"expected 'mcpServers' object in {dst}; refusing to overwrite.")
             return
 
         cg_bin = find_codegraph_bin()
@@ -1132,7 +1155,7 @@ _DYNAMIC_ENV_CHAIN_KEYS: frozenset[str] = frozenset({
 })
 
 
-def apply_free_router(tr: Tracker, *, force_templates: bool = False) -> None:
+def apply_free_router(tr: Tracker, *, force_templates: bool = False, discovered_keys: dict[str, str] | None = None) -> None:
     src_dir = REPO_DIR / "free-router"
     dst_dir = HOME / ".gemini/config/free-router"
 
@@ -1152,7 +1175,8 @@ def apply_free_router(tr: Tracker, *, force_templates: bool = False) -> None:
         tr.copy(fr_bin, HOME / ".local/bin/free-router", executable=True)
 
     # Merge env template (with automatic local key discovery across OpenCode / dsh / BYOK / env)
-    discovered_keys = discover_local_api_keys()
+    if discovered_keys is None:
+        discovered_keys = discover_local_api_keys()
     template_path = src_dir / "free-router.env.template"
     env_dst = HOME / ".gemini/config/free-router.env"
     if template_path.is_file():
@@ -1372,7 +1396,7 @@ def _merge_opencode_plugins(
     return merged
 
 
-def apply_opencode(tr: Tracker, *, force_templates: bool = False) -> None:
+def apply_opencode(tr: Tracker, *, force_templates: bool = False, discovered_keys: dict[str, str] | None = None) -> None:
     src_dir = REPO_DIR / "opencode"
     dst_dir = HOME / ".config/opencode"
 
@@ -1409,7 +1433,7 @@ def apply_opencode(tr: Tracker, *, force_templates: bool = False) -> None:
                         template.pop("mcp", None)
 
             local: dict[str, Any] | None = {}
-            if dst_json.is_file():
+            if _is_regular_non_symlink(dst_json):
                 raw_local = read_text_safe(dst_json)
                 if raw_local is None:
                     tr.record_error(f"failed to read {dst_json}; refusing to overwrite.")
@@ -1428,7 +1452,8 @@ def apply_opencode(tr: Tracker, *, force_templates: bool = False) -> None:
                             local = None
 
             if local is not None:
-                merged = _merge_dict(template, local, tr, discovered_keys=discover_local_api_keys())
+                keys = discovered_keys if discovered_keys is not None else discover_local_api_keys()
+                merged = _merge_dict(template, local, tr, discovered_keys=keys)
                 local_newer = (
                     dst_json.is_file()
                     and dst_json.stat().st_mtime > template_path.stat().st_mtime
@@ -1609,7 +1634,7 @@ def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
         if not src_dir.is_dir():
             continue
         for unit in sorted(src_dir.glob(pattern)):
-            if unit.suffix in (".service", ".timer", ".path") and unit.is_file() and not unit.is_symlink():
+            if unit.suffix in (".service", ".timer", ".path") and _is_regular_non_symlink(unit):
                 # Preserve %h systemd specifier; expand $HOME if present
                 raw = read_text_safe(unit)
                 if raw is None:
@@ -1731,6 +1756,9 @@ def main() -> int:
     )
 
     rtk_already = "rtk" in components
+    discovered_keys: dict[str, str] | None = None
+    if "free-router" in components or "opencode" in components:
+        discovered_keys = discover_local_api_keys()
     with _maintenance_lock_cm(args.dry_run):
         for comp in components:
             if comp == "codegraph":
@@ -1744,9 +1772,9 @@ def main() -> int:
             elif comp == "antigravity":
                 apply_antigravity(tr)
             elif comp == "free-router":
-                apply_free_router(tr, force_templates=args.force_templates)
+                apply_free_router(tr, force_templates=args.force_templates, discovered_keys=discovered_keys)
             elif comp == "opencode":
-                apply_opencode(tr, force_templates=args.force_templates)
+                apply_opencode(tr, force_templates=args.force_templates, discovered_keys=discovered_keys)
             elif comp == "dsh":
                 apply_dsh(tr)
             elif comp == "bin":
@@ -1763,8 +1791,8 @@ def main() -> int:
                 ac = ds_autoconfig.run_autoconfig(
                     home=HOME,
                     dry_run=tr.dry_run,
-                    probe_live=not args.no_probe,
-                    probe_local=not args.no_probe,
+                    probe_live=(not args.no_probe and not tr.dry_run),
+                    probe_local=(not args.no_probe and not tr.dry_run),
                     include_paid_fallback=args.include_paid_fallback,
                 )
                 provs = ac.get("discovered_providers") or {}

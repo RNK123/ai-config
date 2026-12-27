@@ -20,6 +20,6 @@ done
 # Only sync on branch checkout ($3 == 1), skip single-file checkout ($3 == 0).
 if [[ "${3:-1}" == "1" ]]; then
     helper="$(dirname "$self_path")/codegraph-auto-sync.sh"
-    [[ -x "$helper" ]] && "$helper" || true
+    [[ -x "$helper" ]] && CODEGRAPH_SYNC_GIT_DIR="$git_dir" "$helper" || true
 fi
 exit 0

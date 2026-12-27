@@ -31,6 +31,7 @@ import urllib.error
 import urllib.request
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +42,7 @@ STATE_FILE = STATE_DIR / "devtools-state.json"
 ADAPT_MD = STATE_DIR / "devtools-adaptations.md"
 APPLY_CONFIG_PATH = REPO_DIR / "scripts/apply-config.py"
 USER_AGENT = "ai-config-update-devtools/1.0"
+MAX_HTTP_BYTES = 5 * 1024 * 1024
 
 WATCHED_REPOS: tuple[str, ...] = ("anomalyco/blood",)
 
@@ -297,20 +299,28 @@ def _http_headers(*, github: bool = False) -> dict[str, str]:
     return headers
 
 
-def _http_json(url: str, *, github: bool = False, timeout: int = 25) -> dict[str, Any]:
+def _read_bounded(resp: Any, max_bytes: int, url: str) -> bytes:
+    """Read at most max_bytes+1 bytes and fail closed on oversized responses."""
+    raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise RuntimeError(f"response from {url} exceeds max size ({max_bytes} bytes)")
+    return raw
+
+
+def _http_json(url: str, *, github: bool = False, timeout: int = 25, max_bytes: int = MAX_HTTP_BYTES) -> dict[str, Any]:
     req = urllib.request.Request(url, headers=_http_headers(github=github))
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8")
+        raw = _read_bounded(resp, max_bytes, url).decode("utf-8")
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise RuntimeError(f"unexpected JSON payload from {url}")
     return data
 
 
-def _http_text(url: str, *, github: bool = False, timeout: int = 25) -> str:
+def _http_text(url: str, *, github: bool = False, timeout: int = 25, max_bytes: int = MAX_HTTP_BYTES) -> str:
     req = urllib.request.Request(url, headers=_http_headers(github=github))
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        return _read_bounded(resp, max_bytes, url).decode("utf-8", errors="replace")
 
 
 def _download_file(url: str, dest: Path, *, timeout: int = 120) -> None:
@@ -1255,6 +1265,7 @@ def update_tool(
     pins: dict[str, dict[str, str]],
     *,
     check_only: bool = False,
+    prefetched_latest: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check and (unless check_only) stage, smoke-test, and atomically install one tool."""
     kind = spec["kind"]
@@ -1262,10 +1273,13 @@ def update_tool(
     bin_exists = bin_path.is_file() and os.access(bin_path, os.X_OK)
     old_entry = dict((state.get("tools") or {}).get(name) or {})
 
-    try:
-        latest = fetch_latest(name, spec)
-    except Exception as exc:
-        return {"tool": name, "status": "fetch_error", "error": str(exc)}
+    if prefetched_latest is not None:
+        latest = prefetched_latest
+    else:
+        try:
+            latest = fetch_latest(name, spec)
+        except Exception as exc:
+            return {"tool": name, "status": "fetch_error", "error": str(exc)}
 
     latest_sha = latest["sha256"]
     latest_ver = latest["version"]
@@ -1290,7 +1304,10 @@ def update_tool(
             needs_update = True
 
     if is_baseline:
-        flags = capture_cli_flags(name, bin_path)
+        if old_entry.get("sha256", "").lower() == latest_sha and old_entry.get("flags"):
+            flags = list(old_entry["flags"])
+        else:
+            flags = capture_cli_flags(name, bin_path)
         state.setdefault("tools", {})[name] = {
             "version": latest_ver,
             "sha256": latest_sha,
@@ -1503,8 +1520,30 @@ def main(argv: list[str] | None = None) -> int:
     pin_updates: dict[str, dict[str, Any]] = {}
     errors = 0
 
+    prefetched: dict[str, tuple[dict[str, Any] | None, str | None]] = {}
+    if len(selected) > 1:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {name: pool.submit(fetch_latest, name, TOOLS[name]) for name in selected}
+            for name, fut in futs.items():
+                try:
+                    prefetched[name] = (fut.result(), None)
+                except Exception as exc:
+                    prefetched[name] = (None, str(exc))
+
     for name in selected:
-        res = update_tool(name, TOOLS[name], state, pins, check_only=args.check_only)
+        if name in prefetched:
+            latest, err = prefetched[name]
+            if err is not None or latest is None:
+                res = {"tool": name, "status": "fetch_error", "error": err or "fetch failed"}
+                results.append(res)
+                errors += 1
+                continue
+            res = update_tool(
+                name, TOOLS[name], state, pins,
+                check_only=args.check_only, prefetched_latest=latest,
+            )
+        else:
+            res = update_tool(name, TOOLS[name], state, pins, check_only=args.check_only)
         results.append(res)
         st_code = res.get("status", "")
         if st_code in ("fetch_error", "install_error", "blocked_smoke_failed"):

@@ -5,7 +5,10 @@ set -u
 
 [[ "${CODEGRAPH_NO_AUTO_SYNC:-0}" == "1" ]] && exit 0
 
-repo_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+repo_root="${CODEGRAPH_SYNC_REPO_ROOT:-}"
+if [[ -z "$repo_root" ]]; then
+    repo_root="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+fi
 [[ -n "$repo_root" && -d "$repo_root/.codegraph" ]] || exit 0
 
 cg_bin=""
@@ -17,19 +20,29 @@ else
     exit 0
 fi
 
-git_dir="$(git rev-parse --git-dir 2>/dev/null || true)"
+git_dir="${CODEGRAPH_SYNC_GIT_DIR:-}"
+if [[ -z "$git_dir" ]]; then
+    git_dir="$(git rev-parse --git-dir 2>/dev/null || true)"
+fi
+sync_cmd=("$cg_bin" sync --quiet "$repo_root")
+if command -v ionice >/dev/null 2>&1; then
+    sync_cmd=(ionice -c 3 "${sync_cmd[@]}")
+fi
+if command -v nice >/dev/null 2>&1; then
+    sync_cmd=(nice -n 15 "${sync_cmd[@]}")
+fi
 lock_file="${git_dir:-$repo_root/.git}/.codegraph-auto-sync.lock"
 if command -v flock >/dev/null 2>&1; then
     (
         flock -n 9 || exit 0
-        "$cg_bin" sync --quiet "$repo_root" >/dev/null 2>&1 || true
+        "${sync_cmd[@]}" >/dev/null 2>&1 || true
     ) 9>"$lock_file" </dev/null >/dev/null 2>&1 &
 else
     lock_dir="${lock_file}.d"
     if mkdir "$lock_dir" 2>/dev/null; then
         (
             trap 'rmdir "$lock_dir" 2>/dev/null || true' EXIT
-            "$cg_bin" sync --quiet "$repo_root" >/dev/null 2>&1 || true
+            "${sync_cmd[@]}" >/dev/null 2>&1 || true
         ) </dev/null >/dev/null 2>&1 &
     fi
 fi

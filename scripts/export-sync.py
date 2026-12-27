@@ -51,6 +51,8 @@ ENV_SECRET_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 
+_SECRET_QUERY_PARAM_RE = re.compile(r"([?&](?:key|api_key|apikey|token|access_token|auth|secret|password|passwd|sig|signature)=)([^&#\s]+)", re.IGNORECASE)
+
 # High-confidence secret patterns that must NEVER appear in the public repo
 HARD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("OpenRouter key", re.compile(r"sk-or-v1-[A-Za-z0-9]{20,}")),
@@ -89,6 +91,89 @@ HARD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("Telegram bot token", re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b")),
     ("Basic-auth URL", re.compile(r"https?://[^/\s:@]+:[^/\s@]+@")),
 ]
+
+_HARD_SECRET_COMBINED_RE = re.compile("|".join(f"(?:{rx.pattern})" for _, rx in HARD_SECRET_REGEXES))
+
+# Exact literal-substring prefilters for HARD_SECRET_REGEXES.
+# Every tuple is an ANY-of necessary condition derived directly from the regex;
+# any regex label missing from this table is always executed unconditionally.
+_HARD_SECRET_PREFILTERS: dict[str, tuple[str, ...]] = {
+    "OpenRouter key": ("sk-or-v1-",),
+    "OpenCode API key": ("oc_sk_",),
+    "Anthropic key": ("sk-ant-",),
+    "OpenAI key": ("sk-",),
+    "Groq key": ("gsk_",),
+    "Inferaft API key": ("rl_",),
+    "xAI key": ("xai-",),
+    "Perplexity key": ("pplx-",),
+    "GitHub token": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"),
+    "GitLab token": ("glpat-",),
+    "npm token": ("npm_",),
+    "PyPI token": ("pypi-",),
+    "Google API key": ("AIza",),
+    "Google OAuth token": ("ya29.",),
+    "AWS access key": ("AKIA",),
+    "Slack token": ("xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"),
+    "Slack xoxe token": ("xoxe-",),
+    "NVIDIA NIM key": ("nvapi-",),
+    "Vercel AI key": ("vck_",),
+    "Google AQ key": ("AQ.",),
+    "Requesty key": ("rqsty-sk-",),
+    "Mistral key": ("mstrl_",),
+    "Ollama Cloud key": (".",),
+    "HuggingFace token": ("hf_",),
+    "Cerebras key": ("csk-",),
+    "JWT token": ("eyJ",),
+    "Unredacted DSH Go account ID": ("DSH_OPENCODE_GO_ACCOUNT_",),
+    "Private key block": ("PRIVATE KEY-----",),
+    "Bearer literal": ("Bearer",),
+    "Stripe key": ("_live_",),
+    "SendGrid key": ("SG.",),
+    "Slack webhook": ("hooks.slack.com/services/",),
+    "Discord webhook": ("/api/webhooks/",),
+    "Telegram bot token": (":",),
+    "Basic-auth URL": ("://",),
+}
+_HARD_SECRET_FAST_GUARDS: dict[str, re.Pattern[str]] = {
+    "Ollama Cloud key": re.compile(r"[0-9a-f]{32}\."),
+    "Telegram bot token": re.compile(r"\d{8,10}:[A-Za-z0-9_-]{35}"),
+}
+_HARD_SECRET_SPECS = tuple(
+    (label, regex, _HARD_SECRET_PREFILTERS.get(label), _HARD_SECRET_FAST_GUARDS.get(label))
+    for label, regex in HARD_SECRET_REGEXES
+)
+
+
+def _get_home_path_res() -> tuple[re.Pattern[str], re.Pattern[str] | None, re.Pattern[str] | None]:
+    """Return compiled regexes for HOME_STR, escaped_home, and /home/{HOME.name}."""
+    home_boundary = r"(?=[/\\\s\"'`,;:\)]|$)"
+    home_re = re.compile(rf"{re.escape(HOME_STR)}{home_boundary}")
+    escaped_home = HOME_STR.replace("/", r"\/")
+    esc_re = re.compile(rf"{re.escape(escaped_home)}{home_boundary}") if escaped_home != HOME_STR else None
+    home_name_re: re.Pattern[str] | None = None
+    if HOME_STR.startswith("/home/") and HOME.name:
+        home_name_re = re.compile(rf"/home/{re.escape(HOME.name)}{home_boundary}")
+    return home_re, esc_re, home_name_re
+
+
+_HOME_PATH_RES_CACHE: dict[tuple[str, str], tuple[re.Pattern[str], re.Pattern[str] | None, re.Pattern[str] | None]] = {}
+
+
+def _get_cached_home_path_res() -> tuple[re.Pattern[str], re.Pattern[str] | None, re.Pattern[str] | None]:
+    key = (HOME_STR, HOME.name)
+    res = _HOME_PATH_RES_CACHE.get(key)
+    if res is None:
+        res = _get_home_path_res()
+        _HOME_PATH_RES_CACHE[key] = res
+    return res
+
+
+def _compile_live_secrets_re(live_secrets: set[str]) -> re.Pattern[str] | None:
+    ordered = sorted((s for s in live_secrets if s), key=len, reverse=True)
+    if not ordered:
+        return None
+    return re.compile("|".join(re.escape(s) for s in ordered))
+
 
 DSH_ACCOUNT_RE = re.compile(r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}")
 YAML_KV_RE = re.compile(r'^(\s*(?:-\s*)?)(["\']?)([A-Za-z0-9_.-]+)\2(\s*:\s*)(.+)$')
@@ -143,7 +228,8 @@ def normalize_home(text: str) -> str:
 
 def strip_url_credentials(url: str) -> str:
     """Strip embedded user[:pass]@ credentials from scheme:// URLs."""
-    return re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+@)", r"\1", url)
+    stripped = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/@\s]+@)", r"\1", url)
+    return _SECRET_QUERY_PARAM_RE.sub(r"\1REDACTED", stripped)
 
 
 def _is_yaml_literal_secret(raw_val: str) -> bool:
@@ -824,29 +910,36 @@ def _mask_self_regex_defs(rel: str, text: str) -> str:
     return "\n".join(out_lines)
 
 
-def scan_text(rel: str, text: str, live_secrets: set[str]) -> list[str]:
+def scan_text(rel: str, text: str, live_secrets: set[str], *, _live_re: re.Pattern[str] | None = None) -> list[str]:
     """Scan a single relative path + text content for secrets or personal home paths."""
     findings: list[str] = []
 
     # 1) Exact match against ANY live secret harvested from local machine
-    for secret in live_secrets:
-        if secret in text:
-            findings.append(f"{rel}: LIVE LOCAL SECRET MATCHED (len={len(secret)})")
+    # Direct C substring checks beat alternation regex backtracking for typical secret sets.
+    if live_secrets:
+        for secret in live_secrets:
+            if secret in text:
+                findings.append(f"{rel}: LIVE LOCAL SECRET MATCHED (len={len(secret)})")
 
     # 2) Personal home path check (NEVER exempted, including export-sync.py)
-    escaped_home = HOME_STR.replace("/", r"\/")
-    home_boundary = r"(?=[/\\\s\"'`,;:\)]|$)"
-    if re.search(rf"{re.escape(HOME_STR)}{home_boundary}", text) or (
-        escaped_home != HOME_STR and re.search(rf"{re.escape(escaped_home)}{home_boundary}", text)
-    ):
+    home_re, esc_re, home_name_re = _get_cached_home_path_res()
+    if HOME_STR in text and home_re.search(text):
         findings.append(f"{rel}: contains hardcoded personal path '{HOME_STR}'")
-    elif HOME_STR.startswith("/home/") and HOME.name:
-        if re.search(rf"/home/{re.escape(HOME.name)}{home_boundary}", text):
-            findings.append(f"{rel}: contains hardcoded personal path '/home/{HOME.name}'")
+    elif esc_re and HOME_STR.replace("/", r"\/") in text and esc_re.search(text):
+        findings.append(f"{rel}: contains hardcoded personal path '{HOME_STR}'")
+    elif home_name_re and f"/home/{HOME.name}" in text and home_name_re.search(text):
+        findings.append(f"{rel}: contains hardcoded personal path '/home/{HOME.name}'")
 
     # 3) High-confidence secret regexes (only regex-pattern literal lines in allowlisted file skipped)
+    # Exact C-level literal prefilters eliminate Python NFA \b backtracking on clean files.
     regex_text = _mask_self_regex_defs(rel, text)
-    for label, regex in HARD_SECRET_REGEXES:
+    for label, regex, lits, fast_guard in _HARD_SECRET_SPECS:
+        if lits is not None and not any(lit in regex_text for lit in lits):
+            continue
+        if fast_guard is not None and not fast_guard.search(regex_text):
+            continue
+        if label == "Basic-auth URL" and "@" not in regex_text:
+            continue
         if regex.search(regex_text):
             findings.append(f"{rel}: matched {label} regex")
 
@@ -869,32 +962,72 @@ def _is_git_ignored(rel: str) -> bool:
 def scan_plan_for_leaks(plan: dict[str, tuple[str, bool]], live_secrets: set[str]) -> list[str]:
     """Scan every in-memory export payload BEFORE writing anything to REPO_DIR."""
     findings: list[str] = []
+    live_re = _compile_live_secrets_re(live_secrets)
     for rel, (content, _) in sorted(plan.items()):
-        findings.extend(scan_text(rel, content, live_secrets))
+        findings.extend(scan_text(rel, content, live_secrets, _live_re=live_re))
     return findings
+
+
+def _git_ignored_set(rels: list[str]) -> set[str]:
+    """Run one subprocess to check ignore status."""
+    if not rels:
+        return set()
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_DIR), "check-ignore", "--stdin", "-z"],
+            input=("\0".join(rels) + "\0").encode("utf-8"),
+            capture_output=True,
+            text=False,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return {x for x in proc.stdout.decode("utf-8", errors="replace").split("\0") if x}
+    except OSError:
+        pass
+    return set()
 
 
 def scan_repo_for_leaks(live_secrets: set[str]) -> list[str]:
     """Scan every file in REPO_DIR for leaked secrets or personal home paths."""
     findings: list[str] = []
-    for path in sorted(REPO_DIR.rglob("*")):
-        rel_path = path.relative_to(REPO_DIR)
-        if any(part in SCAN_SKIP_DIRS for part in rel_path.parts):
-            continue
-        rel = rel_path.as_posix()
-        if path.is_symlink():
-            if not _is_git_ignored(rel):
-                findings.append(f"{rel}: unexpected symlink in repository (cannot leak-scan target)")
-            continue
-        if not path.is_file():
-            continue
-        try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            if not _is_git_ignored(rel):
-                findings.append(f"{rel}: unreadable/non-UTF-8/binary file ({exc})")
-            continue
-        findings.extend(scan_text(rel, text, live_secrets))
+    live_re = _compile_live_secrets_re(live_secrets)
+    queued_symlinks = []
+    queued_unreadable = []
+    
+    for root, dirnames, filenames in os.walk(REPO_DIR, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in SCAN_SKIP_DIRS)
+        filenames.sort()
+        
+        for d in list(dirnames):
+            full_d = os.path.join(root, d)
+            if os.path.islink(full_d):
+                queued_symlinks.append(os.path.relpath(full_d, REPO_DIR).replace(os.sep, "/"))
+                dirnames.remove(d)
+        
+        for f in filenames:
+            if f in SCAN_SKIP_DIRS:
+                continue
+            full_f = os.path.join(root, f)
+            rel = os.path.relpath(full_f, REPO_DIR).replace(os.sep, "/")
+            if os.path.islink(full_f):
+                queued_symlinks.append(rel)
+                continue
+            
+            try:
+                text = Path(full_f).read_text(encoding="utf-8")
+                findings.extend(scan_text(rel, text, live_secrets, _live_re=live_re))
+            except (OSError, UnicodeDecodeError) as exc:
+                queued_unreadable.append((rel, exc))
+                
+    queued = [(rel, "unexpected symlink in repository (cannot leak-scan target)") for rel in queued_symlinks]
+    queued.extend((rel, f"unreadable/non-UTF-8/binary file ({exc})") for rel, exc in queued_unreadable)
+    queued.sort(key=lambda item: item[0])
+    ignored = _git_ignored_set([rel for rel, _ in queued])
+    
+    for rel, msg in queued:
+        if rel not in ignored:
+            findings.append(f"{rel}: {msg}")
+            
     return findings
 
 
