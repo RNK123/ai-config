@@ -914,9 +914,9 @@ def _stamp_claim(state: dict[str, Any], label: str, prov: str, now: float, today
 
 MAX_GO_BURN_PROMOTED_ECO = 4
 MAX_GO_BURN_PROMOTED_PRO = 2
-GO_PROMOTE_ROLLING_CAP_PCT = 65.0
-GO_PROMOTE_NORMAL_ROLLING_CAP_PCT = 50.0
-GO_PROMOTE_NORMAL_SURPLUS_MARGIN_PCT = 5.0
+GO_PROMOTE_ROLLING_CAP_PCT = 75.0
+GO_PROMOTE_NORMAL_ROLLING_CAP_PCT = 65.0
+GO_PROMOTE_NORMAL_CATCHUP_SURPLUS_PCT = 4.0
 
 
 def _go_burn_promotion_rank(
@@ -927,12 +927,14 @@ def _go_burn_promotion_rank(
 ) -> tuple[int, str] | None:
     """Return (pacing_rank, tier) to dynamically promote a metered opencode-go model.
 
-    Strictly guarantees the monthly subscription lasts until reset:
+    Targets ~100% consumption by monthly/weekly reset with zero artificial leftover
+    reserve, while pacing smoothly so the subscription never runs dry early:
     - Never promotes Go heavy/reviewer or unknown tiers (eco/pro only).
     - Never promotes during peak multiplier hours (peak_multiplier > 1.0) or stale snapshots.
-    - Never promotes when rolling 5h >= 65% or monthly usage is ahead of linear pace.
-    - In `burn`/`burn_heavy`: promotes eco at rank -1 (pro at 0 in burn, -1 in burn_heavy).
-    - In `normal`: gently rotates eco at rank 0 only when >=5% behind BOTH monthly and weekly linear pace.
+    - Never promotes when rolling 5h >= 75%, any window >= 98%, or monthly usage is ahead of linear pace.
+    - In `burn`/`burn_heavy`: promotes eco at rank -1 (pro at 0 in burn, -1 in burn_heavy) all the way to 98%.
+    - In `normal`: tracks the linear monthly curve down to 0% deadband (eco at -1 & pro at 0 when >=4% behind,
+      eco at 0 whenever behind linear monthly pace and not ahead of weekly pace).
     """
     if provider_from_label(label) != "opencode-go" or quota_tracker.is_opencode_go_off_quota(label):
         return None
@@ -963,7 +965,7 @@ def _go_burn_promotion_rank(
     r_pct = float(rolling.get("percent") or 0.0)
     w_pct = float(weekly.get("percent") or 0.0)
     m_pct = float(monthly.get("percent") or 0.0)
-    if r_pct >= GO_PROMOTE_ROLLING_CAP_PCT:
+    if r_pct >= GO_PROMOTE_ROLLING_CAP_PCT or m_pct >= 98.0 or w_pct >= 98.0:
         return None
 
     m_h = monthly.get("hours_left")
@@ -982,23 +984,22 @@ def _go_burn_promotion_rank(
     if mode in ("burn", "burn_heavy") and int(pacing.get("rank", 0)) < 0:
         if m_elapsed is not None and m_pct > m_elapsed:
             return None
-        if m_pct >= 88.0 and (m_h is None or float(m_h) > 36.0):
-            return None
         if tier == "eco":
             return (-1, tier)
         return (-1 if mode == "burn_heavy" else 0, tier)
 
     if (
         mode == "normal"
-        and tier == "eco"
         and r_pct < GO_PROMOTE_NORMAL_ROLLING_CAP_PCT
         and m_elapsed is not None
-        and w_elapsed is not None
-        and m_pct < 85.0
-        and m_pct <= (m_elapsed - GO_PROMOTE_NORMAL_SURPLUS_MARGIN_PCT)
-        and w_pct <= (w_elapsed - GO_PROMOTE_NORMAL_SURPLUS_MARGIN_PCT)
+        and m_pct < m_elapsed
+        and (w_elapsed is None or w_pct <= w_elapsed)
     ):
-        return (0, tier)
+        m_surplus = m_elapsed - m_pct
+        if tier == "eco":
+            return (-1 if m_surplus >= GO_PROMOTE_NORMAL_CATCHUP_SURPLUS_PCT else 0, tier)
+        if tier == "pro" and m_surplus >= GO_PROMOTE_NORMAL_CATCHUP_SURPLUS_PCT:
+            return (0, tier)
     return None
 
 

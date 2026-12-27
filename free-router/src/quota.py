@@ -641,10 +641,10 @@ def compute_opencode_go_pacing(usage_payload: dict[str, Any], now: float) -> dic
         if r_pct >= common.GO_ROLLING_CONSERVE_PCT and (r_h is None or r_h > 1.0):
             mode = "conserve"
             reason = f"rolling 5h high ({r_pct:.0f}%, {r_h or '?'}h left)"
-        elif w_pct >= common.GO_WEEKLY_HARD_CONSERVE_PCT and (w_h is None or w_h > 24.0):
+        elif w_pct >= common.GO_WEEKLY_HARD_CONSERVE_PCT and (w_h is None or w_h > 12.0):
             mode = "conserve"
             reason = f"weekly high ({w_pct:.0f}%, {w_h or '?'}h left)"
-        elif m_pct >= common.GO_MONTHLY_HARD_CONSERVE_PCT and (m_h is None or m_h > 48.0):
+        elif m_pct >= common.GO_MONTHLY_HARD_CONSERVE_PCT and (m_h is None or m_h > 36.0):
             mode = "conserve"
             reason = f"monthly high ({m_pct:.0f}%, {m_h or '?'}h left)"
         elif monthly_pace_cap is not None and m_pct > monthly_pace_cap:
@@ -662,41 +662,63 @@ def compute_opencode_go_pacing(usage_payload: dict[str, Any], now: float) -> dic
                 f"{(w_h or 0.0) / 24.0:.1f}d left)"
             )
 
+    m_surplus = (m_elapsed_pct - m_pct) if m_elapsed_pct is not None else None
+    w_surplus = (w_elapsed_pct - w_pct) if w_elapsed_pct is not None else None
     on_monthly_budget = m_elapsed_pct is None or m_pct <= m_elapsed_pct
+    on_weekly_budget = w_elapsed_pct is None or w_pct <= w_elapsed_pct
 
     # 2. Deep surplus -> BURN_HEAVY (only when genuinely behind monthly linear pace)
-    if mode == "normal" and on_monthly_budget and r_pct < 60.0:
-        if m_h is not None and m_h <= 36.0 and m_rem >= 12.0:
+    if mode == "normal" and on_monthly_budget and r_pct < 65.0:
+        if m_h is not None and m_h <= 24.0 and m_rem >= 4.0:
             mode = "burn_heavy"
             unlock_reviewer = True
             unlock_heavy = True
             reason = f"monthly resets in {m_h:.1f}h with {m_rem:.0f}% left"
-        elif m_h is not None and m_h <= 72.0 and m_rem >= 35.0:
+        elif m_h is not None and m_h <= 48.0 and m_rem >= 8.0:
+            mode = "burn_heavy"
+            unlock_reviewer = True
+            unlock_heavy = True
+            reason = f"monthly resets in {m_h:.1f}h with {m_rem:.0f}% left"
+        elif m_h is not None and m_h <= 72.0 and m_rem >= 20.0:
             mode = "burn_heavy"
             unlock_reviewer = True
             unlock_heavy = True
             reason = f"monthly resets in {m_h:.1f}h with {m_rem:.0f}% surplus"
-        elif w_h is not None and w_h <= 12.0 and w_rem >= 20.0 and m_rem >= 15.0:
+        elif w_h is not None and w_h <= 12.0 and w_rem >= 12.0 and m_rem >= 4.0:
             mode = "burn_heavy"
             unlock_reviewer = True
             unlock_heavy = True
             reason = f"weekly resets in {w_h:.1f}h with {w_rem:.0f}% left"
 
-    # 3. Moderate surplus -> BURN (only when genuinely behind monthly linear pace)
+    # 3. Moderate surplus -> BURN (drain toward ~100% by reset without overshooting linear pace)
     if mode == "normal" and on_monthly_budget and r_pct < 75.0:
-        if m_h is not None and m_h <= 72.0 and m_rem >= 15.0:
+        if m_h is not None and m_h <= 72.0 and m_rem > 2.0:
             mode = "burn"
             unlock_reviewer = True
             reason = f"monthly resets in {m_h:.1f}h with {m_rem:.0f}% left"
-        elif m_h is not None and m_h <= 168.0 and m_rem >= 45.0:
+        elif m_h is not None and m_h <= 168.0 and m_surplus is not None and m_surplus >= 5.0:
             mode = "burn"
             unlock_reviewer = True
             reason = f"last week of cycle ({m_h:.0f}h left) with {m_rem:.0f}% remaining"
-        elif w_h is not None and w_h <= 24.0 and w_rem >= 20.0 and m_rem >= 10.0:
+        elif m_surplus is not None and m_surplus >= 8.0 and on_weekly_budget:
+            mode = "burn"
+            unlock_reviewer = True
+            reason = (
+                f"monthly pace behind ({m_pct:.0f}% used vs {m_elapsed_pct:.0f}% elapsed, "
+                f"{m_rem:.0f}% left)"
+            )
+        elif w_h is not None and w_h <= 24.0 and w_rem >= 10.0 and m_rem > 2.0:
             mode = "burn"
             unlock_reviewer = True
             reason = f"weekly resets in {w_h:.1f}h with {w_rem:.0f}% left"
-        elif r_h is not None and 0.0 < r_h <= 1.0 and r_rem >= 30.0 and w_pct < 75.0 and m_pct < 80.0:
+        elif w_h is not None and w_h <= 48.0 and w_surplus is not None and w_surplus >= 12.0 and m_rem >= 4.0:
+            mode = "burn"
+            unlock_reviewer = True
+            reason = (
+                f"weekly pace behind ({w_pct:.0f}% used vs {w_elapsed_pct:.0f}% elapsed, "
+                f"{w_h:.0f}h left)"
+            )
+        elif r_h is not None and 0.0 < r_h <= 1.0 and r_rem >= 25.0 and on_weekly_budget:
             mode = "burn"
             unlock_reviewer = True
             reason = f"rolling 5h resets in {r_h * 60:.0f}m with {r_rem:.0f}% left"
