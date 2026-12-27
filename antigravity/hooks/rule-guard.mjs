@@ -175,15 +175,59 @@ function stateFileFor(convId) {
   return path.join(STATE_DIR, `${safe}.json`);
 }
 
+let _sleepArr = null;
 function sleepMs(ms) {
+  const waitMs = Math.max(0, Math.min(Number(ms) || 0, 500));
+  if (waitMs === 0) return;
   try {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    if (!_sleepArr) {
+      _sleepArr = new Int32Array(new SharedArrayBuffer(4));
+    }
+    Atomics.wait(_sleepArr, 0, 0, waitMs);
   } catch {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      // fallback busy wait
+    // Non-burning fallback when Atomics.wait is unavailable
+  }
+}
+
+const LOCK_OPEN_READ_FLAGS = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+
+function readLockInfo(lockPath) {
+  let fd = null;
+  try {
+    fd = fs.openSync(lockPath, LOCK_OPEN_READ_FLAGS);
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) return null;
+    const buf = Buffer.alloc(256);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    return {
+      ino: st.ino,
+      mtimeMs: st.mtimeMs,
+      raw: buf.subarray(0, n).toString('utf8').trim(),
+    };
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore
+      }
     }
   }
+}
+
+function unlinkIfSameInode(lockPath, expectedIno) {
+  try {
+    const lst = fs.lstatSync(lockPath);
+    if (lst.isFile() && lst.ino === expectedIno) {
+      fs.unlinkSync(lockPath);
+      return true;
+    }
+  } catch {
+    // ignore
+  }
+  return false;
 }
 
 function isPidAlive(pid) {
@@ -215,11 +259,11 @@ function acquireLock(convId) {
     } catch (err) {
       if (err?.code !== 'EEXIST') return null;
       try {
-        const st = fs.statSync(lockPath);
-        const raw = fs.readFileSync(lockPath, 'utf8').trim();
-        const ageMs = Date.now() - st.mtimeMs;
+        const info = readLockInfo(lockPath);
+        if (!info) continue;
+        const ageMs = Date.now() - info.mtimeMs;
         if (ageMs > LOCK_STALE_MS) {
-          const pid = Number(raw.split(':')[0]);
+          const pid = Number(info.raw.split(':')[0]);
           const veryStale = ageMs > LOCK_STALE_MS * 2;
           if (!veryStale && Number.isInteger(pid) && pid > 0 && isPidAlive(pid)) {
             sleepMs(10 + Math.floor(Math.random() * 10));
@@ -234,8 +278,10 @@ function acquireLock(convId) {
           } catch (rErr) {
             if (rErr?.code === 'EEXIST') {
               try {
-                const rst = fs.statSync(reclaimPath);
-                if (Date.now() - rst.mtimeMs > LOCK_STALE_MS) fs.unlinkSync(reclaimPath);
+                const rst = fs.lstatSync(reclaimPath);
+                if (rst.isFile() && Date.now() - rst.mtimeMs > LOCK_STALE_MS) {
+                  unlinkIfSameInode(reclaimPath, rst.ino);
+                }
               } catch {
                 // ignore
               }
@@ -244,17 +290,18 @@ function acquireLock(convId) {
           if (reclaimFd !== null) {
             try {
               fs.closeSync(reclaimFd);
-              const st2 = fs.statSync(lockPath);
-              const raw2 = fs.readFileSync(lockPath, 'utf8').trim();
-              const age2 = Date.now() - st2.mtimeMs;
-              const pid2 = Number(raw2.split(':')[0]);
-              const stillStale =
-                st2.ino === st.ino &&
-                raw2 === raw &&
-                age2 > LOCK_STALE_MS &&
-                (age2 > LOCK_STALE_MS * 2 || !(Number.isInteger(pid2) && pid2 > 0 && isPidAlive(pid2)));
-              if (stillStale) {
-                fs.unlinkSync(lockPath);
+              const info2 = readLockInfo(lockPath);
+              if (info2) {
+                const age2 = Date.now() - info2.mtimeMs;
+                const pid2 = Number(info2.raw.split(':')[0]);
+                const stillStale =
+                  info2.ino === info.ino &&
+                  info2.raw === info.raw &&
+                  age2 > LOCK_STALE_MS &&
+                  (age2 > LOCK_STALE_MS * 2 || !(Number.isInteger(pid2) && pid2 > 0 && isPidAlive(pid2)));
+                if (stillStale) {
+                  unlinkIfSameInode(lockPath, info2.ino);
+                }
               }
             } catch {
               // lock already gone or replaced
@@ -280,10 +327,9 @@ function acquireLock(convId) {
 function releaseLock(lock) {
   if (!lock?.lockPath) return;
   try {
-    const st = fs.statSync(lock.lockPath);
-    const raw = fs.readFileSync(lock.lockPath, 'utf8').trim();
-    if (st.ino === lock.ino && raw === lock.token) {
-      fs.unlinkSync(lock.lockPath);
+    const info = readLockInfo(lock.lockPath);
+    if (info && info.ino === lock.ino && info.raw === lock.token) {
+      unlinkIfSameInode(lock.lockPath, info.ino);
     }
   } catch {
     // ignore
@@ -306,25 +352,81 @@ function withSessionLock(convId, fn, onLockTimeout) {
   }
 }
 
+const STATE_ARRAY_KEYS = [
+  'recentInheritSubagents',
+  'agentSurgicalOverrides',
+];
+
+const STATE_OBJECT_KEYS = [
+  'analyzedFiles',
+  'draftedFiles',
+  'createdFiles',
+  'fileReadRanges',
+  'recentLargeReads',
+  'recentNarrowUnanalyzed',
+  'recentExistingEdits',
+  'consecutiveReads',
+  'swarmNeonWorkers',
+  'rgWithoutCodegraph',
+  'cmdFailures',
+  'freeRouterFailed',
+  'escapes',
+  'readEscapes',
+  'diffEscapes',
+  'editAgentEscapes',
+  'testEditEscapes',
+  'rgEscapes',
+  'researchSubagentEscapes',
+  'swarmSelfSwapEscapes',
+  'ctxCache',
+];
+
+function sanitizeStateShape(parsed) {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {};
+  }
+  for (const key of STATE_ARRAY_KEYS) {
+    if (key in parsed && !Array.isArray(parsed[key])) {
+      parsed[key] = [];
+    }
+  }
+  for (const key of STATE_OBJECT_KEYS) {
+    const val = parsed[key];
+    if (key in parsed && (!val || typeof val !== 'object' || Array.isArray(val))) {
+      parsed[key] = {};
+    }
+  }
+  return parsed;
+}
+
 function loadState(convId) {
   try {
     const raw = fs.readFileSync(stateFileFor(convId), 'utf8');
     const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' ? parsed : {};
+    return sanitizeStateShape(parsed);
   } catch {
     return {};
   }
 }
 
 function saveState(convId, state) {
+  let tmp = null;
   try {
     ensureStateDir();
     const target = stateFileFor(convId);
-    const tmp = `${target}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
+    tmp = `${target}.${process.pid}.${Math.random().toString(36).slice(2, 8)}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(state), { mode: 0o600 });
     fs.renameSync(tmp, target);
+    tmp = null;
     return true;
   } catch {
+    if (tmp) {
+      try {
+        fs.unlinkSync(tmp);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
     return false;
   }
 }
@@ -340,17 +442,23 @@ export function appendTelemetryEvent(event) {
   try {
     const filePath = getTelemetryPath();
     if (!filePath) return;
-    const dir = path.dirname(filePath);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const line = `${JSON.stringify(event)}\n`;
     try {
       const st = fs.statSync(filePath);
       if (st.isFile() && st.size > TELEMETRY_MAX_BYTES) {
         fs.renameSync(filePath, `${filePath}.1`);
       }
     } catch {
-      // no existing file yet
+      // no existing file yet or dir missing
     }
-    fs.appendFileSync(filePath, `${JSON.stringify(event)}\n`, { mode: 0o600 });
+    try {
+      fs.appendFileSync(filePath, line, { mode: 0o600 });
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+        fs.appendFileSync(filePath, line, { mode: 0o600 });
+      }
+    }
   } catch {
     // telemetry is fail-open and must never break a hook
   }
@@ -599,12 +707,21 @@ function recordCliUsage(state, cliUsage, nowMs) {
   return dirty;
 }
 
+const _freeRouterInstalledCache = new Map();
+
 function hasFreeRouterInstalled() {
-  try {
-    return fs.existsSync(FREE_ROUTER_BIN);
-  } catch {
-    return false;
+  const binPath = path.resolve(FREE_ROUTER_BIN);
+  if (_freeRouterInstalledCache.has(binPath)) {
+    return _freeRouterInstalledCache.get(binPath);
   }
+  let exists = false;
+  try {
+    exists = fs.existsSync(binPath);
+  } catch {
+    exists = false;
+  }
+  _freeRouterInstalledCache.set(binPath, exists);
+  return exists;
 }
 
 function normEditField(val) {

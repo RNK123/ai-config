@@ -73,14 +73,36 @@ export function resolveCanonicalPath(rawPath, cwd) {
   return realpathSafe(resolved);
 }
 
-export const PROTECTED_SECRET_ABS_SET = new Set(
-  PROTECTED_SECRET_REL_PATHS.flatMap((rel) => {
-    const joined = path.join(HOME_DIR, rel);
-    return [path.normalize(joined), realpathSafe(joined)];
-  })
-);
-export const SSH_DIR_ABS = realpathSafe(path.join(HOME_DIR, '.ssh'));
-export const GNUPG_DIR_ABS = realpathSafe(path.join(HOME_DIR, '.gnupg'));
+let _protectedSecretAbsSet = null;
+let _sshDirAbs = null;
+let _gnupgDirAbs = null;
+
+export function getProtectedSecretAbsSet() {
+  if (!_protectedSecretAbsSet) {
+    _protectedSecretAbsSet = new Set(
+      PROTECTED_SECRET_REL_PATHS.flatMap((rel) => {
+        const joined = path.join(HOME_DIR, rel);
+        return [path.normalize(joined), realpathSafe(joined)];
+      })
+    );
+  }
+  return _protectedSecretAbsSet;
+}
+
+export function getSshDirAbs() {
+  if (_sshDirAbs === null) {
+    _sshDirAbs = realpathSafe(path.join(HOME_DIR, '.ssh'));
+  }
+  return _sshDirAbs;
+}
+
+export function getGnupgDirAbs() {
+  if (_gnupgDirAbs === null) {
+    _gnupgDirAbs = realpathSafe(path.join(HOME_DIR, '.gnupg'));
+  }
+  return _gnupgDirAbs;
+}
+
 const SECRET_BACKUP_SUFFIX_PATTERN = '(?:\\.(?:bak|old|tmp|orig)|~)*';
 const SECRET_BACKUP_SUFFIX_RE = /(?:\.(?:bak|old|tmp|orig)|~)+$/i;
 const SAFE_DOTENV_SUFFIX_RE = /^\.env\.(?:example|template|sample|dist|schema|defaults?)$/i;
@@ -98,23 +120,26 @@ export function isProtectedSecretPath(rawPath, cwd) {
     ? path.normalize(expanded)
     : path.resolve(cwd || process.cwd(), expanded);
   const canonical = realpathSafe(normalized);
+  const protectedSet = getProtectedSecretAbsSet();
+  const sshDirAbs = getSshDirAbs();
+  const gnupgDirAbs = getGnupgDirAbs();
   for (const candidate of [normalized, canonical]) {
-    if (PROTECTED_SECRET_ABS_SET.has(candidate)) return true;
+    if (protectedSet.has(candidate)) return true;
     const stripped = candidate.replace(SECRET_BACKUP_SUFFIX_RE, '');
-    if (stripped !== candidate && PROTECTED_SECRET_ABS_SET.has(stripped)) return true;
+    if (stripped !== candidate && protectedSet.has(stripped)) return true;
     const dir = path.dirname(candidate);
     const base = path.basename(candidate);
     const baseStripped = base.replace(SECRET_BACKUP_SUFFIX_RE, '');
     if (
-      (dir === SSH_DIR_ABS || dir === path.join(HOME_DIR, '.ssh')) &&
+      (dir === sshDirAbs || dir === path.join(HOME_DIR, '.ssh')) &&
       ((/^id_[A-Za-z0-9._-]+$/.test(baseStripped) && !baseStripped.endsWith('.pub')) ||
         SSH_SENSITIVE_FILES.has(baseStripped))
     ) {
       return true;
     }
     if (
-      candidate === path.join(GNUPG_DIR_ABS, 'secring.gpg') ||
-      candidate.startsWith(path.join(GNUPG_DIR_ABS, 'private-keys-v1.d') + path.sep) ||
+      candidate === path.join(gnupgDirAbs, 'secring.gpg') ||
+      candidate.startsWith(path.join(gnupgDirAbs, 'private-keys-v1.d') + path.sep) ||
       candidate.startsWith(path.join(HOME_DIR, '.gnupg', 'private-keys-v1.d') + path.sep)
     ) {
       return true;
@@ -172,26 +197,37 @@ export function isCircuitBreakerPath(rawPath, cwd) {
   return false;
 }
 
-export function countLinesFast(filePath, maxCheckBytes = 2 * 1024 * 1024) {
+const COUNT_LINES_CHUNK_BYTES = 64 * 1024;
+
+export function countLinesFast(filePath, _maxCheckBytes = 2 * 1024 * 1024, maxLines = 0) {
   try {
     const st = fs.statSync(filePath);
     if (!st.isFile() || st.size === 0) return 0;
-    const len = Math.min(st.size, maxCheckBytes);
+    const threshold = Number.isFinite(maxLines) && maxLines > 0 ? Math.floor(maxLines) : 0;
+    const chunkSize = Math.min(COUNT_LINES_CHUNK_BYTES, st.size);
     const fd = fs.openSync(filePath, 'r');
     try {
-      const buf = Buffer.allocUnsafe(len);
-      const bytesRead = fs.readSync(fd, buf, 0, len, 0);
-      if (bytesRead === 0) return 0;
-      let lines = 1;
-      for (let i = 0; i < bytesRead; i += 1) {
-        if (buf[i] === 0x0a) lines += 1;
+      const buf = Buffer.allocUnsafe(chunkSize);
+      let offset = 0;
+      let newlines = 0;
+      let lastByte = 0;
+      while (offset < st.size) {
+        const toRead = Math.min(chunkSize, st.size - offset);
+        const bytesRead = fs.readSync(fd, buf, 0, toRead, offset);
+        if (bytesRead === 0) break;
+        for (let i = 0; i < bytesRead; i += 1) {
+          if (buf[i] === 0x0a) {
+            newlines += 1;
+            if (threshold > 0 && newlines > threshold) {
+              return newlines;
+            }
+          }
+        }
+        lastByte = buf[bytesRead - 1];
+        offset += bytesRead;
       }
-      if (buf[bytesRead - 1] === 0x0a && st.size <= maxCheckBytes) {
-        lines -= 1;
-      }
-      if (st.size > maxCheckBytes) {
-        lines = Math.round(lines * (st.size / maxCheckBytes));
-      }
+      if (offset === 0) return 0;
+      const lines = lastByte === 0x0a ? newlines : newlines + 1;
       return Math.max(1, lines);
     } finally {
       fs.closeSync(fd);
@@ -245,7 +281,14 @@ export function buildProtectedSecretCmdRe(relPaths = PROTECTED_SECRET_REL_PATHS,
   );
 }
 
-export const PROTECTED_SECRET_CMD_RE = buildProtectedSecretCmdRe();
+let PROTECTED_SECRET_CMD_RE = null;
+
+export function getProtectedSecretCmdRe() {
+  if (!PROTECTED_SECRET_CMD_RE) {
+    PROTECTED_SECRET_CMD_RE = buildProtectedSecretCmdRe();
+  }
+  return PROTECTED_SECRET_CMD_RE;
+}
 
 const SAFE_SECRET_FILE_VERB_RE = /^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*)(?:ls|stat|chmod|chown|test|\[|\[\[)(?:\s|$)/;
 const SECRET_ENV_VAR_EXPANSION_RE =
@@ -712,7 +755,7 @@ export function checkSecretCommand(cmdLine, cwd = process.cwd()) {
     .filter(Boolean);
 
   for (const seg of rawSegments) {
-    if (PROTECTED_SECRET_CMD_RE.test(seg)) {
+    if (getProtectedSecretCmdRe().test(seg)) {
       const hasSubshell = /\$\(|`|<[(]/.test(seg);
       if (!SAFE_SECRET_FILE_VERB_RE.test(seg) || hasSubshell) {
         return '[rule-guard] Blocked shell command accessing a protected secret/credential file. Use sanitized templates or `free-router status`/`health` instead.';
@@ -1280,9 +1323,56 @@ const DIFF_FILTER_BINS = new Set([
   'diffstat',
 ]);
 
+const UNSAFE_GIT_DIFF_FLAGS = new Set([
+  '--output',
+  '--ext-diff',
+  '--textconv',
+  '--no-index',
+  '-c',
+  '--exec-path',
+  '--git-dir',
+  '--work-tree',
+  '--config-env',
+  '--paginate',
+  '--no-pager',
+  '--external-diff',
+  '--open-files-in-pager',
+  '-O',
+]);
+
+const UNSAFE_GIT_DIFF_PREFIXES = [
+  '--output=',
+  '--ext-diff=',
+  '--textconv=',
+  '--exec-path=',
+  '--git-dir=',
+  '--work-tree=',
+  '--config-env=',
+  '--open-files-in-pager=',
+  '-O',
+];
+
+function isUnsafeGitDiffFlag(tok) {
+  if (typeof tok !== 'string') return false;
+  if (UNSAFE_GIT_DIFF_FLAGS.has(tok)) return true;
+  return UNSAFE_GIT_DIFF_PREFIXES.some((prefix) => tok.startsWith(prefix));
+}
+
+function hasUnsafeGitDiffFlag(args) {
+  for (const tok of args || []) {
+    if (tok === '--') break;
+    if (isUnsafeGitDiffFlag(tok)) return true;
+  }
+  return false;
+}
+
 function defaultMeasureGitDiffLines(repoDir, subcmd, cleanSubArgs) {
+  if (hasUnsafeGitDiffFlag(cleanSubArgs)) {
+    return { diffLines: 0, fileCount: 0 };
+  }
   try {
     const gitArgs = [
+      '--no-pager',
       '-c',
       'core.pager=cat',
       subcmd,
@@ -1358,8 +1448,9 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
       if (subcmd !== 'diff' && subcmd !== 'show') continue;
       const subArgs = rest.slice(idx + 1);
 
-      // Skip compact/metadata-only git diff/show invocations
+      // Skip compact/metadata-only git diff/show invocations or unsafe flags
       let isCompact = false;
+      let hasUnsafeFlag = false;
       let isStaged = false;
       let inPathspecs = false;
       const cleanSubArgs = [];
@@ -1372,6 +1463,10 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
           break;
         }
         if (!inPathspecs) {
+          if (isUnsafeGitDiffFlag(tok)) {
+            hasUnsafeFlag = true;
+            break;
+          }
           if (
             COMPACT_GIT_DIFF_FLAGS.has(tok) ||
             tok.startsWith('--stat=') ||
@@ -1400,7 +1495,9 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
             tok.startsWith('--unified') ||
             tok.startsWith('--word-diff') ||
             tok === '--patch-with-stat' ||
-            tok === '--patch-with-raw'
+            tok === '--patch-with-raw' ||
+            tok === '--no-ext-diff' ||
+            tok === '--no-textconv'
           ) {
             continue;
           }
@@ -1410,7 +1507,7 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
         }
         cleanSubArgs.push(tok);
       }
-      if (isCompact) continue;
+      if (isCompact || hasUnsafeFlag) continue;
 
       // Skip `git show <ref>:<file>` single-blob reads (handled separately, not a commit diff)
       if (subcmd === 'show' && preDashPositionals.some((p) => p.includes(':'))) continue;
