@@ -10,7 +10,7 @@ paid-budget violations:
   paid OpenRouter tails, never assigns Groq to OpenCode agents, enforces 1M
   context for MEGA/boss/worker, preserves 0600 permissions)
 - Validates JSON/YAML + `opencode debug config` after edits with auto-rollback
-- Serializes all maintenance jobs via `flock` (`maintenance.lock`)
+- Serializes all maintenance jobs via `flock` (`.maintenance.lock`)
 """
 
 from __future__ import annotations
@@ -53,7 +53,8 @@ ROLLING_WEIGHTS = (0.55, 0.30, 0.15)
 HARD_DEAD_ERRS = ("http_400", "http_401", "http_402", "http_404", "upstream_banner")
 UNCENSORED_TOKENS = ("uncensored", "abliterated", "darksoul", "chimerax")
 
-# Known context windows & vision flags for OpenCode Zen models (not in opencode.json provider dict)
+# Cold-start fallback context windows & vision flags for OpenCode Zen models
+# (primary lookup comes dynamically from opencode_catalog.py / opencode-catalog.json)
 ZEN_META_HINTS: dict[str, dict[str, Any]] = {
     "opencode/muse-ember-1.1-free": {"ctx": 1000000, "vision": True},
     "opencode/deepseek-v4.1-flash-free": {"ctx": 1048576, "vision": True},
@@ -68,6 +69,12 @@ ZEN_META_HINTS: dict[str, dict[str, Any]] = {
 @contextmanager
 def maintenance_lock(timeout_s: float = 15.0) -> Iterator[bool]:
     """Acquire non-overlapping re-entrant exclusive flock shared with autoconfig/apply/export-sync."""
+    legacy_lock = MAINT_LOCK_PATH.parent / "maintenance.lock"
+    try:
+        if legacy_lock.is_file() and legacy_lock.stat().st_size == 0:
+            legacy_lock.unlink(missing_ok=True)
+    except OSError:
+        pass
     with common.try_maintenance_lock(lock_path=MAINT_LOCK_PATH, shared=False, timeout_s=timeout_s) as acquired:
         yield acquired
 
@@ -1061,8 +1068,16 @@ def optimize_configs(
         max_count=11,
         skip_weak_public_coding=True,
     )
-    analyze_primary = _select_primaries(analyze_ranked, profiles, analyze_live, max_count=11)
-    mega_primary = _select_primaries(mega_ranked, profiles, analyze_live, max_count=6, min_count=3)
+    analyze_primary_pool = [
+        lbl for lbl in analyze_ranked
+        if lbl.split("/", 1)[0] not in _ANALYZE_PRIMARY_EXCLUDED_PROVIDERS
+    ] or analyze_ranked
+    mega_primary_pool = [
+        lbl for lbl in mega_ranked
+        if lbl.split("/", 1)[0] not in _ANALYZE_PRIMARY_EXCLUDED_PROVIDERS
+    ] or mega_ranked
+    analyze_primary = _select_primaries(analyze_primary_pool, profiles, analyze_live, max_count=11)
+    mega_primary = _select_primaries(mega_primary_pool, profiles, analyze_live, max_count=6, min_count=3)
     oc_primary = _select_primaries(oc_ranked, profiles, agent_live, max_count=6, min_count=3)
     oc_fallback_free = [lbl for lbl in oc_ranked if lbl not in oc_primary]
 

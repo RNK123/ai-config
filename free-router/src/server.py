@@ -760,12 +760,21 @@ def _pid_alive(pid: object) -> bool:
         return False
 
 
-def _tail_text_file(path: Path, max_lines: int = AGENT_JOB_LOG_TAIL_LINES) -> str:
+def _tail_text_file(path: Path, max_lines: int = AGENT_JOB_LOG_TAIL_LINES, *, max_bytes: int = 65536) -> str:
     try:
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            read_size = min(size, max(1024, int(max_bytes)))
+            fh.seek(size - read_size, os.SEEK_SET)
+            chunk = fh.read(read_size)
+            truncated = size > read_size
     except OSError:
         return ""
+    raw = chunk.decode("utf-8", errors="replace")
     lines = raw.splitlines()
+    if truncated and len(lines) > 1:
+        lines = lines[1:]
     if len(lines) <= max_lines:
         return "\n".join(lines)
     return "\n".join(lines[-max_lines:])
@@ -1181,14 +1190,22 @@ def call_opencode(
     deadline = time.monotonic() + total_timeout
 
     errors = []
+    busy_providers: set[str] = set()
     for idx, (model, is_primary_slot, is_deferred_slot) in enumerate(plan):
         remaining = deadline - time.monotonic()
         min_needed = 8 if idx == 0 else min_remaining
         if remaining < min_needed:
+            if smart and idx == 0:
+                smart_router.refund_claim(model)
             errors.append(
                 f"Budget global ({total_timeout}s) atteint avant {model} ({int(max(0, remaining))}s restantes < {min_needed}s)"
             )
             break
+        oc_prov_slot = smart_router.provider_from_label(model)
+        if oc_prov_slot in busy_providers:
+            if smart and idx == 0:
+                smart_router.refund_claim(model)
+            continue
         if smart and idx > 0:
             if not smart_router.try_claim_candidate(
                 model, is_primary_slot, cfg, allow_deferred=is_deferred_slot
@@ -1196,11 +1213,13 @@ def call_opencode(
                 continue
         is_last = idx == len(plan) - 1
         attempt_timeout = max(8, int(remaining)) if is_last else min(per_attempt_timeout, max(8, int(remaining)))
-        oc_prov_slot = smart_router.provider_from_label(model)
         t0 = time.monotonic()
         try:
             with smart_router.acquire_provider_slot(oc_prov_slot, wait_s=0.25) as got_slot:
                 if not got_slot:
+                    busy_providers.add(oc_prov_slot)
+                    if smart:
+                        smart_router.refund_claim(model)
                     errors.append(f"Concurrency cap reached ({oc_prov_slot}) for {model}")
                     continue
                 text = _run_opencode_once(opencode_bin, model, prompt, cwd, auto_approve, attempt_timeout, cfg=cfg)
@@ -2328,6 +2347,19 @@ def call_openai_http(
     except Exception:
         q_snap = {}
     errors = []
+    busy_providers: set[str] = set()
+    provider_timeout_spend: dict[str, float] = {}
+    family_timeout_spend: dict[str, float] = {}
+    max_provider_timeout_s = max(45.0, min(90.0, float(total_timeout) * 0.45))
+    max_family_timeout_s = max(35.0, min(65.0, float(total_timeout) * 0.35))
+
+    def _model_family_key(lbl: str) -> str:
+        prov = smart_router.provider_from_label(lbl)
+        rest = lbl.split("/", 1)[1] if "/" in lbl else lbl
+        slug = rest.rsplit("/", 1)[-1].split(":", 1)[0].lower()
+        head = slug.split("-", 1)[0] if "-" in slug else slug
+        return f"{prov}/{head}"
+
     for idx, (label, is_primary_slot, is_deferred_slot) in enumerate(plan):
         pre_claimed = bool(use_smart and idx == 0 and claimed_first == label)
         target = by_label.get(label)
@@ -2356,6 +2388,32 @@ def call_openai_http(
             attempt_max_tokens = min(attempt_max_tokens, avail)
         prov_name = label.split("/", 1)[0] if "/" in label else None
         eff_prov_name = smart_router.provider_from_label(label)
+        fam_key = _model_family_key(label)
+        if eff_prov_name in busy_providers:
+            if pre_claimed:
+                smart_router.refund_claim(label)
+            continue
+        rem_plan = plan[idx + 1:]
+        if (
+            provider_timeout_spend.get(eff_prov_name, 0.0) >= max_provider_timeout_s
+            and any(smart_router.provider_from_label(nxt[0]) != eff_prov_name for nxt in rem_plan)
+        ):
+            if pre_claimed:
+                smart_router.refund_claim(label)
+            errors.append(
+                f"Timeout budget cap ({eff_prov_name}, {provider_timeout_spend[eff_prov_name]:.0f}s) skipped {label}"
+            )
+            continue
+        if (
+            family_timeout_spend.get(fam_key, 0.0) >= max_family_timeout_s
+            and any(_model_family_key(nxt[0]) != fam_key for nxt in rem_plan)
+        ):
+            if pre_claimed:
+                smart_router.refund_claim(label)
+            errors.append(
+                f"Timeout budget cap ({fam_key}, {family_timeout_spend[fam_key]:.0f}s) skipped {label}"
+            )
+            continue
         cp_prov = (
             common.resolve_credit_pool_provider(prov_name or eff_prov_name, oc_providers)
             or common.resolve_credit_pool_provider(base, oc_providers)
@@ -2382,6 +2440,7 @@ def call_openai_http(
         try:
             with smart_router.acquire_provider_slot(eff_prov_name, wait_s=0.25, cfg=cfg) as got_slot:
                 if not got_slot:
+                    busy_providers.add(eff_prov_name)
                     if pre_claimed:
                         smart_router.refund_claim(label)
                     errors.append(f"Concurrency cap reached ({eff_prov_name}) for {label}")
@@ -2430,13 +2489,17 @@ def call_openai_http(
                 )
             return text, label
         except LLMCallError as exc:
+            elapsed_err = max(0.0, time.monotonic() - t0)
+            if exc.kind in ("timeout", "ttft_timeout", "content_ttft_timeout") or "timeout" in str(exc).lower():
+                provider_timeout_spend[eff_prov_name] = provider_timeout_spend.get(eff_prov_name, 0.0) + elapsed_err
+                family_timeout_spend[fam_key] = family_timeout_spend.get(fam_key, 0.0) + elapsed_err
             if use_smart:
                 smart_router.record_failure(
                     label,
                     str(exc),
                     status_code=exc.status_code,
                     kind=exc.kind,
-                    latency_s=max(0.0, time.monotonic() - t0),
+                    latency_s=elapsed_err,
                     input_tokens=int(usage_out.get("in", 0) or 0) or est_input_tokens,
                     output_tokens=int(usage_out.get("out", 0) or 0),
                     retry_after_s=exc.retry_after_s,
@@ -2448,11 +2511,15 @@ def call_openai_http(
                     print(f"[free-router] WARN: failed to record 429 window for {eff_prov_name}: {exc}", file=sys.stderr)
             errors.append(str(exc))
         except RuntimeError as exc:
+            elapsed_err = max(0.0, time.monotonic() - t0)
+            if "timeout" in str(exc).lower():
+                provider_timeout_spend[eff_prov_name] = provider_timeout_spend.get(eff_prov_name, 0.0) + elapsed_err
+                family_timeout_spend[fam_key] = family_timeout_spend.get(fam_key, 0.0) + elapsed_err
             if use_smart:
                 smart_router.record_failure(
                     label,
                     str(exc),
-                    latency_s=max(0.0, time.monotonic() - t0),
+                    latency_s=elapsed_err,
                     input_tokens=int(usage_out.get("in", 0) or 0) or est_input_tokens,
                     output_tokens=int(usage_out.get("out", 0) or 0),
                 )

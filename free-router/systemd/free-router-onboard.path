@@ -4,8 +4,8 @@ Description=Watch OpenCode config for new or updated free-router providers
 [Path]
 PathChanged=%h/.config/opencode/opencode.json
 Unit=free-router-onboard.service
-TriggerLimitIntervalSec=10s
-TriggerLimitBurst=3
+TriggerLimitIntervalSec=60s
+TriggerLimitBurst=1
 
 [Install]
 WantedBy=default.target

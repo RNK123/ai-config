@@ -2,10 +2,12 @@
 Description=Auto-sync, live-qualify & self-heal free-router / OpenCode / dsh free models ($0)
 After=network-online.target
 Wants=network-online.target
+OnFailure=ai-config-notify-failure@%n.service
 
 [Service]
 Type=oneshot
 ExecStart=/bin/bash -lc 'umask 077; LOG=%h/.gemini/config/free-router/sync.log; LOCK=%h/.gemini/config/free-router/.sync.log.lock; %h/.local/bin/free-router maintain --sync --max-qualify 6 --notify >> "$LOG" 2>&1; rc=$?; ( flock -x -w 30 9 && tail -n 1500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG" && chmod 600 "$LOG" ) 9>"$LOCK"; exit $rc'
 Nice=15
 IOSchedulingClass=idle
+MemoryMax=768M
 TimeoutStartSec=600

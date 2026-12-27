@@ -45,6 +45,9 @@ except Exception:  # pragma: no cover
             _fallback_atomic_write(path, text, mode=mode)
 
 
+_STATE_LOCK_TLS = __import__("threading").local()
+
+
 @contextlib.contextmanager
 def _state_file_lock(target: Path, *, shared: bool = False) -> Iterator[None]:
     lock_path = Path(target).parent / f".{Path(target).name}.lock"
@@ -52,11 +55,29 @@ def _state_file_lock(target: Path, *, shared: bool = False) -> Iterator[None]:
         with common.maintenance_lock(lock_path=lock_path, shared=shared):
             yield
         return
+    key = str(lock_path.resolve())
+    held: dict[str, int] = getattr(_STATE_LOCK_TLS, "held", None)
+    if held is None:
+        held = {}
+        _STATE_LOCK_TLS.held = held
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+        return
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
-        yield
+        held[key] = 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+            if held[key] <= 0:
+                held.pop(key, None)
     finally:
         try:
             fcntl.flock(fd, fcntl.LOCK_UN)
@@ -207,6 +228,20 @@ def load_demotion_state(path: Path | str | None = None) -> dict[str, dict[str, A
     return dict(_read_demotion_payload(path).get("models") or {})
 
 
+def _save_demotion_state_unlocked(
+    state: dict[str, dict[str, Any]],
+    target: Path,
+    *,
+    reprobe: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    payload: dict[str, Any] = {"version": 1, "models": state}
+    if reprobe is None:
+        reprobe = dict(_read_demotion_payload_unlocked(target).get("reprobe") or {})
+    if reprobe:
+        payload["reprobe"] = reprobe
+    atomic_write_json(target, payload, mode=0o600, sort_keys=True)
+
+
 def save_demotion_state(
     state: dict[str, dict[str, Any]],
     path: Path | str | None = None,
@@ -215,12 +250,7 @@ def save_demotion_state(
 ) -> None:
     target = Path(path) if path else DEMOTION_STATE_PATH
     with _state_file_lock(target, shared=False):
-        payload: dict[str, Any] = {"version": 1, "models": state}
-        if reprobe is None:
-            reprobe = dict(_read_demotion_payload_unlocked(target).get("reprobe") or {})
-        if reprobe:
-            payload["reprobe"] = reprobe
-        atomic_write_json(target, payload, mode=0o600, sort_keys=True)
+        _save_demotion_state_unlocked(state, target, reprobe=reprobe)
 
 
 def record_model_demotion(
@@ -251,7 +281,7 @@ def record_model_demotion(
         payload = _read_demotion_payload_unlocked(target)
         current = dict(payload.get("models") or {})
         current[label] = record
-        save_demotion_state(current, target, reprobe=dict(payload.get("reprobe") or {}))
+        _save_demotion_state_unlocked(current, target, reprobe=dict(payload.get("reprobe") or {}))
         return current
 
 

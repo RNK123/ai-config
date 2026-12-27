@@ -170,6 +170,15 @@ _YYYYMMDD_RE = re.compile(r"-20(\d{2})(\d{2})(\d{2})$")
 _atomic_write_json = common.atomic_write_json
 
 
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        if val is None:
+            return default
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def _load_aa_api_key() -> str:
     env_k = os.environ.get("ARTIFICIAL_ANALYSIS_API_KEY", "").strip()
     if env_k:
@@ -211,7 +220,8 @@ def _http_request(
             last_exc = exc
             if attempt + 1 >= retries:
                 raise
-        time.sleep(0.35 * (attempt + 1))
+        if attempt + 1 < max(1, retries):
+            time.sleep(0.35 * (attempt + 1))
     raise last_exc or RuntimeError("http request failed")
 
 
@@ -261,7 +271,8 @@ def _http_post_json_response(
             last_exc = exc
             if attempt + 1 >= retries:
                 raise
-        time.sleep(0.35 * (attempt + 1))
+        if attempt + 1 < max(1, retries):
+            time.sleep(0.35 * (attempt + 1))
     raise last_exc or RuntimeError("http post failed")
 
 
@@ -874,7 +885,7 @@ def refresh_public_benchmarks(*, force: bool = False, path: Path = CACHE_PATH) -
             existing = {}
 
     now = time.time()
-    fetched_ts = float(existing.get("fetched_epoch") or 0.0)
+    fetched_ts = _safe_float(existing.get('fetched_epoch'), 0.0)
     if not force and existing and (now - fetched_ts) < CACHE_TTL_S and _cache_has_sources(existing):
         return existing
 
@@ -1029,10 +1040,10 @@ def lookup_public_scores(
     data = cache if cache is not None else refresh_public_benchmarks(force=False)
     aa_models: dict[str, dict[str, Any]] = data.get("aa_models") or {}
     aa_ceil = (data.get("aa_meta") or {}).get("ceilings") or {}
-    max_intel = max(40.0, float(aa_ceil.get("intel") or 60.0))
-    max_eng = max(40.0, float(aa_ceil.get("eng") or 60.0))
-    max_code = max(40.0, float(aa_ceil.get("code") or 60.0))
-    max_agent = max(40.0, float(aa_ceil.get("agent") or 60.0))
+    max_intel = max(40.0, _safe_float(aa_ceil.get("intel"), 60.0))
+    max_eng = max(40.0, _safe_float(aa_ceil.get("eng"), 60.0))
+    max_code = max(40.0, _safe_float(aa_ceil.get("code"), 60.0))
+    max_agent = max(40.0, _safe_float(aa_ceil.get("agent"), 60.0))
 
     swe_map: dict[str, float] = data.get("swebench") or {}
     max_swe = max([75.0, *[float(v) for v in swe_map.values()]]) if swe_map else 80.0

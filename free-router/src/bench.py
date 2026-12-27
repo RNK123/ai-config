@@ -1071,7 +1071,15 @@ def load_free_targets(
     providers_filter: set[str] | None = None,
     models_filter: set[str] | None = None,
 ) -> tuple[dict[str, ProviderClient], dict[str, list[str]]]:
-    data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+    if not OPENCODE_JSON.exists():
+        return {}, {}
+    try:
+        data = json.loads(OPENCODE_JSON.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"[bench] WARN: failed to read {OPENCODE_JSON}: {exc}", file=sys.stderr)
+        return {}, {}
+    if not isinstance(data, dict):
+        return {}, {}
     clients: dict[str, ProviderClient] = {}
     targets: dict[str, list[str]] = {}
     managed = common.get_managed_free_providers(data)
@@ -1194,6 +1202,18 @@ def run_bench(
                     flush=True,
                 )
             task_errs = [str(v.get("err") or "") for v in (res.get("tasks") or {}).values() if isinstance(v, dict)]
+            err_402 = next((e for e in task_errs if e.startswith("http_402")), "")
+            if err_402:
+                try:
+                    import router as _smart_router
+                    _smart_router.record_failure(
+                        res["label"],
+                        err_402,
+                        status_code=402,
+                        kind="http_402",
+                    )
+                except Exception:
+                    pass
             if any(e.startswith(("http_402", "http_403")) for e in task_errs):
                 blocked = True
                 print(f"  provider {pname} returned http_402/http_403 — skipping remaining models", flush=True)
@@ -1231,7 +1251,10 @@ def run_bench(
         if want_opencode:
             futs.append(ex.submit(_run_opencode))
         for f in concurrent.futures.as_completed(futs):
-            f.result()
+            try:
+                f.result()
+            except Exception as exc:
+                print(f"[bench] WARN: benchmark worker failed: {exc}", file=sys.stderr)
 
     out_path = Path(output).expanduser() if output else DEFAULT_OUTPUT
     out_path.parent.mkdir(parents=True, exist_ok=True)

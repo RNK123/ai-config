@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -18,10 +19,12 @@ PRICE_HIKE_THRESHOLD = 0.50
 ACTIVE_DISCOUNT_WINDOW_S = 14 * 86400.0
 EVENT_DEDUP_WINDOW_S = 86400.0
 MAX_PRICE_EVENTS = 60
+MAX_MODEL_STALE_S = 90 * 86400.0
 DEFAULT_TURN_INPUT_TOKENS = 8000
 DEFAULT_TURN_OUTPUT_TOKENS = 1500
 
 _PRICING_CACHE: dict[str, tuple[int, int, dict[str, tuple[float, float]]]] = {}
+_PRICING_CACHE_LOCK = threading.Lock()
 
 
 def load_price_history(path: Path = PRICE_HISTORY_PATH) -> dict[str, Any]:
@@ -230,7 +233,7 @@ def record_catalog_prices(
                 recent = False
                 for existing in reversed(events):
                     if (ts - float(existing.get("timestamp", 0.0))) > EVENT_DEDUP_WINDOW_S:
-                        break
+                        continue
                     if (
                         existing.get("label") == lbl
                         and existing.get("kind") == event_kind
@@ -257,6 +260,17 @@ def record_catalog_prices(
 
     events.sort(key=lambda e: float(e.get("timestamp", 0.0)))
     events = events[-MAX_PRICE_EVENTS:]
+
+    stale_cutoff = ts - MAX_MODEL_STALE_S
+    for lbl in list(models.keys()):
+        rec = models[lbl]
+        raw_updated = rec.get("updated_at") if isinstance(rec, dict) else None
+        try:
+            updated_at = float(raw_updated) if raw_updated is not None else 0.0
+        except (TypeError, ValueError):
+            updated_at = 0.0
+        if updated_at < stale_cutoff:
+            models.pop(lbl, None)
 
     updated_history = {
         "version": 1,
@@ -323,19 +337,20 @@ def get_cached_model_pricing(
     except OSError:
         return None
 
-    cached = _PRICING_CACHE.get(resolved_path)
-    if cached is None or cached[0] != mtime or cached[1] != size:
-        data = load_price_history(history_path)
-        lookup: dict[str, tuple[float, float]] = {}
-        for lbl, mrec in data.get("models", {}).items():
-            if isinstance(mrec, dict) and "input_per_mtok" in mrec and "output_per_mtok" in mrec:
-                try:
-                    lookup[str(lbl).strip().lower()] = (float(mrec["input_per_mtok"]), float(mrec["output_per_mtok"]))
-                except (TypeError, ValueError):
-                    pass
-                # also store normalized label variants
-        _PRICING_CACHE[resolved_path] = (mtime, size, lookup)
-        cached = _PRICING_CACHE[resolved_path]
+    with _PRICING_CACHE_LOCK:
+        cached = _PRICING_CACHE.get(resolved_path)
+        if cached is None or cached[0] != mtime or cached[1] != size:
+            data = load_price_history(history_path)
+            lookup: dict[str, tuple[float, float]] = {}
+            for lbl, mrec in data.get("models", {}).items():
+                if isinstance(mrec, dict) and "input_per_mtok" in mrec and "output_per_mtok" in mrec:
+                    try:
+                        lookup[str(lbl).strip().lower()] = (float(mrec["input_per_mtok"]), float(mrec["output_per_mtok"]))
+                    except (TypeError, ValueError):
+                        pass
+                    # also store normalized label variants
+            _PRICING_CACHE[resolved_path] = (mtime, size, lookup)
+            cached = _PRICING_CACHE[resolved_path]
 
     prov = provider.strip().lower()
     mid = common.normalize_catalog_model_id(prov, model_id).lower()
