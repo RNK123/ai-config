@@ -17,6 +17,12 @@
 // Subagent sessions (parentID set) are never guarded.
 
 import { posix } from "node:path"
+import {
+  IMAGE_IN_FLIGHT_TTL_MS,
+  collectImageBackgroundNotices,
+  extractGenerateImageCall,
+  extractStartedImageJobID,
+} from "./image-dedup.ts"
 
 const LOG_PREFIX = "[delegation-guard]"
 const DEFAULT_MAX_STATEFUL = 2
@@ -780,6 +786,63 @@ export default {
     const counters = new Map<string, { stateful: number; recon: number }>()
     // sessionID -> true (primary) / false (subagent). parentID is immutable.
     const primaryCache = new Map<string, boolean>()
+    // sessionID -> generate_image in-flight jobs & completed verbatim signatures.
+    type InFlightImageJob = { startedAt: number; signature: string; jobID: string }
+    type SessionImageState = {
+      inFlightByPath: Map<string, InFlightImageJob>
+      completedSignatures: Map<string, { basePath: string; completedAt: number }>
+    }
+    const imageStateBySession = new Map<string, SessionImageState>()
+
+    function getImageState(sessionID: string): SessionImageState {
+      let st = imageStateBySession.get(sessionID)
+      if (st) {
+        imageStateBySession.delete(sessionID)
+        imageStateBySession.set(sessionID, st)
+        return st
+      }
+      if (imageStateBySession.size >= MAX_TRACKED_SESSIONS) {
+        const oldest = imageStateBySession.keys().next().value as string | undefined
+        if (oldest !== undefined) imageStateBySession.delete(oldest)
+      }
+      st = { inFlightByPath: new Map(), completedSignatures: new Map() }
+      imageStateBySession.set(sessionID, st)
+      return st
+    }
+
+    async function reconcileInFlightImageJobs(sessionID: string, st: SessionImageState, now: number) {
+      if (st.inFlightByPath.size === 0) return
+      let notices: ReturnType<typeof collectImageBackgroundNotices> = []
+      if (typeof ctx?.session?.context === "function") {
+        try {
+          const raw = await ctx.session.context({ sessionID })
+          const list = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : []
+          notices = collectImageBackgroundNotices(list)
+        } catch {
+          // Best-effort reconciliation; TTL still bounds stale in-flight entries.
+        }
+      }
+
+      for (const [basePath, job] of Array.from(st.inFlightByPath.entries())) {
+        const match = notices.find((n) => {
+          if (job.jobID && n.jobID) return n.jobID === job.jobID
+          if (basePath !== "__default__" && n.basePath === basePath) {
+            return n.createdAt === 0 || n.createdAt >= job.startedAt - 1000
+          }
+          return false
+        })
+        if (match) {
+          st.inFlightByPath.delete(basePath)
+          if (match.state === "completed") {
+            st.completedSignatures.set(job.signature, { basePath, completedAt: now })
+          }
+          continue
+        }
+        if (now - job.startedAt >= IMAGE_IN_FLIGHT_TTL_MS) {
+          st.inFlightByPath.delete(basePath)
+        }
+      }
+    }
 
     function getCounters(sessionID: string) {
       let entry = counters.get(sessionID)
@@ -864,6 +927,47 @@ export default {
         }
       }
 
+      // Deduplicate async generate_image calls across ALL sessions (primary AND
+      // subagents): prevent concurrent duplicate launches for the same output
+      // path while a job is still running, and prevent verbatim replay loops
+      // of an already-completed call.
+      const imgCall = extractGenerateImageCall(name, event?.input)
+      if (imgCall) {
+        const imgSessionID = sessionIDOf(event)
+        if (imgSessionID) {
+          const st = getImageState(imgSessionID)
+          const now = Date.now()
+          await reconcileInFlightImageJobs(imgSessionID, st, now)
+
+          const inFlight = st.inFlightByPath.get(imgCall.basePath)
+          if (inFlight) {
+            const jobSuffix = inFlight.jobID ? ` (${inFlight.jobID})` : ""
+            logWarn("blocked-duplicate-image-inflight", `session=${imgSessionID}`, `path=${imgCall.basePath}`)
+            throw new Error(
+              `[delegation-guard] Une génération d'image pour "${imgCall.basePath}" est déjà en cours en arrière-plan${jobSuffix}. ` +
+                `Ne relance pas generate_image et ne vérifie pas le dossier : termine ton tour maintenant (sans appel d'outil) ` +
+                `pour recevoir la notification automatique <background-result>.`,
+            )
+          }
+
+          const completed = st.completedSignatures.get(imgCall.signature)
+          if (completed) {
+            logWarn("blocked-duplicate-image-replay", `session=${imgSessionID}`, `path=${imgCall.basePath}`)
+            throw new Error(
+              `[delegation-guard] Cet appel generate_image identique a déjà réussi pour "${completed.basePath}". ` +
+                `Ne répète pas exactement le même appel en boucle : lis l'image produite et réponds, ` +
+                `ou modifie le prompt, le modèle ou le chemin si tu veux réellement générer une nouvelle variante.`,
+            )
+          }
+
+          st.inFlightByPath.set(imgCall.basePath, {
+            startedAt: now,
+            signature: imgCall.signature,
+            jobID: "",
+          })
+        }
+      }
+
       // Headless bounded worker invocations (e.g. free-router agent) must edit directly
       // without being forced into nested subagent delegation.
       if (process.env.OPENCODE_HEADLESS_WORKER === "1") return
@@ -916,9 +1020,26 @@ export default {
     function afterTool(event: any) {
       try {
         const name = toolName(event)
-        if (!DELEGATION_TOOLS.has(name)) return
         const sessionID = sessionIDOf(event)
         if (!sessionID) return
+
+        const imgCall = extractGenerateImageCall(name, event?.input)
+        if (imgCall) {
+          const st = imageStateBySession.get(sessionID)
+          if (st) {
+            const current = st.inFlightByPath.get(imgCall.basePath)
+            if (current && current.signature === imgCall.signature) {
+              if (event?.status === "error" || Boolean(event?.error)) {
+                st.inFlightByPath.delete(imgCall.basePath)
+              } else {
+                const jobID = extractStartedImageJobID(event)
+                if (jobID) current.jobID = jobID
+              }
+            }
+          }
+        }
+
+        if (!DELEGATION_TOOLS.has(name)) return
         if (event?.status === "error" || Boolean(event?.error)) {
           logInfo("skip-reset", `session=${sessionID}`, `tool=${name}`, `status=${String(event?.status ?? "error")}`)
           return
@@ -933,6 +1054,8 @@ export default {
       try {
         const sessionID = sessionIDOf(event)
         if (!sessionID) return
+        const imgSt = imageStateBySession.get(sessionID)
+        if (imgSt) imgSt.completedSignatures.clear()
         if (!(await isPrimarySession(sessionID))) return
         resetCounters(sessionID, "new user prompt")
       } catch (error) {
@@ -955,6 +1078,7 @@ export default {
       const dispose = () => {
         counters.clear()
         primaryCache.clear()
+        imageStateBySession.clear()
         for (const r of registrations) {
           try {
             if (typeof r?.dispose === "function") void r.dispose()

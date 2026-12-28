@@ -17,11 +17,13 @@ import {
   collectCompactionBindings,
   detectRefusal,
   formatModel,
+  isVisionCapableCandidate,
   latestAssistant,
   modelKey,
   normalizeOptions,
   resolveOriginalModel,
   sameModel,
+  sessionNeedsVision,
   startIndexFor,
   unwrapData,
   unwrapList,
@@ -240,17 +242,24 @@ export default {
     // free-router cooldown (still falling back to cooled-down candidates if all
     // healthy candidates fail), handling compaction-portability checks, model
     // switches and the synthetic retry message.
-    async function tryFallback({ sessionID, messages, pending, originalModel, startIndex, detection, messageID, attemptedOut, cooledOut }) {
+    async function tryFallback({ sessionID, session, messages, pending, originalModel, startIndex, detection, messageID, attemptedOut, cooledOut }) {
       const bindings = collectCompactionBindings(messages)
       const cooldowns = readRouterCooldowns(routerStatePath, opencodeCooldownsPath)
       const nowSec = Date.now() / 1000
+      const needsVision = sessionNeedsVision(session, messages)
       const orderedIndices = []
       const cooledIndices = []
       for (let i = startIndex; i < chain.length; i += 1) {
         if (isCandidateInCooldown(chain[i], cooldowns, nowSec)) cooledIndices.push(i)
         else orderedIndices.push(i)
       }
-      const tryOrder = orderedIndices.concat(cooledIndices)
+      let tryOrder = orderedIndices.concat(cooledIndices)
+      if (needsVision) {
+        const visionHealthy = orderedIndices.filter((i) => isVisionCapableCandidate(chain[i]))
+        const visionCooled = cooledIndices.filter((i) => isVisionCapableCandidate(chain[i]))
+        const textFallback = tryOrder.filter((i) => !isVisionCapableCandidate(chain[i]))
+        tryOrder = visionHealthy.concat(visionCooled, textFallback)
+      }
       let eligibleNonCooled = 0
       let eligibleCooled = 0
       const cooledSet = new Set(cooledIndices)
@@ -384,6 +393,7 @@ export default {
           const cooledOut = { allCooled: false }
           const started = await tryFallback({
             sessionID,
+            session,
             messages,
             pending: undefined,
             originalModel,
@@ -419,6 +429,7 @@ export default {
         markProcessed(state, messageID, 500, sessionID)
         const started = await tryFallback({
           sessionID,
+          session,
           messages,
           pending,
           originalModel: pending.originalModel,

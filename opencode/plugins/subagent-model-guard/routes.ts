@@ -349,6 +349,6 @@ export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   fast: "opencode-go/beam-contributor",
   summarizer: "opencode-go/beam-contributor",
   reviewer: "opencode-go/deepseek-v4.1-flash",
-  uncensored: "infron/qwen/qwen4-35b-a3b-uncensored:free",
+  uncensored: "infron/z-ai/glm-5.3-flash-abliterated:free",
   compaction: "opencode-go/beam-contributor",
 }
