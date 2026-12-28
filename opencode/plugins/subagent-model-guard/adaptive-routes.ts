@@ -379,6 +379,7 @@ export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}):
     ? key.startsWith("inferaft/") && ctx.inferaftRoutes.has(key.slice("inferaft/".length))
     : isInferaft(key)
   const offQuotaMatch = offQuotaList.includes(key)
+  const localFreeMatch = key.startsWith("ollama/") || key.startsWith("lmstudio/")
   const meteredGoMatch = key.startsWith("opencode-go/") && !offQuotaMatch
   let score = 50
 
@@ -387,7 +388,7 @@ export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}):
   } else if (conserveMode(ctx)) {
     if (inferaftMatch && !ctx.inferaftBlocked) score = 0
     else if (isZenFree(key) && !ctx.zenBlocked) score = 1
-    else if (offQuotaMatch) score = 2
+    else if (offQuotaMatch || localFreeMatch) score = 2
     else if (isTokenlabFlash(key)) score = 3
     else if (key === LAST_RESORT_GO) score = 4
     else if (meteredGoMatch) score = 8
@@ -395,7 +396,7 @@ export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}):
   } else {
     if (inferaftMatch && !ctx.inferaftBlocked) score = 0
     else if (fastZen.includes(key) && !ctx.zenBlocked) score = 1
-    else if (isZenFree(key) && !ctx.zenBlocked) score = 2
+    else if ((isZenFree(key) && !ctx.zenBlocked) || localFreeMatch) score = 2
     else if (key === preferredGo[0]) score = 3
     else if (key === preferredGo[1]) score = peak > 1 ? 7 : 4
     else if (preferredGo.slice(2).includes(key)) score = 5

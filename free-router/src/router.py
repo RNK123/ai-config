@@ -2082,3 +2082,25 @@ def get_status_snapshot(
         "history": dict(sorted((state.get("provider_history") or {}).items())),
         "quota": q_snap,
     }
+
+
+def record_critic_verdict(
+    label: str,
+    verdict: str | None,
+    *,
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+    now: float | None = None,
+) -> None:
+    """Record a parsed critic review verdict (PASS / CHANGES_REQUESTED / unknown)."""
+    if not label:
+        return
+    norm = str(verdict or "").strip().upper()
+    bucket = "pass" if norm == "PASS" else "changes_requested" if norm == "CHANGES_REQUESTED" else "unknown"
+    with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, _ts):
+        stats = state.setdefault("stats", {})
+        totals = stats.setdefault("critic_verdicts", {})
+        totals[bucket] = int(totals.get(bucket, 0) or 0) + 1
+        by_model = stats.setdefault("critic_by_model", {})
+        m_counts = by_model.setdefault(label, {})
+        m_counts[bucket] = int(m_counts.get(bucket, 0) or 0) + 1

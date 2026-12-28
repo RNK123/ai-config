@@ -1,6 +1,6 @@
 # Communication & Autonomy
 1. **Plain French, zero unnecessary jargon**: By default, reply in simple, clear French focused on concrete user outcomes; avoid low-level technical jargon (flags, hooks, env vars, internal symbols/files, git internals) unless the user explicitly asks for technical details.
-2. **Autonomy on technical decisions**: Resolve purely technical choices (build/test configs, local hooks, sanitizers, git/worktree mechanics, safe code cleanup) autonomously using best practices instead of interrupting the user with technical questions. Only ask the user about product, UX, visual, or functional preferences, or risky/irreversible actions — always phrased in plain language.
+2. **Autonomy on technical decisions (non-technical user)**: The user is non-technical and wants the agent to decide autonomously on all engineering, architecture, config, routing, model/quota/fallback/cache policies, security guardrails, hooks, builds/tests, git/worktrees, and code cleanup using best practices—never ask the user to arbitrate technical trade-offs or internal settings. Only ask about visible product/UX/visual preferences, spending real money, or destructive/irreversible actions, always phrased in plain French.
 
 # Machine Build & Resource Rules (i5-12400F 6C/12T, 15 GiB RAM)
 1. **Heavy builds/tests**: Wrap Gradle, Cargo (`build`/`test`/`clippy`), CMake/Ninja/Make, and heavy Node/Python/Go suites with `bg-build` (`~/.local/bin/bg-build`, auto-enables `sccache` + `mold`). Cap parallelism at 4 (`-j4`, `--maxWorkers=4`, `-n 4`; never `-j$(nproc)` or `-j12`).

@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "opencode/muse-ember-1.1-free",
+  "model": "opencode-go/beam-contributor",
   "default_agent": "build",
   "plugins": [
     "$HOME/.config/opencode/plugins/desktop-notify",
@@ -56,7 +56,7 @@
     "worker": {
       "description": "Default coding worker for refactors, tests, bug fixes and recon. Free 1M context + vision.",
       "mode": "subagent",
-      "model": "opencode/muse-ember-1.1-free",
+      "model": "opencode-go/beam-contributor",
       "steps": 25,
       "permissions": [
         {
@@ -82,7 +82,7 @@
     "vision": {
       "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen renewing-free Inferaft vision route (explicit image modalities; avoids Zen free 429s).",
       "mode": "subagent",
-      "model": "opencode/muse-ember-1.1-free",
+      "model": "inferaft/deepseek-v4.1-flash",
       "steps": 15,
       "permissions": [
         {
@@ -108,7 +108,7 @@
     "fast": {
       "description": "Ultra-fast micro-tasks only: under 15 KB, 1-2 turns, no tool loops. 0%-quota Go 1M (off-quota).",
       "mode": "subagent",
-      "model": "opencode/muse-ember-1.1-free",
+      "model": "opencode-go/iceman-contributor-free",
       "steps": 2,
       "permissions": [
         {
@@ -134,7 +134,7 @@
     "summarizer": {
       "description": "Long document/log summarization backup. 0%-quota Go 1M context; never complex multi-file coding.",
       "mode": "subagent",
-      "model": "opencode/muse-ember-1.1-free",
+      "model": "opencode-go/beam-contributor",
       "steps": 3,
       "permissions": [
         {
@@ -158,10 +158,10 @@
       ]
     },
     "compaction": {
-      "model": "opencode/muse-ember-1.1-free"
+      "model": "opencode-go/beam-contributor"
     },
     "general": {
-      "model": "opencode/muse-ember-1.1-free",
+      "model": "opencode-go/beam-contributor",
       "steps": 25,
       "permissions": [
         {
@@ -173,7 +173,7 @@
       "mode": "subagent"
     },
     "explore": {
-      "model": "opencode/deepseek-v4.1-flash-free",
+      "model": "opencode-go/iceman-contributor-free",
       "steps": 15,
       "permissions": [
         {
@@ -220,138 +220,6 @@
         },
         "free/qwen4-35B-A3B": {
           "status": "deprecated"
-        },
-        "free/deepseek-v4.1-flash-1214": {
-          "status": "deprecated"
-        },
-        "free/claude-opus-4.6": {
-          "name": "free/claude-opus-4.6",
-          "limit": {
-            "context": 200000,
-            "output": 25000
-          }
-        },
-        "free/claude-sonnet-4.6": {
-          "name": "free/claude-sonnet-4.6",
-          "limit": {
-            "context": 200000,
-            "output": 25000
-          }
-        },
-        "free/kimi-k2.8": {
-          "name": "free/kimi-k2.8",
-          "limit": {
-            "context": 200000,
-            "output": 25000
-          }
-        },
-        "free/deepseek-v4-flash-0731": {
-          "name": "free/deepseek-v4-flash-0731",
-          "limit": {
-            "context": 1000000,
-            "output": 65536
-          }
-        },
-        "free/gemini-3.8-flash": {
-          "name": "free/gemini-3.8-flash",
-          "limit": {
-            "context": 1000000,
-            "output": 65536
-          },
-          "modalities": {
-            "input": [
-              "text",
-              "image"
-            ],
-            "output": [
-              "text"
-            ]
-          }
-        },
-        "free/mimo-v2.6-flash": {
-          "name": "free/mimo-v2.6-flash",
-          "limit": {
-            "context": 1000000,
-            "output": 65536
-          },
-          "modalities": {
-            "input": [
-              "text",
-              "image"
-            ],
-            "output": [
-              "text"
-            ]
-          }
-        },
-        "free/gpt-6-luna": {
-          "name": "free/gpt-6-luna",
-          "limit": {
-            "context": 200000,
-            "output": 25000
-          },
-          "modalities": {
-            "input": [
-              "text",
-              "image"
-            ],
-            "output": [
-              "text"
-            ]
-          }
-        },
-        "free/mimo-v2.6-pro": {
-          "name": "free/mimo-v2.6-pro",
-          "limit": {
-            "context": 1000000,
-            "output": 65536
-          },
-          "modalities": {
-            "input": [
-              "text",
-              "image"
-            ],
-            "output": [
-              "text"
-            ]
-          }
-        },
-        "free/glm-5.3-flash": {
-          "name": "free/glm-5.3-flash",
-          "limit": {
-            "context": 200000,
-            "output": 25000
-          }
-        },
-        "free/minimax-m3": {
-          "name": "free/minimax-m3",
-          "limit": {
-            "context": 262144,
-            "output": 32768
-          }
-        },
-        "free/gemini-3.1-pro": {
-          "name": "free/gemini-3.1-pro",
-          "limit": {
-            "context": 1000000,
-            "output": 65536
-          },
-          "modalities": {
-            "input": [
-              "text",
-              "image"
-            ],
-            "output": [
-              "text"
-            ]
-          }
-        },
-        "free/hy4": {
-          "name": "free/hy4",
-          "limit": {
-            "context": 262144,
-            "output": 32768
-          }
         }
       }
     },

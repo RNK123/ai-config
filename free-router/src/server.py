@@ -65,6 +65,89 @@ class LLMCallError(RuntimeError):
 
 
 ENV_PATH = Path.home() / ".gemini" / "config" / "free-router.env"
+_ENV_FILE_KEY_RE = re.compile(r"^(?:DEEPSEEK|OPENCODE)_[A-Z0-9_]+$")
+_OS_ENV_DYNAMIC_RE = re.compile(
+    r"^DEEPSEEK_(?:[A-Z0-9_]+_(?:RPM|PRIMARY_RPD|HARD_RPD|MAX_TPM|CONCURRENCY)|(?:[A-Z0-9_]+_)?(?:REASONING_EFFORT|MAX_TIMEOUT|MAX_FALLBACK_ATTEMPTS))$"
+)
+_EXTERNAL_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(r"\bsk-or-v1-[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bgsk_[A-Za-z0-9]{20,}\b"),
+    re.compile(r"\bghp_[A-Za-z0-9]{30,}\b"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{30,}\b"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}\b"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
+)
+_CRITIC_VERDICT_RE = re.compile(r"\[VERDICT:\s*(PASS|CHANGES_REQUESTED)\s*\]", re.IGNORECASE)
+
+
+def _redact_secrets_for_external(
+    messages: list[dict],
+    cfg: dict | None = None,
+) -> tuple[list[dict], int]:
+    """Return a copy of *messages* with high-confidence live secrets redacted for cloud providers."""
+    live_keys: list[str] = []
+    if isinstance(cfg, dict):
+        for k, v in cfg.items():
+            if not isinstance(k, str) or not isinstance(v, str):
+                continue
+            if not k.endswith("_API_KEY"):
+                continue
+            val = v.strip()
+            if len(val) < 16 or val.startswith("__YOUR_") or val.upper().startswith("REPLACE_"):
+                continue
+            live_keys.append(val)
+    live_keys.sort(key=len, reverse=True)
+
+    redactions = 0
+
+    def _scrub_str(text: str) -> str:
+        nonlocal redactions
+        out = text
+        for pat in _EXTERNAL_SECRET_PATTERNS:
+            out, n = pat.subn("[REDACTED_SECRET]", out)
+            redactions += n
+        for key in live_keys:
+            if key in out:
+                cnt = out.count(key)
+                out = out.replace(key, "[REDACTED_SECRET]")
+                redactions += cnt
+        return out
+
+    cleaned: list[dict] = []
+    for msg in messages:
+        if not isinstance(msg, dict):
+            cleaned.append(msg)
+            continue
+        item = dict(msg)
+        content = item.get("content")
+        if isinstance(content, str):
+            item["content"] = _scrub_str(content)
+        elif isinstance(content, list):
+            new_parts = []
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    p2 = dict(part)
+                    p2["text"] = _scrub_str(p2["text"])
+                    new_parts.append(p2)
+                else:
+                    new_parts.append(part)
+            item["content"] = new_parts
+        cleaned.append(item)
+    return cleaned, redactions
+
+
+def _parse_critic_verdict(reply: str) -> str | None:
+    """Extract PASS or CHANGES_REQUESTED from a critic review reply, or None."""
+    if not isinstance(reply, str) or not reply:
+        return None
+    matches = _CRITIC_VERDICT_RE.findall(reply)
+    if not matches:
+        return None
+    return matches[-1].upper()
 OPENCODE_JSON_PATH = Path.home() / ".config" / "opencode" / "opencode.json"
 MAX_CONTEXT_BYTES_HTTP = 250_000
 MAX_CONTEXT_BYTES_MEGA = 1_600_000
@@ -315,9 +398,8 @@ def load_config() -> dict:
         "DEEPSEEK_MIN_REMAINING_TIMEOUT": os.environ.get("DEEPSEEK_MIN_REMAINING_TIMEOUT", "18"),
         "DEEPSEEK_STREAM": os.environ.get("DEEPSEEK_STREAM", "1"),
     }
-    _dynamic_key_re = re.compile(r"^(?:DEEPSEEK|OPENCODE)_[A-Z0-9_]+$")
     for env_k, env_v in os.environ.items():
-        if env_k not in cfg and _dynamic_key_re.match(env_k) and env_v:
+        if env_k not in cfg and _OS_ENV_DYNAMIC_RE.match(env_k) and env_v:
             cfg[env_k] = env_v
     if ENV_PATH.is_file():
         for raw_line in ENV_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -327,7 +409,7 @@ def load_config() -> dict:
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip().strip('"').strip("'")
-            if (key in cfg or _dynamic_key_re.match(key)) and val:
+            if (key in cfg or _ENV_FILE_KEY_RE.match(key)) and val:
                 cfg[key] = val
     api_key = cfg["DEEPSEEK_API_KEY"]
     discovered = _cached_discover_local_provider_keys()
@@ -2356,6 +2438,15 @@ def call_openai_http(
     family_timeout_spend: dict[str, float] = {}
     max_provider_timeout_s = max(45.0, min(90.0, float(total_timeout) * 0.45))
     max_family_timeout_s = max(35.0, min(65.0, float(total_timeout) * 0.35))
+    is_mega_payload = (est_input_tokens * 4) > MAX_CONTEXT_BYTES_HTTP
+    raw_max_att = cfg.get("DEEPSEEK_MAX_FALLBACK_ATTEMPTS") if isinstance(cfg, dict) else None
+    try:
+        max_attempts = int(raw_max_att) if raw_max_att is not None and str(raw_max_att).strip() else (4 if is_mega_payload else 8)
+    except (TypeError, ValueError):
+        max_attempts = 4 if is_mega_payload else 8
+    max_attempts = max(1, max_attempts)
+    network_attempts = 0
+    redacted_messages: list[dict] | None = None
 
     def _model_family_key(lbl: str) -> str:
         prov = smart_router.provider_from_label(lbl)
@@ -2366,6 +2457,11 @@ def call_openai_http(
 
     for idx, (label, is_primary_slot, is_deferred_slot) in enumerate(plan):
         pre_claimed = bool(use_smart and idx == 0 and claimed_first == label)
+        if network_attempts >= max_attempts:
+            if pre_claimed:
+                smart_router.refund_claim(label)
+            errors.append(f"Max fallback attempts ({max_attempts}) reached before {label}")
+            break
         target = by_label.get(label)
         if not target:
             if pre_claimed:
@@ -2454,11 +2550,22 @@ def call_openai_http(
                         label, is_primary_slot, cfg, allow_deferred=is_deferred_slot
                     ):
                         continue
+                network_attempts += 1
+                is_local_target = (
+                    eff_prov_name in common.LOCAL_FREE_PROVIDERS
+                    or common.is_local_url(base)
+                )
+                if is_local_target:
+                    send_messages = messages
+                else:
+                    if redacted_messages is None:
+                        redacted_messages, _n_redacted = _redact_secrets_for_external(messages, cfg=cfg)
+                    send_messages = redacted_messages
                 text = caller(
                     base,
                     api_key,
                     model,
-                    messages,
+                    send_messages,
                     attempt_max_tokens,
                     attempt_timeout,
                     allow_reasoning_fallback=allow_reasoning_fallback,
@@ -2969,6 +3076,12 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
             if exclude_raw:
                 call_kwargs["exclude_models"] = {exclude_raw}
             reply, model_used = call_llm(messages, cfg=cfg, **call_kwargs)
+            if mode == "critic":
+                verdict = _parse_critic_verdict(reply)
+                try:
+                    smart_router.record_critic_verdict(model_used, verdict)
+                except Exception:
+                    pass
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
         if name in ("free_analyze_files", "deepseek_analyze_files"):

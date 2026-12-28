@@ -896,6 +896,29 @@ def check_cross_layer() -> CheckResult:
                 errors.append(
                     f"ai-config-sync.service TimeoutStartSec={svc_timeout:g}s < push/rebase/retry budget ({min_svc_s:g}s)"
                 )
+    devtools_src = req("scripts/update-devtools.py")
+    devtools_svc_path = REPO_DIR / "systemd/ai-config-devtools-update.service"
+    devtools_svc_timeout = _parse_systemd_sec(devtools_svc_path, "TimeoutStartSec")
+    if devtools_svc_timeout is None:
+        errors.append("systemd/ai-config-devtools-update.service TimeoutStartSec missing/unparseable")
+    if devtools_src is not None:
+        m_dt_test = re.search(r"^\s*DEVTOOLS_TEST_TIMEOUT_S\s*=\s*(\d+(?:\.\d+)?)", devtools_src, re.M)
+        m_dt_push = re.search(r"^\s*DEVTOOLS_PUSH_TIMEOUT_S\s*=\s*(\d+(?:\.\d+)?)", devtools_src, re.M)
+        if not m_dt_test or not m_dt_push:
+            errors.append("scripts/update-devtools.py missing DEVTOOLS_TEST_TIMEOUT_S or DEVTOOLS_PUSH_TIMEOUT_S")
+        else:
+            dt_test_s = float(m_dt_test.group(1))
+            dt_push_s = float(m_dt_push.group(1))
+            min_dt_push_s = PY_UNIT_TEST_TIMEOUT_S + NODE_UNIT_TEST_TIMEOUT_S + 2 * LEAK_SCAN_TIMEOUT_S + 30
+            if dt_push_s < min_dt_push_s:
+                errors.append(
+                    f"update-devtools DEVTOOLS_PUSH_TIMEOUT_S={dt_push_s:g}s < verify/pre-push budget ({min_dt_push_s:g}s)"
+                )
+            min_dt_svc_s = dt_test_s + dt_push_s + 90
+            if devtools_svc_timeout is not None and devtools_svc_timeout < min_dt_svc_s:
+                errors.append(
+                    f"ai-config-devtools-update.service TimeoutStartSec={devtools_svc_timeout:g}s < tests+push budget ({min_dt_svc_s:g}s)"
+                )
     pre_push_src = req("git-hooks/pre-push")
     if pre_push_src is not None:
         idx_unset = pre_push_src.find("unset GIT_DIR")

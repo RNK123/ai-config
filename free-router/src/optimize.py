@@ -713,8 +713,12 @@ def draft_rank_score(p: dict[str, Any]) -> float:
 
 def draft_primary_gate(p: dict[str, Any]) -> float:
     live = draft_live_score(p)
+    if not p.get("pub_matched"):
+        # Unbenchmarked models have no public score yet: apply a mild conservatism
+        # factor instead of a 0.50 blend that caps the max possible score at 0.75 < 0.80.
+        return 0.85 * live + 0.15 * 0.50
     pub = float(p.get("pub_coding", 0.50))
-    if p.get("pub_matched") and pub < 0.40:
+    if pub < 0.40:
         return min(live, 0.50 + 0.50 * pub)
     return 0.50 * live + 0.50 * pub
 
@@ -726,10 +730,14 @@ def agent_live_score(p: dict[str, Any]) -> float:
 
 def agent_primary_gate(p: dict[str, Any]) -> float:
     live = agent_live_score(p)
+    if not p.get("pub_matched"):
+        # Unbenchmarked models have no public score yet: avoid capping max score at
+        # 0.80 < 0.82 while still requiring strong live performance (live >= 0.876).
+        return 0.85 * live + 0.15 * 0.50
     pub_a = float(p.get("pub_agent", 0.50))
     pub_c = float(p.get("pub_coding", 0.50))
-    pub = max(pub_a, pub_c) if p.get("pub_matched") else 0.50
-    if p.get("pub_matched") and (pub_a < 0.40 or pub_c < 0.40):
+    pub = max(pub_a, pub_c)
+    if pub_a < 0.40 or pub_c < 0.40:
         return min(live, 0.50 + 0.50 * min(pub_a, pub_c))
     return 0.60 * live + 0.40 * pub
 

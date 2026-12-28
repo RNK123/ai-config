@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 
 import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
+import { adaptiveRankScore } from "../opencode/plugins/subagent-model-guard/adaptive-routes.ts"
 
 function makeTempEnv(opencodeObj) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smg-custom-"))
@@ -189,5 +190,39 @@ describe("subagent-model-guard user-configured custom models", () => {
     fs.utimesSync(env.configPath, stat.atime, stat.mtime)
     ev = await guard.spawn("worker", "ollama/qwen3:32b")
     assert.equal(ev.input.model, "ollama/qwen3:32b")
+  })
+
+  test("blocks explicitly priced non-local custom provider models from silent worker custom-route bypass", async () => {
+    env = makeTempEnv({
+      provider: {
+        "paid-proxy": {
+          options: { baseURL: "https://api.paid-proxy.example/v1", apiKey: "sk-real-proxy-key" },
+          models: {
+            "expensive-coder": { cost: { input: 3.0, output: 15.0 } },
+            "free-coder": { cost: { input: 0, output: 0 } },
+          },
+        },
+      },
+    })
+    guard = await setupGuard(env)
+    const evPaid = await guard.spawn("worker", "paid-proxy/expensive-coder")
+    assert.notEqual(evPaid.input.model, "paid-proxy/expensive-coder")
+    const evFree = await guard.spawn("worker", "paid-proxy/free-coder")
+    assert.equal(evFree.input.model, "paid-proxy/free-coder")
+  })
+
+  test("adaptiveRankScore ranks local ollama/lmstudio models ahead of metered Go in normal and conserve modes", () => {
+    for (const localRoute of ["ollama/qwen3:32b", "lmstudio/devstral"]) {
+      assert.equal(adaptiveRankScore(localRoute, { agent: "worker", mode: "normal" }), 2)
+      assert.ok(
+        adaptiveRankScore(localRoute, { agent: "worker", mode: "normal" }) <
+          adaptiveRankScore("opencode-go/hy4-flash", { agent: "worker", mode: "normal" }),
+      )
+      assert.equal(adaptiveRankScore(localRoute, { agent: "worker", mode: "conserve", paceLimited: true }), 2)
+      assert.ok(
+        adaptiveRankScore(localRoute, { agent: "worker", mode: "conserve", paceLimited: true }) <
+          adaptiveRankScore("opencode-go/hy4-flash", { agent: "worker", mode: "conserve", paceLimited: true }),
+      )
+    }
   })
 })

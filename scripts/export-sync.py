@@ -999,22 +999,23 @@ def _git_ignored_set(rels: list[str]) -> set[str]:
 
 
 def scan_repo_for_leaks(live_secrets: set[str]) -> list[str]:
-    """Scan every file in REPO_DIR for leaked secrets or personal home paths."""
+    """Scan every non-gitignored file in REPO_DIR for leaked secrets or personal home paths."""
     findings: list[str] = []
     live_re = _compile_live_secrets_re(live_secrets)
-    queued_symlinks = []
-    queued_unreadable = []
-    
+    queued_symlinks: list[str] = []
+    queued_unreadable: list[tuple[str, Exception]] = []
+    candidate_files: list[tuple[str, str]] = []
+
     for root, dirnames, filenames in os.walk(REPO_DIR, followlinks=False):
         dirnames[:] = sorted(d for d in dirnames if d not in SCAN_SKIP_DIRS)
         filenames.sort()
-        
+
         for d in list(dirnames):
             full_d = os.path.join(root, d)
             if os.path.islink(full_d):
                 queued_symlinks.append(os.path.relpath(full_d, REPO_DIR).replace(os.sep, "/"))
                 dirnames.remove(d)
-        
+
         for f in filenames:
             if f in SCAN_SKIP_DIRS:
                 continue
@@ -1023,22 +1024,27 @@ def scan_repo_for_leaks(live_secrets: set[str]) -> list[str]:
             if os.path.islink(full_f):
                 queued_symlinks.append(rel)
                 continue
-            
-            try:
-                text = Path(full_f).read_text(encoding="utf-8")
-                findings.extend(scan_text(rel, text, live_secrets, _live_re=live_re))
-            except (OSError, UnicodeDecodeError) as exc:
-                queued_unreadable.append((rel, exc))
-                
+            candidate_files.append((rel, full_f))
+
+    all_check_paths = [rel for rel, _ in candidate_files] + list(queued_symlinks)
+    ignored = _git_ignored_set(all_check_paths)
+    for rel, full_f in candidate_files:
+        if rel in ignored:
+            continue
+        try:
+            text = Path(full_f).read_text(encoding="utf-8")
+            findings.extend(scan_text(rel, text, live_secrets, _live_re=live_re))
+        except (OSError, UnicodeDecodeError) as exc:
+            queued_unreadable.append((rel, exc))
+
     queued = [(rel, "unexpected symlink in repository (cannot leak-scan target)") for rel in queued_symlinks]
     queued.extend((rel, f"unreadable/non-UTF-8/binary file ({exc})") for rel, exc in queued_unreadable)
     queued.sort(key=lambda item: item[0])
-    ignored = _git_ignored_set([rel for rel, _ in queued])
-    
+
     for rel, msg in queued:
         if rel not in ignored:
             findings.append(f"{rel}: {msg}")
-            
+
     return findings
 
 
@@ -1368,13 +1374,38 @@ def main() -> int:
             print(f"[OK] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
         return 0
 
+    if args.dry_run:
+        with _acquire_shared_maintenance_lock() as _mlf:
+            live_secrets = collect_live_secrets()
+            plan = build_export_plan()
+        pre_findings = scan_plan_for_leaks(plan, live_secrets)
+        if pre_findings:
+            _print_leak_abort(pre_findings, stage="pre-write in-memory scan; repo untouched")
+            return 2
+        repo_findings = scan_repo_for_leaks(live_secrets)
+        if repo_findings:
+            _print_leak_abort(repo_findings, stage="pre-write repository scan; repo untouched")
+            return 2
+        changes = compute_dry_run_changes(plan)
+        unpushed = _unpushed_commit_count()
+        print(f"[DRY-RUN] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
+        if not changes:
+            print("[DRY-RUN] 0 live-vs-repo changes (clean parity).")
+        else:
+            print(f"[DRY-RUN] {len(changes)} planned file change(s):")
+            for line in changes:
+                print(f"  {line}")
+        if unpushed > 0:
+            print(f"[DRY-RUN] {unpushed} unpushed local commit(s) pending push to origin.")
+        return 0
+
     lock_path = lock_file_path()
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
 
-        if args.skip_if_dirty and not args.dry_run:
+        if args.skip_if_dirty:
             early_reason, early_is_error = _git_preflight_status(allow_dirty=args.allow_dirty)
             if early_reason:
                 if early_is_error:
@@ -1400,19 +1431,6 @@ def main() -> int:
         if repo_findings:
             _print_leak_abort(repo_findings, stage="pre-write repository scan; repo untouched")
             return 2
-        if args.dry_run:
-            changes = compute_dry_run_changes(plan)
-            unpushed = _unpushed_commit_count()
-            print(f"[DRY-RUN] Secret scan passed ({len(live_secrets)} local secrets checked, 0 leaks).")
-            if not changes:
-                print("[DRY-RUN] 0 live-vs-repo changes (clean parity).")
-            else:
-                print(f"[DRY-RUN] {len(changes)} planned file change(s):")
-                for line in changes:
-                    print(f"  {line}")
-            if unpushed > 0:
-                print(f"[DRY-RUN] {unpushed} unpushed local commit(s) pending push to origin.")
-            return 0
         block_reason, is_error = _git_preflight_status(allow_dirty=args.allow_dirty)
         if block_reason:
             if is_error:

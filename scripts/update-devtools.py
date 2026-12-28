@@ -48,6 +48,9 @@ MAX_HTTP_BYTES = 5 * 1024 * 1024
 MAX_DOWNLOAD_BYTES = 128 * 1024 * 1024
 _HTTP_MAX_RETRIES = 3
 _MAX_RATE_LIMIT_WAIT_S = 30.0
+# Subprocess timeouts (seconds), aligned with verify-stack.py and ai-config-devtools-update.service.
+DEVTOOLS_TEST_TIMEOUT_S = 120
+DEVTOOLS_PUSH_TIMEOUT_S = 240
 
 WATCHED_REPOS: tuple[str, ...] = ("anomalyco/blood",)
 
@@ -1179,7 +1182,7 @@ def sync_repo_pins(updates: dict[str, dict[str, Any]], *, quiet: bool = False) -
             cwd=REPO_DIR,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=DEVTOOLS_TEST_TIMEOUT_S,
             check=False,
         )
         if test_res.returncode != 0:
@@ -1221,7 +1224,7 @@ def sync_repo_pins(updates: dict[str, dict[str, Any]], *, quiet: bool = False) -
             cwd=REPO_DIR,
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=DEVTOOLS_PUSH_TIMEOUT_S,
             check=False,
         )
         if push_res.returncode != 0:

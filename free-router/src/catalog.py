@@ -286,12 +286,27 @@ def fetch_all_catalogs(
 
 def _extract_model_meta(raw: dict[str, Any], provider: str) -> dict[str, Any]:
     mid = str(raw.get("id") or "")
-    ctx = int(
+    raw_limit = raw.get("limit") if isinstance(raw.get("limit"), dict) else {}
+    raw_ctx = (
         raw.get("context_length")
         or raw.get("context_window")
         or raw.get("max_context_length")
-        or (62000 if provider == "routeway" else 262144 if provider == "apinex" else 131072)
+        or raw_limit.get("context")
+        or raw_limit.get("context_length")
     )
+
+    ctx_explicit = False
+    ctx = 0
+    if raw_ctx is not None:
+        try:
+            parsed_ctx = int(raw_ctx)
+            if parsed_ctx > 0:
+                ctx = parsed_ctx
+                ctx_explicit = True
+        except (TypeError, ValueError):
+            pass
+    if not ctx_explicit:
+        ctx = 62000 if provider == "routeway" else 262144 if provider == "apinex" else 131072
     tp = raw.get("top_provider") or {}
     max_out_raw = tp.get("max_completion_tokens") or raw.get("max_output_tokens") or (32768 if provider == "apinex" else 65536)
     try:
@@ -346,15 +361,19 @@ def _extract_model_meta(raw: dict[str, Any], provider: str) -> dict[str, Any]:
         base = mid.split("/")[-1].removesuffix(":free")
         pretty = base.replace("-", " ").title()
     if (mid.endswith(":free") or mid.startswith("free/")) and "free" not in pretty.lower():
-        ctx_label = f"{ctx // 1000000}M" if ctx >= 1_000_000 else f"{ctx // 1000}K"
         vis_tag = " Vision" if vision else ""
-        pretty = f"{pretty} (Free {ctx_label}{vis_tag})"
+        if ctx_explicit:
+            ctx_label = f"{ctx // 1000000}M" if ctx >= 1_000_000 else f"{ctx // 1000}K"
+            pretty = f"{pretty} (Free {ctx_label}{vis_tag})"
+        else:
+            pretty = f"{pretty} (Free{vis_tag})"
 
     return {
         "id": mid,
         "provider": provider,
         "name": pretty,
         "ctx": ctx,
+        "ctx_explicit": ctx_explicit,
         "max_out": max_out,
         "tools": tools,
         "vision": vision,
@@ -1122,7 +1141,7 @@ def _sync_free_configs(
                         entry["cost"] = {"input": 0, "output": 0}
                     else:
                         entry["cost"] = {"input": round(pr[0], 4), "output": round(pr[1], 4)}
-                if meta.get("ctx", 0) > 0:
+                if meta.get("ctx_explicit") and meta.get("ctx", 0) > 0:
                     entry["limit"] = {"context": meta["ctx"], "output": meta["max_out"]}
                 oc_models[mid] = entry
         existing_cp = {str(x.get("id") or "") for x in (c_providers.get(pname, {}).get("models") or [])}

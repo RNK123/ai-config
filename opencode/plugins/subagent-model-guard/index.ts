@@ -1513,6 +1513,7 @@ export default {
               blockedCustomProviders.add(provider)
               continue
             }
+            const isLocalProv = isLocalBaseUrl(baseURL) || provider === "ollama" || provider === "lmstudio"
             const models = pobj.models && typeof pobj.models === "object" ? pobj.models : {}
             for (const mid of Object.keys(models)) {
               const mdata = models[mid]
@@ -1520,6 +1521,17 @@ export default {
               if (mdata && typeof mdata === "object" && String((mdata as any).status ?? "").toLowerCase() === "deprecated") {
                 deprecatedCustomRoutes.add(key)
                 continue
+              }
+              if (!isLocalProv && mdata && typeof mdata === "object") {
+                const cost = (mdata as any).cost
+                if (cost && typeof cost === "object") {
+                  const cin = Number(cost.input ?? 0)
+                  const cout = Number(cost.output ?? 0)
+                  const explicitlyFree = (mdata as any).free === true || (pobj as any).free === true
+                  if (!explicitlyFree && ((Number.isFinite(cin) && cin > 0) || (Number.isFinite(cout) && cout > 0))) {
+                    continue
+                  }
+                }
               }
               customProviderRoutes.add(key)
             }
