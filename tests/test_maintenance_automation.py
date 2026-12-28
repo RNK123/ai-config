@@ -250,8 +250,9 @@ class RoutesDefaultAlignmentTests(unittest.TestCase):
         self.assertEqual(agents["mega"]["model"], "opencode-go/deepseek-v4.1-flash")
         self.assertEqual(agents["worker"]["model"], "opencode-go/beam-contributor")
         self.assertEqual(agents["general"]["model"], "opencode-go/beam-contributor")
-        self.assertEqual(agents["fast"]["model"], "opencode-go/iceman-contributor-free")
-        self.assertEqual(agents["explore"]["model"], "opencode-go/iceman-contributor-free")
+        off_quota_go = {"opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"}
+        self.assertIn(agents["fast"]["model"], off_quota_go)
+        self.assertIn(agents["explore"]["model"], off_quota_go)
         self.assertEqual(agents["summarizer"]["model"], "opencode-go/beam-contributor")
         self.assertEqual(agents["compaction"]["model"], "opencode-go/beam-contributor")
 

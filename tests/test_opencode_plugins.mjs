@@ -336,8 +336,10 @@ describe("subagent-model-guard/routes.ts invariants", () => {
     for (const role of ["worker", "general", "summarizer", "compaction"]) {
       assert.equal(templateAgents[role]?.model, "opencode-go/beam-contributor", `${role} must stay off-quota`)
     }
+    const offQuotaGo = new Set(["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"])
     for (const role of ["fast", "explore"]) {
-      assert.equal(templateAgents[role]?.model, "opencode-go/iceman-contributor-free", `${role} must stay off-quota`)
+      assert.ok(offQuotaGo.has(templateAgents[role]?.model), `${role} must stay off-quota (got ${templateAgents[role]?.model})`)
+      assert.equal(templateAgents[role]?.model, routes.BUILTIN_AGENT_DEFAULTS[role])
     }
     assert.ok(
       !routes.ZEN_FREE_ROUTES.includes(templateAgents.vision?.model) &&
@@ -1637,15 +1639,39 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
         tool: "subagent",
         sessionID: `s_router_${agent}`,
         messageID: `m_router_${agent}`,
-        input: { agent },
+        input: { agent, model: "opencode-go/iceman-contributor-free" },
       }
       await beforeHook(event)
       assert.equal(
         event.input.model,
         "inferaft/deepseek-v4.1-flash",
-        `${agent} default iceman must reroute while cooling`,
+        `${agent} iceman must reroute while cooling`,
       )
     }
+
+    // Also verify default-model reroute when the agent's current BUILTIN_AGENT_DEFAULTS model is cooling
+    const defaultRouterPath = join(tmpDir, "router-state-default.json")
+    const exploreDefault = routes.BUILTIN_AGENT_DEFAULTS.explore
+    writeFileSync(
+      defaultRouterPath,
+      JSON.stringify({
+        model_cooldowns: {
+          [exploreDefault]: { until: nowSec + 180, reason: "http_429_overloaded", streak: 1 },
+        },
+      }),
+    )
+    const defaultGuard = await setupGuard(t, { routerStatePath: defaultRouterPath })
+    const defaultEvent = {
+      tool: "subagent",
+      sessionID: "s_router_explore_default",
+      messageID: "m_router_explore_default",
+      input: { agent: "explore" },
+    }
+    await defaultGuard.beforeHook(defaultEvent)
+    assert.ok(
+      defaultEvent.input.model && defaultEvent.input.model !== exploreDefault,
+      `explore default ${exploreDefault} must reroute while cooling`,
+    )
 
     const { beforeHook } = await setupGuard(t, { routerStatePath: routerPath })
     const beam = {

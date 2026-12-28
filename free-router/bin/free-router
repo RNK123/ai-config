@@ -7,6 +7,7 @@ to invoke the exact same Tier 0 model chains via run_command.
 
 import argparse
 import os
+import signal
 import sys
 from pathlib import Path
 
@@ -675,7 +676,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _handle_cli_shutdown_signal(signum: int, frame: object) -> None:
+    ds_server = sys.modules.get("server")
+    if ds_server is not None and hasattr(ds_server, "_handle_shutdown_signal"):
+        ds_server._handle_shutdown_signal(signum, frame)
+    raise SystemExit(128 + signum)
+
+
 def main() -> None:
+    signal.signal(signal.SIGTERM, _handle_cli_shutdown_signal)
+    signal.signal(signal.SIGINT, _handle_cli_shutdown_signal)
     parser = build_parser()
     ns = parser.parse_args()
     ns.func(ns)

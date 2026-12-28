@@ -57,7 +57,7 @@
       "description": "Default coding worker for refactors, tests, bug fixes and recon. Free 1M context + vision.",
       "mode": "subagent",
       "model": "opencode-go/beam-contributor",
-      "steps": 25,
+      "steps": 35,
       "permissions": [
         {
           "action": "subagent",
@@ -108,8 +108,8 @@
     "fast": {
       "description": "Ultra-fast micro-tasks only: under 15 KB, 1-2 turns, no tool loops. 0%-quota Go 1M (off-quota).",
       "mode": "subagent",
-      "model": "opencode-go/iceman-contributor-free",
-      "steps": 2,
+      "model": "opencode-go/beam-contributor",
+      "steps": 4,
       "permissions": [
         {
           "action": "subagent",
@@ -145,10 +145,10 @@
       ]
     },
     "reviewer": {
-      "description": "Go Eco / Tier P1 surgical escalation (OpenCode Go deepseek-v4.1-flash 1M, Bug Hunt 49.0 / Terminal-Bench 56.97; OpenRouter $5 key only as last-resort backup). Focused brief, max 10 steps.",
+      "description": "Go Eco / Tier P1 surgical escalation (OpenCode Go deepseek-v4.1-flash 1M, Bug Hunt 49.0 / Terminal-Bench 56.97; OpenRouter $5 key only as last-resort backup). Focused brief, max 15 steps.",
       "mode": "subagent",
       "model": "opencode-go/deepseek-v4.1-flash",
-      "steps": 10,
+      "steps": 15,
       "permissions": [
         {
           "action": "subagent",
@@ -162,7 +162,7 @@
     },
     "general": {
       "model": "opencode-go/beam-contributor",
-      "steps": 25,
+      "steps": 35,
       "permissions": [
         {
           "action": "subagent",
@@ -173,7 +173,7 @@
       "mode": "subagent"
     },
     "explore": {
-      "model": "opencode-go/iceman-contributor-free",
+      "model": "opencode-go/beam-contributor",
       "steps": 15,
       "permissions": [
         {

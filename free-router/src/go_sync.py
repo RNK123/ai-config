@@ -280,13 +280,24 @@ def prefer_go_head_when_go_active(
     """Keep Zen free models out of OpenCode primary slots while Go is active.
 
     Zen ``opencode/*-free`` and ``opencode/big-pickle`` ids may remain in
-    ``OPENCODE_FALLBACK_MODELS``. They are excluded from
-    ``OPENCODE_PRIMARY_MODELS`` / ``OPENCODE_MODEL`` whenever at least one
-    non-Zen model is available. Direct HTTP calls cannot use Zen free models.
+    ``OPENCODE_FALLBACK_MODELS`` as last-resort fallbacks, ordered behind
+    healthy non-Zen / Go models so fallbacks do not hit ``provider.go-active``
+    429s first. They are excluded from ``OPENCODE_PRIMARY_MODELS`` /
+    ``OPENCODE_MODEL`` whenever at least one non-Zen model is available.
     """
-    if not go_active or key not in ("OPENCODE_MODEL", "OPENCODE_PRIMARY_MODELS"):
+    if not go_active:
         return list(items)
     cleaned = [lbl for lbl in items if lbl]
+    if key == "OPENCODE_FALLBACK_MODELS":
+        non_zen_fb: list[str] = []
+        zen_fb: list[str] = []
+        for lbl in cleaned:
+            bucket = zen_fb if is_zen_free_label(lbl) else non_zen_fb
+            if lbl not in bucket:
+                bucket.append(lbl)
+        return [*non_zen_fb, *zen_fb]
+    if key not in ("OPENCODE_MODEL", "OPENCODE_PRIMARY_MODELS"):
+        return list(items)
     import quota as quota_tracker
 
     go_off = [lbl for lbl in cleaned if lbl.startswith("opencode-go/") and quota_tracker.is_opencode_go_off_quota(lbl)]

@@ -321,9 +321,16 @@ def invalidate_stale_demotions(
             reprobe_cleared.append(label)
             continue
         score = _model_score(label, profiles, pub_scores)
+        prof = (profiles or {}).get(label) if isinstance(profiles, dict) else None
+        is_runtime_demotion = str(rec.get("reason") or "") == "runtime-degraded"
+        if is_runtime_demotion:
+            if isinstance(prof, dict) and prof.get("runtime_degraded") is False and int(prof.get("runtime_total") or 0) >= 3:
+                cleared.append(label)
+                continue
         if score is not None and score >= DEMOTION_SCORE_FLOOR:
-            cleared.append(label)
-            continue
+            if not (is_runtime_demotion and isinstance(prof, dict) and prof.get("runtime_degraded") is True):
+                cleared.append(label)
+                continue
         demoted_at = float(rec.get("demoted_at") or 0.0)
         if demoted_at > 0 and (ts - demoted_at) >= DEMOTION_TTL_S:
             cleared.append(label)
@@ -388,16 +395,36 @@ def refresh_data_driven_demotions(
             and isinstance(prof.get("overall"), (int, float))
             and float(prof["overall"]) < DEMOTION_SCORE_FLOOR
         )
-        if score is None or score >= DEMOTION_SCORE_FLOOR:
-            continue
-        if not matched and not local_weak:
-            continue
+        runtime_catastrophic = (
+            isinstance(prof, dict)
+            and bool(prof.get("runtime_degraded"))
+            and int(prof.get("runtime_total") or 0) >= 5
+            and float(prof.get("runtime_err_rate") or 0.0) >= 0.70
+        )
+        if runtime_catastrophic:
+            eff_score = (
+                float(score)
+                if score is not None
+                else round(max(0.0, 1.0 - float(prof.get("runtime_err_rate") or 1.0)), 3)
+            )
+            eff_reason = "runtime-degraded"
+        else:
+            if score is None or score >= DEMOTION_SCORE_FLOOR:
+                continue
+            if not matched and not local_weak:
+                continue
+            eff_score = float(score)
+            eff_reason = "score-below-threshold"
         pending = reprobe.get(label)
         if isinstance(pending, dict):
             prev_score = pending.get("score")
             prev_samples = pending.get("samples")
-            samples_now = int(prof.get("samples") or 0) if isinstance(prof, dict) else 0
-            score_changed = prev_score is not None and abs(float(prev_score) - float(score)) > 1e-9
+            samples_now = (
+                int(prof.get("runtime_total") or prof.get("samples") or 0)
+                if isinstance(prof, dict)
+                else 0
+            )
+            score_changed = prev_score is not None and abs(float(prev_score) - eff_score) > 1e-9
             samples_changed = prev_samples is not None and samples_now > int(prev_samples or 0)
             if not score_changed and not samples_changed:
                 continue
@@ -405,11 +432,15 @@ def refresh_data_driven_demotions(
         record_model_demotion(
             label,
             catalog=catalog,
-            score=score,
-            reason="score-below-threshold",
+            score=eff_score,
+            reason=eff_reason,
             now=ts,
             state=state,
-            samples=int(prof.get("samples") or 0) if isinstance(prof, dict) else None,
+            samples=(
+                int(prof.get("runtime_total") or prof.get("samples") or 0)
+                if isinstance(prof, dict)
+                else None
+            ),
         )
     if persist:
         try:
@@ -952,6 +983,57 @@ def _has_live_dynamic_routes(payload: Any) -> bool:
     )
 
 
+def _load_blocked_402_state(
+    router_state: dict[str, Any] | None = None,
+    now: float | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return (blocked_providers, blocked_models) from active 402/auth/quota cooldowns."""
+    ts = time.time() if now is None else float(now)
+    data = router_state
+    if data is None:
+        try:
+            import router as _rt
+
+            st_path = Path(getattr(_rt, "STATE_PATH", Path.home() / ".gemini" / "config" / "free-router" / "router-state.json"))
+        except Exception:
+            st_path = Path.home() / ".gemini" / "config" / "free-router" / "router-state.json"
+        try:
+            if st_path.exists():
+                data = json.loads(st_path.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+    if not isinstance(data, dict):
+        return set(), set()
+
+    blocked_providers: set[str] = set()
+    blocked_models: set[str] = set()
+    pcd = data.get("provider_cooldowns")
+    if isinstance(pcd, dict):
+        for prov, rec in pcd.items():
+            if not isinstance(rec, dict):
+                continue
+            until = float(rec.get("until") or 0.0)
+            reason = str(rec.get("reason") or "").strip().lower()
+            if until > ts and (
+                reason.startswith("http_402") or reason in ("auth", "quota", "payment_required", "http_401")
+            ):
+                blocked_providers.add(str(prov).strip().lower())
+
+    p402 = data.get("provider_402_models")
+    if isinstance(p402, dict):
+        for prov, entries in p402.items():
+            if not isinstance(entries, dict):
+                continue
+            for lbl, raw_ts in entries.items():
+                if not raw_ts:
+                    continue
+                if isinstance(raw_ts, (int, float)) and raw_ts > 0 and (ts - float(raw_ts)) > 7 * 86400:
+                    continue
+                blocked_models.add(str(lbl).strip())
+
+    return blocked_providers, blocked_models
+
+
 def generate_dynamic_routes(
     opencode_data,
     meta,
@@ -962,9 +1044,11 @@ def generate_dynamic_routes(
     dry_run=False,
     runtime_degraded=None,
     pub_scores=None,
+    router_state=None,
 ):
     changes = []
     degraded_set = set(runtime_degraded) if runtime_degraded else set()
+    blocked_402_providers, blocked_402_models = _load_blocked_402_state(router_state)
     go_models = (catalog or {}).get("go_models") or {}
     # fallback to common defaults if empty
     if not go_models:
@@ -1020,6 +1104,8 @@ def generate_dynamic_routes(
             if not is_free and bucket == getattr(common, "BUCKET_PAID", 4):
                 continue
         # If meta explicitly says free, keep it even when helpers lack context.
+        if prov in blocked_402_providers or lbl in blocked_402_models:
+            continue
         prof = profiles.get(lbl) or {}
         if lbl in degraded_set or prof.get("hard_dead") or prof.get("runtime_degraded"):
             continue

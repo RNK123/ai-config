@@ -207,11 +207,23 @@ class TestServerCriticModeAndToolCount(unittest.TestCase):
             captured["kwargs"] = kwargs
             return "CRITIC OUTPUT [VERDICT: PASS]", "prov/good-model"
 
-        with mock.patch.object(server, "call_llm", side_effect=fake_call_llm):
-            result = server.handle_tool_call(
-                "free_ask",
-                {"prompt": "diff --git a/x b/x", "mode": "critic", "exclude_model": "prov/bad-model"},
-            )
+        with tempfile.TemporaryDirectory() as td:
+            tmp_state = Path(td) / "router-state.json"
+            orig_record = router.record_critic_verdict
+
+            def _isolated_record(model, verdict, **kwargs):
+                kwargs["state_path"] = tmp_state
+                return orig_record(model, verdict, **kwargs)
+
+            with (
+                mock.patch.object(router, "STATE_PATH", tmp_state),
+                mock.patch.object(router, "record_critic_verdict", side_effect=_isolated_record),
+                mock.patch.object(server, "call_llm", side_effect=fake_call_llm),
+            ):
+                result = server.handle_tool_call(
+                    "free_ask",
+                    {"prompt": "diff --git a/x b/x", "mode": "critic", "exclude_model": "prov/bad-model"},
+                )
         self.assertFalse(result["isError"])
         self.assertIn("CRITIC OUTPUT", json.dumps(result))
         sys_msg = captured["messages"][0]["content"]

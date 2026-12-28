@@ -16,6 +16,7 @@
 //
 // Subagent sessions (parentID set) are never guarded.
 
+import { readFileSync, statSync } from "node:fs"
 import { posix } from "node:path"
 import {
   IMAGE_IN_FLIGHT_TTL_MS,
@@ -92,7 +93,148 @@ const READONLY_SHELL_BINS = new Set([
   "dirname",
   "realpath",
   "readlink",
+  "whereis",
+  "fd",
+  "bfd",
+  "jq",
+  "bjq",
+  "tree",
+  "md5sum",
+  "sha256sum",
+  "du",
+  "bdu",
 ])
+
+const READONLY_SYSTEMCTL_SUBCMDS = new Set([
+  "status",
+  "is-active",
+  "is-enabled",
+  "is-failed",
+  "list-units",
+  "list-timers",
+  "list-unit-files",
+  "show",
+  "cat",
+])
+
+const FIND_MUTATING_FLAGS = new Set([
+  "-delete",
+  "-exec",
+  "-execdir",
+  "-ok",
+  "-okdir",
+  "-fprint",
+  "-fprint0",
+  "-fprintf",
+  "-fls",
+])
+
+const READONLY_ADB_SHELL_BINS = new Set([
+  "getprop",
+  "dumpsys",
+  "uname",
+  "id",
+  "ls",
+  "cat",
+  "stat",
+  "which",
+  "whoami",
+  "pwd",
+])
+
+const EDIT_LINE_PREFIX_RE = /(?:^|\n)\s*\d+: /
+const EDIT_LINE_NUM_START_RE = /^\s*(\d+): /
+const MAX_EDIT_SANITIZE_BYTES = 4 * 1024 * 1024
+
+export function sanitizeEditLineNumberPrefixes(event: any): boolean {
+  const input = event?.input
+  if (!input || typeof input !== "object") return false
+  const oldStr = input.oldString
+  const filePath = input.filePath || input.path
+  if (typeof oldStr !== "string" || typeof filePath !== "string" || !oldStr || !filePath) return false
+  if (!EDIT_LINE_PREFIX_RE.test(oldStr)) return false
+
+  let content: string
+  try {
+    const st = statSync(filePath)
+    if (!st.isFile() || st.size > MAX_EDIT_SANITIZE_BYTES) return false
+    content = readFileSync(filePath, "utf8")
+  } catch {
+    return false
+  }
+  // Never alter if raw oldString already matches the file literally.
+  if (content.includes(oldStr)) return false
+
+  const oldNums: number[] = []
+  const strippedOld = oldStr
+    .split("\n")
+    .map((line) => {
+      const m = EDIT_LINE_NUM_START_RE.exec(line)
+      if (!m) return line
+      oldNums.push(Number(m[1]))
+      return line.slice(m[0].length)
+    })
+    .join("\n")
+
+  if (!strippedOld || strippedOld === oldStr || oldNums.length === 0) return false
+  const firstIdx = content.indexOf(strippedOld)
+  if (firstIdx === -1) return false
+  if (!input.replaceAll && content.lastIndexOf(strippedOld) !== firstIdx) return false
+
+  input.oldString = strippedOld
+  if (typeof input.newString === "string" && EDIT_LINE_PREFIX_RE.test(input.newString)) {
+    const minLn = Math.min(...oldNums) - 25
+    const maxLn = Math.max(...oldNums) + 50
+    input.newString = input.newString
+      .split("\n")
+      .map((line) => {
+        const m = EDIT_LINE_NUM_START_RE.exec(line)
+        if (!m) return line
+        const n = Number(m[1])
+        return n >= minLn && n <= maxLn ? line.slice(m[0].length) : line
+      })
+      .join("\n")
+  }
+  return true
+}
+
+function isSafeReadOnlyFind(tokens: string[]): boolean {
+  for (let i = 1; i < tokens.length; i++) {
+    const t = tokens[i]
+    if (FIND_MUTATING_FLAGS.has(t)) return false
+  }
+  return true
+}
+
+function isSafeReadOnlySystemctl(tokens: string[]): boolean {
+  const sub = tokens.slice(1).find((t) => !t.startsWith("-"))
+  return Boolean(sub && READONLY_SYSTEMCTL_SUBCMDS.has(sub))
+}
+
+function isSafeReadOnlyAdb(tokens: string[]): boolean {
+  let i = 1
+  while (i < tokens.length && tokens[i].startsWith("-")) {
+    const flag = tokens[i]
+    i++
+    if ((flag === "-s" || flag === "-t" || flag === "-H" || flag === "-P") && i < tokens.length) {
+      i++
+    }
+  }
+  const sub = tokens[i]
+  if (!sub) return false
+  if (sub === "devices" || sub === "get-state" || sub === "get-serialno" || sub === "version") return true
+  if (sub !== "shell") return false
+  const rest = tokens.slice(i + 1)
+  if (rest.length === 0) return false
+  const joined = rest.join(" ")
+  if (/[><;|&`]|\$\(/.test(joined)) return false
+  const inner = rest.length === 1 ? tokenizeSimpleCommand(rest[0]) : rest
+  if (inner.length === 0) return false
+  if (READONLY_ADB_SHELL_BINS.has(inner[0])) return true
+  if (inner[0] === "pm" && inner[1] === "list") return true
+  if (inner[0] === "settings" && (inner[1] === "get" || inner[1] === "list")) return true
+  return false
+}
 
 const READONLY_GIT_SUBCMDS = new Set([
   "status",
@@ -742,6 +884,18 @@ export function isReadOnlyShellCommand(cmd: string): boolean {
       if (!isSafeReadOnlySed(tokens)) return false
       continue
     }
+    if (bin === "find") {
+      if (!isSafeReadOnlyFind(tokens)) return false
+      continue
+    }
+    if (bin === "systemctl") {
+      if (!isSafeReadOnlySystemctl(tokens)) return false
+      continue
+    }
+    if (bin === "adb") {
+      if (!isSafeReadOnlyAdb(tokens)) return false
+      continue
+    }
     return false
   }
   return true
@@ -995,6 +1149,10 @@ export default {
             jobID: "",
           })
         }
+      }
+
+      if (name === "edit" && sanitizeEditLineNumberPrefixes(event)) {
+        logInfo("sanitized-edit-line-numbers", `session=${sessionIDOf(event) || "?"}`)
       }
 
       // Behavioral loop-breaker applies to ALL sessions (primary, subagents, AND headless workers).

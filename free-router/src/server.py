@@ -2193,6 +2193,20 @@ def _extract_usage_tokens(data: dict) -> tuple[int, int]:
     return in_tok, out_tok
 
 
+_LEAKED_XML_STOP_SEQUENCES: tuple[str, ...] = (
+    "</rfl:parameter>",
+    "</rfl:function_calls>",
+    "<|im_end|>",
+    "<|eot_id|>",
+)
+
+
+def _supports_openai_stop_param(model: str) -> bool:
+    """Return False for OpenAI reasoning families that reject the `stop` parameter."""
+    base = (model or "").strip().lower().rsplit("/", 1)[-1]
+    return not base.startswith(("o1", "o3", "o4", "gpt-5"))
+
+
 def _call_anthropic_once(
     base: str,
     api_key: str,
@@ -2256,6 +2270,7 @@ def _call_anthropic_once(
         "model": model,
         "max_tokens": max(256, min(int(max_tokens), 8192)),
         "messages": anth_messages,
+        "stop_sequences": list(_LEAKED_XML_STOP_SEQUENCES),
     }
     if system_parts:
         payload["system"] = "\n\n".join(system_parts)
@@ -2270,27 +2285,36 @@ def _call_anthropic_once(
 
     url = f"{base.rstrip('/')}/messages"
     eff_prov = _infer_effective_provider(base, model, provider_name) or "anthropic"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
     req_deadline = time.monotonic() + max(5, int(timeout))
-    try:
-        with _pooled_urlopen(req, timeout=timeout) as resp:
-            try:
-                quota_tracker.record_response_headers(eff_prov, resp.headers, status_code=getattr(resp, "status", 200))
-            except Exception:
-                pass
-            data = _read_http_json_with_deadline(resp, req_deadline, timeout)
-    except urllib.error.HTTPError as exc:
-        _raise_for_http_error(exc, eff_prov, model)
-    except TimeoutError as exc:
-        raise LLMCallError(f"Timeout réseau vers {url} ({model}): {exc}", kind="timeout") from exc
-    except Exception as exc:
-        kind = "timeout" if "timed out" in str(exc).lower() else "network"
-        raise LLMCallError(f"Erreur réseau vers {url} ({model}): {exc}", kind=kind) from exc
+    data = None
+    for _attempt in range(2):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with _pooled_urlopen(req, timeout=timeout) as resp:
+                try:
+                    quota_tracker.record_response_headers(eff_prov, resp.headers, status_code=getattr(resp, "status", 200))
+                except Exception:
+                    pass
+                data = _read_http_json_with_deadline(resp, req_deadline, timeout)
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and "stop_sequences" in payload:
+                body = exc.read().decode("utf-8", errors="replace")[:500]
+                if "stop_sequences" in body.lower() or "stop" in body.lower():
+                    payload.pop("stop_sequences", None)
+                    continue
+                raise LLMCallError(f"HTTP 400 sur {model}: {body}", status_code=400, kind="error") from exc
+            _raise_for_http_error(exc, eff_prov, model)
+        except TimeoutError as exc:
+            raise LLMCallError(f"Timeout réseau vers {url} ({model}): {exc}", kind="timeout") from exc
+        except Exception as exc:
+            kind = "timeout" if "timed out" in str(exc).lower() else "network"
+            raise LLMCallError(f"Erreur réseau vers {url} ({model}): {exc}", kind=kind) from exc
 
     if usage_out is not None:
         in_tok, out_tok = _extract_usage_tokens(data)
@@ -2406,6 +2430,8 @@ def _call_openai_once(
     effort = _normalize_reasoning_effort(model, reasoning_effort)
     if effort:
         payload["reasoning_effort"] = effort
+    if _supports_openai_stop_param(model):
+        payload["stop"] = list(_LEAKED_XML_STOP_SEQUENCES)
 
     headers = {
         "Content-Type": "application/json",
@@ -2471,7 +2497,12 @@ def _call_openai_once(
                 else:
                     data = _read_http_json_with_deadline(resp, req_deadline, timeout)
         except urllib.error.HTTPError as exc:
-            if exc.code == 400 and ("reasoning_effort" in payload or payload.get("stream") or "stream_options" in payload):
+            if exc.code == 400 and (
+                "reasoning_effort" in payload
+                or payload.get("stream")
+                or "stream_options" in payload
+                or "stop" in payload
+            ):
                 if eff_prov:
                     try:
                         quota_tracker.record_response_headers(eff_prov, exc.headers, status_code=exc.code)
@@ -2479,6 +2510,9 @@ def _call_openai_once(
                         pass
                 body = exc.read().decode("utf-8", errors="replace")[:500]
                 body_l = body.lower()
+                if "stop" in payload and "stop" in body_l:
+                    payload.pop("stop", None)
+                    continue
                 if "stream_options" in payload and ("stream_options" in body_l or "include_usage" in body_l):
                     payload.pop("stream_options", None)
                     continue
@@ -2523,6 +2557,12 @@ def _call_openai_once(
                     for tok in ("unknown", "extra", "unrecognized", "unsupported", "not supported")
                 ):
                     payload.pop("stream_options", None)
+                    continue
+                if "stop" in payload and any(
+                    tok in body_l
+                    for tok in ("unknown", "extra", "unrecognized", "unsupported", "not supported")
+                ):
+                    payload.pop("stop", None)
                     continue
                 raise LLMCallError(f"HTTP 400 sur {model}: {body}", status_code=400, kind="error") from exc
             _raise_for_http_error(exc, eff_prov, model)
@@ -3377,7 +3417,8 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                         "Lines are prefixed with 1-based line numbers (`N: ...`); cite those exact line numbers. "
                         "Strictly ground every symbol, path, constant, and line number in the provided files—never invent unseen names. "
                         "Keep output concise and structured. "
-                        "Do NOT run tools or modify files; answer directly from the provided content."
+                        "Do NOT run tools or modify files; answer directly from the provided content. "
+                        "Never emit <think> blocks, XML tool tags (</rfl:...>), or end-of-turn markers."
                     ),
                 },
                 {
@@ -3426,7 +3467,8 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                     "content": (
                         "Do NOT use any tools or write files yourself. "
                         "Output ONLY the raw file content ready to be saved directly to disk. "
-                        "Do not add explanations or surrounding markdown code fences."
+                        "Do not add explanations or surrounding markdown code fences. "
+                        "Never emit <think> blocks, XML tool tags (</rfl:...>), or end-of-turn markers."
                     ),
                 },
                 {"role": "user", "content": user_msg},

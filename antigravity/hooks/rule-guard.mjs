@@ -973,9 +973,10 @@ function evaluateConsecutiveReadStreak(state, opts, nowMs) {
     fileBytes = 0,
     hasExplicitBounds,
     wasAnalyzed,
+    isStepOutput = false,
     isSwarm,
   } = opts;
-  if (wasAnalyzed) return { deny: false, dirty: false };
+  if (wasAnalyzed || isStepOutput) return { deny: false, dirty: false };
   if (hasExplicitBounds && requestedLines > 0 && requestedLines <= NARROW_SURGICAL_SLICE_MAX) {
     return { deny: false, dirty: false };
   }
@@ -1730,10 +1731,19 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
   let end = Math.max(1, lineCount || 1);
   let requestedLines = lineCount;
   let escapeKey = resolved;
+  let invertedEndLineFix = null;
 
   if (hasStart && hasEnd) {
-    start = Math.max(1, Number(args.StartLine) || 1);
-    end = Math.max(start, Number(args.EndLine) || start);
+    const rawStart = Number(args.StartLine);
+    const rawEnd = Number(args.EndLine);
+    start = Math.max(1, Number.isFinite(rawStart) ? Math.floor(rawStart) : 1);
+    if (Number.isFinite(rawEnd) && rawEnd > 0 && start > Math.floor(rawEnd)) {
+      const computedEnd = start + Math.floor(rawEnd) - 1;
+      end = lineCount > 0 ? Math.min(lineCount, computedEnd) : computedEnd;
+      invertedEndLineFix = end;
+    } else {
+      end = Math.max(start, Number.isFinite(rawEnd) ? Math.floor(rawEnd) : start);
+    }
     requestedLines = end - start + 1;
     escapeKey = `${resolved}:${start}-${end}`;
   } else if (hasStart) {
@@ -1785,6 +1795,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
       clearedEditFail = true;
     }
     state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+    const wasAnalyzed = Boolean(state.analyzedFiles[resolved] || state.draftedFiles?.[resolved]);
     const streak = evaluateConsecutiveReadStreak(
       state,
       {
@@ -1794,7 +1805,8 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
         lineCount,
         fileBytes,
         hasExplicitBounds: hasStart && hasEnd,
-        wasAnalyzed: Boolean(state.analyzedFiles[resolved] || state.draftedFiles?.[resolved]),
+        wasAnalyzed,
+        isStepOutput,
         isSwarm: Boolean(state.isSwarmWorker),
       },
       nowMs
@@ -1804,8 +1816,34 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
       return { decision: 'deny', reason: streak.reason };
     }
     if (streak.next) recordConsecutiveRead(state, streak.next, nowMs);
+    const notes = [];
+    if (invertedEndLineFix !== null) {
+      notes.push(
+        `[rule-guard] Normalized inverted StartLine/EndLine (EndLine is an absolute line number, not a line count -> ${start}-${invertedEndLineFix}).`
+      );
+    }
+    if (!wasAnalyzed && !isStepOutput && !isHostGenerated && !logOrCommandOutput && hasFreeRouterInstalled()) {
+      const analyzeLabel = state.isSwarmWorker ? 'free-router analyze' : 'free_analyze_files';
+      const recentLargeCount = Object.keys(state.recentLargeReads || {}).length;
+      if (lineCount > MULTI_FILE_MIN_LINES && recentLargeCount === MULTI_FILE_MAX_OTHER_FILES) {
+        notes.push(
+          `[rule-guard] Heads-up: 1 unanalyzed >${MULTI_FILE_MIN_LINES}L file read in this 10m window — batch any 2nd >${MULTI_FILE_MIN_LINES}L file into one ${analyzeLabel} call to avoid a block.`
+        );
+      } else if (
+        streak.next &&
+        streak.next.count === CONSECUTIVE_READ_STREAK_MIN - 1 &&
+        streak.next.files.length >= CONSECUTIVE_READ_DISTINCT_MIN
+      ) {
+        notes.push(
+          `[rule-guard] Heads-up: ${streak.next.count} consecutive unanalyzed reads across ${streak.next.files.length} files — batch remaining recon into one ${analyzeLabel} call (or keep slices <=${NARROW_SURGICAL_SLICE_MAX}L).`
+        );
+      }
+    }
     if (verdict.dirty || swarmDirty || streak.dirty || streak.next || clearedEditFail) saveState(convId, state);
-    return { decision: 'allow' };
+    const out = { decision: 'allow' };
+    if (invertedEndLineFix !== null) out.overwrite = { EndLine: invertedEndLineFix };
+    if (notes.length > 0) out.additionalContext = notes.join(' ');
+    return out;
   });
 }
 
@@ -2809,6 +2847,7 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
   return { decision: 'allow' };
 }
 
+const COMPACTED_INPUT_TAG = '<CONTEXT_' + 'SUMMARY>';
 const COMPACTION_TYPES = new Set([
   'COMPACT',
   'COMPACTION',
@@ -2848,12 +2887,15 @@ function readLatestContextInfoWithCache(transcriptPath, cache = null) {
         const line = lines[i].trim();
         if (!line || !line.startsWith('{')) continue;
         const hasTokens = line.includes('"input_tokens"');
-        const maybeCompact = line.includes('COMPACT');
+        const maybeCompact = line.includes('COMPACT') || line.includes(COMPACTED_INPUT_TAG);
         if (!hasTokens && !maybeCompact) continue;
         try {
           const obj = JSON.parse(line);
           const rawType = String(obj.type ?? obj.stepType ?? obj.step_type ?? '').toUpperCase();
-          if (COMPACTION_TYPES.has(rawType)) {
+          if (
+            COMPACTION_TYPES.has(rawType) ||
+            (rawType === 'USER_INPUT' && String(obj.content ?? '').includes(COMPACTED_INPUT_TAG))
+          ) {
             return { tokens: 0, compacted: true, cached: false, stat: statMeta };
           }
           if (!hasTokens) continue;
@@ -2882,10 +2924,20 @@ export function readLatestContextInfo(transcriptPath) {
 
 export function handlePreInvocationGuard(payload) {
   const rawUserInput = typeof payload?.lastUserInput === 'string' ? payload.lastUserInput.trim() : '';
-  if (/^\/compact\b/i.test(rawUserInput)) return {};
-
   const transcriptPath = payload?.transcriptPath || '';
   const convId = payload?.conversationId || transcriptPath || 'default';
+  if (/^\/compact\b/i.test(rawUserInput)) {
+    return withSessionLock(convId, () => {
+      const state = loadState(convId);
+      if ((state.lastCtxTokens || 0) !== 0 || (state.lastCtxBucket || 0) !== 0 || state.ctxCache) {
+        state.lastCtxTokens = 0;
+        state.lastCtxBucket = 0;
+        state.ctxCache = null;
+        saveState(convId, state);
+      }
+      return {};
+    });
+  }
 
   return withSessionLock(convId, () => {
     const state = loadState(convId);
