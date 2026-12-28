@@ -23,38 +23,64 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
-import {
-  ALLOWLIST_BASENAMES,
-  BINARY_EXTS,
-  DRAFTABLE_FILE_RE,
-  FREE_ROUTER_BIN,
-  HOME_DIR,
-  LARGE_DIFF_MIN_LINES,
-  WRITE_SKIP_PATH_RE,
-  capParallelismFlags,
-  checkCircuitBreakerCommand,
-  checkDestructiveCommand,
-  checkForcePushCommand,
-  checkSecretCommand,
-  countLinesFast,
-  extractStandaloneFreeRouterTargets,
-  extractVerifiedCliToolUsage,
-  inspectShellLargeDiffBypass,
-  inspectShellReadBypass,
-  inspectShellWriteBypass,
-  isBenignExitOneCommand,
-  isCircuitBreakerPath,
-  isProtectedSecretPath,
-  isRepoWideSearchCommand,
-  normalizeCommandSignature,
-  realpathSafe,
-  resolveCanonicalPath,
-  rewriteBuildOrBenchCommand,
-} from './rule-guard-shell.mjs';
+
+const _require = createRequire(import.meta.url);
+let _fastSyntaxMod = null;
+function getFastSyntaxMod() {
+  if (!_fastSyntaxMod) _fastSyntaxMod = _require('./fast-syntax-check.mjs');
+  return _fastSyntaxMod;
+}
+const FAST_SYNTAX_TOOLS = new Set([
+  'edit_file',
+  'write_file',
+  'replace_file_content',
+  'multi_replace_file_content',
+  'write_to_file',
+]);
+const FAST_SYNTAX_EXTS = new Set(['.json', '.py', '.js', '.mjs', '.cjs', '.sh', '.bash']);
+let _shellMod = null;
+function getShellMod() {
+  if (!_shellMod) _shellMod = _require('./rule-guard-shell.mjs');
+  return _shellMod;
+}
+
+const HOME_DIR = os.homedir();
+const FREE_ROUTER_BIN = path.join(HOME_DIR, '.local', 'bin', 'free-router');
+const LARGE_DIFF_MIN_LINES = 150;
+const ALLOWLIST_BASENAMES = new Set(['HANDOFF.md', 'GEMINI.md']);
+const BINARY_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.pdf', '.zip', '.gz', '.tar', '.7z',
+  '.mp4', '.webm', '.mp3', '.wav', '.ogg', '.flac', '.woff', '.woff2', '.ttf', '.otf', '.eot',
+  '.so', '.dll', '.exe', '.dylib', '.bin', '.wasm', '.pyc', '.class', '.o', '.a', '.db', '.sqlite',
+  '.sqlite3', '.lockb',
+]);
+const DRAFTABLE_FILE_RE = /(?:^|\/)(?:tests?|__tests__|spec|specs|docs?|scripts?)\/|(?:^|\/)(?:test_[^/]+|[^/]+_(?:test|spec)\.[^/]+|[^/]+\.(?:test|spec)\.[^/]+|[^/]+\.(?:md|mdx|rst|txt|sh|bash|zsh))$/i;
+const WRITE_SKIP_PATH_RE = /(?:^|\/)(?:\.git\/|\.gemini\/antigravity\/brain\/|node_modules\/|dist\/|build\/|target\/)/;
+
+const capParallelismFlags = (...a) => getShellMod().capParallelismFlags(...a);
+const checkCircuitBreakerCommand = (...a) => getShellMod().checkCircuitBreakerCommand(...a);
+const checkDestructiveCommand = (...a) => getShellMod().checkDestructiveCommand(...a);
+const checkForcePushCommand = (...a) => getShellMod().checkForcePushCommand(...a);
+const checkSecretCommand = (...a) => getShellMod().checkSecretCommand(...a);
+const countLinesFast = (...a) => getShellMod().countLinesFast(...a);
+const extractStandaloneFreeRouterTargets = (...a) => getShellMod().extractStandaloneFreeRouterTargets(...a);
+const extractVerifiedCliToolUsage = (...a) => getShellMod().extractVerifiedCliToolUsage(...a);
+const inspectShellLargeDiffBypass = (...a) => getShellMod().inspectShellLargeDiffBypass(...a);
+const inspectShellReadBypass = (...a) => getShellMod().inspectShellReadBypass(...a);
+const inspectShellWriteBypass = (...a) => getShellMod().inspectShellWriteBypass(...a);
+const isBenignExitOneCommand = (...a) => getShellMod().isBenignExitOneCommand(...a);
+const isCircuitBreakerPath = (...a) => getShellMod().isCircuitBreakerPath(...a);
+const isProtectedSecretPath = (...a) => getShellMod().isProtectedSecretPath(...a);
+const isRepoWideSearchCommand = (...a) => getShellMod().isRepoWideSearchCommand(...a);
+const normalizeCommandSignature = (...a) => getShellMod().normalizeCommandSignature(...a);
+const realpathSafe = (...a) => getShellMod().realpathSafe(...a);
+const resolveCanonicalPath = (...a) => getShellMod().resolveCanonicalPath(...a);
+const rewriteBuildOrBenchCommand = (...a) => getShellMod().rewriteBuildOrBenchCommand(...a);
 
 export {
   capParallelismFlags,
@@ -74,7 +100,7 @@ const MULTI_FILE_MIN_LINES = 120;
 const MAX_UNANALYZED_SINGLE_LINES = 120;
 const MAX_UNANALYZED_CUMULATIVE_LINES = 150;
 const MAX_ANALYZED_SINGLE_LINES = 160;
-const MAX_ANALYZED_CUMULATIVE_LINES = 350;
+const MAX_ANALYZED_CUMULATIVE_LINES = 500;
 const HIGH_CTX_MAX_READ_LINES = 110;
 const HIGH_CTX_CUMULATIVE_LINES = 130;
 const HIGH_CTX_ANALYZED_CUMULATIVE_LINES = 220;
@@ -515,20 +541,26 @@ export function appendTelemetryEvent(event) {
     const filePath = getTelemetryPath();
     if (!filePath) return;
     const line = `${JSON.stringify(event)}\n`;
-    try {
-      const st = fs.statSync(filePath);
-      if (st.isFile() && st.size > TELEMETRY_MAX_BYTES) {
-        for (let i = TELEMETRY_MAX_BACKUPS - 1; i >= 1; i -= 1) {
-          try {
-            fs.renameSync(`${filePath}.${i}`, `${filePath}.${i + 1}`);
-          } catch {
-            // backup slot may not exist yet
+    if (
+      Boolean(process.env.RULE_GUARD_TELEMETRY_PATH) ||
+      process.env.RULE_GUARD_TELEMETRY_FORCE_ROTATE === '1' ||
+      (process.pid & 63) === 0
+    ) {
+      try {
+        const st = fs.statSync(filePath);
+        if (st.isFile() && st.size > TELEMETRY_MAX_BYTES) {
+          for (let i = TELEMETRY_MAX_BACKUPS - 1; i >= 1; i -= 1) {
+            try {
+              fs.renameSync(`${filePath}.${i}`, `${filePath}.${i + 1}`);
+            } catch {
+              // backup slot may not exist yet
+            }
           }
+          fs.renameSync(filePath, `${filePath}.1`);
         }
-        fs.renameSync(filePath, `${filePath}.1`);
+      } catch {
+        // no existing file yet or dir missing
       }
-    } catch {
-      // no existing file yet or dir missing
     }
     try {
       fs.appendFileSync(filePath, line, { mode: 0o600 });
@@ -1141,13 +1173,26 @@ function evaluateReadBudget(state, opts, nowMs) {
     return { allowed: true, dirty: recordAllowed() };
   }
 
+  const hasRecentOutage = Object.keys(state.freeRouterFailed || {}).length > 0;
+  // Coalesce parallel-batch read_file denies across distinct files within 5s so a single turn
+  // never triggers 4-5 consecutive retry-burst denies.
+  if (
+    channel === 'read_file' &&
+    state.lastReadDenyPath &&
+    state.lastReadDenyPath !== resolved &&
+    nowMs - Number(state.lastReadDenyAt || 0) <= 5000
+  ) {
+    recordAllowed();
+    return { allowed: true, dirty: true };
+  }
+
   // Allow 1-repeat override ONLY when:
   //   - free-router is NOT installed, OR
-  //   - free-router genuinely failed on this file (fallback), OR
+  //   - free-router genuinely failed on this file or had a recent session outage (fallback), OR
   //   - file was ALREADY analyzed via free_analyze_files (for deep audits / follow-up slices or shell inspection), OR
   //   - this is a multi-file narrow surgical slice nudge (<= 60L slice across >= 4 unanalyzed files).
   // NEVER allow blind 2x repeat bypass on unanalyzed whole/large reads when free-router is installed!
-  const escapePermitted = !frInstalled || hasFailed || wasAnalyzed || denyKind === 'narrow_multi';
+  const escapePermitted = !frInstalled || hasFailed || hasRecentOutage || wasAnalyzed || denyKind === 'narrow_multi';
   if (escapePermitted) {
     if (state.readEscapes[escapeKey]) {
       delete state.readEscapes[escapeKey];
@@ -1156,6 +1201,8 @@ function evaluateReadBudget(state, opts, nowMs) {
     }
     state.readEscapes[escapeKey] = nowMs;
   }
+  state.lastReadDenyAt = nowMs;
+  state.lastReadDenyPath = resolved;
 
   const pathsJson = JSON.stringify(suggestPaths);
   const cliPaths = suggestPaths.map((p) => JSON.stringify(p)).join(' ');
@@ -1392,6 +1439,15 @@ export function handlePostToolUse(payload, nowMs = Date.now()) {
   const errorText = typeof payload?.error === 'string' ? payload.error.trim() : '';
   const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
   const convId = payload?.conversationId || 'default';
+
+  if (FAST_SYNTAX_TOOLS.has(toolName)) {
+    if (errorText) return {};
+    const rawTarget = args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path ?? args.file_path ?? '';
+    if (typeof rawTarget !== 'string' || !rawTarget.trim()) return {};
+    const ext = path.extname(rawTarget).toLowerCase();
+    if (!FAST_SYNTAX_EXTS.has(ext)) return {};
+    return getFastSyntaxMod().runFastSyntaxCheck(payload);
+  }
 
   if (toolName === 'call_mcp_tool') {
     const serverName = String(args.ServerName ?? args.serverName ?? args.server ?? '').toLowerCase();

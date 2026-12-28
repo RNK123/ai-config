@@ -5,9 +5,12 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 
 const MAX_BYTES = 262_144; // 256 KiB cap for instant checks
 const EXEC_TIMEOUT_MS = 2000;
+const CHECKED_EXTS = new Set(['.json', '.py', '.js', '.mjs', '.cjs', '.sh', '.bash']);
 
 function readStdin() {
   try {
@@ -17,7 +20,7 @@ function readStdin() {
   }
 }
 
-function resolveTarget(args, cwd) {
+export function resolveTarget(args, cwd) {
   const raw = args?.Path ?? args?.TargetFile ?? args?.AbsolutePath ?? args?.path ?? args?.file_path ?? '';
   if (typeof raw !== 'string' || !raw.trim()) return '';
   return path.isAbsolute(raw) ? path.normalize(raw) : path.resolve(cwd || process.cwd(), raw);
@@ -51,7 +54,10 @@ function isJsoncPath(filePath) {
     || (filePath.includes('/.vscode/') && filePath.endsWith('.json'));
 }
 
-function checkFile(filePath) {
+export function checkFile(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (!CHECKED_EXTS.has(ext)) return null;
+
   let st;
   try {
     st = fs.statSync(filePath);
@@ -60,7 +66,6 @@ function checkFile(filePath) {
   }
   if (!st.isFile() || st.size === 0 || st.size > MAX_BYTES) return null;
 
-  const ext = path.extname(filePath).toLowerCase();
   if (ext === '.json') {
     if (isJsoncPath(filePath)) return null;
     try {
@@ -77,13 +82,46 @@ function checkFile(filePath) {
       filePath,
     ]);
   }
-  if (ext === '.js' || ext === '.mjs' || ext === '.cjs') {
+  if (ext === '.js' || ext === '.cjs') {
+    try {
+      let src = fs.readFileSync(filePath, 'utf8');
+      if (src.startsWith('#!')) src = src.replace(/^#![^\n]*/, '');
+      new vm.Script(src, { filename: filePath });
+      return null;
+    } catch (err) {
+      const msg = String(err?.message || '');
+      if (/\b(?:import|export)\b|Cannot use import statement|Unexpected token 'export'/.test(msg)) {
+        return runCheck(process.execPath, ['--check', filePath]);
+      }
+      return trimErr(err?.stack?.split('\n').slice(0, 4).join('\n') || msg || 'SyntaxError');
+    }
+  }
+  if (ext === '.mjs') {
     return runCheck(process.execPath, ['--check', filePath]);
   }
   if (ext === '.sh' || ext === '.bash') {
     return runCheck('bash', ['-n', filePath]);
   }
   return null;
+}
+
+export function runFastSyntaxCheck(payload) {
+  try {
+    if (typeof payload?.error === 'string' && payload.error.trim()) return {};
+    const args = payload?.toolCall?.args;
+    const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
+    const target = resolveTarget(args, cwd);
+    if (!target) return {};
+    const syntaxErr = checkFile(target);
+    if (!syntaxErr) return {};
+    const base = path.basename(target);
+    return {
+      overwriteResult:
+        `Edit saved to ${base}, BUT fast syntax check failed (fix before running tests):\n${syntaxErr}`,
+    };
+  } catch {
+    return {};
+  }
 }
 
 function main() {
@@ -94,32 +132,13 @@ function main() {
       return;
     }
     const payload = JSON.parse(raw);
-    if (typeof payload?.error === 'string' && payload.error.trim()) {
-      process.stdout.write('{}');
-      return;
-    }
-    const args = payload?.toolCall?.args;
-    const cwd = typeof payload?.cwd === 'string' ? payload.cwd : process.cwd();
-    const target = resolveTarget(args, cwd);
-    if (!target) {
-      process.stdout.write('{}');
-      return;
-    }
-    const syntaxErr = checkFile(target);
-    if (!syntaxErr) {
-      process.stdout.write('{}');
-      return;
-    }
-    const base = path.basename(target);
-    process.stdout.write(
-      JSON.stringify({
-        overwriteResult:
-          `Edit saved to ${base}, BUT fast syntax check failed (fix before running tests):\n${syntaxErr}`,
-      })
-    );
+    process.stdout.write(JSON.stringify(runFastSyntaxCheck(payload)));
   } catch {
     process.stdout.write('{}');
   }
 }
 
-main();
+const isDirectCli = Boolean(process.argv[1]) && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+if (isDirectCli) {
+  main();
+}

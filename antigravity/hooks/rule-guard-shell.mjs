@@ -348,10 +348,36 @@ const SCRIPT_BINS = new Set(['python', 'python3', 'node', 'perl', 'ruby']);
 const WRAPPER_BINS = new Set(['env', 'command', 'time', 'nice', 'ionice', 'nohup', 'rtk']);
 const SEARCH_BINS = new Set(['rg', 'grep', 'egrep', 'fgrep', 'ag', 'ack']);
 
+const SHELL_PARSE_CACHE_MAX = 64;
+const _extractHeredocsCache = new Map();
+const _splitShellChainsCache = new Map();
+const _splitShellPipesCache = new Map();
+const _tokenizeShellSegmentCache = new Map();
+
+function _cacheSet(cache, key, value) {
+  if (cache.size >= SHELL_PARSE_CACHE_MAX) cache.clear();
+  cache.set(key, value);
+}
+
+export function clearShellParseCache() {
+  _extractHeredocsCache.clear();
+  _splitShellChainsCache.clear();
+  _splitShellPipesCache.clear();
+  _tokenizeShellSegmentCache.clear();
+}
+
 export function extractHeredocs(cmd) {
+  if (typeof cmd === 'string') {
+    const cached = _extractHeredocsCache.get(cmd);
+    if (cached !== undefined) {
+      return { blocks: cached.blocks, commandWithoutBodies: cached.commandWithoutBodies };
+    }
+  }
   const blocks = [];
   if (typeof cmd !== 'string' || !cmd.includes('<<')) {
-    return { blocks, commandWithoutBodies: typeof cmd === 'string' ? cmd : '' };
+    const result = { blocks, commandWithoutBodies: typeof cmd === 'string' ? cmd : '' };
+    if (typeof cmd === 'string') _cacheSet(_extractHeredocsCache, cmd, result);
+    return { blocks: result.blocks, commandWithoutBodies: result.commandWithoutBodies };
   }
   const lines = cmd.split('\n');
   const headerLines = [];
@@ -401,7 +427,9 @@ export function extractHeredocs(cmd) {
       i += 1;
     }
   }
-  return { blocks, commandWithoutBodies: headerLines.join('\n') };
+  const _result = { blocks, commandWithoutBodies: headerLines.join('\n') };
+  if (typeof cmd === 'string') _cacheSet(_extractHeredocsCache, cmd, _result);
+  return { blocks: _result.blocks, commandWithoutBodies: _result.commandWithoutBodies };
 }
 
 function stripLineComment(line) {
@@ -443,6 +471,10 @@ export function stripUnquotedComments(cmd) {
 }
 
 export function splitShellChains(cmd) {
+  if (typeof cmd === 'string') {
+    const cached = _splitShellChainsCache.get(cmd);
+    if (cached !== undefined) return [...cached];
+  }
   if (typeof cmd !== 'string') return [];
   const cleaned = stripUnquotedComments(cmd);
   const out = [];
@@ -513,10 +545,16 @@ export function splitShellChains(cmd) {
     cur += ch;
   }
   if (cur.trim()) out.push(cur.trim());
-  return out;
+  const _result = out;
+  if (typeof cmd === 'string') _cacheSet(_splitShellChainsCache, cmd, _result);
+  return [..._result];
 }
 
 export function splitShellPipes(chain) {
+  if (typeof chain === 'string') {
+    const cached = _splitShellPipesCache.get(chain);
+    if (cached !== undefined) return [...cached];
+  }
   if (typeof chain !== 'string') return [];
   const out = [];
   let cur = '';
@@ -569,10 +607,16 @@ export function splitShellPipes(chain) {
     cur += ch;
   }
   if (cur.trim()) out.push(cur.trim());
-  return out;
+  const _result = out;
+  if (typeof chain === 'string') _cacheSet(_splitShellPipesCache, chain, _result);
+  return [..._result];
 }
 
 export function tokenizeShellSegment(seg) {
+  if (typeof seg === 'string') {
+    const cached = _tokenizeShellSegmentCache.get(seg);
+    if (cached !== undefined) return { tokens: [...cached.tokens], redirects: cached.redirects.map((r) => ({ ...r })) };
+  }
   const tokens = [];
   const redirects = [];
   if (typeof seg !== 'string') return { tokens, redirects };
@@ -684,7 +728,9 @@ export function tokenizeShellSegment(seg) {
     i += 1;
   }
   flush();
-  return { tokens, redirects };
+  const _result = { tokens, redirects };
+  if (typeof seg === 'string') _cacheSet(_tokenizeShellSegmentCache, seg, _result);
+  return { tokens: [..._result.tokens], redirects: _result.redirects.map((r) => ({ ...r })) };
 }
 
 function unwrapCommandTokens(tokens) {
