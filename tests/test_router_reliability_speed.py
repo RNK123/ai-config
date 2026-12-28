@@ -419,6 +419,39 @@ class TestReliabilityFixes(IsolatedHomeTestCase):
         self.assertEqual(lock_path.read_text(encoding="utf-8").strip(), live_token)
         self.assertFalse(lock_path.with_name(f"{lock_path.name}.reclaim").exists())
 
+    def test_heal_opencode_agents_respects_unbenchmarked_runtime_degraded_go(self):
+        """Unbenchmarked runtime_degraded Go models are healed AND never chosen as replacements."""
+        oc_data = {
+            "model": "opencode-go/beam-contributor",
+            "agents": {
+                "explore": {"model": "opencode-go/iceman-contributor-free"},
+            },
+        }
+        meta = {
+            "gemini/gemini-3.1-flash-lite-preview": {"paid": False, "provider": "gemini", "ctx": 1_000_000, "vision": True, "uncensored": False},
+        }
+        profiles = {
+            "opencode-go/beam-contributor": {
+                "overall": 0.90, "coding": 0.90, "reasoning": 0.90, "analyze": 0.90, "agent": 0.90,
+                "latest_ok": True, "consecutive_failures": 0, "samples": 2, "status": "healthy",
+                "runtime_degraded": True, "runtime_err_rate": 0.10, "runtime_fail_streak": 7,
+            },
+            "gemini/gemini-3.1-flash-lite-preview": {
+                "overall": 0.85, "coding": 0.85, "reasoning": 0.85, "analyze": 0.85, "agent": 0.85,
+                "latest_ok": True, "consecutive_failures": 0, "samples": 2, "status": "healthy",
+                "runtime_degraded": False, "avg_latency_s": 5.0,
+            },
+        }
+        # iceman-contributor-free is unbenchmarked (not in profiles) but flagged in runtime_degraded
+        changes = optimize._heal_opencode_agents(
+            oc_data, meta, profiles, zen_models=[], dry_run=False,
+            go_models=["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"],
+            runtime_degraded={"opencode-go/iceman-contributor-free": "err=6/7(86%),streak=0"},
+        )
+        self.assertEqual(oc_data["model"], "gemini/gemini-3.1-flash-lite-preview")
+        self.assertEqual(oc_data["agents"]["explore"]["model"], "gemini/gemini-3.1-flash-lite-preview")
+        self.assertTrue(any("agents.explore" in c and "runtime_degraded" in c for c in changes))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -804,6 +804,7 @@ def _heal_opencode_agents(
     zen_models: list[str],
     dry_run: bool,
     go_models: list[str] | None = None,
+    runtime_degraded: dict[str, str] | None = None,
 ) -> list[str]:
     """Self-heal opencode.json default model & agents.* with hysteresis (preserves live opencode-go/* & paid reviewer)."""
     changes: list[str] = []
@@ -812,6 +813,11 @@ def _heal_opencode_agents(
     valid_free = {lbl for lbl, m in meta.items() if not m["paid"] and m["provider"] != "groq"}
     zen_set = set(zen_models)
     go_set = set(go_models or [])
+    rt_degraded = runtime_degraded or {}
+
+    def _is_rt_degraded(lbl: str) -> bool:
+        p = profiles.get(lbl)
+        return bool((p and p.get("runtime_degraded")) or (lbl in rt_degraded))
 
     def _is_live_go(lbl: str) -> bool:
         return lbl.startswith("opencode-go/") and (len(go_set) < 3 or lbl in go_set)
@@ -828,10 +834,12 @@ def _heal_opencode_agents(
             return True, "retired_or_missing"
         p = profiles.get(lbl)
         if not p:
+            if lbl in rt_degraded:
+                return True, f"runtime_degraded({rt_degraded[lbl]})"
             return False, "unbenchmarked_keep"
         if p["consecutive_failures"] >= 2 or p["status"] in ("unhealthy", "hard_dead"):
             return True, f"unhealthy(fail_streak={p['consecutive_failures']})"
-        if p.get("runtime_degraded"):
+        if _is_rt_degraded(lbl):
             return True, f"runtime_degraded(err={p.get('runtime_err_rate', 0.0)*100:.0f}%,streak={p.get('runtime_fail_streak', 0)})"
         if p["overall"] < 0.65 and not p["latest_ok"]:
             return True, f"degraded({p['overall']*100:.0f}%)"
@@ -851,11 +859,10 @@ def _heal_opencode_agents(
             ordered = ranked
         for lbl in ordered:
             p = profiles.get(lbl)
-            if p and p["consecutive_failures"] == 0 and p["latest_ok"] and not p.get("runtime_degraded"):
+            if p and p["consecutive_failures"] == 0 and p["latest_ok"] and not _is_rt_degraded(lbl):
                 return lbl
         for lbl in ordered:
-            p = profiles.get(lbl)
-            if not (p and p.get("runtime_degraded")):
+            if not _is_rt_degraded(lbl):
                 return lbl
         return ordered[0] if ordered else None
 
@@ -868,7 +875,7 @@ def _heal_opencode_agents(
         healthy_go = [
             g for g in sorted(go_set)
             if g != cur
-            and not (profiles.get(g) or {}).get("runtime_degraded")
+            and not _is_rt_degraded(g)
             and (profiles.get(g) or {}).get("consecutive_failures", 0) < 2
             and (profiles.get(g) or {}).get("status") not in ("unhealthy", "hard_dead")
         ]
@@ -880,7 +887,7 @@ def _heal_opencode_agents(
             cand = _pick_best(same_tier, score_fn) or _pick_best(healthy_go, score_fn)
         if not cand:
             cand = _pick_best(fallback_pool, score_fn)
-        if cand and (profiles.get(cand) or {}).get("runtime_degraded"):
+        if cand and _is_rt_degraded(cand):
             return None
         return cand
 
@@ -929,8 +936,7 @@ def _heal_opencode_agents(
     cur_top = str(opencode_data.get("model") or "")
     _top_score_fn = lambda p: 0.50 * p["coding"] + 0.50 * p["overall"]
     if _is_live_go(cur_top):
-        cur_top_p = profiles.get(cur_top)
-        if cur_top_p and cur_top_p.get("runtime_degraded"):
+        if _is_rt_degraded(cur_top):
             _, reason_top = _needs_heal(cur_top)
             rep = _pick_best_for_degraded_go(cur_top, non_groq_clean, _top_score_fn)
             if rep and rep != cur_top:
@@ -954,8 +960,7 @@ def _heal_opencode_agents(
             continue
         cur = str(acfg.get("model") or "")
         if _is_live_go(cur):
-            cur_p = profiles.get(cur)
-            if cur_p and cur_p.get("runtime_degraded"):
+            if _is_rt_degraded(cur):
                 _, reason = _needs_heal(cur)
                 best = _pick_best_for_degraded_go(cur, pool, score_fn)
                 if best and best != cur:
@@ -976,7 +981,7 @@ def _heal_opencode_agents(
             not need
             and cur_p is not None
             and best_p is not None
-            and not best_p.get("runtime_degraded")
+            and not _is_rt_degraded(best)
             and best_p["consecutive_failures"] == 0
             and best_p["latest_ok"]
             and (score_fn(best_p) - score_fn(cur_p)) >= 0.20
@@ -1428,7 +1433,15 @@ def optimize_configs(
         else:
             new_env_lines.append(raw_line)
 
-    oc_changes = _heal_opencode_agents(opencode_data, meta, profiles, live_zen, dry_run=dry_run, go_models=sorted(live_go_set))
+    oc_changes = _heal_opencode_agents(
+        opencode_data,
+        meta,
+        profiles,
+        live_zen,
+        dry_run=dry_run,
+        go_models=sorted(live_go_set),
+        runtime_degraded=runtime_degraded,
+    )
     if ds_symbiosis is not None:
         refusal_changes = ds_symbiosis.heal_refusal_fallback(opencode_data, meta, profiles, dry_run=dry_run)
         oc_changes.extend(refusal_changes)

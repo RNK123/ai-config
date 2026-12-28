@@ -291,8 +291,11 @@ def check_unit_tests(skip: bool) -> CheckResult:
             node_errors.append("no node tests found: tests/test_*.mjs is empty")
             return node_errors
         try:
-            r = _run(["node", "--test", *[str(p) for p in node_tests]],
-                     cwd=REPO_DIR, timeout=NODE_UNIT_TEST_TIMEOUT_S, env=test_env)
+            with tempfile.TemporaryDirectory(prefix="ai-config-verify-rg-") as rg_tmp:
+                node_env = dict(test_env)
+                node_env["RULE_GUARD_STATE_DIR"] = rg_tmp
+                r = _run(["node", "--test", "--test-concurrency=4", *[str(p) for p in node_tests]],
+                         cwd=REPO_DIR, timeout=NODE_UNIT_TEST_TIMEOUT_S, env=node_env)
             if r.returncode != 0:
                 node_errors.append(f"node --test rc={r.returncode}: {_tail(r.stderr or r.stdout)}")
         except subprocess.TimeoutExpired:
