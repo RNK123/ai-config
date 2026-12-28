@@ -339,16 +339,16 @@ export const CAPPED_PROVIDERS = new Set(["apinex", "routeway"])
 // Agent default routes, used only when opencode.json / ctx.agent.get cannot
 // resolve the agent (kept in sync with the local opencode.json).
 export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
-  worker: "opencode-go/beam-contributor",
+  worker: "opencode/muse-ember-1.1-free",
   architect: "opencode-go/kimi-k3.2-flash",
-  general: "opencode-go/beam-contributor",
-  explore: "opencode-go/iceman-contributor-free",
-  vision: "inferaft/deepseek-v4.1-flash",
+  general: "opencode/muse-ember-1.1-free",
+  explore: "opencode/deepseek-v4.1-flash-free",
+  vision: "opencode/muse-ember-1.1-free",
   mega: "opencode-go/deepseek-v4.1-flash",
   boss: "opencode-go/kimi-k3.1-pro",
-  fast: "opencode-go/iceman-contributor-free",
-  summarizer: "opencode-go/beam-contributor",
+  fast: "opencode/muse-ember-1.1-free",
+  summarizer: "opencode/muse-ember-1.1-free",
   reviewer: "opencode-go/deepseek-v4.1-flash",
   uncensored: "infron/qwen/qwen4-35b-a3b-uncensored:free",
-  compaction: "opencode-go/beam-contributor",
+  compaction: "opencode/muse-ember-1.1-free",
 }
