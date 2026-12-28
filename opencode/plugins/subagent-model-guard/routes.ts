@@ -108,9 +108,6 @@ export const CODING_WORKER_ROUTES = [
 ]
 
 export const SECONDARY_FREE_ROUTES = [
-  "apinex/free/minimax-m3.1-flash",
-  "apinex/free/deepseek-v4.1-flash",
-  "apinex/free/glm-5.3",
   "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
   "openrouter/prime-intellect/intellect-4:free",
   "openrouter/z-ai/glm-5.3:free",
@@ -140,11 +137,6 @@ export const ARCHITECT_ROUTES = [
   "opencode-go/longcat-2.5",
   "opencode-go/gpt-5.6-luna",
   "opencode/muse-ember-1.1-free",
-  "apinex/free/qwen-3.8-max",
-  "apinex/free/deepseek-v4-pro-0813",
-  "apinex/free/kimi-k3",
-  "apinex/free/glm-5.3-flashx",
-  "apinex/free/muse-spark-1.3",
 ]
 
 export const VISION_ROUTES = [
@@ -183,8 +175,6 @@ export const MEGA_ROUTES = [
   "opencode-go/muse-ember-1.1",
   "opencode-go/hy4-flash",
   "opencode/hy4-flash-free",
-  "apinex/free/deepseek-v4-pro-0813",
-  "apinex/free/minimax-m3.1-flash",
   "opencode-go/subq-savant-1.5",
 ]
 
@@ -204,7 +194,6 @@ export const FAST_ROUTES = [
   "opencode-go/claude-haiku-5-5",
   "opencode-go/deepseek-v4.1-flash",
   "tokenlab/MiniCPM-V-4.7-35B-A3B",
-  "apinex/free/qwen-3.8-max",
 ]
 
 export const UNCENSORED_ROUTES = [
@@ -224,7 +213,6 @@ export const SUMMARIZER_ROUTES = [
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
   "tokenlab/Qwen4-35B-A3B",
-  "apinex/free/minimax-m3.1-flash",
   "cheapllm/qwen4-35b-a3b",
 ]
 
@@ -287,8 +275,6 @@ export const REVIEWER_FREE_ROUTES = [
   "opencode/muse-ember-1.1-free",
   "tokenlab/DeepSeek-V4.1-Flash",
   "inferaft/deepseek-v4.1-flash",
-  "apinex/free/qwen-3.8-max",
-  "apinex/free/deepseek-v4-pro-0813",
   "opencode/deepseek-v4.1-flash-free",
 ]
 
@@ -357,7 +343,7 @@ export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   architect: "opencode-go/kimi-k3.2-flash",
   general: "opencode-go/beam-contributor",
   explore: "opencode-go/iceman-contributor-free",
-  vision: "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+  vision: "inferaft/deepseek-v4.1-flash",
   mega: "opencode-go/deepseek-v4.1-flash",
   boss: "opencode-go/kimi-k3.1-pro",
   fast: "opencode-go/iceman-contributor-free",
