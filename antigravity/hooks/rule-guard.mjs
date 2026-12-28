@@ -466,6 +466,9 @@ const STATE_OBJECT_KEYS = [
   'swarmNeonWorkers',
   'rgWithoutCodegraph',
   'cmdFailures',
+  'consecCmdFailure',
+  'editFailures',
+  'fileEditBursts',
   'freeRouterFailed',
   'escapes',
   'readEscapes',
@@ -659,10 +662,37 @@ export function applyAuditOnlyIfEnabled(mode, toolName, res) {
 
 export function extractCommandFailure(payload, cmdLine = '') {
   if (typeof payload?.error === 'string' && payload.error.trim().length > 0) return true;
-  for (const code of [payload?.toolResponse?.exitCode, payload?.result?.exitCode]) {
+  const candidateCodes = [
+    payload?.toolResponse?.exitCode,
+    payload?.toolResponse?.exit_code,
+    payload?.result?.exitCode,
+    payload?.result?.exit_code,
+    payload?.exitCode,
+    payload?.exit_code,
+  ];
+  for (const code of candidateCodes) {
     if (typeof code === 'number' && Number.isFinite(code) && code !== 0) {
       if (code === 1 && isBenignExitOneCommand(cmdLine)) continue;
       return true;
+    }
+  }
+  const candidateTexts = [
+    payload?.toolResponse?.output,
+    payload?.toolResponse?.content,
+    payload?.result?.output,
+    payload?.result?.content,
+    typeof payload?.toolResponse === 'string' ? payload.toolResponse : '',
+    typeof payload?.result === 'string' ? payload.result : '',
+  ];
+  for (const txt of candidateTexts) {
+    if (typeof txt !== 'string' || !txt) continue;
+    const m = /Command exited with code (\d+)/i.exec(txt);
+    if (m) {
+      const code = Number(m[1]);
+      if (Number.isFinite(code) && code !== 0) {
+        if (code === 1 && isBenignExitOneCommand(cmdLine)) continue;
+        return true;
+      }
     }
   }
   return false;
@@ -1030,6 +1060,7 @@ function evaluateReadBudget(state, opts, nowMs) {
     hasExplicitBounds,
     hasByteOffset,
     isHostGenerated,
+    isStepOutput = false,
     isLogOrCommandOutput: isLogOutput,
     escapeKey,
     channel, // 'read_file' | 'shell'
@@ -1040,7 +1071,8 @@ function evaluateReadBudget(state, opts, nowMs) {
     Boolean(hasExplicitBounds) &&
     requestedLines > 0 &&
     requestedLines <= NARROW_SURGICAL_SLICE_MAX;
-  const countsTowardMulti = !isHostGenerated && !isNarrowSurgicalSlice && requestedLines > MULTI_FILE_MIN_SLICE;
+  const countsTowardMulti =
+    !isHostGenerated && !isStepOutput && !isNarrowSurgicalSlice && requestedLines > MULTI_FILE_MIN_SLICE;
 
   const isLargeFile = lineCount > LARGE_FILE_MIN_LINES;
   const isMultiEligible = lineCount > MULTI_FILE_MIN_LINES;
@@ -1048,13 +1080,14 @@ function evaluateReadBudget(state, opts, nowMs) {
   const ctxNote = highCtx ? ' (tightened because context >= 130K)' : '';
 
   state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
+  state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
   state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
   state.fileReadRanges = pruneTimestampMap(state.fileReadRanges, nowMs, ANALYZED_TTL_MS);
   state.recentLargeReads = pruneTimestampMap(state.recentLargeReads, nowMs, MULTI_FILE_WINDOW_MS);
   state.recentNarrowUnanalyzed = pruneTimestampMap(state.recentNarrowUnanalyzed, nowMs, MULTI_FILE_WINDOW_MS);
   state.readEscapes = pruneTimestampMap(state.readEscapes, nowMs, ESCAPE_TTL_MS);
 
-  const wasAnalyzed = Boolean(state.analyzedFiles[resolved]);
+  const wasAnalyzed = Boolean(state.analyzedFiles[resolved] || state.draftedFiles[resolved]);
   const hasFailed = Boolean(state.freeRouterFailed[resolved]);
   const frInstalled = hasFreeRouterInstalled();
 
@@ -1220,6 +1253,17 @@ function evaluateReadBudget(state, opts, nowMs) {
         `This file was already analyzed via ${analyzeToolLabel}, but large shell reads remain guarded to protect context. ` +
         `Prefer a narrow read_file slice (<= ${singleCap}L) or a follow-up Tier 0 ($0 quota) query: ${frCallHint}` +
         ` Only if this shell read is strictly needed right now, repeat this exact command once to override.`,
+    };
+  }
+
+  if (wasAnalyzed && channel !== 'shell' && denyKind === 'single') {
+    return {
+      allowed: false,
+      dirty: escapePermitted,
+      reason:
+        `[rule-guard] ${targetDesc} ` +
+        `This file was already analyzed/drafted via Tier 0; keep each direct read_file slice <= ${singleCap}L ` +
+        `to keep context lean, or repeat this exact call once to override if verbatim lines are strictly needed right now.`,
     };
   }
 
@@ -1442,8 +1486,48 @@ export function handlePostToolUse(payload, nowMs = Date.now()) {
   const convId = payload?.conversationId || 'default';
 
   if (FAST_SYNTAX_TOOLS.has(toolName)) {
-    if (errorText) return {};
     const rawTarget = args.Path ?? args.TargetFile ?? args.AbsolutePath ?? args.path ?? args.file_path ?? '';
+    const isEditTool =
+      toolName === 'edit_file' || toolName === 'replace_file_content' || toolName === 'multi_replace_file_content';
+    if (isEditTool && typeof rawTarget === 'string' && rawTarget.trim()) {
+      const resolved = resolveCanonicalPath(rawTarget, cwd);
+      const isPolicyDenial = /\[rule-guard\]|denied by pre-tool hook/i.test(errorText);
+      if (resolved && !isPolicyDenial) {
+        withSessionLock(
+          convId,
+          () => {
+            const state = loadState(convId);
+            const editFails =
+              state.editFailures && typeof state.editFailures === 'object' ? state.editFailures : {};
+            const bursts =
+              state.fileEditBursts && typeof state.fileEditBursts === 'object' ? state.fileEditBursts : {};
+            for (const [k, v] of Object.entries(editFails)) {
+              if (!Number(v?.lastAt || 0) || nowMs - Number(v.lastAt) > CMD_FAILURE_TTL_MS) delete editFails[k];
+            }
+            for (const [k, v] of Object.entries(bursts)) {
+              if (!Number(v?.lastAt || 0) || nowMs - Number(v.lastAt) > CMD_FAILURE_TTL_MS) delete bursts[k];
+            }
+            if (errorText) {
+              const prev = editFails[resolved];
+              editFails[resolved] = { count: Number(prev?.count || 0) + 1, lastAt: nowMs };
+            } else {
+              delete editFails[resolved];
+              const prevB = bursts[resolved];
+              bursts[resolved] = {
+                count: Number(prevB?.count || 0) + 1,
+                lastAt: nowMs,
+                warned: Boolean(prevB?.warned),
+              };
+            }
+            state.editFailures = editFails;
+            state.fileEditBursts = bursts;
+            saveState(convId, state);
+          },
+          () => ({})
+        );
+      }
+    }
+    if (errorText) return {};
     if (typeof rawTarget !== 'string' || !rawTarget.trim()) return {};
     const ext = path.extname(rawTarget).toLowerCase();
     if (!FAST_SYNTAX_EXTS.has(ext)) return {};
@@ -1549,10 +1633,24 @@ export function handlePostToolUse(payload, nowMs = Date.now()) {
                 .slice(0, entries.length - CMD_FAILURE_MAX_ENTRIES)
                 .forEach(([key]) => delete failures[key]);
             }
+            const prevConsec =
+              state.consecCmdFailure && typeof state.consecCmdFailure === 'object' ? state.consecCmdFailure : {};
+            const consecFresh =
+              Number(prevConsec.lastAt || 0) > 0 && nowMs - Number(prevConsec.lastAt) <= CMD_FAILURE_TTL_MS;
+            state.consecCmdFailure = {
+              count: (consecFresh ? Number(prevConsec.count || 0) : 0) + 1,
+              lastAt: nowMs,
+            };
             dirty = true;
-          } else if (Object.prototype.hasOwnProperty.call(failures, sigKey)) {
-            delete failures[sigKey];
-            dirty = true;
+          } else {
+            if (Object.prototype.hasOwnProperty.call(failures, sigKey)) {
+              delete failures[sigKey];
+              dirty = true;
+            }
+            if (state.consecCmdFailure && Number(state.consecCmdFailure.count || 0) > 0) {
+              state.consecCmdFailure = {};
+              dirty = true;
+            }
           }
         }
         state.cmdFailures = failures;
@@ -1612,6 +1710,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
     return { decision: 'allow' };
   }
   const normResolved = resolved.replace(/\\/g, '/');
+  const isStepOutput = STEP_OUTPUT_PATH_RE.test(normResolved);
   const logOrCommandOutput = isLogOrCommandOutput(resolved, base);
   const isHostGenerated = HOST_GENERATED_PATH_RE.test(normResolved) && !logOrCommandOutput;
 
@@ -1669,6 +1768,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
         hasExplicitBounds: hasStart && hasEnd,
         hasByteOffset,
         isHostGenerated,
+        isStepOutput,
         isLogOrCommandOutput: logOrCommandOutput,
         escapeKey,
         channel: 'read_file',
@@ -1678,6 +1778,11 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
     if (!verdict.allowed) {
       if (verdict.dirty || swarmDirty) saveState(convId, state);
       return { decision: 'deny', reason: verdict.reason };
+    }
+    let clearedEditFail = false;
+    if (state.editFailures && Object.prototype.hasOwnProperty.call(state.editFailures, resolved)) {
+      delete state.editFailures[resolved];
+      clearedEditFail = true;
     }
     state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
     const streak = evaluateConsecutiveReadStreak(
@@ -1689,7 +1794,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
         lineCount,
         fileBytes,
         hasExplicitBounds: hasStart && hasEnd,
-        wasAnalyzed: Boolean(state.analyzedFiles[resolved]),
+        wasAnalyzed: Boolean(state.analyzedFiles[resolved] || state.draftedFiles?.[resolved]),
         isSwarm: Boolean(state.isSwarmWorker),
       },
       nowMs
@@ -1699,7 +1804,7 @@ export function handleReadGuard(payload, nowMs = Date.now()) {
       return { decision: 'deny', reason: streak.reason };
     }
     if (streak.next) recordConsecutiveRead(state, streak.next, nowMs);
-    if (verdict.dirty || swarmDirty || streak.dirty || streak.next) saveState(convId, state);
+    if (verdict.dirty || swarmDirty || streak.dirty || streak.next || clearedEditFail) saveState(convId, state);
     return { decision: 'allow' };
   });
 }
@@ -1870,12 +1975,41 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
   return withSessionLock(convId, () => {
     const state = loadState(convId);
     const { dirty: swarmDirty } = resolveSwarmWorker(state, payload, convId);
+    // 2-strike blind edit-loop guard: if edit_file failed >= 2x in a row on this file without re-reading it, stop guessing.
+    const editFails = state.editFailures && typeof state.editFailures === 'object' ? state.editFailures : {};
+    const ef = editFails[resolved];
+    if (ef && Number(ef.lastAt || 0) > 0 && nowMs - Number(ef.lastAt) <= CMD_FAILURE_TTL_MS && Number(ef.count || 0) >= CMD_FAILURE_STRIKE_LIMIT) {
+      state.escapes = pruneTimestampMap(state.escapes, nowMs, ESCAPE_TTL_MS);
+      const escapeKey = `editLoop:${resolved}`;
+      if (state.escapes[escapeKey]) {
+        delete state.escapes[escapeKey];
+        delete editFails[resolved];
+        state.editFailures = editFails;
+      } else {
+        state.escapes[escapeKey] = nowMs;
+        saveState(convId, state);
+        return {
+          decision: 'deny',
+          reason:
+            `[rule-guard] 2-strike edit-loop guard: edit_file failed ${ef.count} times in a row on ${base} without re-reading it. ` +
+            `Call read_file on the target line range first instead of guessing targets! (Repeat once to override if already verified.)`,
+        };
+      }
+    }
+    let editThrashNote = '';
+    const bursts = state.fileEditBursts && typeof state.fileEditBursts === 'object' ? state.fileEditBursts : {};
+    const burst = bursts[resolved];
+    if (burst && Number(burst.lastAt || 0) > 0 && nowMs - Number(burst.lastAt) <= CMD_FAILURE_TTL_MS && Number(burst.count || 0) >= 8 && !burst.warned) {
+      burst.warned = true;
+      state.fileEditBursts = bursts;
+      editThrashNote = `[rule-guard] Edit-thrash notice: ${base} has already been edited ${burst.count} times in the last 10m. Step back, batch remaining edits via Edits, and verify the root cause before more incremental patches.`;
+    }
     state.createdFiles = pruneTimestampMap(state.createdFiles, nowMs, CREATED_FILE_TTL_MS);
     if (state.createdFiles[resolved]) {
       if (addedLines <= 0) {
         resetConsecutiveReads(state);
         saveState(convId, state);
-        return { decision: 'allow' };
+        return editThrashNote ? { decision: 'allow', additionalContext: editThrashNote } : { decision: 'allow' };
       }
       const verdict = evaluateWriteBudget(
         state,
@@ -1884,14 +2018,16 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
       );
       if (verdict.allowed) resetConsecutiveReads(state);
       if (verdict.dirty || swarmDirty || verdict.allowed) saveState(convId, state);
-      return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
+      return verdict.allowed
+        ? (editThrashNote ? { decision: 'allow', additionalContext: editThrashNote } : { decision: 'allow' })
+        : { decision: 'deny', reason: verdict.reason };
     }
 
     // Track multi-file / bulk edits to pre-existing files to encourage Tier 0 free_agent_task without risking quality
     if (ALLOWLIST_BASENAMES.has(base) || WRITE_SKIP_PATH_RE.test(resolved.replace(/\\/g, '/'))) {
       resetConsecutiveReads(state);
       saveState(convId, state);
-      return { decision: 'allow' };
+      return editThrashNote ? { decision: 'allow', additionalContext: editThrashNote } : { decision: 'allow' };
     }
 
     resetConsecutiveReads(state);
@@ -2004,7 +2140,7 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
 
     state.recentExistingEdits = projectedMap;
     saveState(convId, state);
-    return { decision: 'allow' };
+    return editThrashNote ? { decision: 'allow', additionalContext: editThrashNote } : { decision: 'allow' };
   });
 }
 
@@ -2437,12 +2573,17 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
       }
       state.cmdFailures = failures;
       const entry = failures[cmdSigKey];
+      const consec =
+        state.consecCmdFailure && typeof state.consecCmdFailure === 'object' ? state.consecCmdFailure : {};
+      const consecFresh = Number(consec.lastAt || 0) > 0 && nowMs - Number(consec.lastAt) <= CMD_FAILURE_TTL_MS;
+      const consecCount = consecFresh ? Number(consec.count || 0) : 0;
       if (entry && Number(entry.count || 0) >= CMD_FAILURE_STRIKE_LIMIT) {
         state.escapes = pruneTimestampMap(state.escapes, nowMs, ESCAPE_TTL_MS);
         const escapeKey = `loop2:${cmdSigKey}`;
         if (state.escapes[escapeKey]) {
           delete state.escapes[escapeKey];
           delete failures[cmdSigKey];
+          state.consecCmdFailure = {};
           saveState(convId, state);
           return null;
         }
@@ -2454,6 +2595,25 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
             `[rule-guard] 2-strike loop guard: this command failed ${entry.count} times in the last 10m without a passing run. ` +
             `STOP retrying blindly — re-read the full stacktrace and surrounding code, state a new root-cause hypothesis, ` +
             `or escalate to Neon before running again. (Repeat the exact command once to override if you changed the root cause.)`,
+        };
+      }
+      if (consecCount >= 3) {
+        state.escapes = pruneTimestampMap(state.escapes, nowMs, ESCAPE_TTL_MS);
+        const escapeKey = 'loop2:consec';
+        if (state.escapes[escapeKey]) {
+          delete state.escapes[escapeKey];
+          state.consecCmdFailure = {};
+          saveState(convId, state);
+          return null;
+        }
+        state.escapes[escapeKey] = nowMs;
+        saveState(convId, state);
+        return {
+          decision: 'deny',
+          reason:
+            `[rule-guard] 2-strike loop guard: ${consecCount} consecutive shell commands failed in a row without a passing run. ` +
+            `STOP tweaking flags and retrying blindly — re-read the full error output and surrounding code, state a root-cause hypothesis, ` +
+            `or escalate to Neon before running again. (Repeat once to override if you changed the root cause.)`,
         };
       }
       if (dirty) saveState(convId, state);

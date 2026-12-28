@@ -570,6 +570,8 @@ def _build_model_metadata(
                 if _is_paid_label(lbl, local_providers=local_providers):
                     continue
             explicit_ctx = _extract_explicit_context(mdata)
+            inp_mods = (mdata.get("modalities") or {}).get("input") if isinstance(mdata.get("modalities"), dict) else None
+            has_image_mod = isinstance(inp_mods, list) and "image" in inp_mods
             if lbl not in meta:
                 low = mid.lower()
                 ctx = _infer_model_context(str(pname), str(mid), mdata)
@@ -577,13 +579,15 @@ def _build_model_metadata(
                     "provider": pname,
                     "id": mid,
                     "ctx": ctx,
-                    "vision": any(t in low for t in ("-vl", "vision", "omni", "gemma-4-31b", "minicpm", "gemini-2", "gemini-3")),
+                    "vision": has_image_mod or any(t in low for t in ("-vl", "vision", "omni", "gemma-4-31b", "minicpm", "gemini-2", "gemini-3")),
                     "uncensored": _is_uncensored_label(lbl),
                     "paid": False,
                 }
             else:
                 if explicit_ctx > 0:
                     meta[lbl]["ctx"] = explicit_ctx
+                if has_image_mod:
+                    meta[lbl]["vision"] = True
                 if is_free:
                     meta[lbl]["paid"] = False
 
@@ -753,6 +757,19 @@ def agent_primary_gate(p: dict[str, Any]) -> float:
     return 0.60 * live + 0.40 * pub
 
 
+def _is_broken_primary_profile(p: dict[str, Any] | None) -> bool:
+    """Return True if rolling profile proves the model is dead/broken (0-score or >=2 consec fails)."""
+    if not p:
+        return False
+    if p.get("status") in ("unhealthy", "hard_dead"):
+        return True
+    if int(p.get("consecutive_failures") or 0) >= 2:
+        return True
+    if int(p.get("samples") or 0) >= 1 and float(p.get("overall", 0.0)) <= 0.0 and not p.get("latest_ok"):
+        return True
+    return False
+
+
 def _select_primaries(
     ranked: list[str],
     profiles: dict[str, dict[str, Any]],
@@ -770,7 +787,9 @@ def _select_primaries(
         p = profiles.get(lbl)
         if not p:
             return False
-        if p.get("runtime_degraded"):
+        if p.get("runtime_degraded") or _is_broken_primary_profile(p):
+            return False
+        if float(p.get("overall", 0.0)) <= 0.0:
             return False
         if skip_weak_public_coding and p.get("pub_matched") and float(p.get("pub_coding", 0.50)) < 0.40:
             return False
@@ -789,7 +808,22 @@ def _select_primaries(
                 and float((profiles.get(lbl) or {}).get("pub_coding", 0.50)) < 0.40
             )
         ]
-        prim = fallback[:min_count] or [lbl for lbl in ranked if not _is_uncensored_label(lbl)][:min_count] or ranked[:min_count]
+        healthy_fallback = [
+            lbl for lbl in fallback
+            if not _is_broken_primary_profile(profiles.get(lbl))
+            and not (profiles.get(lbl) or {}).get("runtime_degraded")
+        ]
+        non_broken_fallback = [
+            lbl for lbl in fallback
+            if not _is_broken_primary_profile(profiles.get(lbl))
+        ]
+        prim = (
+            healthy_fallback[:min_count]
+            or non_broken_fallback[:min_count]
+            or fallback[:min_count]
+            or [lbl for lbl in ranked if not _is_uncensored_label(lbl)][:min_count]
+            or ranked[:min_count]
+        )
     return prim
 
 
@@ -927,6 +961,9 @@ def _heal_opencode_agents(
     non_groq_clean = [lbl for lbl in all_non_groq_clean if _is_renewing_free(lbl)] or all_non_groq_clean
     mega_pool = [lbl for lbl in non_groq_clean if meta[lbl]["ctx"] >= 900_000]
     vision_pool = [lbl for lbl in non_groq_clean if meta[lbl]["vision"]]
+    non_zen_vision = [lbl for lbl in vision_pool if not lbl.startswith("opencode/")]
+    if non_zen_vision:
+        vision_pool = non_zen_vision
     fast_pool = [
         lbl for lbl in non_groq_clean
         if (profiles.get(lbl, {}).get("avg_latency_s") or 99.0) <= 15.0
@@ -990,6 +1027,8 @@ def _heal_opencode_agents(
         if _is_paid_label(cur, local_providers=local_providers) and not cur.startswith("opencode-go/"):
             continue
         need, reason = _needs_heal(cur)
+        if not need and role == "vision" and cur.startswith("opencode/") and non_zen_vision:
+            need, reason = True, "zen_vision_avoidance"
         best = _pick_best(pool, score_fn)
         if not best or best == cur:
             continue
@@ -1139,6 +1178,8 @@ def optimize_configs(
     allowed_zen: set[str] = set()
     for lbl in live_zen:
         p = profiles.get(lbl)
+        if _is_broken_primary_profile(p):
+            continue
         if lbl in env_text or (p and p["overall"] >= 0.75 and p["latest_ok"]):
             allowed_zen.add(lbl)
     meta = _build_model_metadata(opencode_data, cordis_docs or [], live_zen, allowed_zen=allowed_zen)
@@ -1200,9 +1241,13 @@ def optimize_configs(
                 continue
             lbl = f"{prov}/{mid}"
             explicit_ctx = _extract_explicit_context(mdata)
+            inp_mods = (mdata.get("modalities") or {}).get("input") if isinstance(mdata.get("modalities"), dict) else None
+            has_image_mod = isinstance(inp_mods, list) and "image" in inp_mods
             if lbl in meta:
                 if explicit_ctx > 0:
                     meta[lbl]["ctx"] = explicit_ctx
+                if has_image_mod:
+                    meta[lbl]["vision"] = True
                 meta[lbl]["paid"] = False
             else:
                 low = str(mid).lower()
@@ -1211,7 +1256,7 @@ def optimize_configs(
                     "provider": prov,
                     "id": str(mid),
                     "ctx": ctx,
-                    "vision": any(t in low for t in ("-vl", "vision", "omni", "gemma-4-31b", "minicpm", "gemini-2", "gemini-3")),
+                    "vision": has_image_mod or any(t in low for t in ("-vl", "vision", "omni", "gemma-4-31b", "minicpm", "gemini-2", "gemini-3")),
                     "uncensored": _is_uncensored_label(lbl),
                     "paid": False,
                 }

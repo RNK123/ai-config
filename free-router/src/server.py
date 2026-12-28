@@ -979,7 +979,12 @@ def _run_opencode_once(
             errors.append(json.dumps(ev, ensure_ascii=False)[:300])
 
     if texts:
-        joined = "".join(texts).strip()
+        joined = sanitize_model_output("".join(texts))
+        if not joined or _is_corrupted_tool_xml_output(joined):
+            raise LLMCallError(
+                f"Sortie corrompue ou vide après nettoyage sur {model}",
+                kind="degenerate",
+            )
         banner = _is_upstream_error_banner(joined)
         if banner:
             raise LLMCallError(
@@ -1850,6 +1855,53 @@ def _is_degenerate_repetition(text: str) -> bool:
     return False
 
 
+_LEADING_THINK_BLOCK_RE = re.compile(
+    r"^\s*<(?:think|thinking|thought)>[\s\S]*?</(?:think|thinking|thought)>\s*",
+    re.IGNORECASE,
+)
+_UNCLOSED_LEADING_THINK_RE = re.compile(
+    r"^\s*<(?:think|thinking|thought)>[\s\S]*$",
+    re.IGNORECASE,
+)
+_TRAILING_LEAKED_TAG_RE = re.compile(
+    r"(?:\s*(?:</?(?:rfl:parameter|rfl:invoke|antml:parameter|antml:invoke|antml:function_calls)(?:\s+[^>]*)?>|"
+    r"</(?:parameter|invoke|tool_call|function_calls)>|"
+    r"<\|(?:im_end|endoftext|eot_id|return|call)\|>|<｜end▁of▁sentence｜>))+\s*$",
+    re.IGNORECASE,
+)
+_LEADING_LEAKED_TOOL_XML_RE = re.compile(
+    r"^\s*<(?:rfl:invoke|antml:invoke|antml:function_calls|function_calls|tool_call)(?:\s|>)",
+    re.IGNORECASE,
+)
+
+
+def sanitize_model_output(text: str, *, strip_think: bool = True) -> str:
+    """Strip leaked LLM reasoning wrappers and trailing tool-call XML/stop tokens."""
+    out = (text or "").strip()
+    if not out:
+        return ""
+    if strip_think:
+        while True:
+            nxt = _LEADING_THINK_BLOCK_RE.sub("", out, count=1).strip()
+            if nxt == out:
+                break
+            out = nxt
+        if _UNCLOSED_LEADING_THINK_RE.match(out):
+            return ""
+    out = _TRAILING_LEAKED_TAG_RE.sub("", out).strip()
+    return out
+
+
+def _is_corrupted_tool_xml_output(text: str) -> bool:
+    """Detect raw tool-call XML invocations leaked in a plain text/code response."""
+    stripped = (text or "").strip()
+    if not stripped:
+        return True
+    if _LEADING_LEAKED_TOOL_XML_RE.match(stripped):
+        return True
+    return False
+
+
 def _is_upstream_error_banner(text: str) -> str | None:
     """Detect upstream billing/key error banners returned inside HTTP 200 content.
 
@@ -2251,8 +2303,14 @@ def _call_anthropic_once(
         for b in blocks
         if isinstance(b, dict) and b.get("type") == "text" and b.get("text")
     ]
-    content = "\n".join(texts).strip()
-    if content:
+    raw_content = "\n".join(texts).strip()
+    content = sanitize_model_output(raw_content)
+    if raw_content:
+        if not content or _is_corrupted_tool_xml_output(content):
+            raise LLMCallError(
+                f"Sortie corrompue (balises tool-call / raisonnement tronqué) sur {model}",
+                kind="degenerate",
+            )
         banner = _is_upstream_error_banner(content)
         if banner:
             raise LLMCallError(
@@ -2488,8 +2546,14 @@ def _call_openai_once(
         if not choices:
             raise LLMCallError(f"Réponse API vide ({model}): {json.dumps(data)[:300]}", kind="empty")
         msg = choices[0].get("message") or {}
-        content = (msg.get("content") or "").strip()
-        if content:
+        raw_content = (msg.get("content") or "").strip()
+        content = sanitize_model_output(raw_content)
+        if raw_content:
+            if not content or _is_corrupted_tool_xml_output(content):
+                raise LLMCallError(
+                    f"Sortie corrompue (balises tool-call / raisonnement tronqué) sur {model}",
+                    kind="degenerate",
+                )
             banner = _is_upstream_error_banner(content)
             if banner:
                 raise LLMCallError(
@@ -3386,7 +3450,11 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
             if use_mega_draft:
                 draft_call_kwargs["per_attempt_timeout_override"] = 90
             raw_content, model_used = call_llm(messages, **draft_call_kwargs)
-            clean_content = strip_outer_code_fence(raw_content)
+            clean_content = sanitize_model_output(strip_outer_code_fence(sanitize_model_output(raw_content)))
+            if not clean_content or _is_corrupted_tool_xml_output(clean_content):
+                raise RuntimeError(
+                    f"Draft généré vide ou corrompu par {model_used} (aucun fichier écrit)."
+                )
             _validate_draft_output_path(out_path)
             common.atomic_write_text(
                 out_path,

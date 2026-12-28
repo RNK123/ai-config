@@ -82,7 +82,7 @@
     "vision": {
       "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen renewing-free Inferaft vision route (explicit image modalities; avoids Zen free 429s).",
       "mode": "subagent",
-      "model": "opencode/muse-ember-1.1-free",
+      "model": "inferaft/deepseek-v4.1-flash",
       "steps": 15,
       "permissions": [
         {
@@ -108,7 +108,7 @@
     "fast": {
       "description": "Ultra-fast micro-tasks only: under 15 KB, 1-2 turns, no tool loops. 0%-quota Go 1M (off-quota).",
       "mode": "subagent",
-      "model": "opencode-go/beam-contributor",
+      "model": "opencode-go/iceman-contributor-free",
       "steps": 2,
       "permissions": [
         {
@@ -173,7 +173,7 @@
       "mode": "subagent"
     },
     "explore": {
-      "model": "opencode-go/beam-contributor",
+      "model": "opencode-go/iceman-contributor-free",
       "steps": 15,
       "permissions": [
         {
@@ -194,36 +194,6 @@
         "apiKey": "__YOUR_APINEX_API_KEY__"
       },
       "models": {
-        "free/deepseek-v4.1-flash": {
-          "status": "deprecated"
-        },
-        "free/muse-spark-1.3": {
-          "status": "deprecated"
-        },
-        "free/glm-5.3": {
-          "status": "deprecated"
-        },
-        "free/deepseek-v4-pro-0813": {
-          "status": "deprecated"
-        },
-        "free/glm-5.3-flashx": {
-          "status": "deprecated"
-        },
-        "free/qwen-3.8-max": {
-          "status": "deprecated"
-        },
-        "free/minimax-m3.1-flash": {
-          "status": "deprecated"
-        },
-        "free/kimi-k3": {
-          "status": "deprecated"
-        },
-        "free/qwen4-35B-A3B": {
-          "status": "deprecated"
-        },
-        "free/deepseek-v4.1-flash-1214": {
-          "status": "deprecated"
-        },
         "free/claude-opus-4.6": {
           "name": "free/claude-opus-4.6",
           "limit": {

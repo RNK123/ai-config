@@ -23,6 +23,16 @@ import {
   extractGenerateImageCall,
   extractStartedImageJobID,
 } from "./image-dedup.ts"
+import { createLoopGuard } from "./loop-guard.ts"
+
+const SHARED_PRIMARY_CACHE_KEY = Symbol.for("opencode.primary-session-cache.v1")
+function getSharedPrimaryCache(): Map<string, { primary: boolean; parentID: string }> {
+  const g = globalThis as any
+  if (!(g[SHARED_PRIMARY_CACHE_KEY] instanceof Map)) {
+    g[SHARED_PRIMARY_CACHE_KEY] = new Map<string, { primary: boolean; parentID: string }>()
+  }
+  return g[SHARED_PRIMARY_CACHE_KEY]
+}
 
 const LOG_PREFIX = "[delegation-guard]"
 const DEFAULT_MAX_STATEFUL = 2
@@ -786,6 +796,11 @@ export default {
     const counters = new Map<string, { stateful: number; recon: number }>()
     // sessionID -> true (primary) / false (subagent). parentID is immutable.
     const primaryCache = new Map<string, boolean>()
+    const ownedSharedPrimaryKeys = new Set<string>()
+    // Deadlock breaker: if subagent-model-guard rejects spawning for a session
+    // ("Spawn imbriqué refusé"), never trap that session by blocking direct tools.
+    const subagentRefusedSessions = new Set<string>()
+    const loopGuard = createLoopGuard(options.loopGuard)
     // sessionID -> generate_image in-flight jobs & completed verbatim signatures.
     type InFlightImageJob = { startedAt: number; signature: string; jobID: string }
     type SessionImageState = {
@@ -873,11 +888,17 @@ export default {
     const primaryInFlight = new Map<string, Promise<boolean>>()
 
     async function isPrimarySession(sessionID: string): Promise<boolean> {
+      if (subagentRefusedSessions.has(sessionID)) return false
       const cached = primaryCache.get(sessionID)
       if (cached !== undefined) {
         primaryCache.delete(sessionID)
         primaryCache.set(sessionID, cached)
         return cached
+      }
+      const shared = getSharedPrimaryCache().get(sessionID)
+      if (shared !== undefined) {
+        primaryCache.set(sessionID, shared.primary)
+        return shared.primary
       }
       const existing = primaryInFlight.get(sessionID)
       if (existing) return existing
@@ -889,12 +910,20 @@ export default {
             logWarn("session lookup returned no session (fail-open: skip guard)", `session=${sessionID}`)
             return false
           }
-          const primary = !session.parentID
+          const parentID = typeof session.parentID === "string" ? session.parentID : ""
+          const primary = !parentID
           if (primaryCache.size >= MAX_TRACKED_SESSIONS) {
             const oldest = primaryCache.keys().next().value as string | undefined
             if (oldest !== undefined) primaryCache.delete(oldest)
           }
           primaryCache.set(sessionID, primary)
+          const sharedMap = getSharedPrimaryCache()
+          if (sharedMap.size >= MAX_TRACKED_SESSIONS) {
+            const oldest = sharedMap.keys().next().value as string | undefined
+            if (oldest !== undefined) sharedMap.delete(oldest)
+          }
+          sharedMap.set(sessionID, { primary, parentID })
+          ownedSharedPrimaryKeys.add(sessionID)
           return primary
         } catch (error) {
           logWarn("session lookup failed (fail-open: skip guard)", `session=${sessionID}`, errorMessage(error))
@@ -968,6 +997,9 @@ export default {
         }
       }
 
+      // Behavioral loop-breaker applies to ALL sessions (primary, subagents, AND headless workers).
+      loopGuard.beforeTool(event)
+
       // Headless bounded worker invocations (e.g. free-router agent) must edit directly
       // without being forced into nested subagent delegation.
       if (process.env.OPENCODE_HEADLESS_WORKER === "1") return
@@ -1023,6 +1055,8 @@ export default {
         const sessionID = sessionIDOf(event)
         if (!sessionID) return
 
+        loopGuard.afterTool(event)
+
         const imgCall = extractGenerateImageCall(name, event?.input)
         if (imgCall) {
           const st = imageStateBySession.get(sessionID)
@@ -1041,6 +1075,19 @@ export default {
 
         if (!DELEGATION_TOOLS.has(name)) return
         if (event?.status === "error" || Boolean(event?.error)) {
+          const errStr =
+            typeof event?.error === "string"
+              ? event.error
+              : event?.error && typeof event.error === "object"
+                ? String(event.error.message ?? "")
+                : ""
+          if (/Spawn imbriqué refusé/i.test(errStr)) {
+            subagentRefusedSessions.add(sessionID)
+            primaryCache.set(sessionID, false)
+            counters.delete(sessionID)
+            logWarn("deadlock-breaker: subagent refused, exempting direct tools", `session=${sessionID}`)
+            return
+          }
           logInfo("skip-reset", `session=${sessionID}`, `tool=${name}`, `status=${String(event?.status ?? "error")}`)
           return
         }
@@ -1054,6 +1101,7 @@ export default {
       try {
         const sessionID = sessionIDOf(event)
         if (!sessionID) return
+        loopGuard.onPrompt(sessionID)
         const imgSt = imageStateBySession.get(sessionID)
         if (imgSt) imgSt.completedSignatures.clear()
         if (!(await isPrimarySession(sessionID))) return
@@ -1078,7 +1126,12 @@ export default {
       const dispose = () => {
         counters.clear()
         primaryCache.clear()
+        const sharedMap = getSharedPrimaryCache()
+        for (const sid of ownedSharedPrimaryKeys) sharedMap.delete(sid)
+        ownedSharedPrimaryKeys.clear()
+        subagentRefusedSessions.clear()
         imageStateBySession.clear()
+        loopGuard.clear()
         for (const r of registrations) {
           try {
             if (typeof r?.dispose === "function") void r.dispose()

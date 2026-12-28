@@ -165,9 +165,18 @@ const MAX_ACTIVE_ENTRIES = 500
 const RECENT_ENDED_TTL_MS = 30_000
 const OPENCODE_COOLDOWNS_LOCK_WAIT_MS = 25
 const OPENCODE_COOLDOWNS_LOCK_STALE_MS = 10_000
-const SESSION_LOOKUP_TIMEOUT_MS = 2_000
+const SESSION_LOOKUP_TIMEOUT_MS = 4_000
 const CLEANUP_THROTTLE_MS = 5_000
 const SHARED_STATE_KEY = Symbol.for("opencode.subagent-model-guard.state.v1")
+const SHARED_PRIMARY_CACHE_KEY = Symbol.for("opencode.primary-session-cache.v1")
+
+function getSharedPrimaryCache(): Map<string, { primary: boolean; parentID: string }> {
+  const g = globalThis as any
+  if (!(g[SHARED_PRIMARY_CACHE_KEY] instanceof Map)) {
+    g[SHARED_PRIMARY_CACHE_KEY] = new Map<string, { primary: boolean; parentID: string }>()
+  }
+  return g[SHARED_PRIMARY_CACHE_KEY]
+}
 
 function sleepSyncMs(ms: number): void {
   if (!(ms > 0)) return
@@ -1656,12 +1665,22 @@ export default {
     // Returns true when the session is primary (no parentID), false when it
     // is a subagent session or lookup is ambiguous/fails (fail-closed, uncached
     // so transient errors recover on retry).
+    const ownedSharedPrimaryKeys = new Set<string>()
     async function isPrimarySession(sessionID: string): Promise<boolean> {
       if (!sessionID) return true
       const cached = primaryCache.get(sessionID)
       if (cached !== undefined) return cached
       if (parentSessionOf.has(sessionID) || childToActive.has(sessionID)) {
+        const pid = parentSessionOf.get(sessionID) ?? ""
+        setBounded(getSharedPrimaryCache(), sessionID, { primary: false, parentID: pid })
+        ownedSharedPrimaryKeys.add(sessionID)
         return false
+      }
+      const shared = getSharedPrimaryCache().get(sessionID)
+      if (shared !== undefined) {
+        if (shared.parentID) setBounded(parentSessionOf, sessionID, shared.parentID)
+        setBounded(primaryCache, sessionID, shared.primary)
+        return shared.primary
       }
       if (typeof ctx?.session?.get !== "function") return true
       const sessionLookupTimeoutMs =
@@ -1670,15 +1689,32 @@ export default {
           : Number(process.env.SUBAGENT_GUARD_SESSION_TIMEOUT_MS) > 0
             ? Number(process.env.SUBAGENT_GUARD_SESSION_TIMEOUT_MS)
             : SESSION_LOOKUP_TIMEOUT_MS
-      let timeoutId: ReturnType<typeof setTimeout> | undefined
+      const fetchSessionOnce = async () => {
+        let timeoutId: ReturnType<typeof setTimeout> | undefined
+        try {
+          return await Promise.race([
+            ctx.session.get({ sessionID }),
+            new Promise<never>((_, reject) => {
+              timeoutId = setTimeout(() => reject(new Error("session lookup timeout")), sessionLookupTimeoutMs)
+              ;(timeoutId as any)?.unref?.()
+            }),
+          ])
+        } finally {
+          if (timeoutId !== undefined) clearTimeout(timeoutId)
+        }
+      }
       try {
-        const res = await Promise.race([
-          ctx.session.get({ sessionID }),
-          new Promise<never>((_, reject) => {
-            timeoutId = setTimeout(() => reject(new Error("session lookup timeout")), sessionLookupTimeoutMs)
-            ;(timeoutId as any)?.unref?.()
-          }),
-        ])
+        let res: any
+        try {
+          res = await fetchSessionOnce()
+        } catch (firstErr) {
+          // Retry once on transient timeout before failing closed.
+          if (/timeout/i.test(errorMessage(firstErr))) {
+            res = await fetchSessionOnce()
+          } else {
+            throw firstErr
+          }
+        }
         const session = unwrapData(res)
         if (!session || typeof session !== "object") {
           logWarn("session lookup returned no session (fail-closed)", `session=${sessionID}`)
@@ -1689,12 +1725,12 @@ export default {
         const primary = !parentID
         if (primary) recentlyEndedChildren.delete(sessionID)
         setBounded(primaryCache, sessionID, primary)
+        setBounded(getSharedPrimaryCache(), sessionID, { primary, parentID })
+        ownedSharedPrimaryKeys.add(sessionID)
         return primary
       } catch (error) {
         logWarn("session lookup failed (fail-closed)", `session=${sessionID}`, errorMessage(error))
         return false
-      } finally {
-        if (timeoutId !== undefined) clearTimeout(timeoutId)
       }
     }
 
@@ -3085,6 +3121,9 @@ export default {
         sessions.clear()
         recentResets.clear()
         primaryCache.clear()
+        const sharedPrimary = getSharedPrimaryCache()
+        for (const sid of ownedSharedPrimaryKeys) sharedPrimary.delete(sid)
+        ownedSharedPrimaryKeys.clear()
         primaryModelCache.clear()
         parentSessionOf.clear()
         agentDefaultCache.clear()
