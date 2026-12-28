@@ -1026,8 +1026,17 @@ def check_parity() -> CheckResult:
         cordis_live = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
         if cordis_tmpl.is_file() and cordis_live.is_file():
             try:
-                if not _read_text(cordis_live).strip():
+                tmpl_text = _read_text(cordis_tmpl)
+                live_text = _read_text(cordis_live)
+                if not live_text.strip():
                     problems.append(f"empty live config: {cordis_live}")
+                tmpl_defs = _cordis_defaults(cordis_tmpl)
+                live_defs = _cordis_defaults(cordis_live)
+                if tmpl_defs and live_defs and tmpl_defs != live_defs:
+                    problems.append(f"cordis.patch.yml default drift: template={tmpl_defs} vs live={live_defs}")
+                for _label, _text in (("template", tmpl_text), ("live", live_text)):
+                    if re.search(r"reasoningEfforts:\s*\n\s+false:\s*none", _text):
+                        problems.append(f"cordis.patch.yml contains corrupted 'false: none' key in reasoningEfforts block ({_label})")
             except OSError as exc:
                 problems.append(f"unreadable cordis.patch.yml: {exc}")
             break

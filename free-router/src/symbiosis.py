@@ -783,6 +783,21 @@ def heal_refusal_fallback(opencode_data, meta, profiles, *, dry_run=False):
     return changes
 
 
+def _restore_cordis_yaml_keys(obj: Any, _in_reasoning: bool = False) -> Any:
+    if isinstance(obj, dict):
+        out: dict[Any, Any] = {}
+        for key, value in obj.items():
+            child_in = _in_reasoning or key == "reasoningEfforts"
+            new_key = key
+            if _in_reasoning and isinstance(key, bool):
+                new_key = "off" if key is False else ("on" if key is True else key)
+            out[new_key] = _restore_cordis_yaml_keys(value, child_in)
+        return out
+    if isinstance(obj, list):
+        return [_restore_cordis_yaml_keys(item, _in_reasoning) for item in obj]
+    return obj
+
+
 def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
     changes = []
     try:
@@ -968,8 +983,10 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
     if changed and not dry_run:
         try:
             import common as _c
+            data = _restore_cordis_yaml_keys(data)
             _c.atomic_write_text(path, yaml.safe_dump(data, sort_keys=False))
         except Exception:
+            data = _restore_cordis_yaml_keys(data)
             atomic_write_text(path, yaml.safe_dump(data, sort_keys=False))
     return changes
 

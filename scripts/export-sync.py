@@ -541,12 +541,106 @@ def sanitize_opencode_json(src: Path) -> str:
     return json.dumps(cleaned, indent=2, ensure_ascii=False) + "\n"
 
 
+def _extract_cordis_defaults(text: str) -> list[str]:
+    labels: list[str] = []
+    try:
+        import yaml  # type: ignore
+        data = yaml.safe_load(text)
+    except Exception:
+        data = None
+    if isinstance(data, dict):
+        adm = data.get("agent-default-model")
+        if isinstance(adm, dict):
+            prov, model = adm.get("provider"), adm.get("model")
+            if isinstance(prov, str) and isinstance(model, str) and prov and model:
+                labels.append(f"{prov}/{model}")
+        sms = data.get("subagent-model-selection-settings")
+        if isinstance(sms, dict):
+            dm = sms.get("defaultModel")
+            if isinstance(dm, dict):
+                prov, model = dm.get("provider"), dm.get("model")
+                if isinstance(prov, str) and isinstance(model, str) and prov and model:
+                    labels.append(f"{prov}/{model}")
+    elif isinstance(data, list):
+        for ext in data:
+            if not isinstance(ext, dict):
+                continue
+            cfg_obj = ext.get("config")
+            if not isinstance(cfg_obj, dict):
+                continue
+            ext_id = ext.get("id")
+            if ext_id == "agent-default-model":
+                prov, model = cfg_obj.get("provider"), cfg_obj.get("model")
+                if isinstance(prov, str) and isinstance(model, str) and prov and model:
+                    labels.append(f"{prov}/{model}")
+            elif ext_id == "subagent-model-selection-settings":
+                dm = cfg_obj.get("defaultModel")
+                if isinstance(dm, dict):
+                    prov, model = dm.get("provider"), dm.get("model")
+                    if isinstance(prov, str) and isinstance(model, str) and prov and model:
+                        labels.append(f"{prov}/{model}")
+    if labels:
+        return labels
+    # Regex fallback
+    section = ""
+    prov: str | None = None
+    model: str | None = None
+
+    def flush() -> None:
+        nonlocal prov, model
+        if prov and model:
+            labels.append(f"{prov}/{model}")
+        prov = model = None
+
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if "agent-default-model" in stripped:
+            flush()
+            section = "agent-default-model"
+            continue
+        if "subagent-model-selection-settings" in stripped:
+            flush()
+            section = "subagent"
+            continue
+        if "defaultModel" in stripped and section == "subagent":
+            flush()
+            section = "defaultModel"
+            continue
+        m = re.match(r"(provider|model)\s*:\s*(.+)$", stripped)
+        if m and section in ("agent-default-model", "defaultModel"):
+            val = m.group(2).split(" #", 1)[0].strip().strip("\"'")
+            if m.group(1) == "provider":
+                prov = val
+            else:
+                model = val
+                if prov and model:
+                    labels.append(f"{prov}/{model}")
+                    prov = model = None
+    flush()
+    return labels
+
+
 def sanitize_cordis_patch_yml(src: Path) -> str:
     lines: list[str] = []
+    in_reasoning = False
+    base_indent = -1
     for raw in src.read_text(encoding="utf-8").splitlines():
         line = normalize_home(raw)
         # Sanitize machine/account-specific Go env suffix
         line = DSH_ACCOUNT_RE.sub("DSH_OPENCODE_GO_ACCOUNT_<YOUR_ACCOUNT_ID>", line)
+        # Fix corrupted false: none under reasoningEfforts back to off: none.
+        stripped_check = line.lstrip()
+        indent_check = len(line) - len(stripped_check)
+        if re.match(r"reasoningEfforts\s*:", stripped_check):
+            in_reasoning = True
+            base_indent = indent_check
+        elif in_reasoning:
+            if stripped_check and indent_check <= base_indent:
+                in_reasoning = False
+            elif in_reasoning and re.match(r"false:\s*none\s*$", stripped_check):
+                line = re.sub(r"^(\s*)false(\s*:\s*none.*)$", r"\1off\2", line)
         # Defensively scrub any literal secret YAML value (not apiKeyEnv, maxTokens*, etc.)
         stripped = line.lstrip()
         if stripped and not stripped.startswith("#"):
@@ -659,7 +753,7 @@ def collect_directory_plan(
     return plan
 
 
-def build_export_plan() -> dict[str, tuple[str, bool]]:
+def build_export_plan(allow_dsh_drift: bool = False) -> dict[str, tuple[str, bool]]:
     """Build complete sanitized export plan in memory before touching REPO_DIR."""
     plan: dict[str, tuple[str, bool]] = {}
 
@@ -768,7 +862,21 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
     # 4) dsh / DeepSeek Harness
     cordis = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
     if cordis.is_file() and not cordis.is_symlink():
-        add_file("dsh/cordis.patch.yml.template", sanitize_cordis_patch_yml(cordis))
+        sanitized_live = sanitize_cordis_patch_yml(cordis)
+        tmpl_path = REPO_DIR / "dsh/cordis.patch.yml.template"
+        if tmpl_path.is_file():
+            try:
+                tmpl_text = tmpl_path.read_text(encoding="utf-8")
+            except OSError:
+                tmpl_text = ""
+            tmpl_defs = _extract_cordis_defaults(tmpl_text) if tmpl_text else []
+            live_defs = _extract_cordis_defaults(sanitized_live)
+            if tmpl_defs and live_defs and tmpl_defs != live_defs and not allow_dsh_drift:
+                raise RuntimeError(
+                    f"Refusing to overwrite dsh/cordis.patch.yml.template with drifted live defaults: "
+                    f"template={tmpl_defs} vs live={live_defs}. Align live cordis.patch.yml or re-run with --allow-dsh-drift."
+                )
+        add_file("dsh/cordis.patch.yml.template", sanitized_live)
 
     # 5) Resource/benchmark wrappers & sync/verify wrappers
     for tool in (
@@ -1401,6 +1509,7 @@ def main() -> int:
         help="Exit 0 cleanly instead of failing when repo is dirty/locked/rebasing (intended for systemd timer)",
     )
     parser.add_argument("-m", "--message", help="Custom git commit message")
+    parser.add_argument("--allow-dsh-drift", action="store_true", help="Allow overwriting dsh/cordis.patch.yml.template with drifted live defaults")
     args = parser.parse_args()
 
     # --scan-only is strictly read-only and may be invoked from git-hooks/pre-push
@@ -1418,7 +1527,7 @@ def main() -> int:
     if args.dry_run:
         with _acquire_shared_maintenance_lock() as _mlf:
             live_secrets = collect_live_secrets()
-            plan = build_export_plan()
+            plan = build_export_plan(allow_dsh_drift=args.allow_dsh_drift)
         pre_findings = scan_plan_for_leaks(plan, live_secrets)
         if pre_findings:
             _print_leak_abort(pre_findings, stage="pre-write in-memory scan; repo untouched")
@@ -1466,7 +1575,7 @@ def main() -> int:
 
         with _acquire_shared_maintenance_lock() as _mlf:
             live_secrets = collect_live_secrets()
-            plan = build_export_plan()
+            plan = build_export_plan(allow_dsh_drift=args.allow_dsh_drift)
         pre_findings = scan_plan_for_leaks(plan, live_secrets)
         if pre_findings:
             _print_leak_abort(pre_findings, stage="pre-write in-memory scan; repo untouched")
