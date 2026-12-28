@@ -642,7 +642,16 @@ def _rank_candidates(
         if not p:
             return (0, clean_tier, renewing_tier, 0, 0.50, -30.0)
         rt_degraded = bool(p.get("runtime_degraded"))
-        if rt_degraded:
+        wasted_ratio = float(p.get("wasted_time_ratio") or 0.0)
+        rt_ok = p.get("runtime_ok")
+        rt_err = p.get("runtime_err")
+        rt_ok_rate: float | None = None
+        if isinstance(rt_ok, (int, float)) and isinstance(rt_err, (int, float)) and (rt_ok + rt_err) >= 5:
+            rt_ok_rate = float(rt_ok) / float(rt_ok + rt_err)
+        elif isinstance(p.get("runtime_ok_rate"), (int, float)):
+            rt_ok_rate = float(p["runtime_ok_rate"])
+        chronic_wasteful = (wasted_ratio >= 0.40) or (rt_ok_rate is not None and rt_ok_rate < 0.55)
+        if rt_degraded or chronic_wasteful:
             healthy_tier = 0
         elif p["consecutive_failures"] == 0 and p["latest_ok"]:
             healthy_tier = 2
@@ -651,6 +660,8 @@ def _rank_candidates(
         else:
             healthy_tier = 0
         sc = score_fn(p)
+        if wasted_ratio > 0.25:
+            sc -= min(0.25, (wasted_ratio - 0.25) * 0.5)
         if coding_rank:
             # DRAFT ranking: real-world coding score dominates. Sub-second latency and
             # high-RPM bonuses cannot lift a weak bug-fix model over a stronger coder.

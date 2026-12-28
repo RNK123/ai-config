@@ -831,7 +831,7 @@ def is_upstream_banner(text: str) -> bool:
 
 
 class ProviderClient:
-    def __init__(self, name: str, base_url: str, api_key: str, timeout: int = 55) -> None:
+    def __init__(self, name: str, base_url: str, api_key: str, timeout: int = 35) -> None:
         self.name = name
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.api_key = api_key
@@ -950,9 +950,12 @@ def bench_model(
     model_id: str,
     quick: bool = False,
     include_real_tasks: bool = False,
+    model_wall_budget_s: float = 120.0,
+    stop_event: threading.Event | None = None,
 ) -> dict[str, Any]:
     label = f"{client.name}/{model_id}"
     tasks: dict[str, dict[str, Any]] = {}
+    t_model_start = time.monotonic()
 
     # 1. bugfix
     r = client.call(model_id, BUGFIX_PROMPT, max_tokens=3072)
@@ -980,52 +983,85 @@ def bench_model(
     else:
         tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
+    def _abort_reason() -> str | None:
+        if stop_event is not None and stop_event.is_set():
+            return "stopped"
+        if (time.monotonic() - t_model_start) >= model_wall_budget_s:
+            return "model_wall_budget"
+        bugfix_failed = (
+            not tasks.get("bugfix", {}).get("http_ok", False)
+            or (tasks.get("bugfix", {}).get("score", 0.0) == 0.0 and tasks.get("bugfix", {}).get("err"))
+        )
+        codegen_failed = (
+            not tasks.get("codegen", {}).get("http_ok", False)
+            or (tasks.get("codegen", {}).get("score", 0.0) == 0.0 and tasks.get("codegen", {}).get("err"))
+        )
+        if bugfix_failed and codegen_failed:
+            return "early_abort_dead_model"
+        return None
+
     if not quick:
         # 3. json_analyze
-        r = client.call(model_id, JSON_LOG_PROMPT, max_tokens=2048)
-        if r["ok"]:
-            content = r["msg"].get("content") or ""
-            if not content.strip() and r["msg"].get("reasoning_content"):
-                tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
-            else:
-                p, t, clean, err = eval_json_analyze(content)
-                tasks["json_analyze"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+        reason = _abort_reason()
+        if reason is not None:
+            tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
-            tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
+            r = client.call(model_id, JSON_LOG_PROMPT, max_tokens=2048)
+            if r["ok"]:
+                content = r["msg"].get("content") or ""
+                if not content.strip() and r["msg"].get("reasoning_content"):
+                    tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+                else:
+                    p, t, clean, err = eval_json_analyze(content)
+                    tasks["json_analyze"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+            else:
+                tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
         # 4. tools
-        r = client.call(model_id, TOOLS_PROMPT, max_tokens=1024, tools=TOOLS_DEF)
-        if r["ok"]:
-            p, t, err = eval_tools(r["msg"])
-            tasks["tools"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": True, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+        reason = _abort_reason()
+        if reason is not None:
+            tasks["tools"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
-            tasks["tools"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
+            r = client.call(model_id, TOOLS_PROMPT, max_tokens=1024, tools=TOOLS_DEF)
+            if r["ok"]:
+                p, t, err = eval_tools(r["msg"])
+                tasks["tools"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": True, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+            else:
+                tasks["tools"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
     if include_real_tasks and not quick:
         # 5. real_diff_review — adversarial diff review, JSON-only
-        r = client.call(model_id, REAL_DIFF_REVIEW_PROMPT, max_tokens=2048)
-        if r["ok"]:
-            content = r["msg"].get("content") or ""
-            if not content.strip() and r["msg"].get("reasoning_content"):
-                tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
-            else:
-                p, t, clean, err = eval_real_diff_review(content)
-                tasks["real_diff_review"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+        reason = _abort_reason()
+        if reason is not None:
+            tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
-            tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
+            r = client.call(model_id, REAL_DIFF_REVIEW_PROMPT, max_tokens=2048)
+            if r["ok"]:
+                content = r["msg"].get("content") or ""
+                if not content.strip() and r["msg"].get("reasoning_content"):
+                    tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+                else:
+                    p, t, clean, err = eval_real_diff_review(content)
+                    tasks["real_diff_review"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+            else:
+                tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
         # 6. real_policy_fix — policy/cooldown module repair, executed
-        r = client.call(model_id, REAL_POLICY_FIX_PROMPT, max_tokens=3072)
-        if r["ok"]:
-            content = r["msg"].get("content") or ""
-            if not content.strip() and r["msg"].get("reasoning_content"):
-                tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
-            else:
-                code, clean = strip_fences(content)
-                p, t, err = run_python_harness(code, REAL_POLICY_FIX_HARNESS, 6)
-                tasks["real_policy_fix"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+        reason = _abort_reason()
+        if reason is not None:
+            tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
-            tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
+            r = client.call(model_id, REAL_POLICY_FIX_PROMPT, max_tokens=3072)
+            if r["ok"]:
+                content = r["msg"].get("content") or ""
+                if not content.strip() and r["msg"].get("reasoning_content"):
+                    tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+                else:
+                    code, clean = strip_fences(content)
+                    p, t, err = run_python_harness(code, REAL_POLICY_FIX_HARNESS, 6)
+                    tasks["real_policy_fix"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": clean, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
+            else:
+                tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
     bg = tasks["bugfix"]["score"]
     cg = tasks["codegen"]["score"]
@@ -1218,7 +1254,10 @@ def run_bench(
         for mid in targets[pname]:
             if blocked or stop_event.is_set():
                 break
-            res = bench_model(client, mid, quick=quick, include_real_tasks=include_real_tasks)
+            try:
+                res = bench_model(client, mid, quick=quick, include_real_tasks=include_real_tasks, stop_event=stop_event)
+            except TypeError:
+                res = bench_model(client, mid, quick=quick, include_real_tasks=include_real_tasks)
             with res_lock:
                 results.append(res)
                 snap = list(results)

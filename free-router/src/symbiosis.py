@@ -780,6 +780,21 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
                     out.append(f"{p}/{m_id}")
         return out
 
+    # Quality/reliability gates for promoting a model to default (blocks low-bench/high-latency/flaky models)
+    MIN_PROMOTION_SCORE = 0.50
+    MAX_PROMOTION_LATENCY_S = 45.0
+    MIN_PROMOTION_OK_RATE = 0.50
+    MAX_PROMOTION_WASTED_RATIO = 0.50
+
+    def _profile_runtime_ok_rate(prof: dict) -> float | None:
+        if "runtime_ok_rate" in prof and isinstance(prof.get("runtime_ok_rate"), (int, float)):
+            return float(prof["runtime_ok_rate"])
+        ok = prof.get("runtime_ok")
+        err = prof.get("runtime_err")
+        if isinstance(ok, (int, float)) and isinstance(err, (int, float)) and (ok + err) >= 3:
+            return float(ok) / float(ok + err)
+        return None
+
     # candidate healthy model
     def best_candidate(allowed):
         cands = []
@@ -813,11 +828,22 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
                 continue
             score = prof.get("overall", 0)
             if not isinstance(score, (int, float)):
-                score = 0
+                score = 0.0
+            if score < MIN_PROMOTION_SCORE:
+                continue
+            avg_lat = prof.get("avg_latency_s", 0.0)
+            if isinstance(avg_lat, (int, float)) and avg_lat > MAX_PROMOTION_LATENCY_S:
+                continue
+            ok_rate = _profile_runtime_ok_rate(prof)
+            if ok_rate is not None and ok_rate < MIN_PROMOTION_OK_RATE:
+                continue
+            wasted = prof.get("wasted_time_ratio")
+            if isinstance(wasted, (int, float)) and wasted > MAX_PROMOTION_WASTED_RATIO:
+                continue
             cost_bucket = common.provider_cost_bucket(lbl) if common is not None else 0
-            cands.append((cost_bucket, -score, lbl))
+            cands.append((cost_bucket, -float(score), float(avg_lat or 0.0), lbl))
         cands.sort()
-        return cands[0][2] if cands else None
+        return cands[0][3] if cands else None
 
     targets = []
     allowed_models = []
@@ -882,6 +908,20 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
         if prof.get("consecutive_failures", 0) >= 2:
             degraded = True
         if prof.get("status") in ("unhealthy", "hard_dead"):
+            degraded = True
+        if "overall" in prof and isinstance(prof.get("overall"), (int, float)) and prof["overall"] < MIN_PROMOTION_SCORE:
+            degraded = True
+        if isinstance(prof.get("avg_latency_s"), (int, float)) and prof["avg_latency_s"] > MAX_PROMOTION_LATENCY_S:
+            degraded = True
+        cur_ok_rate = _profile_runtime_ok_rate(prof)
+        if cur_ok_rate is not None and cur_ok_rate < MIN_PROMOTION_OK_RATE:
+            degraded = True
+        if 'overall' in prof and isinstance(prof.get('overall'), (int, float)) and prof['overall'] < MIN_PROMOTION_SCORE:
+            degraded = True
+        if isinstance(prof.get('avg_latency_s'), (int, float)) and prof['avg_latency_s'] > MAX_PROMOTION_LATENCY_S:
+            degraded = True
+        cur_ok_rate = _profile_runtime_ok_rate(prof)
+        if cur_ok_rate is not None and cur_ok_rate < MIN_PROMOTION_OK_RATE:
             degraded = True
         if not degraded:
             continue

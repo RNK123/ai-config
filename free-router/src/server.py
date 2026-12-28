@@ -22,6 +22,12 @@ import sys
 import tempfile
 import threading
 import time
+import http.client
+import ssl
+import urllib.error
+import urllib.parse
+import urllib.request
+import urllib
 from pathlib import Path
 
 _SCRIPT_DIR = str(Path(__file__).resolve().parent)
@@ -30,6 +36,8 @@ if _SCRIPT_DIR not in sys.path:
 import common  # noqa: E402
 import quota as quota_tracker  # noqa: E402
 import router as smart_router  # noqa: E402
+
+_ORIG_URLOPEN = urllib.request.urlopen
 
 _DS_AUTOCONFIG_CACHE = None
 
@@ -55,6 +63,187 @@ def __getattr__(name):
         return mod
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
+
+class _HTTPConnectionPool:
+    def __init__(self, max_per_host: int = 8, idle_ttl_s: float = 60.0) -> None:
+        self.max_per_host = max_per_host
+        self.idle_ttl_s = idle_ttl_s
+        self._lock = threading.Lock()
+        self._idle: dict[tuple, list[tuple]] = {}
+
+    def acquire(self, scheme: str, host: str, port: int, timeout: float):
+        key = (scheme, host, port)
+        now = time.monotonic()
+        with self._lock:
+            lst = self._idle.get(key, [])
+            fresh: list[tuple] = []
+            for conn, ts in lst:
+                if now - ts <= self.idle_ttl_s:
+                    fresh.append((conn, ts))
+                else:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+            self._idle[key] = fresh
+            if fresh:
+                conn, _ = fresh.pop()
+                self._idle[key] = fresh
+                try:
+                    conn.timeout = timeout
+                except Exception:
+                    pass
+                return conn, True
+        if scheme == "https":
+            ctx = ssl.create_default_context()
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout, context=ctx)
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        return conn, False
+
+    def release(self, key: tuple, conn, *, close: bool = False) -> None:
+        if close:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return
+        with self._lock:
+            lst = self._idle.setdefault(key, [])
+            if len(lst) < self.max_per_host:
+                lst.append((conn, time.monotonic()))
+            else:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+
+class _PooledHTTPResponse:
+    def __init__(self, pool: _HTTPConnectionPool, key: tuple, conn, response, reused: bool) -> None:
+        self._pool = pool
+        self._key = key
+        self._conn = conn
+        self._response = response
+        self._reused = reused
+
+    @property
+    def status(self):
+        return self._response.status
+
+    @property
+    def headers(self):
+        return self._response.headers
+
+    @property
+    def fp(self):
+        return self._response.fp
+
+    def read(self, amt: int = -1):
+        return self._response.read(amt)
+
+    def readline(self, limit: int = -1):
+        return self._response.readline(limit)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        close = exc_type is not None
+        try:
+            if not close:
+                try:
+                    leftover = self._response.read()
+                except Exception:
+                    leftover = b"\x01"
+                conn_close = False
+                try:
+                    if str(self._response.headers.get("Connection", "")).lower() == "close":
+                        conn_close = True
+                except Exception:
+                    pass
+                if conn_close or leftover != b"":
+                    close = True
+        except Exception:
+            close = True
+        self._pool.release(self._key, self._conn, close=close)
+        try:
+            if close:
+                try:
+                    self._response.close()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return False
+
+
+_HTTP_POOL = _HTTPConnectionPool(max_per_host=8, idle_ttl_s=60.0)
+
+
+def _pooled_urlopen(req, timeout=...):
+    # test monkeypatch delegation
+    if urllib.request.urlopen is not _ORIG_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout)
+    original_req = req
+    if not isinstance(req, urllib.request.Request):
+        req = urllib.request.Request(req)
+    parsed = urllib.parse.urlsplit(req.full_url)
+    scheme = (parsed.scheme or "http").lower()
+    host = parsed.hostname
+    port = parsed.port
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    # proxy handling
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        proxies = {}
+    try:
+        bypass = urllib.request.proxy_bypass(host) if host else True
+    except Exception:
+        bypass = True
+    if proxies and not bypass:
+        return _ORIG_URLOPEN(original_req, timeout=timeout)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    headers = {}
+    for k, v in (getattr(req, "headers", {}) or {}).items():
+        headers[k] = v
+    lower_keys = {k.lower() for k in headers}
+    if "host" not in lower_keys and host:
+        headers["Host"] = host if port in (80, 443) else f"{host}:{port}"
+    method = req.get_method() if hasattr(req, "get_method") else "GET"
+    body = getattr(req, "data", None)
+    key = (scheme, host, port)
+    for attempt in range(2):
+        conn, reused = _HTTP_POOL.acquire(scheme, host, port, timeout)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine, BrokenPipeError, ConnectionResetError):
+            try:
+                conn.close()
+            except Exception:
+                pass
+            if reused and attempt == 0:
+                continue
+            raise
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise
+        if resp.status >= 400:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise urllib.error.HTTPError(req.full_url, resp.status, resp.reason, resp.headers, resp)
+        return _PooledHTTPResponse(_HTTP_POOL, key, conn, resp, reused)
+    raise RuntimeError("pooled urlopen failed")
 
 class LLMCallError(RuntimeError):
     def __init__(self, message: str, *, status_code: int | None = None, kind: str | None = None, retry_after_s: float | None = None) -> None:
@@ -289,7 +478,7 @@ def _check_source_drift() -> None:
             sys.stderr.flush()
 
 
-def _build_headless_opencode_env(cfg: dict | None, iso_data: str, iso_state: str) -> dict[str, str]:
+def _build_headless_opencode_env(cfg: dict | None, iso_data: str, iso_state: str, iso_config: str | None = None) -> dict[str, str]:
     """Build a minimal allowlisted environment for headless OpenCode workers (no unrelated host secrets)."""
     child_env: dict[str, str] = {}
     for k, v in os.environ.items():
@@ -301,6 +490,27 @@ def _build_headless_opencode_env(cfg: dict | None, iso_data: str, iso_state: str
     go_key = str((cfg or {}).get("OPENCODE_GO_API_KEY") or "").strip()
     if go_key and not _is_placeholder_key(go_key) and not child_env.get("OPENCODE_API_KEY"):
         child_env["OPENCODE_API_KEY"] = go_key
+    if iso_config is not None:
+        try:
+            os.makedirs(iso_config, mode=0o700, exist_ok=True)
+        except Exception:
+            os.makedirs(iso_config, exist_ok=True)
+        src = Path.home() / ".config" / "opencode" / "opencode.json"
+        dst = os.path.join(iso_config, "opencode.json")
+        if src.is_file():
+            try:
+                data = json.loads(src.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    data["mcp"] = {}
+                else:
+                    data = {"mcp": {}}
+                Path(dst).write_text(json.dumps(data), encoding="utf-8")
+            except Exception:
+                try:
+                    Path(dst).write_text(json.dumps({"mcp": {}}), encoding="utf-8")
+                except Exception:
+                    pass
+        child_env["OPENCODE_CONFIG_DIR"] = iso_config
     return child_env
 
 
@@ -390,7 +600,7 @@ def load_config() -> dict:
             str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["routeway"]),
         ),
         "DEEPSEEK_TOKENLAB_RPM": os.environ.get("DEEPSEEK_TOKENLAB_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["tokenlab"])),
-        "DEEPSEEK_TIMEOUT": os.environ.get("DEEPSEEK_TIMEOUT", "75"),
+        "DEEPSEEK_TIMEOUT": os.environ.get("DEEPSEEK_TIMEOUT", "45"),
         "DEEPSEEK_TOTAL_TIMEOUT": os.environ.get("DEEPSEEK_TOTAL_TIMEOUT", "180"),
         "DEEPSEEK_TTFT_TIMEOUT": os.environ.get("DEEPSEEK_TTFT_TIMEOUT", ""),
         "DEEPSEEK_CONTENT_TTFT_TIMEOUT": os.environ.get("DEEPSEEK_CONTENT_TTFT_TIMEOUT", ""),
@@ -704,9 +914,11 @@ def _run_opencode_once(
     with tempfile.TemporaryDirectory(prefix="free-router-opencode-") as iso_root:
         iso_data = os.path.join(iso_root, "data")
         iso_state = os.path.join(iso_root, "state")
+        iso_config = os.path.join(iso_root, "config")
         os.makedirs(iso_data, mode=0o700, exist_ok=True)
         os.makedirs(iso_state, mode=0o700, exist_ok=True)
-        child_env = _build_headless_opencode_env(cfg, iso_data, iso_state)
+        os.makedirs(iso_config, mode=0o700, exist_ok=True)
+        child_env = _build_headless_opencode_env(cfg, iso_data, iso_state, iso_config=iso_config)
         proc: subprocess.Popen | None = None
         try:
             proc = subprocess.Popen(
@@ -2014,7 +2226,7 @@ def _call_anthropic_once(
     )
     req_deadline = time.monotonic() + max(5, int(timeout))
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _pooled_urlopen(req, timeout=timeout) as resp:
             try:
                 quota_tracker.record_response_headers(eff_prov, resp.headers, status_code=getattr(resp, "status", 200))
             except Exception:
@@ -2177,7 +2389,7 @@ def _call_openai_once(
         open_timeout = min(rem, float(eff_ttft)) if payload.get("stream") else min(rem, float(timeout))
         data: dict | None = None
         try:
-            with urllib.request.urlopen(req, timeout=max(2.0, open_timeout)) as resp:
+            with _pooled_urlopen(req, timeout=max(2.0, open_timeout)) as resp:
                 if eff_prov:
                     try:
                         quota_tracker.record_response_headers(eff_prov, resp.headers, status_code=getattr(resp, "status", 200))
@@ -2327,7 +2539,7 @@ def call_openai_http(
     allow_paid: bool = True,
     exclude_models: set[str] | None = None,
 ) -> tuple[str, str]:
-    per_attempt_timeout = max(10, int(per_attempt_timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "75") or "75"))
+    per_attempt_timeout = max(10, int(per_attempt_timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "45") or "45"))
     total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "180") or "180"))
     default_ttft = 45 if per_attempt_timeout >= 90 else 35
     ttft_timeout = max(

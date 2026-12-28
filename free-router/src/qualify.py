@@ -211,18 +211,20 @@ def list_opencode_go_models(timeout: int = 15) -> list[str]:
     return list_opencode_models(timeout=timeout)[1]
 
 
-def _build_isolated_opencode_env(iso_data: str, iso_state: str) -> dict[str, str]:
+def _build_isolated_opencode_env(iso_data: str, iso_state: str, iso_config: str | None = None) -> dict[str, str]:
     """Build an isolated env for headless `opencode run` qualification calls."""
     try:
         import server as ds_server
 
         cfg = ds_server.load_config()
-        return ds_server._build_headless_opencode_env(cfg, iso_data, iso_state)
+        return ds_server._build_headless_opencode_env(cfg, iso_data, iso_state, iso_config=iso_config)
     except Exception:
         child_env = os.environ.copy()
         child_env["OPENCODE_HEADLESS_WORKER"] = "1"
         child_env["XDG_DATA_HOME"] = iso_data
         child_env["XDG_STATE_HOME"] = iso_state
+        if iso_config is not None:
+            child_env["OPENCODE_CONFIG_DIR"] = iso_config
         go_key = str(child_env.get("OPENCODE_GO_API_KEY") or "").strip()
         if go_key and not child_env.get("OPENCODE_API_KEY"):
             child_env["OPENCODE_API_KEY"] = go_key
@@ -236,9 +238,11 @@ def _run_opencode_prompt(model_label: str, prompt: str, timeout: int = 55) -> tu
         with tempfile.TemporaryDirectory(prefix="free-router-qualify-opencode-") as iso_root:
             iso_data = os.path.join(iso_root, "data")
             iso_state = os.path.join(iso_root, "state")
+            iso_config = os.path.join(iso_root, "config")
             os.makedirs(iso_data, mode=0o700, exist_ok=True)
             os.makedirs(iso_state, mode=0o700, exist_ok=True)
-            child_env = _build_isolated_opencode_env(iso_data, iso_state)
+            os.makedirs(iso_config, mode=0o700, exist_ok=True)
+            child_env = _build_isolated_opencode_env(iso_data, iso_state, iso_config=iso_config)
             proc = subprocess.run(
                 [oc_bin, "run", "--standalone", "--archived", "-m", model_label, prompt],
                 stdin=subprocess.DEVNULL,

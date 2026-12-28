@@ -1755,7 +1755,12 @@ def record_failure(
             cd_s = COOLDOWN_FORBIDDEN_S
         else:
             cd_s = min(COOLDOWN_TRANSIENT_MAX_S, base_cd * (2 ** min(streak - 1, 5)))
-            if total_err >= 5 and (total_err / (total_ok + total_err + 3.0)) >= 0.65:
+            err_s = float(stats.get("err_s", 0.0))
+            sum_s = float(stats.get("sum_s", 0.0))
+            wasted_ratio = (err_s / (sum_s + err_s)) if (sum_s + err_s) > 0 else 0.0
+            is_chronic_err = total_err >= 4 and (total_err / (total_ok + total_err + 2.0)) >= 0.60
+            is_chronic_waste = err_s >= 120.0 and wasted_ratio >= 0.65
+            if is_chronic_err or is_chronic_waste:
                 chronic_cd = COOLDOWN_CHRONIC_MIN_S * (2 ** min(streak - 1, 1))
                 cd_s = min(COOLDOWN_TRANSIENT_MAX_S, max(cd_s, chronic_cd))
 
