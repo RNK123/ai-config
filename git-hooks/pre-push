@@ -17,7 +17,8 @@ fi
 # cannot mutate the parent repository's .git/config, index, or refs.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
       GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
-      GIT_NAMESPACE GIT_PREFIX
+      GIT_NAMESPACE GIT_PREFIX \
+      GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CEILING_DIRECTORIES
 
 # Only gate ai-config repositories (identified by its verification + export scripts).
 # verify-stack.py already invokes export-sync.py --scan-only internally.

@@ -777,10 +777,22 @@ def rollback_tool(name: str, state: dict[str, Any] | None = None) -> dict[str, A
         prev = opt_mold.with_name("mold.prev")
         if not prev.is_dir():
             raise FileNotFoundError(f"no backup found at {prev}")
+        # Verify both prev/'bin'/'mold' and prev/'bin'/'ld.mold' exist before swapping anything.
+        if not (prev / "bin" / "mold").exists() or not (prev / "bin" / "ld.mold").exists():
+            raise FileNotFoundError(f"incomplete backup at {prev}: missing bin/mold or bin/ld.mold")
+        bin_dir.mkdir(parents=True, exist_ok=True)
         token = uuid.uuid4().hex[:8]
         curr_tmp = opt_mold.parent / f".mold.rollback_cur.{os.getpid()}.{token}"
         moved_cur = False
+        staged_links: list[Path] = []
         try:
+            # Stage temporary symlinks pointing to opt_mold/bin/link_name BEFORE calling os.replace(opt_mold, curr_tmp).
+            for link_name in ("mold", "ld.mold"):
+                tmp_link = bin_dir / f".{link_name}.rollback.{os.getpid()}.{token}"
+                if tmp_link.is_symlink() or tmp_link.exists():
+                    tmp_link.unlink()
+                tmp_link.symlink_to(opt_mold / "bin" / link_name)
+                staged_links.append(tmp_link)
             if opt_mold.exists() or opt_mold.is_symlink():
                 os.replace(opt_mold, curr_tmp)
                 moved_cur = True
@@ -789,14 +801,34 @@ def rollback_tool(name: str, state: dict[str, Any] | None = None) -> dict[str, A
             except Exception:
                 if moved_cur and curr_tmp.exists():
                     os.replace(curr_tmp, opt_mold)
+                    moved_cur = False
                 raise
+            # After os.replace(prev, opt_mold), verify both opt_mold/bin/mold and opt_mold/bin/ld.mold exist.
+            try:
+                if not (opt_mold / "bin" / "mold").exists() or not (opt_mold / "bin" / "ld.mold").exists():
+                    raise FileNotFoundError(f"restored mold missing bin/mold or bin/ld.mold at {opt_mold}")
+            except Exception:
+                if moved_cur and curr_tmp.exists():
+                    os.replace(curr_tmp, opt_mold)
+                    moved_cur = False
+                raise
+            # Atomically os.replace staged temp symlinks into bin_dir/link_name BEFORE moving curr_tmp -> prev.
+            for tmp_link, link_name in zip(staged_links, ("mold", "ld.mold")):
+                os.replace(tmp_link, bin_dir / link_name)
+            staged_links.clear()
             # Symmetric swap: preserve previous active dir as mold.prev so repeated rollbacks stay idempotent.
             if moved_cur and curr_tmp.exists():
                 os.replace(curr_tmp, prev)
                 moved_cur = False
-            for link_name in ("mold", "ld.mold"):
-                _atomic_symlink(opt_mold / "bin" / link_name, bin_dir / link_name)
         finally:
+            # Unlink any leftover staged temp symlinks.
+            for tmp_link in staged_links:
+                try:
+                    if tmp_link.is_symlink() or tmp_link.exists():
+                        tmp_link.unlink()
+                except OSError:
+                    pass
+            # Clean up curr_tmp if still moved_cur.
             if moved_cur and curr_tmp.exists():
                 if curr_tmp.is_dir() and not curr_tmp.is_symlink():
                     shutil.rmtree(curr_tmp, ignore_errors=True)

@@ -143,5 +143,93 @@ class VerifyStackOpencodeModelInvariantTests(unittest.TestCase):
             self.assertTrue(any("timed out" in e for e in result.errors), result.errors)
 
 
+class VerifyStackGitHookAndRunTests(unittest.TestCase):
+    def test_git_hook_env_vars_includes_config_and_ceiling(self):
+        """_GIT_HOOK_ENV_VARS includes GIT_CONFIG_GLOBAL, GIT_CONFIG_SYSTEM, and GIT_CEILING_DIRECTORIES,
+        and git-hooks/pre-push unsets all three."""
+        self.assertIn("GIT_CONFIG_GLOBAL", verify_stack._GIT_HOOK_ENV_VARS)
+        self.assertIn("GIT_CONFIG_SYSTEM", verify_stack._GIT_HOOK_ENV_VARS)
+        self.assertIn("GIT_CEILING_DIRECTORIES", verify_stack._GIT_HOOK_ENV_VARS)
+
+        pre_push = REPO_ROOT / "git-hooks" / "pre-push"
+        text = pre_push.read_text(encoding="utf-8")
+        for var in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CEILING_DIRECTORIES"):
+            self.assertIn(var, text, f"pre-push must unset {var}")
+
+    def test_check_permissions_and_timers_flags_failed_path_unit(self):
+        """check_security_and_timers flags a failed/trigger-limit-hit .path unit even when its backing
+        .service unit is inactive/success."""
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp)
+            systemd_user = fake_home / ".config" / "systemd" / "user"
+            systemd_user.mkdir(parents=True)
+            # Create the .path unit file
+            path_unit = systemd_user / "free-router-onboard.path"
+            path_unit.write_text("[Unit]\nDescription=onboard\n", encoding="utf-8")
+
+            def fake_run(cmd, capture_output=True, text=True, check=False, timeout=10, env=None):
+                obj = mock.Mock()
+                if len(cmd) >= 2 and cmd[1] == "--user" and "is-system-running" in cmd:
+                    obj.returncode = 0
+                    obj.stdout = "running\n"
+                    obj.stderr = ""
+                    return obj
+                if len(cmd) >= 2 and cmd[1] == "--user" and "is-enabled" in cmd:
+                    obj.returncode = 0
+                    obj.stdout = "enabled\n"
+                    obj.stderr = ""
+                    return obj
+                if len(cmd) >= 2 and cmd[1] == "--user" and "show" in cmd:
+                    # .path unit: failed with trigger-limit-hit
+                    if "free-router-onboard.path" in cmd:
+                        obj.returncode = 0
+                        obj.stdout = "ActiveState=failed\nResult=trigger-limit-hit\n"
+                        obj.stderr = ""
+                        return obj
+                    # .service unit: inactive/success
+                    if "free-router-onboard.service" in cmd:
+                        obj.returncode = 0
+                        obj.stdout = "ActiveState=inactive\nResult=success\n"
+                        obj.stderr = ""
+                        return obj
+                obj.returncode = 0
+                obj.stdout = ""
+                obj.stderr = ""
+                return obj
+
+            with (
+                mock.patch.object(verify_stack, "HOME", fake_home),
+                mock.patch.object(verify_stack.shutil, "which", return_value="/usr/bin/systemctl"),
+                mock.patch.object(verify_stack.subprocess, "run", side_effect=fake_run),
+            ):
+                result = verify_stack.check_security_and_timers()
+            self.assertEqual(result.status, "FAIL")
+            self.assertTrue(
+                any("trigger-limit-hit" in e and "free-router-onboard.path" in e for e in result.errors),
+                result.errors,
+            )
+
+    def test_run_bounds_stdout_stderr_with_truncation_notice(self):
+        """_run bounds stdout/stderr capture cleanly with head+tail truncation notice
+        when output exceeds max_output_bytes."""
+        # Generate a string larger than max_output_bytes
+        limit = 1024
+        huge = "A" * limit + "B" * limit + "C" * limit
+        result = verify_stack._run(
+            [sys.executable, "-c", f"import sys; sys.stdout.write({huge!r}); sys.stderr.write('err_tail')"],
+            max_output_bytes=limit,
+        )
+        self.assertIn("truncated", result.stdout)
+        self.assertIn(f"cap={limit}", result.stdout)
+        self.assertIn("err_tail", result.stderr)
+        # Head should be present
+        self.assertIn("A", result.stdout)
+        # Tail should be present
+        self.assertIn("C", result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

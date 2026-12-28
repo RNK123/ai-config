@@ -590,6 +590,133 @@ class InfraHardeningBehaviorTests(unittest.TestCase):
             empty = subprocess.run([str(script)], capture_output=True, text=True, check=False)
             self.assertNotEqual(empty.returncode, 0, f"{name} should fail on empty args")
 
+    def test_is_non_rebaseable_push_failure_false_for_ai_config_sync_rejection(self):
+        """Today's exact ai-config-sync stderr with '[pre-push] Running...' + '[rejected] ... (fetch first)'
+        must return False (i.e. rebaseable, not a non-rebaseable failure)."""
+        stderr = (
+            "[pre-push] Running ai-config verification & leak scan...\n"
+            "To gitlab.com:eren/swarm-fix-infra-789b403f.git\n"
+            " ! [rejected]            HEAD -> main (non-fast-forward)\n"
+            "error: failed to push some refs to 'gitlab.com:eren/swarm-fix-infra-789b403f.git'\n"
+            "hint: Updates were rejected because the tip of your current branch is behind\n"
+            "hint: its remote counterpart. Integrate the remote changes (e.g. 'git pull ... rebase')\n"
+            "hint: and then push again. (fetch first)\n"
+        )
+        res = subprocess.CompletedProcess(
+            args=["git", "push", "origin", "HEAD"],
+            returncode=1,
+            stdout="",
+            stderr=stderr,
+        )
+        self.assertFalse(export_sync._is_non_rebaseable_push_failure(res))
+
+    def test_is_non_rebaseable_push_failure_true_for_hook_and_pii_and_fail(self):
+        """'pre-push hook declined', 'abort: potential secret/pii leak', and '[FAIL] ' must return True."""
+        cases = [
+            "error: pre-push hook declined to update refs/heads/main",
+            "abort: potential secret/pii leak detected in push",
+            "ai-config-verify failed",
+        ]
+        for msg in cases:
+            res = subprocess.CompletedProcess(
+                args=["git", "push", "origin", "HEAD"],
+                returncode=1,
+                stdout="",
+                stderr=msg,
+            )
+            self.assertTrue(
+                export_sync._is_non_rebaseable_push_failure(res),
+                f"expected True for: {msg!r}",
+            )
+
+    def test_unpushed_commit_count_expected_vs_unexpected_error(self):
+        """_unpushed_commit_count distinguishes expected no-upstream stderr (no warning)
+        from unexpected git errors (prints [WARN] and returns 0)."""
+        import io as _io
+        import types
+
+        # Expected no-upstream error -> no [WARN] printed
+        stderr_buf = _io.StringIO()
+        def fake_git_expected(*args, check=False):
+            obj = types.SimpleNamespace()
+            if args[:2] == ("rev-parse", "--abbrev-ref"):
+                if args[-1] == "@{u}":
+                    obj.returncode = 128
+                    obj.stderr = "fatal: no upstream configured for branch 'main'"
+                    obj.stdout = ""
+                    return obj
+                obj.returncode = 0
+                obj.stdout = "main\n"
+                obj.stderr = ""
+                return obj
+            if args[:2] == ("rev-parse", "--verify"):
+                obj.returncode = 0
+                obj.stdout = ""
+                obj.stderr = ""
+                return obj
+            obj.returncode = 0
+            obj.stdout = "0\n"
+            obj.stderr = ""
+            return obj
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_repo = Path(td)
+            (fake_repo / ".git").mkdir()
+            with (
+                mock.patch.object(export_sync, "git", side_effect=fake_git_expected),
+                mock.patch.object(export_sync, "REPO_DIR", fake_repo),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                result = export_sync._unpushed_commit_count()
+        self.assertNotIn("[WARN]", stderr_buf.getvalue())
+
+        # Unexpected git error -> prints [WARN] and returns 0
+        stderr_buf2 = _io.StringIO()
+        def fake_git_unexpected(*args, check=False):
+            obj = types.SimpleNamespace()
+            if args[:2] == ("rev-parse", "--abbrev-ref"):
+                if args[-1] == "@{u}":
+                    obj.returncode = 1
+                    obj.stderr = "fatal: unexpected internal git error"
+                    obj.stdout = ""
+                    return obj
+            obj.returncode = 0
+            obj.stdout = "main\n"
+            obj.stderr = ""
+            return obj
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_repo = Path(td)
+            (fake_repo / ".git").mkdir()
+            with (
+                mock.patch.object(export_sync, "git", side_effect=fake_git_unexpected),
+                mock.patch.object(export_sync, "REPO_DIR", fake_repo),
+                mock.patch("sys.stderr", stderr_buf2),
+            ):
+                result = export_sync._unpushed_commit_count()
+        self.assertEqual(result, 0)
+        self.assertIn("[WARN]", stderr_buf2.getvalue())
+
+    def test_write_file_fsyncs_newly_created_parent_dirs(self):
+        """write_file fsyncs newly created parent directories when creating nested dirs."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Mock _fsync_dir to track calls
+            fsynced: list[Path] = []
+            orig_fsync_dir = apply_config._fsync_dir
+            def tracked_fsync_dir(d):
+                fsynced.append(Path(d))
+                orig_fsync_dir(Path(d))
+            nested_path = root / "a" / "b" / "c" / "deep_file.txt"
+            with mock.patch.object(apply_config, "_fsync_dir", side_effect=tracked_fsync_dir):
+                apply_config.write_file(nested_path, "hello\n")
+            self.assertTrue(nested_path.exists())
+            self.assertEqual(nested_path.read_text(), "hello\n")
+            # At least the newly created dirs a/b, a/b/c, and the pre-existing parent a/b/c should be fsynced
+            fsynced_names = [p.name for p in fsynced]
+            self.assertIn("c", fsynced_names)
+            self.assertTrue(len(fsynced) >= 2)
+
 
 if __name__ == "__main__":
     unittest.main()

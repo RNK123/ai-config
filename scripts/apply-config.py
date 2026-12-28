@@ -161,7 +161,22 @@ def _fsync_dir(directory: Path) -> None:
 
 def write_file(path: Path, content: str, *, executable: bool = False, mode: int | None = None) -> None:
     """Atomically write UTF-8 text via a sibling temp file with exact permissions from creation."""
+    # Collect missing ancestor directories walking up from path.parent until cur.exists() or cur == cur.parent.
+    missing_dirs: list[Path] = []
+    existing_parent = path.parent
+    if not path.parent.exists():
+        cur = path.parent
+        while not cur.exists() and cur != cur.parent:
+            missing_dirs.append(cur)
+            cur = cur.parent
+        existing_parent = cur
+        missing_dirs.reverse()
     path.parent.mkdir(parents=True, exist_ok=True)
+    # After mkdir, fsync each newly created directory and the pre-existing parent.
+    if missing_dirs:
+        for d in missing_dirs:
+            _fsync_dir(d)
+        _fsync_dir(existing_parent)
     target_mode = mode if mode is not None else (0o755 if executable else 0o644)
     data = content.encode("utf-8")
     tmp_path: Path | None = None

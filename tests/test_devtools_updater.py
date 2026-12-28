@@ -524,5 +524,97 @@ class PinSyncAndApplyUpgradeTests(unittest.TestCase):
                     os.close(fd)
 
 
+class MoldRollbackRegressionTests(unittest.TestCase):
+    def test_mold_rollback_swaps_dir_and_symlinks_and_keeps_prev_idempotent(self):
+        """rollback_tool for mold swaps dir and bin/mold + bin/ld.mold symlinks atomically
+        and keeps mold.prev symmetric for idempotent rollback."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            opt_mold = home / ".local/opt/mold"
+            (opt_mold / "bin").mkdir(parents=True)
+            (opt_mold / "bin/mold").write_bytes(b"MOLD_CURRENT\n")
+            (opt_mold / "bin/mold").chmod(0o755)
+            (opt_mold / "bin/ld.mold").write_bytes(b"MOLD_CURRENT\n")
+            (opt_mold / "bin/ld.mold").chmod(0o755)
+
+            prev_dir = home / ".local/opt/mold.prev"
+            (prev_dir / "bin").mkdir(parents=True)
+            (prev_dir / "bin/mold").write_bytes(b"MOLD_BACKUP\n")
+            (prev_dir / "bin/mold").chmod(0o755)
+            (prev_dir / "bin/ld.mold").write_bytes(b"MOLD_BACKUP\n")
+            (prev_dir / "bin/ld.mold").chmod(0o755)
+
+            state = {
+                "schema_version": 1,
+                "tools": {"mold": {"version": "v3.1.0", "sha256": "a" * 64, "flags": []}},
+                "watched": {},
+                "alerts": [],
+                "notified_alert_ids": [],
+            }
+            with (
+                mock.patch.object(updater, "HOME", home),
+                mock.patch.object(updater, "STATE_DIR", home / ".local/state/ai-config"),
+                mock.patch.object(updater, "STATE_FILE", home / ".local/state/ai-config/devtools-state.json"),
+                mock.patch.object(updater, "ADAPT_MD", home / ".local/state/ai-config/devtools-adaptations.md"),
+            ):
+                rb = updater.rollback_tool("mold", state)
+
+            self.assertEqual(rb["status"], "rolled_back")
+            # After rollback, opt_mold should contain the backup content
+            self.assertEqual((opt_mold / "bin/mold").read_bytes(), b"MOLD_BACKUP\n")
+            self.assertEqual((opt_mold / "bin/ld.mold").read_bytes(), b"MOLD_BACKUP\n")
+            # bin/mold and bin/ld.mold symlinks should point to opt_mold
+            bin_mold = home / ".local/bin/mold"
+            bin_ld_mold = home / ".local/bin/ld.mold"
+            self.assertTrue(bin_mold.is_symlink())
+            self.assertTrue(bin_ld_mold.is_symlink())
+            self.assertEqual(bin_mold.resolve(), (opt_mold / "bin/mold").resolve())
+            self.assertEqual(bin_ld_mold.resolve(), (opt_mold / "bin/ld.mold").resolve())
+            # mold.prev should exist and contain the original current content (symmetric swap)
+            self.assertTrue(prev_dir.is_dir())
+            self.assertEqual((prev_dir / "bin/mold").read_bytes(), b"MOLD_CURRENT\n")
+            self.assertEqual((prev_dir / "bin/ld.mold").read_bytes(), b"MOLD_CURRENT\n")
+
+    def test_mold_rollback_raises_when_backup_incomplete(self):
+        """rollback_tool for mold raises FileNotFoundError and leaves existing opt/mold and
+        bin/mold untouched when backup is incomplete (missing bin/mold or bin/ld.mold)."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            # Create incomplete backup: prev dir exists but missing bin/mold
+            prev_dir = home / ".local/opt/mold.prev"
+            (prev_dir / "bin").mkdir(parents=True)
+            (prev_dir / "bin/ld.mold").write_bytes(b"ONLY_LD\n")
+
+            opt_mold = home / ".local/opt/mold"
+            (opt_mold / "bin").mkdir(parents=True)
+            (opt_mold / "bin/mold").write_bytes(b"CURRENT_MOLD\n")
+            (opt_mold / "bin/mold").chmod(0o755)
+            (opt_mold / "bin/ld.mold").write_bytes(b"CURRENT_LD\n")
+            (opt_mold / "bin/ld.mold").chmod(0o755)
+
+            state = {
+                "schema_version": 1,
+                "tools": {"mold": {"version": "v3.1.0", "sha256": "a" * 64, "flags": []}},
+                "watched": {},
+                "alerts": [],
+                "notified_alert_ids": [],
+            }
+            with (
+                mock.patch.object(updater, "HOME", home),
+                mock.patch.object(updater, "STATE_DIR", home / ".local/state/ai-config"),
+                mock.patch.object(updater, "STATE_FILE", home / ".local/state/ai-config/devtools-state.json"),
+                mock.patch.object(updater, "ADAPT_MD", home / ".local/state/ai-config/devtools-adaptations.md"),
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    updater.rollback_tool("mold", state)
+
+            # opt/mold should be untouched
+            self.assertTrue((opt_mold / "bin/mold").exists())
+            self.assertEqual((opt_mold / "bin/mold").read_bytes(), b"CURRENT_MOLD\n")
+            self.assertEqual((opt_mold / "bin/ld.mold").read_bytes(), b"CURRENT_LD\n")
+            # prev should also be untouched
+            self.assertTrue((prev_dir / "bin/ld.mold").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

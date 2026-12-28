@@ -935,8 +935,18 @@ def scan_text(rel: str, text: str, live_secrets: set[str], *, _live_re: re.Patte
     # Exact C-level literal prefilters eliminate Python NFA \b backtracking on clean files.
     regex_text = _mask_self_regex_defs(rel, text)
     for label, regex, lits, fast_guard in _HARD_SECRET_SPECS:
-        if lits is not None and not any(lit in regex_text for lit in lits):
-            continue
+        if lits is not None:
+            if len(lits) == 1:
+                if lits[0] not in regex_text:
+                    continue
+            else:
+                matched_lit = False
+                for lit in lits:
+                    if lit in regex_text:
+                        matched_lit = True
+                        break
+                if not matched_lit:
+                    continue
         if fast_guard is not None and not fast_guard.search(regex_text):
             continue
         if label == "Basic-auth URL" and "@" not in regex_text:
@@ -1073,24 +1083,52 @@ def git(*args: str, check: bool = True, timeout: float | None = None) -> subproc
         return subprocess.CompletedProcess(cmd, returncode=124, stdout=out, stderr=err)
 
 
+def _is_expected_no_upstream_error(err: str) -> bool:
+    """Return True when git stderr indicates a normal missing-upstream / untracked-branch state."""
+    low = err.lower()
+    return any(
+        msg in low
+        for msg in (
+            "no upstream configured",
+            "does not point to a branch",
+            "needed a single revision",
+            "ambiguous argument '@{u}'",
+        )
+    )
+
+
 def _unpushed_commit_count() -> int:
-    """Return count of local commits ahead of upstream (or origin/<branch>), or 0 if none/untracked."""
+    """Return count of local commits ahead of upstream (or origin/<branch>), warning on unexpected git errors."""
     if not (REPO_DIR / ".git").exists():
         return 0
     upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False)
     if upstream.returncode == 0 and upstream.stdout.strip():
         ref = upstream.stdout.strip()
     else:
+        up_err = (upstream.stderr or upstream.stdout or "").strip()
+        if upstream.returncode != 0 and up_err and not _is_expected_no_upstream_error(up_err):
+            print(f"[WARN] _unpushed_commit_count: git rev-parse @{{u}} failed: {up_err}", file=sys.stderr)
         branch_res = git("rev-parse", "--abbrev-ref", "HEAD", check=False)
-        branch = branch_res.stdout.strip() if branch_res.returncode == 0 else ""
+        if branch_res.returncode != 0:
+            br_err = (branch_res.stderr or branch_res.stdout or "").strip()
+            if br_err:
+                print(f"[WARN] _unpushed_commit_count: git rev-parse HEAD failed: {br_err}", file=sys.stderr)
+            return 0
+        branch = branch_res.stdout.strip()
         if not branch or branch == "HEAD":
             return 0
         ref = f"origin/{branch}"
         verify = git("rev-parse", "--verify", "--quiet", ref, check=False)
         if verify.returncode != 0:
+            ver_err = (verify.stderr or "").strip()
+            if ver_err and not _is_expected_no_upstream_error(ver_err):
+                print(f"[WARN] _unpushed_commit_count: git rev-parse --verify {ref} failed: {ver_err}", file=sys.stderr)
             return 0
     cnt_res = git("rev-list", "--count", f"{ref}..HEAD", check=False)
     if cnt_res.returncode != 0:
+        cnt_err = (cnt_res.stderr or cnt_res.stdout or "").strip()
+        if cnt_err:
+            print(f"[WARN] _unpushed_commit_count: git rev-list --count {ref}..HEAD failed: {cnt_err}", file=sys.stderr)
         return 0
     try:
         return max(0, int(cnt_res.stdout.strip() or "0"))
@@ -1103,12 +1141,12 @@ def _is_non_rebaseable_push_failure(res: subprocess.CompletedProcess[str]) -> bo
     if res.returncode == 124:
         return True
     combined = f"{res.stderr or ''}\n{res.stdout or ''}".lower()
-    return any(
+    if any(
         marker in combined
         for marker in (
-            "[pre-push]",
             "pre-push hook declined",
             "abort: potential secret/pii leak",
+            "ai-config-verify failed",
             "could not resolve host",
             "unable to access",
             "failed to connect",
@@ -1131,7 +1169,19 @@ def _is_non_rebaseable_push_failure(res: subprocess.CompletedProcess[str]) -> bo
             "returned error: 401",
             "returned error: 403",
         )
-    )
+    ):
+        return True
+    if any(
+        marker in combined
+        for marker in (
+            "non-fast-forward",
+            "fetch first",
+            "[rejected]",
+            "updates were rejected",
+        )
+    ):
+        return False
+    return False
 
 
 def _push_origin_head(live_secrets: set[str]) -> int:

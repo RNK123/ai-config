@@ -38,6 +38,9 @@ _GIT_HOOK_ENV_VARS = (
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_NAMESPACE",
     "GIT_PREFIX",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CEILING_DIRECTORIES",
 )
 SRC_DIR = REPO_DIR / "free-router" / "src"
 if str(SRC_DIR) not in sys.path:
@@ -136,17 +139,98 @@ def _sanitized_test_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k not in _GIT_HOOK_ENV_VARS}
 
 
+_MAX_CAPTURE_BYTES = 2 * 1024 * 1024
+_CAPTURE_HALF_BYTES = _MAX_CAPTURE_BYTES // 2
+
+
+def _read_stream_bounded(stream: Any, limit: int = _MAX_CAPTURE_BYTES) -> str:
+    """Read a binary pipe with bounded RAM, keeping head+tail on truncation."""
+    if stream is None:
+        return ""
+    half = max(1, limit // 2)
+    head = bytearray()
+    tail = bytearray()
+    total = 0
+    chunk_size = 65536
+    try:
+        while True:
+            chunk = stream.read(chunk_size)
+            if not chunk:
+                break
+            total += len(chunk)
+            if len(head) < half:
+                need = half - len(head)
+                head.extend(chunk[:need])
+                rem = chunk[need:]
+                if rem:
+                    tail.extend(rem)
+                    if len(tail) > half:
+                        del tail[:-half]
+            else:
+                tail.extend(chunk)
+                if len(tail) > half:
+                    del tail[:-half]
+    finally:
+        try:
+            stream.close()
+        except OSError:
+            pass
+    if total <= limit:
+        return (bytes(head) + bytes(tail)).decode("utf-8", errors="replace")
+    omitted = total - len(head) - len(tail)
+    marker = f"\n... [truncated {omitted} bytes; cap={limit} bytes] ...\n"
+    return (
+        bytes(head).decode("utf-8", errors="replace")
+        + marker
+        + bytes(tail).decode("utf-8", errors="replace")
+    )
+
+
 def _run(
     cmd: list[str],
     *,
     cwd: Path | None = None,
     timeout: float = 300.0,
     env: dict[str, str] | None = None,
+    max_output_bytes: int = _MAX_CAPTURE_BYTES,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        cmd, cwd=str(cwd) if cwd else None, shell=False, capture_output=True,
-        text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, env=env,
+    import threading
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        shell=False,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
     )
+    out_box: list[str] = [""]
+    err_box: list[str] = [""]
+
+    def _drain(stream: Any, box: list[str]) -> None:
+        box[0] = _read_stream_bounded(stream, limit=max_output_bytes)
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, out_box), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, err_box), daemon=True)
+    t_out.start()
+    t_err.start()
+    try:
+        rc = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out_box[0], stderr=err_box[0])
+    t_out.join(timeout=5.0)
+    t_err.join(timeout=5.0)
+    return subprocess.CompletedProcess(cmd, rc, stdout=out_box[0], stderr=err_box[0])
 
 
 def _tail(text: str, max_chars: int = 1200) -> str:
@@ -1202,12 +1286,16 @@ def check_security_and_timers() -> CheckResult:
                     errors.append(f"systemd user timer not enabled: {timer} (state={state or 'unknown'})")
                 else:
                     enabled_count += 1
-                # Also verify the backing .service unit has not failed.
+                # Verify the .path unit itself (e.g. trigger-limit-hit) and the backing .service unit have not failed.
+                units_to_check: list[tuple[str, str]] = []
+                if timer.endswith(".path"):
+                    units_to_check.append((timer, "path"))
                 if timer.endswith((".timer", ".path")):
-                    svc_name = timer.rsplit(".", 1)[0] + ".service"
+                    units_to_check.append((timer.rsplit(".", 1)[0] + ".service", "service"))
+                for unit_name, unit_kind in units_to_check:
                     try:
-                        svc_res = subprocess.run(
-                            [systemctl, "--user", "show", svc_name, "--property=ActiveState,Result"],
+                        unit_res = subprocess.run(
+                            [systemctl, "--user", "show", unit_name, "--property=ActiveState,Result"],
                             capture_output=True,
                             text=True,
                             check=False,
@@ -1215,11 +1303,11 @@ def check_security_and_timers() -> CheckResult:
                             env=lc_env,
                         )
                     except subprocess.TimeoutExpired:
-                        errors.append(f"systemctl --user show {svc_name} timed out after 10s")
+                        errors.append(f"systemctl --user show {unit_name} timed out after 10s")
                         continue
-                    if svc_res.returncode == 0:
+                    if unit_res.returncode == 0:
                         props: dict[str, str] = {}
-                        for line in (svc_res.stdout or "").splitlines():
+                        for line in (unit_res.stdout or "").splitlines():
                             if "=" in line:
                                 k, v = line.split("=", 1)
                                 props[k.strip()] = v.strip()
@@ -1227,7 +1315,7 @@ def check_security_and_timers() -> CheckResult:
                         result_val = props.get("Result", "")
                         if active_state == "failed" or result_val not in ("", "success"):
                             errors.append(
-                                f"systemd user service failed: {svc_name} (ActiveState={active_state or 'unknown'}, Result={result_val or 'unknown'})"
+                                f"systemd user {unit_kind} failed: {unit_name} (ActiveState={active_state or 'unknown'}, Result={result_val or 'unknown'})"
                             )
             timer_note = f"{enabled_count}/{len(timers)} timers enabled"
 
