@@ -157,6 +157,24 @@ UPSTREAM_BANNER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Shared HTTP 402 paywall / account-billing substrings used by router.py and optimize.py
+# to immediately quarantine paywalled providers provider-wide.
+PAYWALL_402_TOKENS: tuple[str, ...] = (
+    "insufficient credits",
+    "insufficient credit",
+    "spending limit",
+    "account balance",
+    "out of credits",
+    "credit balance",
+    "top up",
+    "top-up",
+    "billing",
+    "payment",
+    "paid only",
+    "needs credit",
+    "requires credit",
+)
+
 
 def atomic_write_text(
     path: Path,

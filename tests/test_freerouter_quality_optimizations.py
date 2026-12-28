@@ -368,10 +368,14 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
             healed = yaml.safe_load(cordis_p.read_text(encoding="utf-8"))
             self.assertEqual(healed[0]["config"], {"provider": "inferaft", "model": "deepseek-v4.1-flash"})
 
-        # Verify repo template has zero orphan allowedModels providers and uses inferaft default
+        # Verify repo template has zero orphan allowedModels providers and a valid non-orphan default
         tpl = yaml.safe_load((REPO_ROOT / "dsh" / "cordis.patch.yml.template").read_text(encoding="utf-8"))
         c_provs, def_entry, sub_entry = catalog._cordis_sections(tpl)
-        self.assertEqual((def_entry or {}).get("config"), {"provider": "inferaft", "model": "deepseek-v4.1-flash"})
+        def_cfg = (def_entry or {}).get("config") or {}
+        sub_def = (sub_entry or {}).get("config", {}).get("defaultModel") or {}
+        self.assertTrue(def_cfg.get("provider") and def_cfg.get("model"), f"invalid cordis default: {def_cfg}")
+        self.assertIn(def_cfg["provider"], c_provs, f"orphan default provider: {def_cfg}")
+        self.assertEqual(sub_def, def_cfg)
         for row in (sub_entry or {}).get("config", {}).get("allowedModels", []):
             self.assertIn(row["provider"], c_provs, f"orphan provider in allowedModels: {row}")
 

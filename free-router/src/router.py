@@ -708,8 +708,8 @@ def _clear_opencode_cooldown_on_success(
     if not path.is_file():
         return
     try:
-        with _opencode_cooldowns_wlock(state_path):
-            if not path.is_file():
+        with _opencode_cooldowns_wlock(state_path) as acquired:
+            if not acquired or not path.is_file():
                 return
             data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
             if not isinstance(data, dict):
@@ -1388,8 +1388,20 @@ def record_success(
         state.setdefault("model_cooldowns", {}).pop(label, None)
         p_cds = state.setdefault("provider_cooldowns", {})
         if not off_quota_go:
-            p_cds.pop(prov, None)
-            cleared_prov = True
+            existing_pcd = p_cds.get(prov)
+            existing_reason = (
+                str(existing_pcd.get("reason") or "").strip().lower()
+                if isinstance(existing_pcd, dict)
+                else ""
+            )
+            existing_until = _cooldown_until_value(existing_pcd)
+            is_hard_lock = existing_until > ts and (
+                existing_reason in ("http_401", "http_402", "http_429_daily", "http_429_5h")
+                or any(tok in existing_reason for tok in ("401", "402", "daily", "paywall", "credit", "billing"))
+            )
+            if not is_hard_lock:
+                p_cds.pop(prov, None)
+                cleared_prov = True
         failures = state.setdefault("model_failures", {})
         prev_streak = max(0, int(failures.get(label, 0)))
         last_reason = str((state.get("stats") or {}).get(label, {}).get("last_err_reason") or "")
@@ -1765,15 +1777,7 @@ def record_failure(
                     or prov in ("openrouter_paid", "opencode-go", "apinex")
                     or any(
                         tok in (error_text or "").lower()
-                        for tok in (
-                            "insufficient credits",
-                            "spending limit",
-                            "account balance",
-                            "out of credits",
-                            "credit balance",
-                            "top up",
-                            "top-up",
-                        )
+                        for tok in common.PAYWALL_402_TOKENS
                     )
                 )
             )

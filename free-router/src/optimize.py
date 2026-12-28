@@ -289,7 +289,7 @@ def compute_rolling_profiles(history: dict[str, Any]) -> dict[str, dict[str, Any
     # paywall/billing 402 (or >=2 models on the same provider return http_402),
     # immediately promote all failing models on that provider to hard_dead so they
     # do not linger as 'degraded_temp' zombies in ANALYZE/fallback chains.
-    _paywall_tokens = ("top up", "top-up", "insufficient credits", "account balance", "billing", "payment", "spending limit")
+    _paywall_tokens = common.PAYWALL_402_TOKENS
     _prov_402_count: dict[str, int] = {}
     _prov_402_paywall: set[str] = set()
     for lbl, prof in profiles.items():
@@ -851,9 +851,38 @@ def _heal_opencode_agents(
             ordered = ranked
         for lbl in ordered:
             p = profiles.get(lbl)
-            if p and p["consecutive_failures"] == 0 and p["latest_ok"]:
+            if p and p["consecutive_failures"] == 0 and p["latest_ok"] and not p.get("runtime_degraded"):
+                return lbl
+        for lbl in ordered:
+            p = profiles.get(lbl)
+            if not (p and p.get("runtime_degraded")):
                 return lbl
         return ordered[0] if ordered else None
+
+    def _pick_best_for_degraded_go(cur: str, fallback_pool: list[str], score_fn) -> str | None:
+        """Pick a healthy replacement for a severely runtime_degraded live opencode-go/* model.
+
+        Prefers another healthy opencode-go/* model in the same off-quota/active tier first,
+        then falls back to the healthy role pool. Never returns a runtime_degraded candidate.
+        """
+        healthy_go = [
+            g for g in sorted(go_set)
+            if g != cur
+            and not (profiles.get(g) or {}).get("runtime_degraded")
+            and (profiles.get(g) or {}).get("consecutive_failures", 0) < 2
+            and (profiles.get(g) or {}).get("status") not in ("unhealthy", "hard_dead")
+        ]
+        if common.is_go_off_quota(cur):
+            same_tier = [g for g in healthy_go if common.is_go_off_quota(g)]
+            cand = _pick_best(same_tier, score_fn)
+        else:
+            same_tier = [g for g in healthy_go if not common.is_go_off_quota(g)]
+            cand = _pick_best(same_tier, score_fn) or _pick_best(healthy_go, score_fn)
+        if not cand:
+            cand = _pick_best(fallback_pool, score_fn)
+        if cand and (profiles.get(cand) or {}).get("runtime_degraded"):
+            return None
+        return cand
 
     import policy as _policy
 
@@ -896,27 +925,45 @@ def _heal_opencode_agents(
         ("uncensored", uncensored_pool, lambda p: 0.65 * (0.50 * p["coding"] + 0.50 * p["overall"]) + 0.35 * p.get("pub_general", 0.5)),
     ]
 
-    # Top-level default `model` (preserve live opencode-go/* subscription defaults)
+    # Top-level default `model` (preserve healthy live opencode-go/* defaults; heal if runtime_degraded)
     cur_top = str(opencode_data.get("model") or "")
-    _skip_top = _is_paid_label(cur_top, local_providers=local_providers) and (
-        not cur_top.startswith("opencode-go/") or _is_live_go(cur_top)
-    )
-    if not _skip_top and not _is_live_go(cur_top):
+    _top_score_fn = lambda p: 0.50 * p["coding"] + 0.50 * p["overall"]
+    if _is_live_go(cur_top):
+        cur_top_p = profiles.get(cur_top)
+        if cur_top_p and cur_top_p.get("runtime_degraded"):
+            _, reason_top = _needs_heal(cur_top)
+            rep = _pick_best_for_degraded_go(cur_top, non_groq_clean, _top_score_fn)
+            if rep and rep != cur_top:
+                changes.append(f"HEAL opencode.json model ({reason_top}): {cur_top} -> {rep}")
+                if not dry_run:
+                    opencode_data["model"] = rep
+    elif not _is_paid_label(cur_top, local_providers=local_providers):
         need_top, reason_top = _needs_heal(cur_top)
         if need_top:
-            rep = _pick_best(non_groq_clean, lambda p: 0.50 * p["coding"] + 0.50 * p["overall"])
+            rep = _pick_best(non_groq_clean, _top_score_fn)
             if rep and rep != cur_top:
                 changes.append(f"HEAL opencode.json model ({reason_top}): {cur_top} -> {rep}")
                 if not dry_run:
                     opencode_data["model"] = rep
 
-    # Individual agents (NEVER touch paid `reviewer` or live `opencode-go/*` defaults)
+    # Individual agents (NEVER touch paid non-Go models like `reviewer`; preserve healthy live
+    # `opencode-go/*` defaults, but heal them when severely `runtime_degraded`)
     for role, pool, score_fn in role_specs:
         acfg = agents.get(role)
         if not isinstance(acfg, dict):
             continue
         cur = str(acfg.get("model") or "")
-        if _is_paid_label(cur, local_providers=local_providers) and (not cur.startswith("opencode-go/") or _is_live_go(cur)):
+        if _is_live_go(cur):
+            cur_p = profiles.get(cur)
+            if cur_p and cur_p.get("runtime_degraded"):
+                _, reason = _needs_heal(cur)
+                best = _pick_best_for_degraded_go(cur, pool, score_fn)
+                if best and best != cur:
+                    changes.append(f"HEAL opencode.json agents.{role} ({reason}): {cur} -> {best}")
+                    if not dry_run:
+                        acfg["model"] = best
+            continue
+        if _is_paid_label(cur, local_providers=local_providers) and not cur.startswith("opencode-go/"):
             continue
         need, reason = _needs_heal(cur)
         best = _pick_best(pool, score_fn)
@@ -929,6 +976,7 @@ def _heal_opencode_agents(
             not need
             and cur_p is not None
             and best_p is not None
+            and not best_p.get("runtime_degraded")
             and best_p["consecutive_failures"] == 0
             and best_p["latest_ok"]
             and (score_fn(best_p) - score_fn(cur_p)) >= 0.20

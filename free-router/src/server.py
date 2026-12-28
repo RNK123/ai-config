@@ -1189,7 +1189,7 @@ def call_opencode(
         if len(plan) >= 2 and total_timeout > min_remaining + 10:
             per_attempt_timeout = min(
                 per_attempt_timeout,
-                max(min_remaining, total_timeout - min_remaining - 2),
+                max(min_remaining, min(int(total_timeout * 0.60), total_timeout - min_remaining - 2)),
             )
     deadline = time.monotonic() + total_timeout
 

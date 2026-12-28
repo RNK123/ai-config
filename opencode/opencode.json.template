@@ -220,9 +220,6 @@
         },
         "free/qwen4-35B-A3B": {
           "status": "deprecated"
-        },
-        "free/deepseek-v4.1-flash-1214": {
-          "status": "deprecated"
         }
       }
     },

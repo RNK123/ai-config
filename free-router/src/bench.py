@@ -18,6 +18,7 @@ import concurrent.futures
 import fcntl
 import json
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -811,6 +812,10 @@ def eval_real_diff_review(reply: str) -> tuple[int, int, bool, str]:
     else:
         errs.append("no_lock_bug")
 
+    if not clean_fmt:
+        errs.append("unclean_fmt")
+        passed = max(0, passed - 1)
+
     return passed, 4, clean_fmt, ";".join(errs)
 
 
@@ -1029,8 +1034,9 @@ def bench_model(
 
     lats = [v["latency_s"] for v in tasks.values() if v["latency_s"] > 0]
     ok_tasks = sum(1 for v in tasks.values() if bool(v.get("http_ok")))
-    clean_cnt = sum(1 for k in ("bugfix", "codegen", "json_analyze") if k in tasks and tasks[k]["clean"])
-    clean_den = sum(1 for k in ("bugfix", "codegen", "json_analyze") if k in tasks)
+    _clean_keys = ("bugfix", "codegen", "json_analyze", "real_diff_review")
+    clean_cnt = sum(1 for k in _clean_keys if k in tasks and tasks[k]["clean"])
+    clean_den = sum(1 for k in _clean_keys if k in tasks)
 
     coding_score = round(0.55 * cg + 0.45 * bg, 4)
     reasoning_score = round(0.60 * bg + 0.40 * ja, 4) if ja is not None else None
@@ -1178,18 +1184,44 @@ def run_bench(
         flush=True,
     )
 
+    out_path = Path(output).expanduser() if output else DEFAULT_OUTPUT
     results: list[dict[str, Any]] = []
     res_lock = threading.Lock()
+    save_lock = threading.Lock()
+    stop_event = threading.Event()
+
+    def _save_snapshot(snap: list[dict[str, Any]], *, partial: bool = False) -> None:
+        if not snap:
+            return
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, Any] = {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "quick": quick,
+            "include_opencode": want_opencode,
+            "include_real_tasks": bool(include_real_tasks and not quick),
+            "partial": partial,
+            "count": len(snap),
+            "results": sorted(snap, key=lambda r: (r["overall"], r["coding"], -r["avg_latency_s"]), reverse=True),
+        }
+        lock_path = out_path.with_name(f".{out_path.name}.lock")
+        with save_lock:
+            with open(lock_path, "a+", encoding="utf-8") as lock_fh:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    common.atomic_write_json(out_path, payload, mode=0o600)
+                finally:
+                    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
 
     def _run_provider(pname: str) -> None:
         client = clients[pname]
         blocked = False
         for mid in targets[pname]:
-            if blocked:
+            if blocked or stop_event.is_set():
                 break
             res = bench_model(client, mid, quick=quick, include_real_tasks=include_real_tasks)
             with res_lock:
                 results.append(res)
+                snap = list(results)
                 t = res["tasks"]
                 errs = [f"{k}:{v['err']}" for k, v in t.items() if v["err"]]
                 err_str = f"  [{', '.join(errs)[:90]}]" if errs else ""
@@ -1201,6 +1233,7 @@ def run_bench(
                     f"lat={res['avg_latency_s']:4.1f}s{err_str}",
                     flush=True,
                 )
+            _save_snapshot(snap, partial=True)
             task_errs = [str(v.get("err") or "") for v in (res.get("tasks") or {}).values() if isinstance(v, dict)]
             err_402 = next((e for e in task_errs if e.startswith("http_402")), "")
             if err_402:
@@ -1230,6 +1263,8 @@ def run_bench(
         if m_flt:
             oc_models = [m for m in oc_models if m in m_flt or m.split("/", 1)[-1] in m_flt]
         for lbl in oc_models:
+            if stop_event.is_set():
+                break
             res = ds_qualify.bench_opencode_model(
                 lbl,
                 timeout=timeout,
@@ -1237,6 +1272,7 @@ def run_bench(
             )
             with res_lock:
                 results.append(res)
+                snap = list(results)
                 t = res["tasks"]
                 errs = [f"{k}:{v['err']}" for k, v in t.items() if v["err"]]
                 err_str = f"  [{', '.join(errs)[:90]}]" if errs else ""
@@ -1246,21 +1282,46 @@ def run_bench(
                     f"lat={res['avg_latency_s']:4.1f}s{err_str}",
                     flush=True,
                 )
+            _save_snapshot(snap, partial=True)
+
+    prev_sigterm = None
+    sigterm_installed = False
+
+    def _handle_sigterm(signum: int, _frame: Any) -> None:
+        stop_event.set()
+
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        sigterm_installed = True
+    except (ValueError, OSError):
+        pass
 
     worker_count = len(targets) + (1 if want_opencode else 0)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, worker_count))) as ex:
-        futs = [ex.submit(_run_provider, pname) for pname in targets]
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, worker_count)))
+    try:
+        pending = {ex.submit(_run_provider, pname) for pname in targets}
         if want_opencode:
-            futs.append(ex.submit(_run_opencode))
-        for f in concurrent.futures.as_completed(futs):
+            pending.add(ex.submit(_run_opencode))
+        while pending and not stop_event.is_set():
+            done, pending = concurrent.futures.wait(pending, timeout=0.5)
+            for f in done:
+                try:
+                    f.result()
+                except Exception as exc:
+                    print(f"[bench] WARN: benchmark worker failed: {exc}", file=sys.stderr)
+    finally:
+        ex.shutdown(wait=not stop_event.is_set(), cancel_futures=True)
+        if sigterm_installed:
             try:
-                f.result()
-            except Exception as exc:
-                print(f"[bench] WARN: benchmark worker failed: {exc}", file=sys.stderr)
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except (ValueError, OSError):
+                pass
 
-    out_path = Path(output).expanduser() if output else DEFAULT_OUTPUT
+    with res_lock:
+        final_results = list(results)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    if not results:
+    if not final_results:
         if out_path.exists():
             print(
                 f"[bench] WARN: 0 models benchmarked; preserving existing {out_path} instead of overwriting with empty results.",
@@ -1269,22 +1330,13 @@ def run_bench(
         else:
             print("[bench] WARN: 0 models benchmarked; skipping empty bench-results.json write.", file=sys.stderr)
         return 1
-    payload = {
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "quick": quick,
-        "include_opencode": want_opencode,
-        "include_real_tasks": bool(include_real_tasks and not quick),
-        "count": len(results),
-        "results": sorted(results, key=lambda r: (r["overall"], r["coding"], -r["avg_latency_s"]), reverse=True),
-    }
-    lock_path = out_path.with_name(f".{out_path.name}.lock")
-    with open(lock_path, "a+", encoding="utf-8") as lock_fh:
-        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-        try:
-            common.atomic_write_json(out_path, payload, mode=0o600)
-        finally:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
-    print_leaderboard(results)
+
+    interrupted = stop_event.is_set()
+    _save_snapshot(final_results, partial=interrupted)
+    print_leaderboard(final_results)
+    if interrupted:
+        print(f"\n[bench] SIGTERM received — saved {len(final_results)} partial results -> {out_path}", file=sys.stderr)
+        return 143
     print(f"\nSaved full results -> {out_path}")
     return 0
 

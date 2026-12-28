@@ -7,7 +7,7 @@ OnFailure=ai-config-notify-failure@%n.service
 [Service]
 Type=oneshot
 MemoryMax=768M
-ExecStart=/bin/bash -lc 'umask 077; LOG=%h/.gemini/config/free-router/onboard.log; LOCK=%h/.gemini/config/free-router/.onboard.log.lock; MAINT_LOCK=%h/.gemini/config/free-router/.maintenance.lock; if systemctl --user is-active --quiet free-router-sync.service free-router-bench.service 2>/dev/null; then exit 0; fi; if [ -e "$MAINT_LOCK" ] && ! flock -n "$MAINT_LOCK" true 2>/dev/null; then exit 0; fi; %h/.local/bin/free-router onboard --max-qualify 12 --notify >> "$LOG" 2>&1; rc=$?; ( flock -x -w 30 9 && tail -n 1500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG" && chmod 600 "$LOG" ) 9>"$LOCK"; exit $rc'
+ExecStart=/bin/bash -lc 'umask 077; LOG=%h/.gemini/config/free-router/onboard.log; LOCK=%h/.gemini/config/free-router/.onboard.log.lock; MAINT_LOCK=%h/.gemini/config/free-router/.maintenance.lock; if systemctl --user is-active --quiet free-router-sync.service 2>/dev/null || systemctl --user is-active --quiet free-router-bench.service 2>/dev/null; then exit 0; fi; if [ -e "$MAINT_LOCK" ] && ! flock -n "$MAINT_LOCK" true 2>/dev/null; then exit 0; fi; %h/.local/bin/free-router onboard --max-qualify 12 --notify >> "$LOG" 2>&1; rc=$?; ( flock -x -w 30 9 && tail -n 1500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG" && chmod 600 "$LOG" ) 9>"$LOCK"; exit $rc'
 Nice=15
 IOSchedulingClass=idle
 TimeoutStartSec=600
