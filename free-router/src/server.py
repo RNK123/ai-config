@@ -36,6 +36,7 @@ if _SCRIPT_DIR not in sys.path:
 import common  # noqa: E402
 import quota as quota_tracker  # noqa: E402
 import router as smart_router  # noqa: E402
+import ledger as task_ledger  # noqa: E402
 
 _ORIG_URLOPEN = urllib.request.urlopen
 
@@ -269,6 +270,9 @@ _EXTERNAL_SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{20,}\b"),
+    re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b"),
+    re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{24,}\b"),
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
 )
 _CRITIC_VERDICT_RE = re.compile(r"\[VERDICT:\s*(PASS|CHANGES_REQUESTED)\s*\]", re.IGNORECASE)
 
@@ -327,6 +331,69 @@ def _redact_secrets_for_external(
             item["content"] = new_parts
         cleaned.append(item)
     return cleaned, redactions
+
+
+def _redact_text_for_external(text: str, cfg: dict | None = None) -> tuple[str, int]:
+    cleaned, n = _redact_secrets_for_external([{"role": "user", "content": text}], cfg=cfg)
+    out = ""
+    if cleaned and isinstance(cleaned[0], dict):
+        content = cleaned[0].get("content")
+        if isinstance(content, str):
+            out = content
+        else:
+            out = text
+    return out, n
+
+
+def _is_local_opencode_target(model_label: str) -> bool:
+    try:
+        prov = smart_router.provider_from_label(model_label)
+    except Exception:
+        prov = (str(model_label).split("/", 1)[0].strip().lower() if "/" in str(model_label) else str(model_label).strip().lower())
+    try:
+        providers = smart_router._load_opencode_providers()
+    except Exception:
+        providers = {}
+    try:
+        entry = providers.get(prov) if isinstance(providers, dict) else None
+        base_url = ((entry or {}).get("options") or {}).get("baseURL") if isinstance(entry, dict) else None
+        base_url = base_url or ""
+    except Exception:
+        base_url = ""
+    if str(base_url).strip():
+        return bool(common.is_local_url(str(base_url)))
+    return prov in common.LOCAL_FREE_PROVIDERS
+
+
+_RESPONSE_CACHE_LOCK = threading.Lock()
+# key -> (created_at_monotonic, text, model_label)
+_RESPONSE_CACHE: dict[str, tuple[float, str, str]] = {}
+# key -> (done_event, result_box {"text": str, "model": str})
+_INFLIGHT_REQUESTS: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+_RESPONSE_CACHE_MAX = 64
+
+
+def clear_response_cache() -> None:
+    """Drop all cached LLM responses (used by tests and `/reset`-style flows)."""
+    with _RESPONSE_CACHE_LOCK:
+        _RESPONSE_CACHE.clear()
+
+
+def _record_ledger_safe(task_id: str, role: str, attempts: list[dict], outcome: str, **kwargs) -> None:
+    """Best-effort task ledger write; never let ledger failures break a tool call."""
+    try:
+        lp, lkp = task_ledger.resolve_paths(smart_router.STATE_PATH)
+        task_ledger.record_task(
+            task_id,
+            role,
+            attempts,
+            outcome,
+            ledger_path=lp,
+            lock_path=lkp,
+            **kwargs,
+        )
+    except Exception:
+        pass
 
 
 def _parse_critic_verdict(reply: str) -> str | None:
@@ -1417,6 +1484,9 @@ def call_opencode(
     auto_approve: bool = False,
     timeout_override: int | None = None,
     exclude_models: set[str] | None = None,
+    task_id: str | None = None,
+    attempts_out: list[dict] | None = None,
+    redactions_out: list[int] | None = None,
 ) -> tuple[str, str]:
     import shutil
 
@@ -1494,6 +1564,8 @@ def call_opencode(
 
     errors = []
     busy_providers: set[str] = set()
+    redacted_prompt: str | None = None
+    redacted_prompt_logged = False
     for idx, (model, is_primary_slot, is_deferred_slot) in enumerate(plan):
         remaining = deadline - time.monotonic()
         min_needed = 8 if idx == 0 else min_remaining
@@ -1517,6 +1589,16 @@ def call_opencode(
         is_last = idx == len(plan) - 1
         attempt_timeout = max(8, int(remaining)) if is_last else min(per_attempt_timeout, max(8, int(remaining)))
         t0 = time.monotonic()
+        if _is_local_opencode_target(model):
+            send_prompt = prompt
+        else:
+            if redacted_prompt is None:
+                redacted_prompt, n_red_oc = _redact_text_for_external(prompt, cfg=cfg)
+                if n_red_oc > 0 and not redacted_prompt_logged:
+                    redacted_prompt_logged = True
+                    if redactions_out is not None:
+                        redactions_out.append(n_red_oc)
+            send_prompt = redacted_prompt
         try:
             with smart_router.acquire_provider_slot(oc_prov_slot, wait_s=0.25) as got_slot:
                 if not got_slot:
@@ -1525,41 +1607,71 @@ def call_opencode(
                         smart_router.refund_claim(model)
                     errors.append(f"Concurrency cap reached ({oc_prov_slot}) for {model}")
                     continue
-                text = _run_opencode_once(opencode_bin, model, prompt, cwd, auto_approve, attempt_timeout, cfg=cfg)
+                text = _run_opencode_once(opencode_bin, model, send_prompt, cwd, auto_approve, attempt_timeout, cfg=cfg)
+            dt_oc = max(0.0, time.monotonic() - t0)
+            est_in_oc = (len(send_prompt) // 3) + 200
+            est_out_oc = max(1, len(text) // 4)
             if smart:
-                est_in_oc = (len(prompt) // 3) + 200
-                est_out_oc = max(1, len(text) // 4)
                 smart_router.record_success(
                     model,
-                    time.monotonic() - t0,
+                    dt_oc,
                     input_tokens=est_in_oc,
                     output_tokens=est_out_oc,
+                )
+            if attempts_out is not None:
+                attempts_out.append(
+                    task_ledger.make_attempt(
+                        len(attempts_out) + 1,
+                        model,
+                        "ok",
+                        duration_s=dt_oc,
+                        input_tokens=est_in_oc,
+                        output_tokens=est_out_oc,
+                    )
                 )
             oc_prov = smart_router.provider_from_label(model)
             if oc_prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
                 try:
-                    est_in = (len(prompt) // 3) + 200
-                    est_out = max(1, len(text) // 4)
                     quota_tracker.record_token_usage(
                         oc_prov,
-                        est_in + est_out,
-                        prompt_tokens=est_in,
-                        completion_tokens=est_out,
+                        est_in_oc + est_out_oc,
+                        prompt_tokens=est_in_oc,
+                        completion_tokens=est_out_oc,
                         cfg=cfg,
                     )
                 except Exception as exc:
                     print(f"[free-router] WARN: failed to record token usage for {oc_prov}: {exc}", file=sys.stderr)
             return text, model
         except LLMCallError as exc:
+            dt_err = max(0.0, time.monotonic() - t0)
+            est_in_err = (len(send_prompt) // 3) + 200
             if smart:
                 smart_router.record_failure(
                     model,
                     str(exc),
                     status_code=exc.status_code,
                     kind=exc.kind,
-                    latency_s=max(0.0, time.monotonic() - t0),
-                    input_tokens=(len(prompt) // 3) + 200,
+                    latency_s=dt_err,
+                    input_tokens=est_in_err,
                     retry_after_s=exc.retry_after_s,
+                )
+            if attempts_out is not None:
+                st = (
+                    "rate_limited"
+                    if (exc.status_code == 429 or exc.kind == "rate_limit")
+                    else "timeout"
+                    if (exc.kind and "timeout" in str(exc.kind)) or "timeout" in str(exc).lower()
+                    else "error"
+                )
+                attempts_out.append(
+                    task_ledger.make_attempt(
+                        len(attempts_out) + 1,
+                        model,
+                        st,
+                        duration_s=dt_err,
+                        input_tokens=est_in_err,
+                        error=str(exc),
+                    )
                 )
             oc_prov = smart_router.provider_from_label(model)
             if oc_prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and (exc.status_code == 429 or exc.kind == "rate_limit"):
@@ -1569,12 +1681,26 @@ def call_opencode(
                     print(f"[free-router] WARN: failed to record 429 window for {oc_prov}: {exc}", file=sys.stderr)
             errors.append(str(exc))
         except RuntimeError as exc:
+            dt_err = max(0.0, time.monotonic() - t0)
+            est_in_err = (len(send_prompt) // 3) + 200
             if smart:
                 smart_router.record_failure(
                     model,
                     str(exc),
-                    latency_s=max(0.0, time.monotonic() - t0),
-                    input_tokens=(len(prompt) // 3) + 200,
+                    latency_s=dt_err,
+                    input_tokens=est_in_err,
+                )
+            if attempts_out is not None:
+                st = "timeout" if "timeout" in str(exc).lower() else "error"
+                attempts_out.append(
+                    task_ledger.make_attempt(
+                        len(attempts_out) + 1,
+                        model,
+                        st,
+                        duration_s=dt_err,
+                        input_tokens=est_in_err,
+                        error=str(exc),
+                    )
                 )
             errors.append(str(exc))
     raise RuntimeError("Tous les modèles OpenCode ont échoué: " + " | ".join(errors))
@@ -2642,6 +2768,10 @@ def call_openai_http(
     reasoning_effort: str | None = None,
     allow_paid: bool = True,
     exclude_models: set[str] | None = None,
+    task_id: str | None = None,
+    attempts_out: list[dict] | None = None,
+    redactions_out: list[int] | None = None,
+    cacheable: bool = False,
 ) -> tuple[str, str]:
     per_attempt_timeout = max(10, int(per_attempt_timeout_override or cfg.get("DEEPSEEK_TIMEOUT", "45") or "45"))
     total_timeout = max(per_attempt_timeout, int(cfg.get("DEEPSEEK_TOTAL_TIMEOUT", "180") or "180"))
@@ -2725,6 +2855,84 @@ def call_openai_http(
         primaries, fallbacks = filtered_p, filtered_f
     by_label = {item[3]: item for item in primaries + fallbacks}
 
+    cache_enabled = (
+        bool(cacheable)
+        and str(cfg.get("DEEPSEEK_RESPONSE_CACHE", "1")).strip().lower() not in ("0", "false", "no", "off")
+    )
+    cache_key: str | None = None
+    inflight_ev: threading.Event | None = None
+    inflight_box: dict | None = None
+    if cache_enabled:
+        try:
+            cache_ttl = max(1.0, float(cfg.get("DEEPSEEK_RESPONSE_CACHE_TTL_S", "300") or "300"))
+        except (TypeError, ValueError):
+            cache_ttl = 300.0
+        key_payload = {
+            "messages": messages,
+            "max_tokens": int(max_tokens),
+            "chain_key": chain_key,
+            "primary_key": primary_key,
+            "reasoning_effort": reasoning_effort,
+            "allow_paid": bool(allow_paid),
+            "exclude": sorted(exclude_models or ()),
+            "targets": [(item[3], item[0], item[2]) for item in primaries + fallbacks],
+        }
+        cache_key = hashlib.sha256(
+            json.dumps(key_payload, sort_keys=True, ensure_ascii=False, default=str).encode("utf-8")
+        ).hexdigest()
+        wait_pair: tuple[threading.Event, dict] | None = None
+        with _RESPONSE_CACHE_LOCK:
+            now_m = time.monotonic()
+            cached = _RESPONSE_CACHE.get(cache_key)
+            if cached is not None:
+                c_ts, c_text, c_model = cached
+                if (now_m - c_ts) <= cache_ttl:
+                    if attempts_out is not None:
+                        attempts_out.append(
+                            task_ledger.make_attempt(len(attempts_out) + 1, c_model, "ok", cache_hit=True)
+                        )
+                    return c_text, c_model
+                _RESPONSE_CACHE.pop(cache_key, None)
+            existing_inflight = _INFLIGHT_REQUESTS.get(cache_key)
+            if existing_inflight is not None:
+                wait_pair = existing_inflight
+            else:
+                inflight_ev = threading.Event()
+                inflight_box = {}
+                _INFLIGHT_REQUESTS[cache_key] = (inflight_ev, inflight_box)
+        if wait_pair is not None:
+            w_ev, w_box = wait_pair
+            w_ev.wait(timeout=max(1.0, float(total_timeout)))
+            if w_box.get("ok"):
+                c_text = str(w_box["text"])
+                c_model = str(w_box["model"])
+                if attempts_out is not None:
+                    attempts_out.append(
+                        task_ledger.make_attempt(len(attempts_out) + 1, c_model, "ok", cache_hit=True)
+                    )
+                return c_text, c_model
+            cache_key = None
+
+    def _finish_inflight(ok_text: str | None = None, ok_label: str | None = None) -> None:
+        if cache_key is None:
+            return
+        with _RESPONSE_CACHE_LOCK:
+            if ok_text is not None and ok_label is not None:
+                if len(_RESPONSE_CACHE) >= _RESPONSE_CACHE_MAX:
+                    oldest_k = min(_RESPONSE_CACHE.items(), key=lambda kv: kv[1][0])[0]
+                    _RESPONSE_CACHE.pop(oldest_k, None)
+                _RESPONSE_CACHE[cache_key] = (time.monotonic(), ok_text, ok_label)
+                if inflight_box is not None:
+                    inflight_box["ok"] = True
+                    inflight_box["text"] = ok_text
+                    inflight_box["model"] = ok_label
+            if inflight_ev is not None:
+                cur = _INFLIGHT_REQUESTS.get(cache_key)
+                if cur is not None and cur[0] is inflight_ev:
+                    _INFLIGHT_REQUESTS.pop(cache_key, None)
+        if inflight_ev is not None:
+            inflight_ev.set()
+
     smart = str(cfg.get("DEEPSEEK_SMART_ROUTING", "1")).strip().lower() not in ("0", "false", "no", "off")
     use_smart = smart and bool(primary_key) and bool(cfg.get(primary_key))
     if use_smart:
@@ -2763,6 +2971,7 @@ def call_openai_http(
     max_attempts = max(1, max_attempts)
     network_attempts = 0
     redacted_messages: list[dict] | None = None
+    redacted_http_logged = False
 
     def _model_family_key(lbl: str) -> str:
         prov = smart_router.provider_from_label(lbl)
@@ -2868,14 +3077,18 @@ def call_openai_http(
                         continue
                 network_attempts += 1
                 is_local_target = (
-                    eff_prov_name in common.LOCAL_FREE_PROVIDERS
-                    or common.is_local_url(base)
+                    common.is_local_url(base)
+                    or (eff_prov_name in common.LOCAL_FREE_PROVIDERS and not str(base or "").strip())
                 )
                 if is_local_target:
                     send_messages = messages
                 else:
                     if redacted_messages is None:
-                        redacted_messages, _n_redacted = _redact_secrets_for_external(messages, cfg=cfg)
+                        redacted_messages, n_red_http = _redact_secrets_for_external(messages, cfg=cfg)
+                        if n_red_http > 0 and not redacted_http_logged:
+                            redacted_http_logged = True
+                            if redactions_out is not None:
+                                redactions_out.append(n_red_http)
                     send_messages = redacted_messages
                 text = caller(
                     base,
@@ -2892,12 +3105,13 @@ def call_openai_http(
                     reasoning_effort=reasoning_effort,
                     content_ttft_timeout=attempt_content_ttft,
                 )
+            dt_ok = max(0.0, time.monotonic() - t0)
             in_tok = int(usage_out.get("in", 0) or 0)
             out_tok = int(usage_out.get("out", 0) or 0)
+            rec_in = in_tok if (in_tok + out_tok) > 0 else est_input_tokens
+            rec_out = out_tok if (in_tok + out_tok) > 0 else max(1, len(text) // 4)
             if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
                 try:
-                    rec_in = in_tok if (in_tok + out_tok) > 0 else est_input_tokens
-                    rec_out = out_tok if (in_tok + out_tok) > 0 else max(1, len(text) // 4)
                     quota_tracker.record_token_usage(
                         eff_prov_name,
                         rec_in + rec_out,
@@ -2910,16 +3124,30 @@ def call_openai_http(
             if use_smart:
                 smart_router.record_success(
                     label,
-                    time.monotonic() - t0,
+                    dt_ok,
                     input_tokens=in_tok,
                     output_tokens=out_tok,
                 )
+            if attempts_out is not None:
+                attempts_out.append(
+                    task_ledger.make_attempt(
+                        len(attempts_out) + 1,
+                        label,
+                        "ok",
+                        duration_s=dt_ok,
+                        input_tokens=rec_in,
+                        output_tokens=rec_out,
+                    )
+                )
+            _finish_inflight(text, label)
             return text, label
         except LLMCallError as exc:
             elapsed_err = max(0.0, time.monotonic() - t0)
             if exc.kind in ("timeout", "ttft_timeout", "content_ttft_timeout") or "timeout" in str(exc).lower():
                 provider_timeout_spend[eff_prov_name] = provider_timeout_spend.get(eff_prov_name, 0.0) + elapsed_err
                 family_timeout_spend[fam_key] = family_timeout_spend.get(fam_key, 0.0) + elapsed_err
+            err_in_tok = int(usage_out.get("in", 0) or 0) or est_input_tokens
+            err_out_tok = int(usage_out.get("out", 0) or 0)
             if use_smart:
                 smart_router.record_failure(
                     label,
@@ -2927,9 +3155,28 @@ def call_openai_http(
                     status_code=exc.status_code,
                     kind=exc.kind,
                     latency_s=elapsed_err,
-                    input_tokens=int(usage_out.get("in", 0) or 0) or est_input_tokens,
-                    output_tokens=int(usage_out.get("out", 0) or 0),
+                    input_tokens=err_in_tok,
+                    output_tokens=err_out_tok,
                     retry_after_s=exc.retry_after_s,
+                )
+            if attempts_out is not None:
+                st = (
+                    "rate_limited"
+                    if (exc.status_code == 429 or exc.kind == "rate_limit")
+                    else "timeout"
+                    if (exc.kind and "timeout" in str(exc.kind)) or "timeout" in str(exc).lower()
+                    else "error"
+                )
+                attempts_out.append(
+                    task_ledger.make_attempt(
+                        len(attempts_out) + 1,
+                        label,
+                        st,
+                        duration_s=elapsed_err,
+                        input_tokens=err_in_tok,
+                        output_tokens=err_out_tok,
+                        error=str(exc),
+                    )
                 )
             if eff_prov_name in common.DEFAULT_PROVIDER_TOKEN_WINDOWS and (exc.status_code == 429 or exc.kind == "rate_limit"):
                 try:
@@ -2942,15 +3189,31 @@ def call_openai_http(
             if "timeout" in str(exc).lower():
                 provider_timeout_spend[eff_prov_name] = provider_timeout_spend.get(eff_prov_name, 0.0) + elapsed_err
                 family_timeout_spend[fam_key] = family_timeout_spend.get(fam_key, 0.0) + elapsed_err
+            err_in_tok = int(usage_out.get("in", 0) or 0) or est_input_tokens
+            err_out_tok = int(usage_out.get("out", 0) or 0)
             if use_smart:
                 smart_router.record_failure(
                     label,
                     str(exc),
                     latency_s=elapsed_err,
-                    input_tokens=int(usage_out.get("in", 0) or 0) or est_input_tokens,
-                    output_tokens=int(usage_out.get("out", 0) or 0),
+                    input_tokens=err_in_tok,
+                    output_tokens=err_out_tok,
+                )
+            if attempts_out is not None:
+                st = "timeout" if "timeout" in str(exc).lower() else "error"
+                attempts_out.append(
+                    task_ledger.make_attempt(
+                        len(attempts_out) + 1,
+                        label,
+                        st,
+                        duration_s=elapsed_err,
+                        input_tokens=err_in_tok,
+                        output_tokens=err_out_tok,
+                        error=str(exc),
+                    )
                 )
             errors.append(str(exc))
+    _finish_inflight()
     raise RuntimeError("Tous les modèles configurés ont échoué: " + " | ".join(errors))
 
 
@@ -2965,25 +3228,50 @@ def call_llm(
     allow_paid: bool = True,
     exclude_models: set[str] | None = None,
     cfg: dict | None = None,
+    task_id: str | None = None,
+    attempts_out: list[dict] | None = None,
+    redactions_out: list[int] | None = None,
+    cacheable: bool = False,
 ) -> tuple[str, str]:
     if cfg is None:
         cfg = load_config()
     if cfg["DEEPSEEK_BACKEND"].lower() == "opencode":
+        oc_kwargs: dict = {}
         if exclude_models:
-            return call_opencode(messages, cfg, exclude_models=exclude_models)
-        return call_opencode(messages, cfg)
-    return call_openai_http(
-        messages,
-        max_tokens,
-        cfg,
-        chain_key=chain_key,
-        primary_key=primary_key,
-        allow_reasoning_fallback=allow_reasoning_fallback,
-        per_attempt_timeout_override=per_attempt_timeout_override,
-        reasoning_effort=reasoning_effort,
-        allow_paid=allow_paid,
-        exclude_models=exclude_models,
-    )
+            oc_kwargs["exclude_models"] = exclude_models
+        if task_id is not None:
+            oc_kwargs["task_id"] = task_id
+        if attempts_out is not None:
+            oc_kwargs["attempts_out"] = attempts_out
+        if redactions_out is not None:
+            oc_kwargs["redactions_out"] = redactions_out
+        try:
+            return call_opencode(messages, cfg, **oc_kwargs)
+        except TypeError as exc:
+            if any(k in str(exc) for k in ("task_id", "attempts_out", "redactions_out")):
+                oc_kwargs.pop("task_id", None)
+                oc_kwargs.pop("attempts_out", None)
+                oc_kwargs.pop("redactions_out", None)
+                return call_opencode(messages, cfg, **oc_kwargs)
+            raise
+    http_kwargs: dict = {
+        "chain_key": chain_key,
+        "primary_key": primary_key,
+        "allow_reasoning_fallback": allow_reasoning_fallback,
+        "per_attempt_timeout_override": per_attempt_timeout_override,
+        "reasoning_effort": reasoning_effort,
+        "allow_paid": allow_paid,
+        "exclude_models": exclude_models,
+    }
+    if task_id is not None:
+        http_kwargs["task_id"] = task_id
+    if attempts_out is not None:
+        http_kwargs["attempts_out"] = attempts_out
+    if redactions_out is not None:
+        http_kwargs["redactions_out"] = redactions_out
+    if cacheable:
+        http_kwargs["cacheable"] = True
+    return call_openai_http(messages, max_tokens, cfg, **http_kwargs)
 
 
 PROTECTED_SECRET_REL_PATHS = (
@@ -3344,6 +3632,9 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 }
         cfg = load_config()
         max_bytes = MAX_CONTEXT_BYTES_CLI if cfg["DEEPSEEK_BACKEND"].lower() == "opencode" else MAX_CONTEXT_BYTES_HTTP
+        task_id = str(args.get("task_id") or "").strip() or task_ledger.new_task_id()
+        attempts_out: list[dict] = []
+        redactions_out: list[int] = []
 
         if name in ("free_ask", "deepseek_ask"):
             mode = str(args.get("mode") or "default").strip().lower()
@@ -3380,24 +3671,103 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 str(cfg.get("DEEPSEEK_ALLOW_PAID_ASK", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
                 in ("1", "true", "yes", "on")
             )
-            call_kwargs = {
+            call_kwargs: dict = {
                 "max_tokens": ask_max_tokens,
                 "chain_key": ask_chain_key,
                 "primary_key": ask_primary_key,
                 "allow_reasoning_fallback": False,
                 "reasoning_effort": ask_effort,
                 "allow_paid": allow_paid_ask,
+                "task_id": task_id,
+                "attempts_out": attempts_out,
+                "redactions_out": redactions_out,
+                "cacheable": (mode != "critic" and not _truthy_flag(args.get("no_cache"))),
             }
             exclude_raw = str(args.get("exclude_model") or "").strip()
             if exclude_raw:
                 call_kwargs["exclude_models"] = {exclude_raw}
-            reply, model_used = call_llm(messages, cfg=cfg, **call_kwargs)
+            try:
+                reply, model_used = call_llm(messages, cfg=cfg, **call_kwargs)
+            except Exception as exc:
+                _record_ledger_safe(
+                    task_id,
+                    "critic" if mode == "critic" else "ask",
+                    attempts_out,
+                    "failed",
+                    redactions=sum(redactions_out),
+                    note=str(exc)[:200],
+                )
+                raise
             if mode == "critic":
                 verdict = _parse_critic_verdict(reply)
+                if verdict is None:
+                    retry_excl = set(call_kwargs.get("exclude_models") or set())
+                    if model_used:
+                        retry_excl.add(model_used)
+                    retry_kwargs = dict(call_kwargs)
+                    retry_kwargs["exclude_models"] = retry_excl
+                    retry_kwargs["cacheable"] = False
+                    try:
+                        reply2, model_used2 = call_llm(messages, cfg=cfg, **retry_kwargs)
+                        verdict2 = _parse_critic_verdict(reply2)
+                        if verdict2 is not None:
+                            reply, model_used, verdict = reply2, model_used2, verdict2
+                    except Exception:
+                        pass
+                reviewed_model = str(args.get("reviewed_model") or "").strip() or None
+                reviewed_task_id = str(args.get("reviewed_task_id") or "").strip() or None
                 try:
-                    smart_router.record_critic_verdict(model_used, verdict)
+                    if reviewed_model is not None:
+                        smart_router.record_critic_verdict(model_used, verdict, reviewed_model=reviewed_model)
+                    else:
+                        smart_router.record_critic_verdict(model_used, verdict)
                 except Exception:
                     pass
+                decision = task_ledger.decide_critic_action(
+                    verdict,
+                    attempt_count=int(args.get("attempt_count") or 1),
+                    max_retries=int(args.get("max_retries") or 1),
+                    reviewed_model=reviewed_model,
+                )
+                if not attempts_out:
+                    attempts_out.append(task_ledger.make_attempt(1, model_used, "ok", verdict=verdict))
+                else:
+                    attempts_out[-1]["verdict"] = verdict
+                    if verdict == "CHANGES_REQUESTED":
+                        attempts_out[-1]["status"] = "changes_requested"
+                _record_ledger_safe(
+                    task_id,
+                    "critic",
+                    attempts_out,
+                    decision["outcome"],
+                    final_model=model_used,
+                    verdict=verdict,
+                    reviewed_task_id=reviewed_task_id,
+                    redactions=sum(redactions_out),
+                )
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"{reply}\n\n"
+                                f"[verdict: {decision['verdict']} | action: {decision['action']}]\n"
+                                f"[free-router: {model_used}]"
+                            ),
+                        }
+                    ],
+                    "isError": False,
+                }
+            if not attempts_out:
+                attempts_out.append(task_ledger.make_attempt(1, model_used, "ok"))
+            _record_ledger_safe(
+                task_id,
+                "ask",
+                attempts_out,
+                "accepted",
+                final_model=model_used,
+                redactions=sum(redactions_out),
+            )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
         if name in ("free_analyze_files", "deepseek_analyze_files"):
@@ -3433,16 +3803,42 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 str(cfg.get("DEEPSEEK_ALLOW_PAID_ANALYZE", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
                 in ("1", "true", "yes", "on")
             )
-            reply, model_used = call_llm(
-                messages,
-                max_tokens=analyze_max_tokens,
-                chain_key="DEEPSEEK_ANALYZE_MEGA_MODELS" if use_mega else "DEEPSEEK_ANALYZE_MODELS",
-                primary_key="DEEPSEEK_ANALYZE_MEGA_PRIMARY" if use_mega else "DEEPSEEK_ANALYZE_PRIMARY",
-                allow_reasoning_fallback=False,
-                per_attempt_timeout_override=90 if use_mega else None,
-                reasoning_effort=analyze_effort,
-                allow_paid=allow_paid_analyze,
-                cfg=cfg,
+            analyze_role = "analyze_mega" if use_mega else "analyze"
+            try:
+                reply, model_used = call_llm(
+                    messages,
+                    max_tokens=analyze_max_tokens,
+                    chain_key="DEEPSEEK_ANALYZE_MEGA_MODELS" if use_mega else "DEEPSEEK_ANALYZE_MODELS",
+                    primary_key="DEEPSEEK_ANALYZE_MEGA_PRIMARY" if use_mega else "DEEPSEEK_ANALYZE_PRIMARY",
+                    allow_reasoning_fallback=False,
+                    per_attempt_timeout_override=90 if use_mega else None,
+                    reasoning_effort=analyze_effort,
+                    allow_paid=allow_paid_analyze,
+                    cfg=cfg,
+                    task_id=task_id,
+                    attempts_out=attempts_out,
+                    redactions_out=redactions_out,
+                    cacheable=not _truthy_flag(args.get("no_cache")),
+                )
+            except Exception as exc:
+                _record_ledger_safe(
+                    task_id,
+                    analyze_role,
+                    attempts_out,
+                    "failed",
+                    redactions=sum(redactions_out),
+                    note=str(exc)[:200],
+                )
+                raise
+            if not attempts_out:
+                attempts_out.append(task_ledger.make_attempt(1, model_used, "ok"))
+            _record_ledger_safe(
+                task_id,
+                analyze_role,
+                attempts_out,
+                "accepted",
+                final_model=model_used,
+                redactions=sum(redactions_out),
             )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
@@ -3488,21 +3884,125 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 "reasoning_effort": draft_effort,
                 "allow_paid": allow_paid_draft,
                 "cfg": cfg,
+                "task_id": task_id,
+                "attempts_out": attempts_out,
+                "redactions_out": redactions_out,
             }
             if use_mega_draft:
                 draft_call_kwargs["per_attempt_timeout_override"] = 90
-            raw_content, model_used = call_llm(messages, **draft_call_kwargs)
-            clean_content = sanitize_model_output(strip_outer_code_fence(sanitize_model_output(raw_content)))
-            if not clean_content or _is_corrupted_tool_xml_output(clean_content):
-                raise RuntimeError(
-                    f"Draft généré vide ou corrompu par {model_used} (aucun fichier écrit)."
+            try:
+                raw_content, model_used = call_llm(messages, **draft_call_kwargs)
+                clean_content = sanitize_model_output(strip_outer_code_fence(sanitize_model_output(raw_content)))
+                if not clean_content or _is_corrupted_tool_xml_output(clean_content):
+                    raise RuntimeError(
+                        f"Draft généré vide ou corrompu par {model_used} (aucun fichier écrit)."
+                    )
+                draft_verdict: str | None = None
+                run_critic = _truthy_flag(args.get("critic_review")) or (
+                    str(cfg.get("DEEPSEEK_DRAFT_CRITIC", "0")).strip().lower() in ("1", "true", "yes", "on")
                 )
-            _validate_draft_output_path(out_path)
-            common.atomic_write_text(
-                out_path,
-                clean_content + ("\n" if not clean_content.endswith("\n") else ""),
-                mode=0o644,
-                backup=False,
+                if run_critic:
+                    critic_pk = (
+                        "DEEPSEEK_CRITIC_PRIMARY"
+                        if (cfg.get("DEEPSEEK_CRITIC_PRIMARY") or cfg.get("DEEPSEEK_CRITIC_MODELS"))
+                        else "DEEPSEEK_DRAFT_PRIMARY"
+                    )
+                    critic_ck = (
+                        "DEEPSEEK_CRITIC_MODELS"
+                        if (cfg.get("DEEPSEEK_CRITIC_PRIMARY") or cfg.get("DEEPSEEK_CRITIC_MODELS"))
+                        else "DEEPSEEK_DRAFT_MODELS"
+                    )
+
+                    def _review_draft(draft_txt: str, producer_model: str) -> tuple[str | None, str, str]:
+                        c_msgs = [
+                            {"role": "system", "content": CRITIC_SYSTEM_PROMPT},
+                            {
+                                "role": "user",
+                                "content": build_critic_prompt(
+                                    f"Target file: {out_path}\nInstruction: {args['instruction']}\n\nDraft:\n{draft_txt}"
+                                ),
+                            },
+                        ]
+                        c_reply, c_model = call_llm(
+                            c_msgs,
+                            max_tokens=4096,
+                            chain_key=critic_ck,
+                            primary_key=critic_pk,
+                            allow_reasoning_fallback=False,
+                            allow_paid=allow_paid_draft,
+                            exclude_models={producer_model} if producer_model else None,
+                            cfg=cfg,
+                            task_id=task_id,
+                            attempts_out=attempts_out,
+                            redactions_out=redactions_out,
+                        )
+                        c_verdict = _parse_critic_verdict(c_reply)
+                        try:
+                            smart_router.record_critic_verdict(c_model, c_verdict, reviewed_model=producer_model)
+                        except Exception:
+                            pass
+                        return c_verdict, c_reply, c_model
+
+                    draft_verdict, c_reply, _c_model = _review_draft(clean_content, model_used)
+                    if draft_verdict == "CHANGES_REQUESTED":
+                        retry_msgs = list(messages)
+                        retry_msgs.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"The previous draft had defects identified by review. Fix ALL defects and output ONLY the corrected raw file content:\n\n{c_reply[:2000]}"
+                                ),
+                            }
+                        )
+                        retry_kwargs = dict(draft_call_kwargs)
+                        retry_kwargs["exclude_models"] = {model_used} if model_used else None
+                        raw_content2, model_used2 = call_llm(retry_msgs, **retry_kwargs)
+                        clean_content2 = sanitize_model_output(strip_outer_code_fence(sanitize_model_output(raw_content2)))
+                        if clean_content2 and not _is_corrupted_tool_xml_output(clean_content2):
+                            clean_content, model_used = clean_content2, model_used2
+                        draft_verdict, c_reply, _c_model = _review_draft(clean_content, model_used)
+                        if draft_verdict == "CHANGES_REQUESTED":
+                            _record_ledger_safe(
+                                task_id,
+                                "draft",
+                                attempts_out,
+                                "escalated",
+                                final_model=model_used,
+                                verdict="CHANGES_REQUESTED",
+                                redactions=sum(redactions_out),
+                                note=c_reply[:200],
+                            )
+                            raise RuntimeError(
+                                f"Critic requested changes after retry ({model_used}): {c_reply[:300]}"
+                            )
+                _validate_draft_output_path(out_path)
+                common.atomic_write_text(
+                    out_path,
+                    clean_content + ("\n" if not clean_content.endswith("\n") else ""),
+                    mode=0o644,
+                    backup=False,
+                )
+            except Exception as exc:
+                if "Critic requested changes after retry" not in str(exc):
+                    _record_ledger_safe(
+                        task_id,
+                        "draft",
+                        attempts_out,
+                        "failed",
+                        redactions=sum(redactions_out),
+                        note=str(exc)[:200],
+                    )
+                raise
+            if not attempts_out:
+                attempts_out.append(task_ledger.make_attempt(1, model_used, "ok", verdict=draft_verdict))
+            _record_ledger_safe(
+                task_id,
+                "draft",
+                attempts_out,
+                "accepted",
+                final_model=model_used,
+                verdict=draft_verdict,
+                redactions=sum(redactions_out),
             )
             line_count = clean_content.count("\n") + 1
             return {
@@ -3552,7 +4052,49 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 {"role": "system", "content": guardrails},
                 {"role": "user", "content": str(args["task"])},
             ]
-            reply, model_used = call_opencode(messages, cfg, cwd=str(ws), auto_approve=True, timeout_override=timeout_s)
+            try:
+                try:
+                    reply, model_used = call_opencode(
+                        messages,
+                        cfg,
+                        cwd=str(ws),
+                        auto_approve=True,
+                        timeout_override=timeout_s,
+                        task_id=task_id,
+                        attempts_out=attempts_out,
+                        redactions_out=redactions_out,
+                    )
+                except TypeError as exc:
+                    if any(k in str(exc) for k in ("task_id", "attempts_out", "redactions_out")):
+                        reply, model_used = call_opencode(
+                            messages,
+                            cfg,
+                            cwd=str(ws),
+                            auto_approve=True,
+                            timeout_override=timeout_s,
+                        )
+                    else:
+                        raise
+            except Exception as exc:
+                _record_ledger_safe(
+                    task_id,
+                    "agent",
+                    attempts_out,
+                    "failed",
+                    redactions=sum(redactions_out),
+                    note=str(exc)[:200],
+                )
+                raise
+            if not attempts_out:
+                attempts_out.append(task_ledger.make_attempt(1, model_used, "ok"))
+            _record_ledger_safe(
+                task_id,
+                "agent",
+                attempts_out,
+                "accepted",
+                final_model=model_used,
+                redactions=sum(redactions_out),
+            )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
         return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}

@@ -24,6 +24,7 @@ import contextlib
 import datetime as _dt
 import fcntl
 import json
+import math
 import os
 import re
 import sys
@@ -68,6 +69,10 @@ FAILURE_STREAK_DECAY_S = 1800.0
 FAILURE_STREAK_PRUNE_S = 3600.0
 ERROR_RATE_HALF_LIFE_S = 7200.0
 HISTORY_DAYS = 14
+
+DEFAULT_MAINTENANCE_RESERVE_FRAC = 0.30
+DEFAULT_MAINTENANCE_MIN_RESERVE = 5
+DEFAULT_MAINTENANCE_DAILY_CAP = 30
 
 
 def _decayed_streak(
@@ -1407,6 +1412,182 @@ def refund_claim(
                     prec["req"] = int(prec.get("req", 0)) - 1
 
 
+def _maintenance_cfg(cfg: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve maintenance claim tuning: reserve_frac, min_reserve, daily_cap.
+
+    Reads optional overrides from ``cfg`` (env-style ``DEEPSEEK_MAINT_*`` keys)
+    with safe numeric fallbacks to the module defaults.
+    """
+    c = cfg if isinstance(cfg, dict) else {}
+    try:
+        reserve_frac = float(
+            c.get("DEEPSEEK_MAINT_RESERVE_FRAC", DEFAULT_MAINTENANCE_RESERVE_FRAC)
+        )
+    except (TypeError, ValueError):
+        reserve_frac = DEFAULT_MAINTENANCE_RESERVE_FRAC
+    reserve_frac = max(0.05, min(0.90, reserve_frac))
+    try:
+        min_reserve = int(
+            c.get("DEEPSEEK_MAINT_MIN_RESERVE", DEFAULT_MAINTENANCE_MIN_RESERVE)
+        )
+    except (TypeError, ValueError):
+        min_reserve = DEFAULT_MAINTENANCE_MIN_RESERVE
+    min_reserve = max(0, min_reserve)
+    try:
+        daily_cap = int(
+            c.get("DEEPSEEK_MAINT_DAILY_CAP", DEFAULT_MAINTENANCE_DAILY_CAP)
+        )
+    except (TypeError, ValueError):
+        daily_cap = DEFAULT_MAINTENANCE_DAILY_CAP
+    daily_cap = max(0, daily_cap)
+    return {
+        "reserve_frac": reserve_frac,
+        "min_reserve": min_reserve,
+        "daily_cap": daily_cap,
+    }
+
+
+def try_claim_maintenance(
+    label: str,
+    cfg: dict[str, Any] | None = None,
+    *,
+    reserve_frac: float | None = None,
+    min_reserve: int | None = None,
+    daily_maint_cap: int | None = None,
+    est_tokens: int = 3500,
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+    now: float | None = None,
+    quota_snapshot: dict[str, Any] | None = None,
+) -> tuple[bool, str]:
+    """Atomically claim a maintenance call if headroom + interactive reserves allow it.
+
+    Maintenance traffic is low-priority background work that must NEVER consume
+    interactive quota, violate RPD/RPM caps, or push any provider into the last
+    ``reserve_frac`` of its quota. Interactive RPD budgets are protected by an
+    untouchable reserve so maintenance cannot starve primary traffic.
+    """
+    mc = _maintenance_cfg(cfg)
+    eff_reserve_frac = (
+        max(0.05, min(0.90, float(reserve_frac)))
+        if reserve_frac is not None
+        else mc["reserve_frac"]
+    )
+    eff_min_reserve = (
+        max(0, int(min_reserve)) if min_reserve is not None else mc["min_reserve"]
+    )
+    eff_daily_cap = (
+        max(0, int(daily_maint_cap)) if daily_maint_cap is not None else mc["daily_cap"]
+    )
+
+    prov = provider_from_label(label)
+    rpm_caps = _rpm_caps(cfg, quota_path=_quota_path_for(state_path))
+    rpd_caps = _primary_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
+    hard_rpd_caps = _hard_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
+
+    # Only auto-load a live quota snapshot when operating on the real state path;
+    # hermetic tests with a custom ``state_path`` must NEVER read user home state.
+    q_snap: dict[str, Any] | None = quota_snapshot
+    if q_snap is None and state_path == STATE_PATH:
+        try:
+            q_snap = quota_tracker.get_quota_snapshot(cfg, refresh_async=True)
+        except Exception:
+            q_snap = None
+
+    with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
+        today = _today_str(ts)
+
+        # 1. Active model or provider cooldown -> decline.
+        model_cooldowns = state.get("model_cooldowns") or {}
+        provider_cooldowns = state.get("provider_cooldowns") or {}
+        if _cooldown_until_value(_lookup_cooldown_entry(model_cooldowns, label)) > ts:
+            return False, "model_cooldown"
+        if _cooldown_until_value(_lookup_cooldown_entry(provider_cooldowns, prov)) > ts:
+            return False, "provider_cooldown"
+
+        # 2. RPM cap: reserve 1 slot for interactive traffic (when possible).
+        rpm_cap = rpm_caps.get(prov)
+        if rpm_cap is not None:
+            maint_rpm_limit = max(0, rpm_cap - 1) if rpm_cap > 1 else rpm_cap
+            if _provider_rpm_count(state, prov) >= maint_rpm_limit:
+                return False, "interactive_rpm_reserve"
+
+        # 3. Per-provider maintenance daily budget.
+        maint_daily = state.setdefault("maintenance_daily", {})
+        maint_entry = maint_daily.get(prov)
+        if isinstance(maint_entry, dict) and maint_entry.get("day") == today:
+            maint_count = int(maint_entry.get("count", 0))
+        else:
+            maint_count = 0
+            maint_daily[prov] = {"day": today, "count": 0}
+        if maint_count >= eff_daily_cap:
+            return False, "maintenance_daily_cap"
+
+        # 4. Untouchable interactive RPD reserve.
+        daily_key = (
+            "opencode-go:off_quota"
+            if (prov == "opencode-go" and quota_tracker.is_opencode_go_off_quota(label))
+            else prov
+        )
+        hard_cap = hard_rpd_caps.get(prov)
+        primary_cap = rpd_caps.get(prov)
+        cap_candidates: list[int] = []
+        for candidate in (hard_cap, primary_cap):
+            if isinstance(candidate, int) and candidate > 0:
+                cap_candidates.append(candidate)
+        if cap_candidates:
+            cap = min(cap_candidates)
+            reserve = max(eff_min_reserve, int(math.ceil(cap * eff_reserve_frac)))
+            allowed_total = max(0, cap - reserve)
+            today_used = _provider_daily_count(state, daily_key, today)
+            if (today_used + 1) > allowed_total:
+                return False, f"interactive_rpd_reserve:{today_used}/{cap}:reserve={reserve}"
+
+        # 5. Dynamic quota headroom via quota_tracker.
+        ok_headroom, reason_headroom = quota_tracker.check_maintenance_headroom(
+            q_snap,
+            prov,
+            label,
+            reserve_frac=eff_reserve_frac,
+            est_tokens=est_tokens,
+            cfg=cfg,
+            quota_path=_quota_path_for(state_path),
+            now=ts,
+        )
+        if not ok_headroom:
+            return False, f"interactive_quota_reserve:{reason_headroom}"
+
+        # 6. All checks passed: stamp interactive claim + increment maintenance budget.
+        _stamp_claim(state, label, prov, ts, today)
+        maint_entry = maint_daily.get(prov)
+        if isinstance(maint_entry, dict) and maint_entry.get("day") == today:
+            maint_entry["count"] = int(maint_entry.get("count", 0)) + 1
+        else:
+            maint_daily[prov] = {"day": today, "count": 1}
+        return True, "ok"
+
+
+def refund_maintenance_claim(
+    label: str,
+    *,
+    state_path: Path = STATE_PATH,
+    lock_path: Path = LOCK_PATH,
+    now: float | None = None,
+) -> None:
+    """Undo a prior maintenance claim (both interactive RPM/RPD and the maintenance budget)."""
+    prov = provider_from_label(label)
+    refund_claim(label, state_path=state_path, lock_path=lock_path, now=now)
+    with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
+        today = _today_str(ts)
+        maint_daily = state.get("maintenance_daily")
+        if isinstance(maint_daily, dict):
+            entry = maint_daily.get(prov)
+            if isinstance(entry, dict) and entry.get("day") == today:
+                count = int(entry.get("count", 0))
+                if count > 0:
+                    entry["count"] = count - 1
+
+
 def record_success(
     label: str,
     latency_s: float,
@@ -2049,15 +2230,24 @@ def get_status_snapshot(
         rpd_caps = _primary_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
         hard_rpd_caps = _hard_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
         providers: dict[str, Any] = {}
+        maint_daily = state.get("maintenance_daily")
+        maint_daily = maint_daily if isinstance(maint_daily, dict) else {}
         all_provs = (
             set(state.get("provider_rpm", {}).keys())
             | set(state.get("provider_daily", {}).keys())
             | set(rpm_caps.keys())
             | set(rpd_caps.keys())
             | set(hard_rpd_caps.keys())
+            | set(maint_daily.keys())
         )
         for prov in sorted(all_provs):
             p_cd = (state.get("provider_cooldowns") or {}).get(prov)
+            m_entry = maint_daily.get(prov)
+            maint_today = (
+                int(m_entry.get("count", 0))
+                if isinstance(m_entry, dict) and m_entry.get("day") == today
+                else 0
+            )
             providers[prov] = {
                 "rpm_60s": _provider_rpm_count(state, prov),
                 "rpm_cap": rpm_caps.get(prov),
@@ -2065,6 +2255,7 @@ def get_status_snapshot(
                 "primary_rpd_cap": rpd_caps.get(prov),
                 "hard_rpd_cap": hard_rpd_caps.get(prov),
                 "cooldown_s": round(max(0.0, float(p_cd["until"]) - ts), 1) if p_cd else 0.0,
+                "maint_today": maint_today,
             }
         cooldowns = {
             lbl: {
@@ -2093,11 +2284,17 @@ def record_critic_verdict(
     label: str,
     verdict: str | None,
     *,
+    reviewed_model: str | None = None,
     state_path: Path = STATE_PATH,
     lock_path: Path = LOCK_PATH,
     now: float | None = None,
 ) -> None:
-    """Record a parsed critic review verdict (PASS / CHANGES_REQUESTED / unknown)."""
+    """Record a parsed critic review verdict (PASS / CHANGES_REQUESTED / unknown).
+
+    When *reviewed_model* is supplied, also tracks acceptance vs CHANGES_REQUESTED
+    on the reviewed generator model so critic rejections are distinguished from
+    mere transport successes.
+    """
     if not label:
         return
     norm = str(verdict or "").strip().upper()
@@ -2109,3 +2306,7 @@ def record_critic_verdict(
         by_model = stats.setdefault("critic_by_model", {})
         m_counts = by_model.setdefault(label, {})
         m_counts[bucket] = int(m_counts.get(bucket, 0) or 0) + 1
+        if reviewed_model:
+            rev_by_model = stats.setdefault("critic_reviewed_by_model", {})
+            r_counts = rev_by_model.setdefault(reviewed_model, {})
+            r_counts[bucket] = int(r_counts.get(bucket, 0) or 0) + 1

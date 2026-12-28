@@ -300,7 +300,56 @@ def cmd_review(ns: argparse.Namespace) -> None:
         args["exclude_model"] = exclude_model
     if getattr(ns, "allow_paid", False):
         args["allow_paid"] = True
+    review_task_id = getattr(ns, "task_id", None)
+    if review_task_id:
+        args["reviewed_task_id"] = review_task_id
+    reviewed_model = getattr(ns, "reviewed_model", None)
+    if reviewed_model:
+        args["reviewed_model"] = reviewed_model
     dispatch("free_ask", args)
+
+
+def cmd_ledger(ns: argparse.Namespace) -> None:
+    import json
+
+    import ledger as task_ledger
+    import router as ds_router
+
+    lp, lkp = task_ledger.resolve_paths(ds_router.STATE_PATH)
+    if ns.update_task:
+        outcome = getattr(ns, "outcome", None)
+        if not outcome:
+            sys.stderr.write("free-router: --update-task requires --outcome\n")
+            sys.exit(2)
+        ok = task_ledger.update_task_outcome(
+            ns.update_task,
+            outcome,
+            tests_status=getattr(ns, "tests", None),
+            human_retry=True if getattr(ns, "human_retry", False) else None,
+            note=getattr(ns, "note", None),
+            ledger_path=lp,
+            lock_path=lkp,
+        )
+        if not ok:
+            sys.stderr.write(f"free-router: task not found in ledger: {ns.update_task}\n")
+            sys.exit(1)
+        print(f"Updated task {ns.update_task} -> {outcome}")
+        return
+    since_s = (
+        float(ns.since_hours) * 3600.0
+        if getattr(ns, "since_hours", None) is not None
+        else None
+    )
+    summary = task_ledger.summarize_ledger(ledger_path=lp, lock_path=lkp, since_s=since_s)
+    if getattr(ns, "json", False):
+        print(json.dumps(summary, indent=2, ensure_ascii=False))
+    elif summary["totals"]["tasks"] == 0:
+        print("Task ledger is empty (no recorded delegated tasks in window).")
+    else:
+        print(
+            task_ledger.format_ledger_report(summary, limit=int(ns.limit or 12)),
+            end="",
+        )
 
 
 def cmd_status(_ns: argparse.Namespace) -> None:
@@ -349,6 +398,16 @@ def cmd_status(_ns: argparse.Namespace) -> None:
             if err_s > 0:
                 extra += f" err_s={st['err_s']}s"
             print(f"  - {lbl:<56} ok={st.get('ok', 0):<4} err={st.get('err', 0):<3} avg={st.get('avg_s', 0.0)}s{extra}")
+    try:
+        import ledger as task_ledger
+
+        llp, llkp = task_ledger.resolve_paths(ds_router.STATE_PATH)
+        lsum = task_ledger.summarize_ledger(ledger_path=llp, lock_path=llkp)
+        if lsum["totals"]["tasks"] > 0:
+            print("\nTask ledger (accepted outcomes):")
+            print(task_ledger.format_ledger_report(lsum, compact=True))
+    except Exception:
+        pass
 
 
 def cmd_quota(ns: argparse.Namespace) -> None:
@@ -615,7 +674,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_review.add_argument("--exclude-model", help="Exclude a specific model from the review chain")
     p_review.add_argument("--max-tokens", type=int, default=4096)
     p_review.add_argument("--allow-paid", action="store_true", help="Allow fallback to paid OpenRouter models")
+    p_review.add_argument("--task-id", help="Reviewed task id to correlate this critic review with in the task ledger")
+    p_review.add_argument("--reviewed-model", help="Model label that produced the reviewed output (for critic verdict stats)")
     p_review.set_defaults(func=cmd_review)
+
+    p_ledger = sub.add_parser(
+        "ledger",
+        help="Show the task/outcome ledger or update the outcome of a recorded task",
+    )
+    p_ledger.add_argument("--since-hours", type=float, help="Only include tasks recorded within the last N hours")
+    p_ledger.add_argument("--limit", type=int, default=12, help="Max models shown per table (default: 12)")
+    p_ledger.add_argument("--json", action="store_true", help="Output the raw ledger summary as JSON")
+    p_ledger.add_argument("--update-task", help="Task id to update outcome for")
+    p_ledger.add_argument(
+        "--outcome",
+        choices=("accepted", "changes_requested", "rejected", "failed", "escalated"),
+        help="New outcome for --update-task",
+    )
+    p_ledger.add_argument("--tests", choices=("pass", "fail"), help="Tests status for --update-task")
+    p_ledger.add_argument("--human-retry", action="store_true", help="Mark updated task as human-retried")
+    p_ledger.add_argument("--note", help="Optional note for --update-task")
+    p_ledger.set_defaults(func=cmd_ledger)
 
     p_opt = sub.add_parser(
         "optimize",

@@ -35,6 +35,7 @@ OPENCODE_BIN = Path.home() / ".local" / "bin" / "opencode"
 TTL_REJECTED_HTTP_S = 14 * 86400      # 400 / 401 / 402 / 404 / fake-200 banner -> re-check every 14d
 TTL_REJECTED_QUALITY_S = 30 * 86400   # HTTP 200 but < 75% quality -> re-check every 30d
 TTL_RETRY_TRANSIENT_S = 24 * 3600     # 429 / 5xx / timeout -> retry after 24h
+TTL_DEFERRED_S = 1800                 # deferred by interactive-quota reserve -> retry after 30m
 
 MIN_QUALIFY_CODING = 0.75
 MIN_QUALIFY_OVERALL = 0.75
@@ -231,7 +232,36 @@ def _build_isolated_opencode_env(iso_data: str, iso_state: str, iso_config: str 
         return child_env
 
 
-def _run_opencode_prompt(model_label: str, prompt: str, timeout: int = 55) -> tuple[bool, str, float, str]:
+def _run_opencode_prompt(
+    model_label: str,
+    prompt: str,
+    timeout: int = 55,
+    *,
+    enforce_budget: bool = True,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
+    quota_snapshot: dict[str, Any] | None = None,
+) -> tuple[bool, str, float, str]:
+    # Interactive-quota reserve: claim BEFORE spawning any subprocess so a
+    # declined claim costs zero latency and zero upstream traffic.
+    if enforce_budget:
+        try:
+            import router as _smart_router
+
+            est_tokens = max(512, len(prompt) // 4 + 2048)
+            claim_kwargs: dict[str, Any] = {"est_tokens": est_tokens}
+            if state_path is not None:
+                claim_kwargs["state_path"] = Path(state_path)
+            if lock_path is not None:
+                claim_kwargs["lock_path"] = Path(lock_path)
+            if quota_snapshot is not None:
+                claim_kwargs["quota_snapshot"] = quota_snapshot
+            allowed, reason = _smart_router.try_claim_maintenance(model_label, **claim_kwargs)
+        except Exception:
+            allowed, reason = True, "ok"
+        if not allowed:
+            return False, "", 0.0, f"deferred:{reason}"
+
     oc_bin = str(OPENCODE_BIN) if OPENCODE_BIN.exists() else "opencode"
     t0 = time.monotonic()
     try:
@@ -280,6 +310,35 @@ _CLI_HTTP_CODE_RE = re.compile(
 )
 
 
+def _invoke_opencode_prompt(
+    model_label: str,
+    prompt: str,
+    *,
+    timeout: int,
+    enforce_budget: bool,
+    state_path: Path | None,
+    lock_path: Path | None,
+    quota_snapshot: dict[str, Any] | None,
+) -> tuple[bool, str, float, str]:
+    """Call `_run_opencode_prompt` preserving legacy 3-arg call parity.
+
+    When every budget-related argument is left at its default the call is made
+    with only the positional model/prompt plus `timeout`, so existing mocks of
+    `_run_opencode_prompt(label, prompt, timeout=...)` keep working.
+    """
+    if enforce_budget is True and state_path is None and lock_path is None and quota_snapshot is None:
+        return _run_opencode_prompt(model_label, prompt, timeout=timeout)
+    return _run_opencode_prompt(
+        model_label,
+        prompt,
+        timeout=timeout,
+        enforce_budget=enforce_budget,
+        state_path=state_path,
+        lock_path=lock_path,
+        quota_snapshot=quota_snapshot,
+    )
+
+
 def _classify_cli_err(text: str) -> str:
     low = (text or "").lower()
     m = _CLI_HTTP_CODE_RE.search(low)
@@ -299,11 +358,47 @@ def bench_opencode_model(
     model_label: str,
     timeout: int = 55,
     include_real_tasks: bool = False,
+    *,
+    enforce_budget: bool = True,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
+    quota_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run deterministic bugfix + codegen (+ optional real-task) harness against an OpenCode Zen model."""
     tasks: dict[str, dict[str, Any]] = {}
+    provider_name = model_label.split("/", 1)[0] if "/" in model_label else "opencode"
+    model_id = model_label.split("/", 1)[1] if "/" in model_label else model_label
 
-    ok, out, lat, err = _run_opencode_prompt(model_label, ds_bench.BUGFIX_PROMPT, timeout=timeout)
+    def _deferred(reason: str) -> dict[str, Any]:
+        return {
+            "label": model_label,
+            "provider": provider_name,
+            "model": model_id,
+            "overall": 0.0,
+            "coding": 0.0,
+            "reasoning": 0.0,
+            "analyze": 0.0,
+            "agent": 0.0,
+            "avg_latency_s": 0.0,
+            "ok_tasks": 0,
+            "total_tasks": 0,
+            "clean_rate": 0.0,
+            "tasks": tasks,
+            "deferred": True,
+            "defer_reason": reason,
+        }
+
+    ok, out, lat, err = _invoke_opencode_prompt(
+        model_label,
+        ds_bench.BUGFIX_PROMPT,
+        timeout=timeout,
+        enforce_budget=enforce_budget,
+        state_path=state_path,
+        lock_path=lock_path,
+        quota_snapshot=quota_snapshot,
+    )
+    if not ok and str(err).startswith("deferred:"):
+        return _deferred(str(err).split(":", 1)[1])
     if ok:
         code, clean = ds_bench.strip_fences(out)
         p, t, herr = ds_bench.run_python_harness(code, ds_bench.BUGFIX_HARNESS, 6)
@@ -327,7 +422,17 @@ def bench_opencode_model(
             "rtok": 0,
         }
 
-    ok2, out2, lat2, err2 = _run_opencode_prompt(model_label, ds_bench.CODEGEN_PROMPT, timeout=timeout)
+    ok2, out2, lat2, err2 = _invoke_opencode_prompt(
+        model_label,
+        ds_bench.CODEGEN_PROMPT,
+        timeout=timeout,
+        enforce_budget=enforce_budget,
+        state_path=state_path,
+        lock_path=lock_path,
+        quota_snapshot=quota_snapshot,
+    )
+    if not ok2 and str(err2).startswith("deferred:"):
+        return _deferred(str(err2).split(":", 1)[1])
     if ok2:
         code2, clean2 = ds_bench.strip_fences(out2)
         p2, t2, herr2 = ds_bench.run_python_harness(code2, ds_bench.CODEGEN_HARNESS, 8)
@@ -352,14 +457,34 @@ def bench_opencode_model(
         }
 
     if include_real_tasks:
-        ok3, out3, lat3, err3 = _run_opencode_prompt(model_label, ds_bench.REAL_DIFF_REVIEW_PROMPT, timeout=timeout)
+        ok3, out3, lat3, err3 = _invoke_opencode_prompt(
+            model_label,
+            ds_bench.REAL_DIFF_REVIEW_PROMPT,
+            timeout=timeout,
+            enforce_budget=enforce_budget,
+            state_path=state_path,
+            lock_path=lock_path,
+            quota_snapshot=quota_snapshot,
+        )
+        if not ok3 and str(err3).startswith("deferred:"):
+            return _deferred(str(err3).split(":", 1)[1])
         if ok3:
             p3, t3, clean3, herr3 = ds_bench.eval_real_diff_review(out3)
             tasks["real_diff_review"] = {"score": round(p3 / t3, 4), "passed": p3, "total": t3, "latency_s": lat3, "clean": clean3, "err": herr3, "rtok": 0}
         else:
             tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": lat3, "clean": False, "err": err3, "rtok": 0}
 
-        ok4, out4, lat4, err4 = _run_opencode_prompt(model_label, ds_bench.REAL_POLICY_FIX_PROMPT, timeout=timeout)
+        ok4, out4, lat4, err4 = _invoke_opencode_prompt(
+            model_label,
+            ds_bench.REAL_POLICY_FIX_PROMPT,
+            timeout=timeout,
+            enforce_budget=enforce_budget,
+            state_path=state_path,
+            lock_path=lock_path,
+            quota_snapshot=quota_snapshot,
+        )
+        if not ok4 and str(err4).startswith("deferred:"):
+            return _deferred(str(err4).split(":", 1)[1])
         if ok4:
             code4, clean4 = ds_bench.strip_fences(out4)
             p4, t4, herr4 = ds_bench.run_python_harness(code4, ds_bench.REAL_POLICY_FIX_HARNESS, 6)
@@ -377,7 +502,6 @@ def bench_opencode_model(
         if not str(v["err"]).startswith(("http_", "timeout", "upstream_", "cli_"))
     )
     clean_cnt = sum(1 for k in ("bugfix", "codegen") if tasks[k]["clean"])
-    model_id = model_label.split("/", 1)[1] if "/" in model_label else model_label
     result: dict[str, Any] = {
         "label": model_label,
         "provider": "opencode",
@@ -412,6 +536,25 @@ def _err_category(err: str) -> str:
     return "other"
 
 
+def _is_deferred_response(r: dict[str, Any] | None) -> bool:
+    """True when a provider call was deferred by the interactive-quota reserve."""
+    r = r or {}
+    if r.get("deferred"):
+        return True
+    return str(r.get("err") or "").startswith("deferred:")
+
+
+def _deferred_reason(r: dict[str, Any] | None) -> str:
+    r = r or {}
+    reason = str(r.get("defer_reason") or "").strip()
+    if reason:
+        return reason
+    err = str(r.get("err") or "")
+    if err.startswith("deferred:"):
+        return err.split(":", 1)[1]
+    return "maintenance_reserve"
+
+
 def qualify_http_candidate(
     client: ds_bench.ProviderClient,
     model_id: str,
@@ -424,6 +567,8 @@ def qualify_http_candidate(
     Returns (verdict, reason, full_bench_result_or_none).
     """
     r = client.call(model_id, ds_bench.BUGFIX_PROMPT, max_tokens=3072)
+    if _is_deferred_response(r):
+        return "deferred", _deferred_reason(r), None
     if not r["ok"]:
         err = str(r["err"] or "error")
         cat = _err_category(err)
@@ -454,6 +599,8 @@ def qualify_http_candidate(
     }
 
     r2 = client.call(model_id, ds_bench.CODEGEN_PROMPT, max_tokens=3072)
+    if _is_deferred_response(r2):
+        return "deferred", _deferred_reason(r2), None
     if r2["ok"]:
         c2 = r2["msg"].get("content") or ""
         if not c2.strip() and r2["msg"].get("reasoning_content"):
@@ -475,6 +622,8 @@ def qualify_http_candidate(
         return "rejected_quality", f"coding_{coding_score*100:.0f}%_below_{MIN_QUALIFY_CODING*100:.0f}%", None
 
     r3 = client.call(model_id, ds_bench.JSON_LOG_PROMPT, max_tokens=2048)
+    if _is_deferred_response(r3):
+        return "deferred", _deferred_reason(r3), None
     if r3["ok"]:
         c3 = r3["msg"].get("content") or ""
         if not c3.strip() and r3["msg"].get("reasoning_content"):
@@ -486,6 +635,8 @@ def qualify_http_candidate(
         tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r3["latency_s"], "clean": False, "err": r3["err"], "rtok": 0}
 
     r4 = client.call(model_id, ds_bench.TOOLS_PROMPT, max_tokens=1024, tools=ds_bench.TOOLS_DEF)
+    if _is_deferred_response(r4):
+        return "deferred", _deferred_reason(r4), None
     if r4["ok"]:
         p4, t4, e4 = ds_bench.eval_tools(r4["msg"])
         tasks["tools"] = {"score": round(p4 / t4, 4), "passed": p4, "total": t4, "latency_s": r4["latency_s"], "clean": True, "err": e4, "rtok": ds_bench._reasoning_tokens(r4["usage"])}
@@ -525,10 +676,25 @@ def qualify_http_candidate(
 def qualify_opencode_candidate(
     model_label: str,
     timeout: int = 55,
+    *,
+    enforce_budget: bool = True,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
+    quota_snapshot: dict[str, Any] | None = None,
 ) -> tuple[str, str, dict[str, Any] | None]:
     """Two-stage live qualification for a new OpenCode Zen `opencode/*-free` model."""
     # Stage 1: bugfix first (short-circuits immediately on timeout/error/<50%)
-    ok1, out1, lat1, err1 = _run_opencode_prompt(model_label, ds_bench.BUGFIX_PROMPT, timeout=timeout)
+    ok1, out1, lat1, err1 = _invoke_opencode_prompt(
+        model_label,
+        ds_bench.BUGFIX_PROMPT,
+        timeout=timeout,
+        enforce_budget=enforce_budget,
+        state_path=state_path,
+        lock_path=lock_path,
+        quota_snapshot=quota_snapshot,
+    )
+    if not ok1 and str(err1).startswith("deferred:"):
+        return "deferred", str(err1).split(":", 1)[1], None
     if not ok1:
         cat = _err_category(err1)
         return (cat if cat in ("rejected_http", "retry_transient") else "retry_transient"), err1, None
@@ -539,7 +705,17 @@ def qualify_opencode_candidate(
         return "rejected_quality", f"bugfix_{p1}/{t1}:{herr1[:60]}", None
 
     # Stage 2: codegen
-    ok2, out2, lat2, err2 = _run_opencode_prompt(model_label, ds_bench.CODEGEN_PROMPT, timeout=timeout)
+    ok2, out2, lat2, err2 = _invoke_opencode_prompt(
+        model_label,
+        ds_bench.CODEGEN_PROMPT,
+        timeout=timeout,
+        enforce_budget=enforce_budget,
+        state_path=state_path,
+        lock_path=lock_path,
+        quota_snapshot=quota_snapshot,
+    )
+    if not ok2 and str(err2).startswith("deferred:"):
+        return "deferred", str(err2).split(":", 1)[1], None
     if not ok2:
         cat2 = _err_category(err2)
         return (cat2 if cat2 in ("rejected_http", "retry_transient") else "retry_transient"), f"codegen:{err2}", None
@@ -574,6 +750,8 @@ def qualify_opencode_candidate(
 
 
 def cache_ttl_for_verdict(verdict: str, reason: str = "") -> float:
+    if verdict == "deferred":
+        return TTL_DEFERRED_S
     if verdict == "rejected_http":
         if str(reason or "").startswith(("http_402", "http_403")):
             return 6 * 3600

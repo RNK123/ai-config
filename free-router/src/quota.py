@@ -58,6 +58,7 @@ TOKEN_WINDOW_MIN_REMAINING = 32_000
 OPENCODE_USAGE_SYNC_TTL_S = 20.0
 APINEX_402_BACKOFF_S = 18 * 3600.0
 HARD_LIMIT_FALLBACK_S = 3600.0
+DEFAULT_MAINTENANCE_RESERVE_FRAC = 0.30
 CREDIT_POOL_TTL_S = 300.0
 CREDIT_POOL_ROLLING_CYCLE_S = 30 * 86400.0
 CREDIT_POOL_DAILY_CYCLE_S = 86400.0
@@ -2975,6 +2976,196 @@ def get_provider_pacing(
                 "reason": hp["reason"],
             }
     return default
+
+
+def check_maintenance_headroom(
+    snapshot: dict[str, Any] | None,
+    prov: str,
+    label: str = "",
+    *,
+    reserve_frac: float = DEFAULT_MAINTENANCE_RESERVE_FRAC,
+    est_tokens: int = 3500,
+    cfg: dict[str, Any] | None = None,
+    quota_path: Path = QUOTA_STATE_PATH,
+    now: float | None = None,
+) -> tuple[bool, str]:
+    """Check whether a provider has sufficient headroom for maintenance traffic.
+
+    Maintenance traffic is low-priority background work (auto-sync, critic reviews,
+    status refreshes) that must NOT consume interactive quota or push providers into
+    rate-limit territory. Returns (ok, reason) where ``ok`` is True only when every
+    pacing / reserve check passes.
+    """
+    p = (prov or "").strip().lower()
+    ts = time.time() if now is None else now
+
+    # 1. Off-quota $0 OpenCode Go models never consume interactive quota.
+    if p == "opencode-go" and is_opencode_go_off_quota(label):
+        return True, "off_quota"
+
+    # 2. Dynamic pacing: hard blocks, demotions, deferred windows, and conservative
+    #    modes are all treated as insufficient headroom for maintenance.
+    pacing = get_provider_pacing(snapshot, p, label, now=ts, cfg=cfg)
+    defer_until = float(pacing.get("defer_until") or 0.0)
+    if pacing.get("hard_block") or pacing.get("demote_primary") or defer_until > ts:
+        return False, f"pacing:{pacing.get('mode') or 'blocked'}:{pacing.get('reason') or ''}"
+    pace_mode = str(pacing.get("mode") or "normal").strip().lower()
+    if pace_mode in ("conserve", "caution", "hard_stop", "rate_limited", "exhausted"):
+        return False, f"pacing_mode:{pace_mode}"
+
+    # 3. Snapshot remaining fractions — enforce a reserve on every provider type.
+    reserve = max(0.05, min(0.90, float(reserve_frac)))
+    if isinstance(snapshot, dict):
+        # 3a. OpenCode Go rolling / weekly / monthly windows (percent 0..100).
+        if p == "opencode-go":
+            go = snapshot.get("opencode_go") or {}
+            if go.get("rate_limited") or go.get("pace_limited"):
+                return False, "go_limited"
+            for wname in ("rolling", "weekly", "monthly"):
+                win = go.get(wname)
+                if not isinstance(win, dict):
+                    continue
+                used_pct: float | None = None
+                for key in ("used_pct", "percent", "pct"):
+                    val = win.get(key)
+                    if isinstance(val, (int, float)):
+                        used_pct = float(val)
+                        break
+                if used_pct is not None and (100.0 - used_pct) / 100.0 < reserve:
+                    return False, f"go_{wname}_reserve"
+
+        # 3b. OpenRouter free-daily and paid remaining.
+        elif p in ("openrouter", "openrouter_paid"):
+            or_info = snapshot.get("openrouter") or {}
+            if p == "openrouter":
+                fdl = or_info.get("free_daily_limit")
+                fdu = or_info.get("free_daily_used")
+                if fdl is not None and fdu is not None:
+                    try:
+                        fdl_f = float(fdl)
+                        fdu_f = float(fdu)
+                        if fdl_f > 0.0 and (fdl_f - fdu_f) / fdl_f < reserve:
+                            return False, "openrouter_reserve"
+                    except (TypeError, ValueError):
+                        pass
+            lim = or_info.get("limit")
+            lim_rem = or_info.get("limit_remaining")
+            used = or_info.get("usage")
+            if lim is not None and used is not None:
+                try:
+                    lim_f = float(lim)
+                    used_f = float(used)
+                    if lim_f > 0.0 and (lim_f - used_f) / lim_f < reserve:
+                        return False, "openrouter_reserve"
+                except (TypeError, ValueError):
+                    pass
+            if lim is not None and lim_rem is not None:
+                try:
+                    lim_f = float(lim)
+                    lim_rem_f = float(lim_rem)
+                    if lim_f > 0.0 and lim_rem_f / lim_f < reserve:
+                        return False, "openrouter_reserve"
+                except (TypeError, ValueError):
+                    pass
+
+        # 3c. Header-tracked providers (groq, infron, tokenlab, ...).
+        headers = (snapshot.get("headers") or {}).get(p)
+        if isinstance(headers, dict):
+            hp = compute_header_pacing(headers, ts)
+            if hp.get("reason") != "stale":
+                lim_req = headers.get("limit_requests")
+                rem_req = headers.get("remaining_requests")
+                if lim_req is not None and rem_req is not None:
+                    try:
+                        lim_r = float(lim_req)
+                        rem_r = float(rem_req)
+                        if lim_r > 0.0 and rem_r / lim_r < reserve:
+                            return False, "header_req_reserve"
+                    except (TypeError, ValueError):
+                        pass
+                lim_tok = headers.get("limit_tokens")
+                rem_tok = headers.get("remaining_tokens")
+                if lim_tok is not None and rem_tok is not None:
+                    try:
+                        lim_t = float(lim_tok)
+                        rem_t = float(rem_tok)
+                        if lim_t > 0.0 and rem_t / lim_t < reserve:
+                            return False, "header_tok_reserve"
+                    except (TypeError, ValueError):
+                        pass
+
+        # 3d. Credit-pool providers (vercel, tokenlab, amd-radeon, ...).
+        credit_pools = (snapshot.get("credit_pools") or {}).get(p)
+        if not isinstance(credit_pools, dict):
+            credits_section = snapshot.get("credits") if isinstance(snapshot.get("credits"), dict) else None
+            if isinstance(credits_section, dict):
+                credit_pools = credits_section.get(p)
+        if isinstance(credit_pools, dict):
+            rr = credit_pools.get("remaining_ratio")
+            if isinstance(rr, (int, float)):
+                if float(rr) < reserve:
+                    return False, "credit_pool_reserve"
+            else:
+                bal = credit_pools.get("balance_usd")
+                lim = credit_pools.get("limit_usd")
+                if bal is not None and lim is not None:
+                    try:
+                        b_f = float(bal)
+                        l_f = float(lim)
+                        if l_f > 0.0 and b_f / l_f < reserve:
+                            return False, "credit_pool_reserve"
+                    except (TypeError, ValueError):
+                        pass
+                rem = credit_pools.get("remaining")
+                tot = credit_pools.get("total")
+                if rem is not None and tot is not None:
+                    try:
+                        rem_f = float(rem)
+                        tot_f = float(tot)
+                        if tot_f > 0.0 and rem_f / tot_f < reserve:
+                            return False, "credit_pool_reserve"
+                    except (TypeError, ValueError):
+                        pass
+
+    # 4. Token-window providers (infron, inferaft, ...): maintenance must NOT
+    #    enter the last ``reserve_frac`` (30%) of the 5h or daily token window.
+    if p in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
+        ok_tw, reason_tw = can_fit_token_window(
+            p, est_tokens, cfg=cfg, state_path=quota_path, now=ts,
+        )
+        if not ok_tw:
+            return False, f"token_window:{reason_tw}"
+        tw_entry = (
+            (snapshot.get("token_windows") or {}).get(p)
+            if isinstance(snapshot, dict)
+            else None
+        )
+        if not isinstance(tw_entry, dict):
+            # Fall back to the persisted quota state so the reserve is enforced
+            # even when the caller passed no (or a partial) snapshot.
+            try:
+                state_snap = _read_quota_unlocked(quota_path)
+                cand = (state_snap.get("token_windows") or {}).get(p)
+                if isinstance(cand, dict):
+                    tw_entry = cand
+            except Exception:
+                tw_entry = None
+        twp = compute_token_window_pacing(
+            p, tw_entry if isinstance(tw_entry, dict) else None, ts, cfg=cfg,
+        )
+        lim_5h = int(twp.get("rolling_5h_limit") or 0)
+        lim_day = int(twp.get("daily_limit") or 0)
+        if lim_5h > 0:
+            rem_5h = int(twp.get("rolling_5h_remaining") or 0)
+            if rem_5h / lim_5h < reserve:
+                return False, "token_window_5h_reserve"
+        if lim_day > 0:
+            rem_day = int(twp.get("daily_remaining") or 0)
+            if rem_day / lim_day < reserve:
+                return False, "token_window_daily_reserve"
+
+    # 5. All checks passed — sufficient headroom for maintenance.
+    return True, "ok"
 
 
 def format_quota_lines(snapshot: dict[str, Any] | None, *, now: float | None = None) -> list[str]:

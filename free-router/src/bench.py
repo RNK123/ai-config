@@ -831,11 +831,26 @@ def is_upstream_banner(text: str) -> bool:
 
 
 class ProviderClient:
-    def __init__(self, name: str, base_url: str, api_key: str, timeout: int = 35) -> None:
+    def __init__(
+        self,
+        name: str,
+        base_url: str,
+        api_key: str,
+        timeout: int = 35,
+        *,
+        enforce_budget: bool = True,
+        state_path: Path | None = None,
+        lock_path: Path | None = None,
+        quota_snapshot: dict[str, Any] | None = None,
+    ) -> None:
         self.name = name
         self.url = base_url.rstrip("/") + "/chat/completions"
         self.api_key = api_key
         self.timeout = timeout
+        self.enforce_budget = enforce_budget
+        self.state_path = state_path
+        self.lock_path = lock_path
+        self.quota_snapshot = quota_snapshot
         if name in PROVIDER_PACING_S:
             self.pacing_s = PROVIDER_PACING_S[name]
         else:
@@ -888,6 +903,47 @@ class ProviderClient:
         if tools is not None:
             payload["tools"] = tools
 
+        # Interactive-quota reserve: maintenance traffic must never consume the
+        # headroom reserved for interactive calls. Claim BEFORE any pacing sleep
+        # or HTTP request so a declined claim costs zero latency.
+        if self.enforce_budget:
+            try:
+                import router as _smart_router
+
+                est_tokens = max(512, len(prompt) // 4 + max_tokens)
+                claim_kwargs: dict[str, Any] = {"est_tokens": est_tokens}
+                if self.state_path is not None:
+                    claim_kwargs["state_path"] = Path(self.state_path)
+                if self.lock_path is not None:
+                    claim_kwargs["lock_path"] = Path(self.lock_path)
+                if self.quota_snapshot is not None:
+                    claim_kwargs["quota_snapshot"] = self.quota_snapshot
+                allowed, reason = _smart_router.try_claim_maintenance(
+                    f"{self.name}/{model}", **claim_kwargs
+                )
+            except Exception:
+                allowed, reason = True, "ok"
+            if not allowed:
+                return {
+                    "ok": False,
+                    "deferred": True,
+                    "defer_reason": reason,
+                    "latency_s": 0.0,
+                    "err": f"deferred:{reason}",
+                    "msg": {},
+                    "usage": None,
+                }
+
+        # Quota tracker persistence paths (hermetic when an explicit state path
+        # was provided by the caller).
+        q_kwargs: dict[str, Any] = {}
+        if self.state_path is not None:
+            q_parent = Path(self.state_path).parent
+            q_kwargs = {
+                "state_path": q_parent / "quota-state.json",
+                "lock_path": q_parent / ".quota-state.lock",
+            }
+
         for attempt in range(2):
             self._pace()
             t0 = time.monotonic()
@@ -904,7 +960,12 @@ class ProviderClient:
                 with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                     try:
                         import quota as quota_tracker
-                        quota_tracker.record_response_headers(self.name, resp.headers, status_code=getattr(resp, "status", 200))
+                        quota_tracker.record_response_headers(
+                            self.name,
+                            resp.headers,
+                            status_code=getattr(resp, "status", 200),
+                            **q_kwargs,
+                        )
                     except Exception:
                         pass
                     body = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -912,17 +973,42 @@ class ProviderClient:
                     choices = body.get("choices") or []
                     msg = (choices[0] or {}).get("message") or {} if choices else {}
                     content = msg.get("content") or ""
+                    usage = body.get("usage")
+                    if isinstance(usage, dict):
+                        try:
+                            ptok = int(usage.get("prompt_tokens") or 0)
+                            ctok = int(usage.get("completion_tokens") or 0)
+                            ttok = int(usage.get("total_tokens") or 0)
+                            if ttok > 0:
+                                import quota as quota_tracker
+                                quota_tracker.record_token_usage(
+                                    self.name,
+                                    ttok,
+                                    prompt_tokens=ptok,
+                                    completion_tokens=ctok,
+                                    **q_kwargs,
+                                )
+                        except Exception:
+                            pass
                     if is_upstream_banner(content):
-                        return {"ok": False, "latency_s": dt, "err": "upstream_banner", "msg": msg, "usage": body.get("usage")}
-                    return {"ok": True, "latency_s": dt, "err": "", "msg": msg, "usage": body.get("usage")}
+                        return {"ok": False, "latency_s": dt, "err": "upstream_banner", "msg": msg, "usage": usage}
+                    return {"ok": True, "latency_s": dt, "err": "", "msg": msg, "usage": usage}
             except urllib.error.HTTPError as e:
                 dt = round(time.monotonic() - t0, 2)
                 try:
                     import quota as quota_tracker
-                    quota_tracker.record_response_headers(self.name, e.headers, status_code=e.code)
+                    quota_tracker.record_response_headers(
+                        self.name, e.headers, status_code=e.code, **q_kwargs
+                    )
                 except Exception:
                     pass
                 err_body = e.read().decode("utf-8", errors="replace")[:220]
+                if e.code == 429:
+                    try:
+                        import quota as quota_tracker
+                        quota_tracker.record_token_window_429(self.name, err_body, **q_kwargs)
+                    except Exception:
+                        pass
                 if e.code == 429 and attempt == 0:
                     m = re.search(r"retry\s+in\s+(\d+(?:\.\d+)?)s", err_body, re.IGNORECASE)
                     wait = min(float(m.group(1)) + 1.5, 22.0) if m else min(self.pacing_s + 2.0, 20.0)
@@ -956,6 +1042,54 @@ def _is_dead_task(t: dict[str, Any] | None) -> bool:
     return False
 
 
+def _is_deferred(r: dict[str, Any] | None) -> bool:
+    """True when a call result was deferred by the interactive-quota reserve."""
+    r = r or {}
+    if r.get("deferred"):
+        return True
+    return str(r.get("err") or "").startswith("deferred:")
+
+
+def _defer_reason(r: dict[str, Any] | None) -> str:
+    r = r or {}
+    reason = str(r.get("defer_reason") or "").strip()
+    if reason:
+        return reason
+    err = str(r.get("err") or "")
+    if err.startswith("deferred:"):
+        return err.split(":", 1)[1]
+    return "maintenance_reserve"
+
+
+def pname_of(res: dict[str, Any] | None, fallback_label: str) -> str:
+    """Best-effort provider name for a bench result (falls back to the label prefix)."""
+    prov = str((res or {}).get("provider") or "").strip()
+    if prov:
+        return prov
+    return fallback_label.split("/", 1)[0] if "/" in fallback_label else fallback_label
+
+
+def _deferred_result(reason: str) -> dict[str, Any]:
+    """Neutral result for a model deferred by the interactive-quota reserve."""
+    return {
+        "label": "",
+        "provider": "",
+        "model": "",
+        "overall": 0.0,
+        "coding": 0.0,
+        "reasoning": None,
+        "analyze": None,
+        "agent": None,
+        "avg_latency_s": 0.0,
+        "ok_tasks": 0,
+        "total_tasks": 0,
+        "clean_rate": 0.0,
+        "tasks": {},
+        "deferred": True,
+        "defer_reason": reason,
+    }
+
+
 def bench_model(
     client: ProviderClient,
     model_id: str,
@@ -970,6 +1104,12 @@ def bench_model(
 
     # 1. bugfix
     r = client.call(model_id, BUGFIX_PROMPT, max_tokens=3072)
+    if _is_deferred(r):
+        res = _deferred_result(_defer_reason(r))
+        res["label"] = label
+        res["provider"] = client.name
+        res["model"] = model_id
+        return res
     if r["ok"]:
         content = r["msg"].get("content") or ""
         if not content.strip() and r["msg"].get("reasoning_content"):
@@ -983,6 +1123,12 @@ def bench_model(
 
     # 2. codegen
     r = client.call(model_id, CODEGEN_PROMPT, max_tokens=3072)
+    if _is_deferred(r):
+        res = _deferred_result(_defer_reason(r))
+        res["label"] = label
+        res["provider"] = client.name
+        res["model"] = model_id
+        return res
     if r["ok"]:
         content = r["msg"].get("content") or ""
         if not content.strip() and r["msg"].get("reasoning_content"):
@@ -1010,6 +1156,12 @@ def bench_model(
             tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
             r = client.call(model_id, JSON_LOG_PROMPT, max_tokens=2048)
+            if _is_deferred(r):
+                res = _deferred_result(_defer_reason(r))
+                res["label"] = label
+                res["provider"] = client.name
+                res["model"] = model_id
+                return res
             if r["ok"]:
                 content = r["msg"].get("content") or ""
                 if not content.strip() and r["msg"].get("reasoning_content"):
@@ -1026,6 +1178,12 @@ def bench_model(
             tasks["tools"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
             r = client.call(model_id, TOOLS_PROMPT, max_tokens=1024, tools=TOOLS_DEF)
+            if _is_deferred(r):
+                res = _deferred_result(_defer_reason(r))
+                res["label"] = label
+                res["provider"] = client.name
+                res["model"] = model_id
+                return res
             if r["ok"]:
                 p, t, err = eval_tools(r["msg"])
                 tasks["tools"] = {"score": round(p / t, 4), "passed": p, "total": t, "latency_s": r["latency_s"], "clean": True, "err": err, "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
@@ -1039,6 +1197,12 @@ def bench_model(
             tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
             r = client.call(model_id, REAL_DIFF_REVIEW_PROMPT, max_tokens=2048)
+            if _is_deferred(r):
+                res = _deferred_result(_defer_reason(r))
+                res["label"] = label
+                res["provider"] = client.name
+                res["model"] = model_id
+                return res
             if r["ok"]:
                 content = r["msg"].get("content") or ""
                 if not content.strip() and r["msg"].get("reasoning_content"):
@@ -1055,6 +1219,12 @@ def bench_model(
             tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
             r = client.call(model_id, REAL_POLICY_FIX_PROMPT, max_tokens=3072)
+            if _is_deferred(r):
+                res = _deferred_result(_defer_reason(r))
+                res["label"] = label
+                res["provider"] = client.name
+                res["model"] = model_id
+                return res
             if r["ok"]:
                 content = r["msg"].get("content") or ""
                 if not content.strip() and r["msg"].get("reasoning_content"):
@@ -1225,6 +1395,7 @@ def run_bench(
 
     out_path = Path(output).expanduser() if output else DEFAULT_OUTPUT
     results: list[dict[str, Any]] = []
+    deferred_list: list[dict[str, str]] = []
     res_lock = threading.Lock()
     save_lock = threading.Lock()
     stop_event = threading.Event()
@@ -1242,6 +1413,10 @@ def run_bench(
             "count": len(snap),
             "results": sorted(snap, key=lambda r: (r["overall"], r["coding"], -r["avg_latency_s"]), reverse=True),
         }
+        with res_lock:
+            deferred_snapshot = list(deferred_list)
+        if deferred_snapshot:
+            payload["deferred"] = deferred_snapshot
         lock_path = out_path.with_name(f".{out_path.name}.lock")
         with save_lock:
             with open(lock_path, "a+", encoding="utf-8") as lock_fh:
@@ -1261,6 +1436,20 @@ def run_bench(
                 res = bench_model(client, mid, quick=quick, include_real_tasks=include_real_tasks, stop_event=stop_event)
             except TypeError:
                 res = bench_model(client, mid, quick=quick, include_real_tasks=include_real_tasks)
+            if res.get("deferred"):
+                reason = str(res.get("defer_reason") or "maintenance_reserve")
+                with res_lock:
+                    deferred_list.append(
+                        {"label": res.get("label") or f"{pname}/{mid}", "provider": pname, "reason": reason}
+                    )
+                print(
+                    f"  deferred {res.get('label') or f'{pname}/{mid}':<52} "
+                    f"-> interactive-quota reserve ({reason}); skipping remaining models for {pname}",
+                    flush=True,
+                )
+                if reason != "model_cooldown":
+                    blocked = True
+                continue
             with res_lock:
                 results.append(res)
                 snap = list(results)
@@ -1312,6 +1501,18 @@ def run_bench(
                 timeout=timeout,
                 include_real_tasks=bool(include_real_tasks and not quick),
             )
+            if res.get("deferred"):
+                reason = str(res.get("defer_reason") or "maintenance_reserve")
+                with res_lock:
+                    deferred_list.append(
+                        {"label": res.get("label") or lbl, "provider": pname_of(res, lbl), "reason": reason}
+                    )
+                print(
+                    f"  deferred {res.get('label') or lbl:<52} "
+                    f"-> interactive-quota reserve ({reason}); skipping remaining OpenCode models",
+                    flush=True,
+                )
+                break
             with res_lock:
                 results.append(res)
                 snap = list(results)
@@ -1339,7 +1540,7 @@ def run_bench(
         pass
 
     worker_count = len(targets) + (1 if want_opencode else 0)
-    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(8, worker_count)))
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(4, worker_count)))
     try:
         pending = {ex.submit(_run_provider, pname) for pname in targets}
         if want_opencode:
@@ -1361,9 +1562,17 @@ def run_bench(
 
     with res_lock:
         final_results = list(results)
+        final_deferred = list(deferred_list)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if not final_results:
+        if final_deferred and not stop_event.is_set():
+            print(
+                f"[bench] INFO: 0 models benchmarked — all {len(final_deferred)} candidate(s) were deferred "
+                f"by the interactive-quota reserve; preserving existing {out_path}.",
+                file=sys.stderr,
+            )
+            return 0
         if out_path.exists():
             print(
                 f"[bench] WARN: 0 models benchmarked; preserving existing {out_path} instead of overwriting with empty results.",

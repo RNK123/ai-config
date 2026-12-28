@@ -171,7 +171,7 @@ def save_history(history: dict[str, Any], path: Path = HISTORY_PATH) -> None:
 def record_bench_run(results: list[dict[str, Any]], timestamp: str | None = None) -> dict[str, Any]:
     history = load_history()
     ts = timestamp or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    models = {r["label"]: _compact_entry(r) for r in results if r.get("label")}
+    models = {r["label"]: _compact_entry(r) for r in results if r.get("label") and not r.get("deferred")}
     if models:
         history.setdefault("runs", []).append({"timestamp": ts, "models": models})
         save_history(history)
@@ -182,6 +182,8 @@ def upsert_single_result(result: dict[str, Any]) -> None:
     """Insert a newly qualified model's live score into the latest history snapshot."""
     lbl = result.get("label")
     if not lbl:
+        return
+    if result.get("deferred"):
         return
     history = load_history()
     runs = history.setdefault("runs", [])
@@ -780,8 +782,14 @@ def _select_primaries(
     min_count: int = 4,
     allow_uncensored: bool = False,
     skip_weak_public_coding: bool = False,
+    min_samples: int = 2,
 ) -> list[str]:
-    def _eligible(lbl: str, thresh: float) -> bool:
+    def _meets_min_samples(p: dict[str, Any]) -> bool:
+        if "samples" in p and p["samples"] is not None:
+            return int(p["samples"]) >= min_samples
+        return True
+
+    def _eligible(lbl: str, thresh: float, *, require_samples: bool = True) -> bool:
         if not allow_uncensored and _is_uncensored_label(lbl):
             return False
         p = profiles.get(lbl)
@@ -793,11 +801,31 @@ def _select_primaries(
             return False
         if skip_weak_public_coding and p.get("pub_matched") and float(p.get("pub_coding", 0.50)) < 0.40:
             return False
+        if require_samples and not _meets_min_samples(p):
+            return False
         return p["consecutive_failures"] == 0 and p["latest_ok"] and live_gate_fn(p) >= thresh
 
-    prim = [lbl for lbl in ranked if _eligible(lbl, min_score)][:max_count]
+    prim = [lbl for lbl in ranked if _eligible(lbl, min_score, require_samples=True)][:max_count]
     if len(prim) < min_count:
-        prim = [lbl for lbl in ranked if _eligible(lbl, 0.75)][:max_count]
+        prim = [lbl for lbl in ranked if _eligible(lbl, 0.75, require_samples=True)][:max_count]
+    if len(prim) < min_count:
+        seen = set(prim)
+        for lbl in ranked:
+            if len(prim) >= min_count:
+                break
+            if lbl in seen:
+                continue
+            if _eligible(lbl, min_score, require_samples=False):
+                prim.append(lbl)
+                seen.add(lbl)
+        for lbl in ranked:
+            if len(prim) >= min_count:
+                break
+            if lbl in seen:
+                continue
+            if _eligible(lbl, 0.75, require_samples=False):
+                prim.append(lbl)
+                seen.add(lbl)
     if not prim:
         fallback = [
             lbl for lbl in ranked

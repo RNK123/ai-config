@@ -717,36 +717,46 @@ def _qualify_new_candidates(
     qualified_zen: list[tuple[str, dict[str, Any]]] = []
     clients: dict[str, ds_bench.ProviderClient] = {}
     tested = 0
+    deferred_providers: set[str] = set()
 
     print(f"\nLive-qualifying up to {min(max_qualify, total_due)}/{total_due} new free candidates...", flush=True)
 
     # Interleave Zen & HTTP round-robin so neither queue starves the other
     for zen_item, http_item in itertools.zip_longest(zen_queue, http_queue):
         if zen_item is not None:
-            if tested >= max_qualify:
-                break
             lbl = zen_item
-            tested += 1
-            verdict, reason, res = ds_qualify.qualify_opencode_candidate(lbl, timeout=55)
-            ttl = ds_qualify.cache_ttl_for_verdict(verdict, reason)
-            cache[lbl] = {
-                "status": verdict,
-                "reason": reason,
-                "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                "retry_after": round(now + ttl, 1) if verdict != "qualified" else 0.0,
-                "overall": res["overall"] if res else 0.0,
-            }
-            print(f"  qualify {lbl:<52} -> {verdict} ({reason})", flush=True)
-            if verdict == "qualified" and res is not None:
-                qualified_zen.append((lbl, res))
-                notes.append(f"QUALIFIED new Zen model {lbl} ({reason})")
+            zen_prov = zen_item.split("/", 1)[0] if "/" in zen_item else "opencode"
+            if zen_prov not in deferred_providers and tested < max_qualify:
+                verdict, reason, res = ds_qualify.qualify_opencode_candidate(lbl, timeout=55)
+                if verdict == "deferred":
+                    if reason != "model_cooldown":
+                        deferred_providers.add(zen_prov)
+                    print(
+                        f"  defer {lbl:<52} -> deferred ({reason}); skipping remaining {zen_prov} candidates",
+                        flush=True,
+                    )
+                    notes.append(f"DEFERRED new candidate {lbl} ({reason}) — interactive-quota reserve")
+                else:
+                    tested += 1
+                    ttl = ds_qualify.cache_ttl_for_verdict(verdict, reason)
+                    cache[lbl] = {
+                        "status": verdict,
+                        "reason": reason,
+                        "last_checked": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                        "retry_after": round(now + ttl, 1) if verdict != "qualified" else 0.0,
+                        "overall": res["overall"] if res else 0.0,
+                    }
+                    print(f"  qualify {lbl:<52} -> {verdict} ({reason})", flush=True)
+                    if verdict == "qualified" and res is not None:
+                        qualified_zen.append((lbl, res))
+                        notes.append(f"QUALIFIED new Zen model {lbl} ({reason})")
 
         if http_item is not None:
+            pname, mid, raw = http_item
+            if pname in blocked_providers or pname in deferred_providers:
+                continue
             if tested >= max_qualify:
                 break
-            pname, mid, raw = http_item
-            if pname in blocked_providers:
-                continue
             opts = (oc_providers.get(pname) or {}).get("options") or {}
             base_url = str(opts.get("baseURL") or "")
             api_key = str(opts.get("apiKey") or "")
@@ -754,9 +764,18 @@ def _qualify_new_candidates(
                 continue
             if pname not in clients:
                 clients[pname] = ds_bench.ProviderClient(pname, base_url, api_key, timeout=45)
-            tested += 1
             lbl = f"{pname}/{mid}"
             verdict, reason, res = ds_qualify.qualify_http_candidate(clients[pname], mid)
+            if verdict == "deferred":
+                if reason != "model_cooldown":
+                    deferred_providers.add(pname)
+                print(
+                    f"  defer {lbl:<52} -> deferred ({reason}); skipping remaining {pname} candidates",
+                    flush=True,
+                )
+                notes.append(f"DEFERRED new candidate {lbl} ({reason}) — interactive-quota reserve")
+                continue
+            tested += 1
             ttl = ds_qualify.cache_ttl_for_verdict(verdict, reason)
             cache[lbl] = {
                 "status": verdict,
