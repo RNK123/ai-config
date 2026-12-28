@@ -1265,10 +1265,11 @@ function evaluateWriteBudget(state, opts, nowMs) {
     return { allowed: true, dirty: true };
   }
 
-  // Unlock ONLY for THIS SPECIFIC FILE if free_write_draft ran or failed on it (no global unlock!)
+  // Unlock for THIS SPECIFIC FILE if free_write_draft ran/failed on it, or on a recent session-wide free-router outage
   const attemptedThisFile = Boolean(state.draftedFiles[resolved]);
   const failedThisFile = Boolean(state.freeRouterFailed[resolved]);
-  if (attemptedThisFile || failedThisFile || !hasFreeRouterInstalled()) {
+  const hasRecentOutage = Object.keys(state.freeRouterFailed || {}).length > 0;
+  if (attemptedThisFile || failedThisFile || hasRecentOutage || !hasFreeRouterInstalled()) {
     return { allowed: true, dirty: false };
   }
 
@@ -1950,7 +1951,8 @@ export function handleEditGuard(payload, nowMs = Date.now()) {
     const recentOverrides = Array.isArray(state.agentSurgicalOverrides)
       ? state.agentSurgicalOverrides.filter((ts) => nowMs - Number(ts) <= AGENT_EDIT_WINDOW_MS)
       : [];
-    const agentFailed = Boolean(state.freeRouterFailed.__agent__);
+    const hasRecentOutage = Object.keys(state.freeRouterFailed || {}).length > 0;
+    const agentFailed = Boolean(state.freeRouterFailed.__agent__) || hasRecentOutage;
     const exceedsAgentThreshold =
       changedLines > AGENT_EDIT_MICRO_EXEMPT_LINES &&
       ((fileCount >= AGENT_EDIT_MIN_FILES && totalChanged >= AGENT_EDIT_MIN_LINES) ||
@@ -2544,7 +2546,8 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
         const recentAskDiff =
           (Number(state.lastFreeAskDiffAt || 0) > 0 && nowMs - Number(state.lastFreeAskDiffAt) <= ASK_DIFF_TTL_MS) ||
           (Number(state.lastFreeAskAt || 0) > 0 && nowMs - Number(state.lastFreeAskAt) <= ASK_DIFF_TTL_MS);
-        const askFailed = Boolean(state.freeRouterFailed.__ask__);
+        const hasRecentOutage = Object.keys(state.freeRouterFailed || {}).length > 0;
+        const askFailed = Boolean(state.freeRouterFailed.__ask__) || hasRecentOutage;
         if (!recentAskDiff && !askFailed) {
           const ld = shellLargeDiffs[0];
           const escapeKey = `diff:${ld.repoDir}:${cmdVal.trim()}`;
@@ -2597,6 +2600,16 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
             state.rgWithoutCodegraph[repoRoot] = { ts: nowMs, count: nextCount };
             dirty = true;
             if (nextCount > CODEGRAPH_RG_MAX_WITHOUT_CALL) {
+              state.codegraphReminded = pruneTimestampMap(state.codegraphReminded, nowMs, CODEGRAPH_TTL_MS);
+              if (state.codegraphReminded[repoRoot]) {
+                if (saveState(convId, state)) {
+                  return {
+                    decision: 'allow',
+                    additionalContext: `[rule-guard] Reminder: ${path.basename(repoRoot)} has .codegraph/codegraph.db — prefer codegraph explore for call paths/architecture.`,
+                  };
+                }
+              }
+              state.codegraphReminded[repoRoot] = nowMs;
               state.rgEscapes[escapeKey] = nowMs;
               if (saveState(convId, state)) {
                 const isSwarm = Boolean(state.isSwarmWorker);

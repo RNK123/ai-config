@@ -6,7 +6,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 // Importing target modules assuming execution from root containing /antigravity
-import { clearShellParseCache } from '../antigravity/hooks/rule-guard-shell.mjs';
+import { clearShellParseCache, inspectShellLargeDiffBypass } from '../antigravity/hooks/rule-guard-shell.mjs';
 import { runFastSyntaxCheck } from '../antigravity/hooks/fast-syntax-check.mjs';
 
 describe('Antigravity Hook Suite', () => {
@@ -107,6 +107,19 @@ describe('Antigravity Hook Suite', () => {
         const matches = content.match(hardcodedUserRegex);
         assert.strictEqual(matches, null, `Hardcoded path detected in ${file}: ${matches}`);
       }
+    });
+  });
+
+  describe('Large Diff --stat Regression', () => {
+    it('allows compound git -C <dir> show --stat/--numstat/--name-only while still catching -p', () => {
+      const cwd = process.cwd();
+      const bigMeasure = () => 300;
+      for (const flag of ['--stat', '--shortstat', '--numstat', '--name-only', '--name-status', '--summary']) {
+        const res = inspectShellLargeDiffBypass(`echo "checking" ; git -C ${cwd} show ${flag} HEAD`, cwd, bigMeasure);
+        assert.strictEqual(res.length, 0, `git show ${flag} should be treated as compact`);
+      }
+      const withPatch = inspectShellLargeDiffBypass(`echo "checking" ; git -C ${cwd} show --stat -p HEAD`, cwd, bigMeasure);
+      assert.strictEqual(withPatch.length, 1, 'git show --stat -p with >150L should still be flagged');
     });
   });
 });

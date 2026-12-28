@@ -138,13 +138,14 @@ test('delegation-guard: env -S, time -o, and command -v/-V handling', () => {
   assert.equal(detectUnboundedRootScan('command -V grep -r foo /'), null)
 })
 
-test('rule-guard-shell: patch flags and git show --stat are not treated as bounded/compact', async () => {
+test('rule-guard-shell: patch flags are not compact while git show --stat/--name-only are compact', async () => {
   const { inspectShellLargeDiffBypass } = await import(pathToFileURL(path.join(HOOKS, 'rule-guard-shell.mjs')).href)
   const bigSpy = { measureGitDiffLines: () => ({ diffLines: 400, fileCount: 3 }) }
   assert.equal(inspectShellLargeDiffBypass('git diff --stat -p', process.cwd(), bigSpy).length, 1)
   assert.equal(inspectShellLargeDiffBypass('git diff --numstat --patch', process.cwd(), bigSpy).length, 1)
-  assert.equal(inspectShellLargeDiffBypass('git show --stat HEAD', process.cwd(), bigSpy).length, 1)
-  assert.equal(inspectShellLargeDiffBypass('git show --name-only HEAD', process.cwd(), bigSpy).length, 1)
+  assert.equal(inspectShellLargeDiffBypass('git show --stat -p HEAD', process.cwd(), bigSpy).length, 1)
+  assert.equal(inspectShellLargeDiffBypass('git show --stat HEAD', process.cwd(), bigSpy).length, 0)
+  assert.equal(inspectShellLargeDiffBypass('git show --name-only HEAD', process.cwd(), bigSpy).length, 0)
   const neverSpy = {
     measureGitDiffLines: () => {
       throw new Error('measureGitDiffLines must not be called for git show -s / --no-patch')

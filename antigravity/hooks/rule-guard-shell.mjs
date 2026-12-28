@@ -1691,15 +1691,7 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
             }
             if (
               subcmd === 'show' &&
-              (tok === '--stat' ||
-                tok.startsWith('--stat=') ||
-                tok === '--numstat' ||
-                tok === '--shortstat' ||
-                tok === '--name-only' ||
-                tok === '--name-status' ||
-                tok === '--summary' ||
-                tok.startsWith('--format=') ||
-                tok.startsWith('--pretty='))
+              (tok.startsWith('--format=') || tok.startsWith('--pretty='))
             ) {
               continue;
             }
@@ -1736,7 +1728,7 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
       }
       if (hasUnsafeFlag) continue;
       if (hasNoPatchFlag && !hasPatchFlag) continue;
-      if (isCompact && !hasPatchFlag && subcmd !== 'show') continue;
+      if (isCompact && !hasPatchFlag) continue;
       if (subcmd === 'log' && (!hasPatchFlag || hasNoPatchFlag)) continue;
 
       // Skip `git show <ref>:<file>` single-blob reads (handled separately, not a commit diff)
