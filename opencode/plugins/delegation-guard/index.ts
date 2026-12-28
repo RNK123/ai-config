@@ -181,15 +181,79 @@ function tokenizeSimpleCommand(segment: string): string[] {
   return tokens
 }
 
+const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
+  sudo: new Set(["-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t", "-U", "--user", "--group", "--close-from", "--chdir", "--chroot", "--command-timeout", "--host", "--prompt", "--role", "--type", "--other-user"]),
+  doas: new Set(["-u", "-C"]),
+  env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+  nice: new Set(["-n", "--adjustment"]),
+  ionice: new Set(["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"]),
+  stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
+  exec: new Set(["-a"]),
+  time: new Set(["-f", "-o", "--format", "--output"]),
+  timeout: new Set(["-s", "-k", "--signal", "--kill-after"]),
+}
+
+const WRAPPER_BINS = new Set([
+  "command",
+  "rtk",
+  "sudo",
+  "doas",
+  "env",
+  "nice",
+  "ionice",
+  "nohup",
+  "setsid",
+  "stdbuf",
+  "exec",
+  "time",
+  "builtin",
+  "timeout",
+])
+
 function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
   let i = 0
-  while (i < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) i++
-  while (i < tokens.length && (tokens[i] === "command" || tokens[i] === "rtk" || tokens[i] === "timeout")) {
-    const bin = tokens[i]
+  while (i < tokens.length) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i])) {
+      i++
+      continue
+    }
+    const bin = tokens[i].split("/").pop() || tokens[i]
+    if (!WRAPPER_BINS.has(bin)) break
     i++
-    if (bin === "timeout") {
-      while (i < tokens.length && tokens[i].startsWith("-")) i++
-      if (i < tokens.length && /^[0-9]+(\.[0-9]+)?[smhd]?$/.test(tokens[i])) i++
+    const valueFlags = WRAPPER_VALUE_FLAGS[bin]
+    if (bin === "command") {
+      while (i < tokens.length) {
+        const tok = tokens[i]
+        if (tok === "--") {
+          i++
+          break
+        }
+        if (tok === "-p" || tok === "-v" || tok === "-V") {
+          i++
+          continue
+        }
+        break
+      }
+      continue
+    }
+    if (bin === "rtk" || bin === "nohup" || bin === "builtin") {
+      if (tokens[i] === "--") i++
+      continue
+    }
+    while (i < tokens.length) {
+      const tok = tokens[i]
+      if (tok === "--") {
+        i++
+        break
+      }
+      if (!tok.startsWith("-") || tok === "-") break
+      i++
+      if (valueFlags && valueFlags.has(tok) && !tok.includes("=") && i < tokens.length) {
+        i++
+      }
+    }
+    if (bin === "timeout" && i < tokens.length && /^[0-9]+(\.[0-9]+)?[smhd]?$/.test(tokens[i])) {
+      i++
     }
   }
   return tokens.slice(i)

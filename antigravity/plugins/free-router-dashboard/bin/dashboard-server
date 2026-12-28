@@ -48,6 +48,7 @@ _SNAPSHOT_LOCK = threading.Lock()
 _PRICING_MODULE_UNLOADED = object()
 _PRICING_MODULE_CACHE: Any = _PRICING_MODULE_UNLOADED
 _SNAPSHOT_CACHE: tuple[float, dict[str, Any]] | None = None
+_SNAPSHOT_IN_FLIGHT: threading.Event | None = None
 _SNAPSHOT_CACHE_TTL_S = 2.0
 _SDK_CACHE: tuple[tuple[int, int], str] | None = None
 _OPENCODE_USAGE_CACHE: tuple[tuple[Any, ...], dict[str, Any]] | None = None
@@ -519,10 +520,19 @@ def _stat_mtime_size(path: Path) -> tuple[int, int]:
         return 0, 0
 
 
+def _stat_file_sig(path: Path) -> tuple[int, int, int, int]:
+    try:
+        st = path.stat()
+        return int(st.st_dev), int(st.st_ino), int(st.st_mtime_ns), int(st.st_size)
+    except OSError:
+        return 0, 0, 0, 0
+
+
 def _opencode_cache_key(db_path: Path) -> tuple[Any, ...]:
-    db_mtime_ns, db_size = _stat_mtime_size(db_path)
-    wal_mtime_ns, wal_size = _stat_mtime_size(Path(str(db_path) + "-wal"))
-    return (str(db_path), db_mtime_ns, db_size, wal_mtime_ns, wal_size)
+    db_sig = _stat_file_sig(db_path)
+    wal_sig = _stat_file_sig(Path(str(db_path) + "-wal"))
+    shm_sig = _stat_file_sig(Path(str(db_path) + "-shm"))
+    return (str(db_path), *db_sig, *wal_sig, *shm_sig)
 
 
 def _empty_opencode_usage() -> dict[str, Any]:
@@ -818,11 +828,13 @@ def _accumulate_opencode_event(usage: dict[str, Any], event: dict[str, Any]) -> 
 
     mhist = usage.setdefault("model_history", {})
     mday = mhist.setdefault(str(event.get("utc_day") or day), {})
-    mrow = mday.setdefault(label, {"ok": 0, "err": 0, "sum_s": 0.0})
+    mrow = mday.setdefault(label, {"ok": 0, "err": 0, "sum_s": 0.0, "ok_sum_s": 0.0})
     mrow["ok"] = int(mrow.get("ok", 0)) + ok
     mrow["err"] = int(mrow.get("err", 0)) + err
     if latency_s > 0:
         mrow["sum_s"] = round(float(mrow.get("sum_s", 0.0)) + latency_s, 3)
+    if ok > 0 and latency_s > 0:
+        mrow["ok_sum_s"] = round(float(mrow.get("ok_sum_s", 0.0)) + latency_s, 3)
 
     # Paris-day per-model totals for the dashboard history breakdown.
     p_mhist = usage.setdefault("paris_model_history", {})
@@ -949,10 +961,15 @@ def _iter_opencode_usage_rows(
             id_expr = "id" if "id" in cols else "NULL"
             type_expr = "type" if "type" in cols else "NULL"
             try:
-                msg_where = f"WHERE 1=1{time_clause}" if has_window else ""
+                if "type" in cols:
+                    msg_where = f"WHERE (type IN (?, ?) OR type IS NULL OR type = ''){time_clause}"
+                    msg_params: tuple[Any, ...] = (*_OPENCODE_MSG_TYPES, *time_params)
+                else:
+                    msg_where = f"WHERE 1=1{time_clause}" if has_window else ""
+                    msg_params = time_params
                 cur = conn.execute(
                     f"SELECT {id_expr}, {type_expr}, time_created, data FROM message {msg_where}",
-                    time_params,
+                    msg_params,
                 )
                 for msg_id, msg_type, time_created, data_raw in cur:
                     derived = _opencode_row_type(str(msg_type or ""), data_raw)
@@ -1158,7 +1175,7 @@ def opencode_recent_model_health(
             cur = agg.setdefault(str(label), {"ok": 0.0, "err": 0.0, "sum_s": 0.0})
             cur["ok"] += float(row.get("ok", 0) or 0)
             cur["err"] += float(row.get("err", 0) or 0)
-            cur["sum_s"] += float(row.get("sum_s", 0.0) or 0.0)
+            cur["sum_s"] += float(row.get("ok_sum_s") if "ok_sum_s" in row else row.get("sum_s", 0.0) or 0.0)
     out: dict[str, dict[str, Any]] = {}
     for label, cur in agg.items():
         ok = int(cur["ok"])
@@ -1372,7 +1389,9 @@ def _systemd_timers(warnings: list[str] | None = None) -> list[dict[str, Any]]:
         if timers and svc_units:
             try:
                 p2 = subprocess.run(
-                    ["systemctl", "--user", "show", "--property=Id,Result,ExecMainStatus,ActiveState,SubState"] + svc_units,
+                    ["systemctl", "--user", "show", "--property=Id,Result,ExecMainStatus,ActiveState,SubState"]
+                    + svc_units
+                    + ["free-router-onboard.path"],
                     capture_output=True, text=True, timeout=2.0, env={**os.environ, 'LC_ALL': 'C'}
                 )
                 if p2.returncode == 0:
@@ -1386,6 +1405,10 @@ def _systemd_timers(warnings: list[str] | None = None) -> list[dict[str, Any]]:
                         state = d.get('ActiveState', '')
                         status = d.get('ExecMainStatus', '')
                         failed = bool(state == 'failed' or (res not in ('', 'success')))
+                        if unit_id.endswith('.path'):
+                            if failed:
+                                timer_warnings.append(f'Path unit {unit_id} failed (result={res or state})')
+                            continue
                         for t in timers:
                             if t['unit'].removesuffix('.timer') + '.service' == unit_id:
                                 t.update({
@@ -1464,15 +1487,34 @@ def _invalidate_snapshot_cache() -> None:
 
 
 def _get_cached_app_snapshot() -> dict[str, Any]:
-    global _SNAPSHOT_CACHE
+    global _SNAPSHOT_CACHE, _SNAPSHOT_IN_FLIGHT
     mono_now = time.monotonic()
     with _SNAPSHOT_LOCK:
         if _SNAPSHOT_CACHE is not None and mono_now - _SNAPSHOT_CACHE[0] < _SNAPSHOT_CACHE_TTL_S:
-            return copy.deepcopy(_SNAPSHOT_CACHE[1])
-    snap = build_dashboard_snapshot(refresh_quota=False)
-    with _SNAPSHOT_LOCK:
-        _SNAPSHOT_CACHE = (time.monotonic(), copy.deepcopy(snap))
-    return snap
+            return _SNAPSHOT_CACHE[1]
+        if _SNAPSHOT_IN_FLIGHT is not None:
+            waiter = _SNAPSHOT_IN_FLIGHT
+        else:
+            waiter = None
+            event = threading.Event()
+            _SNAPSHOT_IN_FLIGHT = event
+    if waiter is not None:
+        waiter.wait(timeout=10.0)
+        with _SNAPSHOT_LOCK:
+            if _SNAPSHOT_CACHE is not None:
+                return _SNAPSHOT_CACHE[1]
+        return build_dashboard_snapshot(refresh_quota=False)
+    try:
+        snap = build_dashboard_snapshot(refresh_quota=False)
+        with _SNAPSHOT_LOCK:
+            _SNAPSHOT_CACHE = (time.monotonic(), snap)
+        return snap
+    finally:
+        with _SNAPSHOT_LOCK:
+            evt = _SNAPSHOT_IN_FLIGHT
+            _SNAPSHOT_IN_FLIGHT = None
+        if evt is not None:
+            evt.set()
 
 
 def build_dashboard_snapshot(*, refresh_quota: bool = False) -> dict[str, Any]:

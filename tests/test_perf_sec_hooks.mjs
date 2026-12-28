@@ -330,7 +330,7 @@ test('H4: RULE_GUARD_TELEMETRY_DISABLE=1 suppresses the telemetry file', (t) => 
 // ---------------------------------------------------------------------------
 
 test('H6: hook keeps a fresh live-PID lock file (no unlink)', (t) => {
-  const { env, tmp } = isolatedEnv(t);
+  const { env, tmp } = isolatedEnv(t, { RULE_GUARD_LOCK_WAIT_MS: '60' });
   const convId = 'rg-h6-lock';
   const sDir = stateDirFor(tmp);
   fs.mkdirSync(sDir, { recursive: true });

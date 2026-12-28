@@ -188,6 +188,27 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
+function readLockFileInfo(lockPath: string): { ino: number; mtimeMs: number; raw: string } | null {
+  try {
+    const st = statSync(lockPath)
+    const raw = readFileSync(lockPath, "utf8").trim()
+    return { ino: st.ino, mtimeMs: st.mtimeMs, raw }
+  } catch {
+    return null
+  }
+}
+
+function unlinkIfSameInode(filePath: string, expectedIno: number): boolean {
+  try {
+    const st = statSync(filePath)
+    if (st.ino !== expectedIno) return false
+    unlinkSync(filePath)
+    return true
+  } catch {
+    return false
+  }
+}
+
 function withCooldownsFileLock<T>(targetPath: string, fn: () => T): { acquired: boolean; value?: T } {
   const dir = dirname(targetPath)
   mkdirSync(dir, { recursive: true })
@@ -208,28 +229,57 @@ function withCooldownsFileLock<T>(targetPath: string, fn: () => T): { acquired: 
     } catch (err: any) {
       if (err?.code !== "EEXIST") break
       try {
-        const st = statSync(lockPath)
-        const ageMs = Date.now() - st.mtimeMs
+        const info = readLockFileInfo(lockPath)
+        if (!info) continue
+        const ageMs = Date.now() - info.mtimeMs
         let ownerDead = false
-        try {
-          const raw = readFileSync(lockPath, "utf8").trim()
-          const pid = Number.parseInt(raw.split(":")[0] || "", 10)
-          if (Number.isInteger(pid) && pid > 0 && !isPidAlive(pid)) ownerDead = true
-        } catch {
-          /* ignore transient read error */
-        }
+        const pid = Number.parseInt(info.raw.split(":")[0] || "", 10)
+        if (Number.isInteger(pid) && pid > 0 && !isPidAlive(pid)) ownerDead = true
         if (ownerDead || ageMs > OPENCODE_COOLDOWNS_LOCK_STALE_MS) {
-          const stalePath = `${lockPath}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 6)}`
+          // Serialize stale-lock reclaim across concurrent processes via O_EXCL mutex
+          // and re-verify inode + token before unlinking so we never steal a fresh lock.
+          const reclaimPath = `${lockPath}.reclaim`
+          let reclaimFd: number | null = null
           try {
-            renameSync(lockPath, stalePath)
+            reclaimFd = openSync(reclaimPath, "wx", 0o600)
+          } catch (rErr: any) {
+            if (rErr?.code === "EEXIST") {
+              try {
+                const rst = statSync(reclaimPath)
+                if (Date.now() - rst.mtimeMs > OPENCODE_COOLDOWNS_LOCK_STALE_MS) {
+                  unlinkIfSameInode(reclaimPath, rst.ino)
+                }
+              } catch {
+                /* ignore */
+              }
+            }
+          }
+          if (reclaimFd !== null) {
             try {
-              unlinkSync(stalePath)
+              closeSync(reclaimFd)
+              const info2 = readLockFileInfo(lockPath)
+              if (info2) {
+                const age2 = Date.now() - info2.mtimeMs
+                const pid2 = Number.parseInt(info2.raw.split(":")[0] || "", 10)
+                const ownerDead2 = Number.isInteger(pid2) && pid2 > 0 && !isPidAlive(pid2)
+                if (
+                  info2.ino === info.ino &&
+                  info2.raw === info.raw &&
+                  (ownerDead2 || age2 > OPENCODE_COOLDOWNS_LOCK_STALE_MS)
+                ) {
+                  unlinkIfSameInode(lockPath, info2.ino)
+                }
+              }
             } catch {
-              /* ignore cleanup race */
+              /* lock already gone or replaced */
+            } finally {
+              try {
+                unlinkSync(reclaimPath)
+              } catch {
+                /* ignore */
+              }
             }
             continue
-          } catch {
-            /* another process reclaimed it */
           }
         }
       } catch {
@@ -1036,29 +1086,38 @@ export default {
       if (cache && now - cache.checkedAt < ROUTER_STATE_CACHE_TTL_MS) {
         return { snapshot: cache, cache }
       }
-      try {
-        const mtimeMs = statSync(filePath).mtimeMs
-        if (cache && cache.mtimeMs === mtimeMs) {
-          cache.checkedAt = now
-          return { snapshot: cache, cache }
-        }
-        const parsed = JSON.parse(readFileSync(filePath, "utf8"))
-        const snapshot = snapshotFromParsed(parsed, now, mtimeMs)
-        return { snapshot, cache: snapshot }
-      } catch (err: any) {
-        if (err?.code === "ENOENT") {
-          const empty = emptyCooldownSnapshot(now)
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const mtimeMs = statSync(filePath).mtimeMs
+          if (cache && cache.mtimeMs === mtimeMs) {
+            cache.checkedAt = now
+            return { snapshot: cache, cache }
+          }
+          const parsed = JSON.parse(readFileSync(filePath, "utf8"))
+          const snapshot = snapshotFromParsed(parsed, now, mtimeMs)
+          return { snapshot, cache: snapshot }
+        } catch (err: any) {
+          if (err?.code === "ENOENT") {
+            const empty = emptyCooldownSnapshot(now)
+            return { snapshot: empty, cache: empty }
+          }
+          // Transient I/O or JSON parse error: preserve last valid snapshot and retry shortly
+          // rather than poisoning the 10s cache with an empty snapshot.
+          if (cache) {
+            const retrySoon = { ...cache, checkedAt: now - ROUTER_STATE_CACHE_TTL_MS + 1_000 }
+            return { snapshot: cache, cache: retrySoon }
+          }
+          // Cold-cache retry once after short backoff before falling back to empty cooldowns.
+          if (attempt === 0) {
+            sleepSyncMs(15)
+            continue
+          }
+          const empty = emptyCooldownSnapshot(0)
           return { snapshot: empty, cache: empty }
         }
-        // Transient I/O or JSON parse error: preserve last valid snapshot and retry shortly
-        // rather than poisoning the 10s cache with an empty snapshot.
-        if (cache) {
-          const retrySoon = { ...cache, checkedAt: now - ROUTER_STATE_CACHE_TTL_MS + 1_000 }
-          return { snapshot: cache, cache: retrySoon }
-        }
-        const empty = emptyCooldownSnapshot(0)
-        return { snapshot: empty, cache: empty }
       }
+      const empty = emptyCooldownSnapshot(0)
+      return { snapshot: empty, cache: empty }
     }
 
     function readRouterState(now: number): SharedCooldownSnapshot {
@@ -1593,12 +1652,18 @@ export default {
         return false
       }
       if (typeof ctx?.session?.get !== "function") return true
+      const sessionLookupTimeoutMs =
+        typeof (options as any)?.sessionLookupTimeoutMs === "number" && (options as any).sessionLookupTimeoutMs > 0
+          ? (options as any).sessionLookupTimeoutMs
+          : Number(process.env.SUBAGENT_GUARD_SESSION_TIMEOUT_MS) > 0
+            ? Number(process.env.SUBAGENT_GUARD_SESSION_TIMEOUT_MS)
+            : SESSION_LOOKUP_TIMEOUT_MS
       let timeoutId: ReturnType<typeof setTimeout> | undefined
       try {
         const res = await Promise.race([
           ctx.session.get({ sessionID }),
           new Promise<never>((_, reject) => {
-            timeoutId = setTimeout(() => reject(new Error("session lookup timeout")), SESSION_LOOKUP_TIMEOUT_MS)
+            timeoutId = setTimeout(() => reject(new Error("session lookup timeout")), sessionLookupTimeoutMs)
             ;(timeoutId as any)?.unref?.()
           }),
         ])

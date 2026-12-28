@@ -1471,8 +1471,17 @@ function hasExplicitLogLimit(args) {
   return false;
 }
 
+const BOUNDED_DIFF_FLAGS = new Set(['--stat', '--shortstat', '--numstat', '--name-only', '--name-status', '--summary']);
+function hasBoundedGitDiffFlag(cleanSubArgs) {
+  for (const tok of cleanSubArgs || []) {
+    if (tok === '--') break;
+    if (BOUNDED_DIFF_FLAGS.has(tok) || tok.startsWith('--stat=')) return true;
+  }
+  return false;
+}
+
 function defaultMeasureGitDiffLines(repoDir, subcmd, cleanSubArgs) {
-  if (hasUnsafeGitDiffFlag(cleanSubArgs)) {
+  if (hasUnsafeGitDiffFlag(cleanSubArgs) || hasBoundedGitDiffFlag(cleanSubArgs)) {
     return { diffLines: 0, fileCount: 0 };
   }
   try {
@@ -1495,7 +1504,7 @@ function defaultMeasureGitDiffLines(repoDir, subcmd, cleanSubArgs) {
     const stdout = execFileSync('git', gitArgs, {
       cwd: repoDir,
       encoding: 'utf8',
-      timeout: 400,
+      timeout: 150,
       maxBuffer: 256 * 1024,
       stdio: ['ignore', 'pipe', 'ignore'],
     });

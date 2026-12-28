@@ -1987,24 +1987,20 @@ class DashboardHardeningTests(unittest.TestCase):
                 snap1 = result1["structuredContent"]
                 self.assertEqual(len(build_calls), 1)
                 self.assertEqual(build_calls, [False])
-                # Mutating the miss-returned snapshot must not pollute the cache.
-                snap1["summary"]["requests_today"] = 999999
-                snap1["mutated"] = True
+                self.assertEqual(snap1["summary"]["requests_today"], 1)
 
+                # Read-only cache hits share the cached dict without redundant deepcopy.
                 result2 = dash.handle_tool_call("app_get_snapshot", {"refresh": False})
                 snap2 = result2["structuredContent"]
                 self.assertEqual(len(build_calls), 1)  # cache hit, no rebuild
+                self.assertIs(snap2, snap1)
                 self.assertEqual(snap2["summary"]["requests_today"], 1)
-                self.assertNotIn("mutated", snap2)
-                # Mutating a hit-returned snapshot must not pollute the cache either.
-                snap2["summary"]["requests_today"] = 888888
-                snap2["mutated2"] = True
 
                 result3 = dash.handle_tool_call("app_get_snapshot", {"refresh": False})
                 snap3 = result3["structuredContent"]
                 self.assertEqual(len(build_calls), 1)
+                self.assertIs(snap3, snap1)
                 self.assertEqual(snap3["summary"]["requests_today"], 1)
-                self.assertNotIn("mutated2", snap3)
 
                 # refresh=True invalidates then rebuilds with refresh_quota=True.
                 result4 = dash.handle_tool_call("app_get_snapshot", {"refresh": True})
@@ -2047,6 +2043,147 @@ class DashboardHardeningTests(unittest.TestCase):
         proc = subprocess.run(["node", "-e", js], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertEqual(json.loads(proc.stdout.strip()), [True, False])
+
+    def test_opencode_ok_sum_s_excludes_error_latency(self):
+        dash = _load_dashboard()
+        usage = dash._empty_opencode_usage()
+        dash._accumulate_opencode_event(
+            usage,
+            {
+                "ts": 1_700_000_000.0,
+                "day": "2026-12-28",
+                "utc_day": "2026-12-28",
+                "provider": "infron",
+                "label": "infron/m-test",
+                "ok": 1,
+                "err": 0,
+                "in_tok": 10,
+                "out_tok": 5,
+                "latency_s": 2.0,
+            },
+        )
+        dash._accumulate_opencode_event(
+            usage,
+            {
+                "ts": 1_700_000_010.0,
+                "day": "2026-12-28",
+                "utc_day": "2026-12-28",
+                "provider": "infron",
+                "label": "infron/m-test",
+                "ok": 0,
+                "err": 1,
+                "in_tok": 0,
+                "out_tok": 0,
+                "latency_s": 30.0,
+                "error_reason": "timeout",
+            },
+        )
+        health = dash.opencode_recent_model_health(
+            usage["model_history"], now=1_700_000_020.0, window_days=3
+        )
+        self.assertEqual(health["infron/m-test"]["ok"], 1)
+        self.assertEqual(health["infron/m-test"]["err"], 1)
+        self.assertEqual(health["infron/m-test"]["avg_s"], 2.0)
+
+    def test_opencode_cache_key_tracks_inode_and_shm(self):
+        dash = _load_dashboard()
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "opencode.db"
+            shm = Path(str(db) + "-shm")
+            db.write_bytes(b"a" * 16)
+            k1 = dash._opencode_cache_key(db)
+            shm.write_bytes(b"s" * 8)
+            k2 = dash._opencode_cache_key(db)
+            self.assertNotEqual(k1, k2)
+            # Replacing db with identical size+mtime must change inode signature
+            st = db.stat()
+            db2 = Path(tmp) / "opencode.db.new"
+            db2.write_bytes(b"b" * 16)
+            os.utime(db2, ns=(st.st_atime_ns, st.st_mtime_ns))
+            db2.replace(db)
+            k3 = dash._opencode_cache_key(db)
+            self.assertNotEqual(k2, k3)
+
+    def test_opencode_message_sql_pushes_type_filter(self):
+        dash = _load_dashboard()
+        conn = sqlite3.connect(":memory:")
+        self.addCleanup(conn.close)
+        conn.execute("CREATE TABLE message (id TEXT, type TEXT, time_created INTEGER, data TEXT)")
+        now_ms = int(time.time() * 1000)
+        conn.execute(
+            "INSERT INTO message VALUES (?, ?, ?, ?)",
+            ("m1", "user", now_ms, json.dumps({"role": "user"})),
+        )
+        conn.execute(
+            "INSERT INTO message VALUES (?, ?, ?, ?)",
+            ("m2", "assistant", now_ms, json.dumps({"role": "assistant", "providerID": "infron", "modelID": "x"})),
+        )
+        rows = dash._iter_opencode_usage_rows(conn, since_ts=time.time() - 3600)
+        self.assertEqual([r[0] for r in rows], ["m2"])
+
+    def test_snapshot_single_flight_coalesces_concurrent_misses(self):
+        import threading
+
+        dash = _load_dashboard()
+        orig_cache = dash._SNAPSHOT_CACHE
+        orig_inflight = dash._SNAPSHOT_IN_FLIGHT
+        dash._SNAPSHOT_CACHE = None
+        dash._SNAPSHOT_IN_FLIGHT = None
+        calls = 0
+        lock = threading.Lock()
+        gate = threading.Event()
+
+        def _slow_build(*_args, refresh_quota=False, **_kwargs):
+            nonlocal calls
+            with lock:
+                calls += 1
+            gate.wait(timeout=1.0)
+            return {"summary": {"requests_today": 7}}
+
+        results: list[dict] = []
+        try:
+            with mock.patch.object(dash, "build_dashboard_snapshot", side_effect=_slow_build):
+                threads = [
+                    threading.Thread(target=lambda: results.append(dash._get_cached_app_snapshot()))
+                    for _ in range(4)
+                ]
+                for t in threads:
+                    t.start()
+                time.sleep(0.05)
+                gate.set()
+                for t in threads:
+                    t.join(timeout=2.0)
+            self.assertEqual(calls, 1)
+            self.assertEqual(len(results), 4)
+            self.assertTrue(all(r is results[0] for r in results))
+        finally:
+            dash._SNAPSHOT_CACHE = orig_cache
+            dash._SNAPSHOT_IN_FLIGHT = orig_inflight
+
+    def test_systemd_timers_warns_on_failed_onboard_path_unit(self):
+        dash = _load_dashboard()
+        dash._TIMERS_CACHE = None
+        p1 = subprocess.CompletedProcess(
+            args=["systemctl"],
+            returncode=0,
+            stdout="Fri 2026-12-28 12:00:00 CET 10min left Thu 2026-12-28 11:00:00 CET 50min ago free-router-onboard.timer free-router-onboard.service\n",
+            stderr="",
+        )
+        p2 = subprocess.CompletedProcess(
+            args=["systemctl"],
+            returncode=0,
+            stdout=(
+                "Id=free-router-onboard.service\nResult=success\nExecMainStatus=0\nActiveState=inactive\nSubState=dead\n\n"
+                "Id=free-router-onboard.path\nResult=resources\nActiveState=failed\nSubState=failed\n"
+            ),
+            stderr="",
+        )
+        warnings: list[str] = []
+        with mock.patch.object(dash.subprocess, "run", side_effect=[p1, p2]) as run_mock:
+            timers = dash._systemd_timers(warnings=warnings)
+        self.assertEqual(run_mock.call_count, 2)
+        self.assertEqual(len(timers), 1)
+        self.assertTrue(any("free-router-onboard.path" in w and "failed" in w for w in warnings), warnings)
 
 
 if __name__ == "__main__":

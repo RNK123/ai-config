@@ -112,19 +112,20 @@ const CODEGRAPH_RG_MAX_WITHOUT_CALL = 1;
 const ESCAPE_TTL_MS = 3 * 60 * 1000;
 const PARALLEL_INHERIT_WINDOW_MS = 15 * 1000;
 const LOCK_STALE_MS = 5000;
-const LOCK_WAIT_MS = 600;
+const LOCK_WAIT_MS = Number.isFinite(Number(process.env.RULE_GUARD_LOCK_WAIT_MS)) && Number(process.env.RULE_GUARD_LOCK_WAIT_MS) > 0 ? Number(process.env.RULE_GUARD_LOCK_WAIT_MS) : 600;
 const CMD_FAILURE_TTL_MS = 10 * 60 * 1000;
 const CMD_FAILURE_STRIKE_LIMIT = 2;
 const CMD_FAILURE_MAX_ENTRIES = 32;
 const TELEMETRY_MAX_BYTES = 2 * 1024 * 1024;
 const TELEMETRY_MAX_BACKUPS = 3;
 const STATE_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
-const STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const STATE_TTL_MS = 24 * 60 * 60 * 1000;
+const STATE_MAX_ENTRIES = 500;
 const CONSECUTIVE_READ_TINY_LINES = 35;
 const CONSECUTIVE_READ_TINY_BYTES = 1536;
 const READ_LINE_COUNT_CAP = Math.max(MAX_UNANALYZED_SINGLE_LINES, MAX_ANALYZED_SINGLE_LINES, 500) + 1;
 const READ_LINE_COUNT_MAX_BYTES = 2 * 1024 * 1024;
-const STATE_DIR = path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
+const STATE_DIR = process.env.RULE_GUARD_STATE_DIR || path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
 
 // [workaround:forbidden-swarm-models|added:2026-12|prune:when swarm-routing policy ships in the upstream model catalog] See HARNESS_DECISIONS.md.
 const FORBIDDEN_SWARM_MODEL_RE = /\b(carbon|opus)\b|helium.*xhigh|xhigh.*helium/i;
@@ -184,6 +185,7 @@ function maybePruneStateDir(nowMs = Date.now()) {
       // best effort stamp
     }
     const entries = fs.readdirSync(STATE_DIR);
+    const liveJsonEntries = [];
     for (const name of entries) {
       if (name === '.last-prune') continue;
       const isJson = name.endsWith('.json');
@@ -207,9 +209,22 @@ function maybePruneStateDir(nowMs = Date.now()) {
         }
         if (isStaleJson || isStaleLock) {
           fs.unlinkSync(fullPath);
+        } else if (isJson) {
+          liveJsonEntries.push({ fullPath, mtimeMs: st.mtimeMs });
         }
       } catch {
         // ignore race / missing entry
+      }
+    }
+    if (liveJsonEntries.length > STATE_MAX_ENTRIES) {
+      liveJsonEntries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+      const excess = liveJsonEntries.length - STATE_MAX_ENTRIES;
+      for (let i = 0; i < excess; i += 1) {
+        try {
+          fs.unlinkSync(liveJsonEntries[i].fullPath);
+        } catch {
+          // ignore unlink errors
+        }
       }
     }
   } catch {
@@ -625,6 +640,7 @@ export function summarizeTelemetry(filePath = getTelemetryPath()) {
   const summary = {
     total: 0,
     byRule: {},
+    bySubrule: {},
     byDecision: {},
     auditOnlyDowngraded: 0,
     hardSafetyBlocks: 0,
@@ -651,6 +667,7 @@ export function summarizeTelemetry(filePath = getTelemetryPath()) {
     summary.total += 1;
     const rule = typeof ev.rule === 'string' && ev.rule ? ev.rule : 'unknown';
     summary.byRule[rule] = (summary.byRule[rule] || 0) + 1;
+    if (typeof ev.subrule === 'string' && ev.subrule) { summary.bySubrule[ev.subrule] = (summary.bySubrule[ev.subrule] || 0) + 1; }
     const decision = typeof ev.decision === 'string' && ev.decision ? ev.decision : 'unknown';
     summary.byDecision[decision] = (summary.byDecision[decision] || 0) + 1;
     if (ev.audit_only === true && ev.enforced === false) summary.auditOnlyDowngraded += 1;

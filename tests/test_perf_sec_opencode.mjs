@@ -244,6 +244,7 @@ test("O5: refusal-fallback handles >8 distinct cooldown file paths cleanly", asy
 test("O6: isPrimarySession times out and fail-closes when session.get hangs", async (t) => {
   const { ctx, toolHooks } = makeGuardCtx({
     sessionGet: () => new Promise(() => {}),
+    options: { sessionLookupTimeoutMs: 60 },
   })
   const dispose = await subagentModelGuard.setup(ctx)
   t.after(() => dispose?.())
@@ -262,7 +263,7 @@ test("O6: isPrimarySession times out and fail-closes when session.get hangs", as
   }
   const elapsedMs = Date.now() - started
   assert.equal(threw, true, "hung session.get must fail-closed")
-  assert.ok(elapsedMs >= 1900 && elapsedMs < 3500, `expected ~2000ms timeout, got ${elapsedMs}ms`)
+  assert.ok(elapsedMs >= 45 && elapsedMs < 1000, `expected ~60ms timeout, got ${elapsedMs}ms`)
 })
 
 test("O7: repeated bucketFor/execute.before calls across distinct sessions stay bounded", async (t) => {
