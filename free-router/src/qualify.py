@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -209,18 +211,44 @@ def list_opencode_go_models(timeout: int = 15) -> list[str]:
     return list_opencode_models(timeout=timeout)[1]
 
 
+def _build_isolated_opencode_env(iso_data: str, iso_state: str) -> dict[str, str]:
+    """Build an isolated env for headless `opencode run` qualification calls."""
+    try:
+        import server as ds_server
+
+        cfg = ds_server.load_config()
+        return ds_server._build_headless_opencode_env(cfg, iso_data, iso_state)
+    except Exception:
+        child_env = os.environ.copy()
+        child_env["OPENCODE_HEADLESS_WORKER"] = "1"
+        child_env["XDG_DATA_HOME"] = iso_data
+        child_env["XDG_STATE_HOME"] = iso_state
+        go_key = str(child_env.get("OPENCODE_GO_API_KEY") or "").strip()
+        if go_key and not child_env.get("OPENCODE_API_KEY"):
+            child_env["OPENCODE_API_KEY"] = go_key
+        return child_env
+
+
 def _run_opencode_prompt(model_label: str, prompt: str, timeout: int = 55) -> tuple[bool, str, float, str]:
     oc_bin = str(OPENCODE_BIN) if OPENCODE_BIN.exists() else "opencode"
     t0 = time.monotonic()
     try:
-        proc = subprocess.run(
-            [oc_bin, "run", "-m", model_label, prompt],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-            cwd="/tmp",
-        )
+        with tempfile.TemporaryDirectory(prefix="free-router-qualify-opencode-") as iso_root:
+            iso_data = os.path.join(iso_root, "data")
+            iso_state = os.path.join(iso_root, "state")
+            os.makedirs(iso_data, mode=0o700, exist_ok=True)
+            os.makedirs(iso_state, mode=0o700, exist_ok=True)
+            child_env = _build_isolated_opencode_env(iso_data, iso_state)
+            proc = subprocess.run(
+                [oc_bin, "run", "--standalone", "--archived", "-m", model_label, prompt],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+                cwd=iso_root,
+                env=child_env,
+            )
         lat = round(time.monotonic() - t0, 2)
         out = (proc.stdout or "").strip()
         err_text = (proc.stderr or "").strip()
