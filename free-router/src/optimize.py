@@ -18,6 +18,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -431,6 +432,86 @@ def _is_uncensored_label(label: str) -> bool:
     return any(tok in low for tok in UNCENSORED_TOKENS)
 
 
+_CTX_NAME_TAG_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*([KkMm])\b")
+_MEGA_1M_TOKENS = (
+    "deepseek-v4",
+    "glm-5.3",
+    "qwen4-35b",
+    "gemini-2",
+    "gemini-3",
+    "nemotron-3-ultra",
+    "nemotron-3.5-lightning",
+)
+_LIGHTWEIGHT_AGENT_RE = re.compile(
+    r"(?:^|[-_/])(?:nano|flash-lite|mini-lite)(?:$|[-_/:])",
+    re.IGNORECASE,
+)
+
+
+def _is_lightweight_agent_label(label: str) -> bool:
+    """Return True for ultra-small nano/flash-lite models better kept in fallback for autonomous agent tasks."""
+    return bool(_LIGHTWEIGHT_AGENT_RE.search(label or ""))
+
+
+def _extract_explicit_context(mdata: dict[str, Any] | None) -> int:
+    """Return explicit positive context window from opencode.json model metadata, or 0 if unset."""
+    if not isinstance(mdata, dict):
+        return 0
+    limit = mdata.get("limit")
+    if isinstance(limit, dict):
+        raw_lim = limit.get("context") or limit.get("context_length")
+        if raw_lim is not None:
+            try:
+                val = int(raw_lim)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    for field in ("contextWindow", "context_length", "context_window"):
+        raw = mdata.get(field)
+        if raw is not None:
+            try:
+                val = int(raw)
+                if val > 0:
+                    return val
+            except (TypeError, ValueError):
+                pass
+    name = str(mdata.get("name") or "")
+    if name:
+        matches = _CTX_NAME_TAG_RE.findall(name)
+        if matches:
+            num_s, unit = matches[-1]
+            try:
+                num = float(num_s)
+                if unit.lower() == "m" and 0.5 <= num <= 10.0:
+                    return int(num * 1_000_000)
+                if unit.lower() == "k" and 16.0 <= num <= 2048.0:
+                    if int(num) == 131:
+                        return 131072
+                    if int(num) == 262:
+                        return 262144
+                    return int(num * 1000)
+            except ValueError:
+                pass
+    return 0
+
+
+def _infer_model_context(pname: str, mid: str, mdata: dict[str, Any] | None = None) -> int:
+    """Resolve model context window from explicit metadata first, then safe heuristics."""
+    explicit = _extract_explicit_context(mdata)
+    if explicit > 0:
+        return explicit
+    prov = (pname or "").strip().lower()
+    if prov == "groq":
+        return 131072
+    if prov == "routeway":
+        return 62000
+    low = (mid or "").strip().lower()
+    if any(t in low for t in _MEGA_1M_TOKENS):
+        return 1000000
+    return 262144
+
+
 def _build_model_metadata(
     opencode_data: dict[str, Any],
     cordis_docs: list[dict[str, Any]],
@@ -488,13 +569,10 @@ def _build_model_metadata(
                 # still allow if not paid
                 if _is_paid_label(lbl, local_providers=local_providers):
                     continue
+            explicit_ctx = _extract_explicit_context(mdata)
             if lbl not in meta:
                 low = mid.lower()
-                ctx = 1000000 if any(t in low for t in ("deepseek-v4", "nemotron-3", "glm-5.3", "qwen4-35b")) else 262144
-                if pname == "groq":
-                    ctx = 131072
-                elif pname == "routeway":
-                    ctx = 62000
+                ctx = _infer_model_context(str(pname), str(mid), mdata)
                 meta[lbl] = {
                     "provider": pname,
                     "id": mid,
@@ -503,8 +581,11 @@ def _build_model_metadata(
                     "uncensored": _is_uncensored_label(lbl),
                     "paid": False,
                 }
-            elif is_free:
-                meta[lbl]["paid"] = False
+            else:
+                if explicit_ctx > 0:
+                    meta[lbl]["ctx"] = explicit_ctx
+                if is_free:
+                    meta[lbl]["paid"] = False
 
     # Add only configured or qualified OpenCode Zen free models (never untested/rejected ones)
     try:
@@ -635,7 +716,22 @@ def draft_primary_gate(p: dict[str, Any]) -> float:
     pub = float(p.get("pub_coding", 0.50))
     if p.get("pub_matched") and pub < 0.40:
         return min(live, 0.50 + 0.50 * pub)
-    return 0.45 * live + 0.55 * pub if p.get("pub_matched") else live
+    return 0.50 * live + 0.50 * pub
+
+
+def agent_live_score(p: dict[str, Any]) -> float:
+    base = 0.45 * float(p.get("agent", 0.0)) + 0.40 * float(p.get("coding", 0.0)) + 0.15 * float(p.get("overall", 0.0))
+    return _blend_real_regression(base, p, weight=0.22)
+
+
+def agent_primary_gate(p: dict[str, Any]) -> float:
+    live = agent_live_score(p)
+    pub_a = float(p.get("pub_agent", 0.50))
+    pub_c = float(p.get("pub_coding", 0.50))
+    pub = max(pub_a, pub_c) if p.get("pub_matched") else 0.50
+    if p.get("pub_matched") and (pub_a < 0.40 or pub_c < 0.40):
+        return min(live, 0.50 + 0.50 * min(pub_a, pub_c))
+    return 0.60 * live + 0.40 * pub
 
 
 def _select_primaries(
@@ -934,6 +1030,11 @@ def _merge_primary_go_models(
             if filtered:
                 items = filtered
 
+    if key == "OPENCODE_PRIMARY_MODELS":
+        strong = [lbl for lbl in items if not _is_lightweight_agent_label(lbl)]
+        if strong:
+            items = strong
+
     return items
 
 
@@ -1026,15 +1127,14 @@ def optimize_configs(
             except Exception:
                 continue
             lbl = f"{prov}/{mid}"
+            explicit_ctx = _extract_explicit_context(mdata)
             if lbl in meta:
+                if explicit_ctx > 0:
+                    meta[lbl]["ctx"] = explicit_ctx
                 meta[lbl]["paid"] = False
             else:
                 low = str(mid).lower()
-                ctx = 1000000 if any(t in low for t in ("deepseek-v4", "nemotron-3", "glm-5.3", "qwen4-35b")) else 262144
-                if prov == "groq":
-                    ctx = 131072
-                elif prov == "routeway":
-                    ctx = 62000
+                ctx = _infer_model_context(str(prov), str(mid), mdata)
                 meta[lbl] = {
                     "provider": prov,
                     "id": str(mid),
@@ -1086,7 +1186,7 @@ def optimize_configs(
     ask_live = lambda p: _blend_real_regression(0.45 * p["reasoning"] + 0.35 * p["overall"] + 0.20 * p["coding"], p, weight=0.15)
     draft_live = draft_live_score
     analyze_live = lambda p: _blend_real_regression(0.55 * p["analyze"] + 0.25 * p["overall"] + 0.20 * p["coding"], p, weight=0.20)
-    agent_live = lambda p: _blend_real_regression(0.45 * p["agent"] + 0.40 * p["coding"] + 0.15 * p["overall"], p, weight=0.22)
+    agent_live = agent_live_score
 
     # Hybrid ranking scores: 65% live rolling endpoint quality + 35% public benchmark strength
     # (AA + SWE + Aider + Arena text/coding/hard/webdev/agent/vision + Terminal-Bench + Bug Hunt + AI Coding Daily)
@@ -1108,6 +1208,7 @@ def optimize_configs(
         draft_ranked,
         profiles,
         draft_primary_gate,
+        min_score=0.80,
         max_count=11,
         skip_weak_public_coding=True,
     )
@@ -1121,7 +1222,15 @@ def optimize_configs(
     ] or mega_ranked
     analyze_primary = _select_primaries(analyze_primary_pool, profiles, analyze_live, max_count=11)
     mega_primary = _select_primaries(mega_primary_pool, profiles, analyze_live, max_count=6, min_count=3)
-    oc_primary = _select_primaries(oc_ranked, profiles, agent_live, max_count=6, min_count=3)
+    oc_primary = _select_primaries(
+        oc_ranked,
+        profiles,
+        agent_primary_gate,
+        min_score=0.82,
+        max_count=6,
+        min_count=3,
+        skip_weak_public_coding=True,
+    )
     oc_fallback_free = [lbl for lbl in oc_ranked if lbl not in oc_primary]
 
     desired_free: dict[str, list[str]] = {
@@ -1298,6 +1407,7 @@ def optimize_configs(
                     oc_cat,
                     dry_run=is_dry_run,
                     runtime_degraded=runtime_degraded,
+                    pub_scores=pub_scores,
                 )
             )
             side.extend(ds_symbiosis.regenerate_budget_models_skill(oc_cat, env_cfg, dry_run=is_dry_run))

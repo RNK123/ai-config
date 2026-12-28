@@ -1455,11 +1455,31 @@ function hasUnsafeGitDiffFlag(args) {
   return false;
 }
 
+function hasExplicitLogLimit(args) {
+  for (const tok of args || []) {
+    if (tok === '--') break;
+    if (
+      tok === '-n' ||
+      tok.startsWith('-n') ||
+      tok === '--max-count' ||
+      tok.startsWith('--max-count=') ||
+      /^-\d+$/.test(tok)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function defaultMeasureGitDiffLines(repoDir, subcmd, cleanSubArgs) {
   if (hasUnsafeGitDiffFlag(cleanSubArgs)) {
     return { diffLines: 0, fileCount: 0 };
   }
   try {
+    const extraLogArgs = [];
+    if (subcmd === 'log' && !hasExplicitLogLimit(cleanSubArgs)) {
+      extraLogArgs.push('--max-count=20');
+    }
     const gitArgs = [
       '--no-pager',
       '-c',
@@ -1468,7 +1488,8 @@ function defaultMeasureGitDiffLines(repoDir, subcmd, cleanSubArgs) {
       '--no-ext-diff',
       '--no-textconv',
       '--numstat',
-      ...(subcmd === 'show' ? ['--format='] : []),
+      ...(subcmd === 'show' || subcmd === 'log' ? ['--format='] : []),
+      ...extraLogArgs,
       ...cleanSubArgs,
     ];
     const stdout = execFileSync('git', gitArgs, {
@@ -1534,13 +1555,15 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
       }
 
       const subcmd = rest[idx];
-      if (subcmd !== 'diff' && subcmd !== 'show') continue;
+      if (subcmd !== 'diff' && subcmd !== 'show' && subcmd !== 'log') continue;
       const subArgs = rest.slice(idx + 1);
 
-      // Skip compact/metadata-only git diff/show invocations or unsafe flags
+      // Skip compact/metadata-only git diff/show/log invocations or unsafe flags
       let isCompact = false;
       let hasUnsafeFlag = false;
       let isStaged = false;
+      let hasPatchFlag = false;
+      let hasNoPatchFlag = false;
       let inPathspecs = false;
       const cleanSubArgs = [];
       const preDashPositionals = [];
@@ -1556,6 +1579,21 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
             hasUnsafeFlag = true;
             break;
           }
+          if (tok === '-s' || tok === '--no-patch') {
+            hasNoPatchFlag = true;
+            isCompact = true;
+            break;
+          }
+          if (
+            tok === '-p' ||
+            tok === '--patch' ||
+            tok === '-u' ||
+            tok === '--patch-with-stat' ||
+            tok === '--patch-with-raw'
+          ) {
+            hasPatchFlag = true;
+            continue;
+          }
           if (
             COMPACT_GIT_DIFF_FLAGS.has(tok) ||
             tok.startsWith('--stat=') ||
@@ -1565,6 +1603,9 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
             tok.startsWith('--format=') ||
             tok.startsWith('--pretty=')
           ) {
+            if (subcmd === 'log' && (tok === '--stat' || tok.startsWith('--stat=') || tok.startsWith('--format=') || tok.startsWith('--pretty='))) {
+              continue;
+            }
             isCompact = true;
             break;
           }
@@ -1572,9 +1613,6 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
             isStaged = true;
           }
           if (
-            tok === '-p' ||
-            tok === '--patch' ||
-            tok === '-u' ||
             tok === '-W' ||
             tok === '--function-context' ||
             tok === '--color' ||
@@ -1583,8 +1621,6 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
             tok.startsWith('-U') ||
             tok.startsWith('--unified') ||
             tok.startsWith('--word-diff') ||
-            tok === '--patch-with-stat' ||
-            tok === '--patch-with-raw' ||
             tok === '--no-ext-diff' ||
             tok === '--no-textconv'
           ) {
@@ -1597,6 +1633,7 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
         cleanSubArgs.push(tok);
       }
       if (isCompact || hasUnsafeFlag) continue;
+      if (subcmd === 'log' && (!hasPatchFlag || hasNoPatchFlag)) continue;
 
       // Skip `git show <ref>:<file>` single-blob reads (handled separately, not a commit diff)
       if (subcmd === 'show' && preDashPositionals.some((p) => p.includes(':'))) continue;
@@ -1651,6 +1688,14 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
       } else if (subcmd === 'show') {
         const rev = preDashPositionals[0] || 'HEAD';
         diffRange = rev.includes('..') ? rev : `${rev}~1..${rev}`;
+      } else if (subcmd === 'log') {
+        const rangeTok = preDashPositionals.find((p) => p.includes('..'));
+        if (rangeTok) {
+          diffRange = rangeTok;
+        } else {
+          const rev = preDashPositionals[0] || 'HEAD';
+          diffRange = `${rev}~1..${rev}`;
+        }
       }
 
       out.push({ subcmd, diffLines, fileCount, isStaged, diffRange, repoDir });

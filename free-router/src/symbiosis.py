@@ -879,6 +879,10 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
         prof = profiles.get(current) or {}
         if prof.get("runtime_degraded"):
             degraded = True
+        if prof.get("consecutive_failures", 0) >= 2:
+            degraded = True
+        if prof.get("status") in ("unhealthy", "hard_dead"):
+            degraded = True
         if not degraded:
             continue
         cand = best_candidate(allowed_models)
@@ -917,6 +921,7 @@ def generate_dynamic_routes(
     output_path=DYNAMIC_ROUTES_PATH,
     dry_run=False,
     runtime_degraded=None,
+    pub_scores=None,
 ):
     changes = []
     degraded_set = set(runtime_degraded) if runtime_degraded else set()
@@ -1025,16 +1030,57 @@ def generate_dynamic_routes(
             "turns_5h": None,
         }
 
+    pub_map = pub_scores if isinstance(pub_scores, dict) else {}
+
+    def _public_role_score(lbl, role, prof):
+        ps = pub_map.get(lbl)
+        if not isinstance(ps, dict):
+            ps = None
+        matched = bool(ps.get("matched")) if ps is not None else bool(prof.get("pub_matched"))
+        if not matched:
+            return None
+        src = ps if ps is not None else prof
+        if role in ("boss", "architect", "reviewer"):
+            raw = src.get("pub_reasoning")
+            if raw is None:
+                raw = src.get("pub_coding", src.get("pub_general"))
+        elif role in ("worker", "general"):
+            raw = src.get("pub_coding")
+            if raw is None:
+                raw = src.get("pub_agent", src.get("pub_general"))
+        elif role == "vision":
+            raw = src.get("pub_vision", src.get("pub_general"))
+        elif role == "mega":
+            raw = src.get("pub_reasoning", src.get("pub_general"))
+        else:
+            raw = src.get("pub_general")
+        try:
+            return float(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
     def _quality_score(lbl, role):
         prof = profiles.get(lbl) or {}
         if role in ("boss", "architect", "reviewer"):
-            base = float(prof.get("reasoning", prof.get("overall", 0.72)) or 0.72)
+            local_raw = prof.get("reasoning", prof.get("overall"))
         elif role in ("worker", "general"):
-            base = float(prof.get("coding", prof.get("overall", 0.72)) or 0.72)
+            local_raw = prof.get("coding", prof.get("overall"))
         elif role in ("mega",):
-            base = float(prof.get("analyze", prof.get("overall", 0.72)) or 0.72)
+            local_raw = prof.get("analyze", prof.get("overall"))
         else:
-            base = float(prof.get("overall", 0.72) or 0.72)
+            local_raw = prof.get("overall")
+        local_val = None
+        if isinstance(local_raw, (int, float)) and float(local_raw) > 0:
+            local_val = float(local_raw)
+        pub_val = _public_role_score(lbl, role, prof)
+        if local_val is not None and pub_val is not None:
+            base = round(0.60 * local_val + 0.40 * pub_val, 4)
+        elif local_val is not None:
+            base = local_val
+        elif pub_val is not None:
+            base = pub_val
+        else:
+            base = 0.72
         lat = float(prof.get("avg_latency_s", 12.0) or 12.0)
         return base, lat
 
