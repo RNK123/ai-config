@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily zero-token Antigravity local conversation disk compaction
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=15m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

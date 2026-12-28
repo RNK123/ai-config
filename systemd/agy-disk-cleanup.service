@@ -1,0 +1,12 @@
+[Unit]
+Description=Zero-token Antigravity and OpenCode local artifact disk compaction
+After=default.target
+OnFailure=ai-config-notify-failure@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agy-disk-cleanup
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=512M
+TimeoutStartSec=300

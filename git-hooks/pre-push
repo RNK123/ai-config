@@ -24,7 +24,10 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
 # verify-stack.py already invokes export-sync.py --scan-only internally.
 if [[ -f "$TOPLEVEL/scripts/verify-stack.py" && -f "$TOPLEVEL/scripts/export-sync.py" ]]; then
   echo "[pre-push] Running ai-config verification & leak scan..." >&2
-  python3 "$TOPLEVEL/scripts/verify-stack.py" </dev/null
+  if ! verify_out="$(python3 "$TOPLEVEL/scripts/verify-stack.py" </dev/null 2>&1)"; then
+    printf '%s\n' "$verify_out" >&2
+    exit 1
+  fi
 fi
 
 # Chain repo-local pre-push hook (matching post-commit/post-merge/post-checkout).

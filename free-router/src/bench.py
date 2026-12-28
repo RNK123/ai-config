@@ -945,6 +945,17 @@ def _reasoning_tokens(usage: dict[str, Any] | None) -> int:
     return 0
 
 
+def _is_dead_task(t: dict[str, Any] | None) -> bool:
+    t = t or {}
+    if not t.get("http_ok", False):
+        return True
+    if str(t.get("err") or "") == "reasoning_exhausted":
+        return True
+    if t.get("score", 0.0) == 0.0 and float(t.get("latency_s") or 0.0) >= 25.0:
+        return True
+    return False
+
+
 def bench_model(
     client: ProviderClient,
     model_id: str,
@@ -988,15 +999,7 @@ def bench_model(
             return "stopped"
         if (time.monotonic() - t_model_start) >= model_wall_budget_s:
             return "model_wall_budget"
-        bugfix_failed = (
-            not tasks.get("bugfix", {}).get("http_ok", False)
-            or (tasks.get("bugfix", {}).get("score", 0.0) == 0.0 and tasks.get("bugfix", {}).get("err"))
-        )
-        codegen_failed = (
-            not tasks.get("codegen", {}).get("http_ok", False)
-            or (tasks.get("codegen", {}).get("score", 0.0) == 0.0 and tasks.get("codegen", {}).get("err"))
-        )
-        if bugfix_failed and codegen_failed:
+        if _is_dead_task(tasks.get("bugfix", {})) and _is_dead_task(tasks.get("codegen", {})):
             return "early_abort_dead_model"
         return None
 

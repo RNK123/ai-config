@@ -1079,14 +1079,14 @@ def check_parity() -> CheckResult:
     else:
         problems.append("missing repo dir: opencode/plugins")
 
-    for tool in ("bg-build", "bench-run", "blood-browser", "ai-config-sync", "ai-config-verify", "ai-config-update-devtools"):
+    for tool in ("bg-build", "bench-run", "blood-browser", "ai-config-sync", "ai-config-verify", "ai-config-update-devtools", "agy-disk-cleanup"):
         src = REPO_DIR / "bin" / tool
         if not src.is_file():
             problems.append(f"missing repo bin: bin/{tool}")
         else:
             compare_verbatim(src, HOME / ".local/bin" / tool, exec_bit=True)
 
-    for src_dir_rel, pattern in (("free-router/systemd", "free-router-*"), ("systemd", "ai-config-*")):
+    for src_dir_rel, pattern in (("free-router/systemd", "free-router-*"), ("systemd", "ai-config-*"), ("systemd", "agy-disk-cleanup.*")):
         sdir = REPO_DIR / src_dir_rel
         if not sdir.is_dir():
             problems.append(f"missing repo dir: {src_dir_rel}")
@@ -1270,6 +1270,7 @@ def check_security_and_timers() -> CheckResult:
         "free-router-onboard.path",
         "ai-config-sync.timer",
         "ai-config-devtools-update.timer",
+        "agy-disk-cleanup.timer",
     )
     timer_note = "timers skipped (no systemd user bus)"
     systemctl = shutil.which("systemctl")

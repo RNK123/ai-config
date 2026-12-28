@@ -778,6 +778,7 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
         "ai-config-sync",
         "ai-config-verify",
         "ai-config-update-devtools",
+        "agy-disk-cleanup",
     ):
         src = HOME / ".local/bin" / tool
         if src.is_file() and not src.is_symlink():
@@ -790,6 +791,8 @@ def build_export_plan() -> dict[str, tuple[str, bool]]:
         "ai-config-devtools-update.service",
         "ai-config-devtools-update.timer",
         "ai-config-notify-failure@.service",
+        "agy-disk-cleanup.service",
+        "agy-disk-cleanup.timer",
     ):
         unit_src = systemd_dir / unit_name
         if unit_src.is_file() and not unit_src.is_symlink():
@@ -1193,6 +1196,36 @@ def _is_non_rebaseable_push_failure(res: subprocess.CompletedProcess[str]) -> bo
     return False
 
 
+def _unpushed_non_sync_commit_count() -> int:
+    """Return count of unpushed local commits whose subject does not start with 'sync:'."""
+    if not (REPO_DIR / ".git").exists():
+        return 0
+    upstream = git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False)
+    if upstream.returncode == 0 and upstream.stdout.strip():
+        ref = upstream.stdout.strip()
+    else:
+        branch_res = git("rev-parse", "--abbrev-ref", "HEAD", check=False)
+        branch = branch_res.stdout.strip() if branch_res.returncode == 0 else ""
+        if not branch or branch == "HEAD":
+            return 0
+        ref = f"origin/{branch}"
+        if git("rev-parse", "--verify", "--quiet", ref, check=False).returncode != 0:
+            return 0
+    log_res = git("log", "--format=%s", f"{ref}..HEAD", check=False)
+    if log_res.returncode != 0:
+        return 0
+    return sum(
+        1
+        for line in log_res.stdout.splitlines()
+        if line.strip() and not line.strip().startswith("sync:")
+    )
+
+
+def _format_git_output(res: subprocess.CompletedProcess) -> str:
+    parts = [p.strip() for p in (res.stdout, res.stderr) if p and p.strip()]
+    return "\n".join(parts)
+
+
 def _push_origin_head(live_secrets: set[str]) -> int:
     """Push HEAD to origin (never force-push); rebase once only on remote rejection."""
     push_res = git("push", "origin", "HEAD", check=False)
@@ -1201,7 +1234,7 @@ def _push_origin_head(live_secrets: set[str]) -> int:
     if _is_non_rebaseable_push_failure(push_res):
         print(
             f"[ERROR] git push failed (not rebasing; commit preserved locally for next sync):\n"
-            f"{push_res.stderr or push_res.stdout}",
+            f"{_format_git_output(push_res)}",
             file=sys.stderr,
         )
         return push_res.returncode
@@ -1210,7 +1243,7 @@ def _push_origin_head(live_secrets: set[str]) -> int:
     if not branch or branch == "HEAD":
         print(
             f"[ERROR] git push failed on detached HEAD; refusing automatic rebase:\n"
-            f"{push_res.stderr or push_res.stdout}",
+            f"{_format_git_output(push_res)}",
             file=sys.stderr,
         )
         return push_res.returncode
@@ -1224,7 +1257,7 @@ def _push_origin_head(live_secrets: set[str]) -> int:
             aborted_note = " (aborted rebase)"
         print(
             f"[ERROR] git pull --rebase origin {branch} failed{aborted_note}:\n"
-            f"{pull_res.stderr or pull_res.stdout}",
+            f"{_format_git_output(pull_res)}",
             file=sys.stderr,
         )
         return pull_res.returncode
@@ -1237,7 +1270,7 @@ def _push_origin_head(live_secrets: set[str]) -> int:
     push_res = git("push", "origin", "HEAD", check=False)
     if push_res.returncode != 0:
         print(
-            f"[ERROR] git push failed after rebase:\n{push_res.stderr or push_res.stdout}",
+            f"[ERROR] git push failed after rebase:\n{_format_git_output(push_res)}",
             file=sys.stderr,
         )
         return push_res.returncode
@@ -1300,7 +1333,7 @@ def _rebase_in_progress() -> bool:
     return _git_path_exists("rebase-merge") or _git_path_exists("rebase-apply")
 
 
-def _git_preflight_status(*, allow_dirty: bool = False) -> tuple[str | None, bool]:
+def _git_preflight_status(*, allow_dirty: bool = False, allow_ahead: bool = True) -> tuple[str | None, bool]:
     """Return (reason, is_error) if the repo is unsafe for automated export-sync.
 
     ``is_error=True`` marks hard git failures (e.g. broken worktree / ``git status`` error)
@@ -1328,6 +1361,14 @@ def _git_preflight_status(*, allow_dirty: bool = False) -> tuple[str | None, boo
             return (f"git status failed ({status_res.stderr.strip() or status_res.returncode})", True)
         if status_res.stdout.strip():
             return ("uncommitted changes present in repository (pass --allow-dirty to override)", False)
+    if not allow_ahead:
+        non_sync_ahead = _unpushed_non_sync_commit_count()
+        if non_sync_ahead > 0:
+            return (
+                f"{non_sync_ahead} unpushed non-sync local commit(s) ahead of upstream "
+                "(deploy via apply-config.py and push first, or pass --allow-dirty to override)",
+                False,
+            )
     return (None, False)
 
 
@@ -1406,7 +1447,10 @@ def main() -> int:
         fcntl.flock(lf, fcntl.LOCK_EX)
 
         if args.skip_if_dirty:
-            early_reason, early_is_error = _git_preflight_status(allow_dirty=args.allow_dirty)
+            early_reason, early_is_error = _git_preflight_status(
+                allow_dirty=args.allow_dirty,
+                allow_ahead=args.allow_dirty,
+            )
             if early_reason:
                 if early_is_error:
                     print(

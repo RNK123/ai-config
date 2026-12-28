@@ -1626,6 +1626,7 @@ def apply_bin(tr: Tracker) -> None:
         "ai-config-sync",
         "ai-config-verify",
         "ai-config-update-devtools",
+        "agy-disk-cleanup",
     ):
         src = src_dir / name
         if src.is_file() and not src.is_symlink():
@@ -1644,6 +1645,7 @@ def apply_systemd(tr: Tracker, *, enable: bool = False) -> None:
     sources = (
         (REPO_DIR / "free-router" / "systemd", "free-router-*"),
         (REPO_DIR / "systemd", "ai-config-*"),
+        (REPO_DIR / "systemd", "agy-disk-cleanup.*"),
     )
     for src_dir, pattern in sources:
         if not src_dir.is_dir():

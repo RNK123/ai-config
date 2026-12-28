@@ -38,7 +38,7 @@
   ],
   "compaction": {
     "auto": true,
-    "background": false,
+    "background": true,
     "buffer": "25%",
     "keep": {
       "tokens": 15000
@@ -193,35 +193,7 @@
         "baseURL": "https://api.apinex.bond/v1",
         "apiKey": "__YOUR_APINEX_API_KEY__"
       },
-      "models": {
-        "free/deepseek-v4.1-flash": {
-          "status": "deprecated"
-        },
-        "free/muse-spark-1.3": {
-          "status": "deprecated"
-        },
-        "free/glm-5.3": {
-          "status": "deprecated"
-        },
-        "free/deepseek-v4-pro-0813": {
-          "status": "deprecated"
-        },
-        "free/glm-5.3-flashx": {
-          "status": "deprecated"
-        },
-        "free/qwen-3.8-max": {
-          "status": "deprecated"
-        },
-        "free/minimax-m3.1-flash": {
-          "status": "deprecated"
-        },
-        "free/kimi-k3": {
-          "status": "deprecated"
-        },
-        "free/qwen4-35B-A3B": {
-          "status": "deprecated"
-        }
-      }
+      "models": {}
     },
     "groq": {
       "npm": "@ai-sdk/openai-compatible",
