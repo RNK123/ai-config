@@ -315,6 +315,10 @@ def load_config() -> dict:
         "DEEPSEEK_MIN_REMAINING_TIMEOUT": os.environ.get("DEEPSEEK_MIN_REMAINING_TIMEOUT", "18"),
         "DEEPSEEK_STREAM": os.environ.get("DEEPSEEK_STREAM", "1"),
     }
+    _dynamic_key_re = re.compile(r"^(?:DEEPSEEK|OPENCODE)_[A-Z0-9_]+$")
+    for env_k, env_v in os.environ.items():
+        if env_k not in cfg and _dynamic_key_re.match(env_k) and env_v:
+            cfg[env_k] = env_v
     if ENV_PATH.is_file():
         for raw_line in ENV_PATH.read_text(encoding="utf-8", errors="replace").splitlines():
             line = raw_line.strip()
@@ -323,7 +327,7 @@ def load_config() -> dict:
             key, val = line.split("=", 1)
             key = key.strip()
             val = val.strip().strip('"').strip("'")
-            if key in cfg and val:
+            if (key in cfg or _dynamic_key_re.match(key)) and val:
                 cfg[key] = val
     api_key = cfg["DEEPSEEK_API_KEY"]
     discovered = _cached_discover_local_provider_keys()
@@ -2931,16 +2935,32 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 if args.get("system"):
                     messages.append({"role": "system", "content": str(args["system"])})
                 messages.append({"role": "user", "content": str(args["prompt"])})
-            ask_effort_raw = (cfg.get("DEEPSEEK_ASK_REASONING_EFFORT", "low") or "low").strip().lower()
-            ask_effort = None if ask_effort_raw in ("", "off") else ask_effort_raw
+            if mode == "critic":
+                effort_raw = (cfg.get("DEEPSEEK_CRITIC_REASONING_EFFORT", "medium") or "medium").strip().lower()
+                if cfg.get("DEEPSEEK_CRITIC_PRIMARY") or cfg.get("DEEPSEEK_CRITIC_MODELS"):
+                    ask_primary_key = "DEEPSEEK_CRITIC_PRIMARY"
+                    ask_chain_key = "DEEPSEEK_CRITIC_MODELS"
+                elif cfg.get("DEEPSEEK_DRAFT_PRIMARY") or cfg.get("DEEPSEEK_DRAFT_MODELS"):
+                    ask_primary_key = "DEEPSEEK_DRAFT_PRIMARY"
+                    ask_chain_key = "DEEPSEEK_DRAFT_MODELS"
+                else:
+                    ask_primary_key = "DEEPSEEK_ASK_PRIMARY"
+                    ask_chain_key = "DEEPSEEK_ASK_MODELS"
+                ask_max_tokens = max(4096, int(args.get("max_tokens") or 4096))
+            else:
+                effort_raw = (cfg.get("DEEPSEEK_ASK_REASONING_EFFORT", "low") or "low").strip().lower()
+                ask_primary_key = "DEEPSEEK_ASK_PRIMARY"
+                ask_chain_key = "DEEPSEEK_ASK_MODELS"
+                ask_max_tokens = max(2048, int(args.get("max_tokens") or 4096))
+            ask_effort = None if effort_raw in ("", "off") else effort_raw
             allow_paid_ask = bool(args.get("allow_paid", False)) or (
                 str(cfg.get("DEEPSEEK_ALLOW_PAID_ASK", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
                 in ("1", "true", "yes", "on")
             )
             call_kwargs = {
-                "max_tokens": max(2048, int(args.get("max_tokens") or 4096)),
-                "chain_key": "DEEPSEEK_ASK_MODELS",
-                "primary_key": "DEEPSEEK_ASK_PRIMARY",
+                "max_tokens": ask_max_tokens,
+                "chain_key": ask_chain_key,
+                "primary_key": ask_primary_key,
                 "allow_reasoning_fallback": False,
                 "reasoning_effort": ask_effort,
                 "allow_paid": allow_paid_ask,
@@ -3000,7 +3020,14 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
             out_path = Path(args["output_path"]).expanduser()
             _validate_draft_output_path(out_path)
             context_paths = args.get("context_paths") or []
-            bundle = read_files_bundle(context_paths, max_bytes=max_bytes) if context_paths else ""
+            use_mega_draft = (
+                bool(context_paths)
+                and cfg["DEEPSEEK_BACKEND"].lower() != "opencode"
+                and total_files_bytes(context_paths) > max_bytes
+                and bool(cfg.get("DEEPSEEK_ANALYZE_MEGA_PRIMARY") or cfg.get("DEEPSEEK_ANALYZE_MEGA_MODELS"))
+            )
+            draft_bundle_cap = MAX_CONTEXT_BYTES_MEGA if use_mega_draft else max_bytes
+            bundle = read_files_bundle(context_paths, max_bytes=draft_bundle_cap) if context_paths else ""
             user_msg = args["instruction"]
             if bundle:
                 user_msg += f"\n\nReference files:\n{bundle}"
@@ -3022,16 +3049,18 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 str(cfg.get("DEEPSEEK_ALLOW_PAID_DRAFT", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
                 in ("1", "true", "yes", "on")
             )
-            raw_content, model_used = call_llm(
-                messages,
-                max_tokens=draft_max_tokens,
-                chain_key="DEEPSEEK_DRAFT_MODELS",
-                primary_key="DEEPSEEK_DRAFT_PRIMARY",
-                allow_reasoning_fallback=False,
-                reasoning_effort=draft_effort,
-                allow_paid=allow_paid_draft,
-                cfg=cfg,
-            )
+            draft_call_kwargs = {
+                "max_tokens": draft_max_tokens,
+                "chain_key": "DEEPSEEK_ANALYZE_MEGA_MODELS" if use_mega_draft else "DEEPSEEK_DRAFT_MODELS",
+                "primary_key": "DEEPSEEK_ANALYZE_MEGA_PRIMARY" if use_mega_draft else "DEEPSEEK_DRAFT_PRIMARY",
+                "allow_reasoning_fallback": False,
+                "reasoning_effort": draft_effort,
+                "allow_paid": allow_paid_draft,
+                "cfg": cfg,
+            }
+            if use_mega_draft:
+                draft_call_kwargs["per_attempt_timeout_override"] = 90
+            raw_content, model_used = call_llm(messages, **draft_call_kwargs)
             clean_content = strip_outer_code_fence(raw_content)
             _validate_draft_output_path(out_path)
             common.atomic_write_text(

@@ -146,7 +146,7 @@ const SWARM_BRIEF_FOOTER =
   '  • Analyze >180L files/logs, large command/test/diff outputs, >=2 files >120L, or 3+ consecutive file reads: `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
   '  • Draft new files >45L (tests/docs/scripts) or >75L (general), and test-file edits >45L: `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
   '  • Delegate bounded multi-file/bulk edits (>=3 files & >=100L, or >=4 files & >=80L of mechanical/refactor/test/doc work): `~/.local/bin/free-router agent -w "<dir>" -T "<spec>"` (always review `git diff` + run tests; CLI has no 3-min MCP cap)\n' +
-  '  • First-pass diff/code review (>150L diffs) & synthesis: `~/.local/bin/free-router ask --diff-range <base>..HEAD "<review prompt>"` (or `--diff` / `--staged`)\n' +
+  '  • First-pass diff/code review (>150L diffs) & synthesis: `~/.local/bin/free-router review --diff-range <base>..HEAD` (independent critic) or `~/.local/bin/free-router ask --diff-range <base>..HEAD "<review prompt>"` (or `--diff` / `--staged`)\n' +
   '- CodeGraph: run `codegraph explore "<query>"` BEFORE grep/find/read_file whenever `.codegraph/` exists.\n' +
   '- Builds/tests/benchmarks: wrap builds/tests/linters with `~/.local/bin/bg-build` (cap `-j4`/`--maxWorkers=4`; serialized via lock) and benchmarks with `~/.local/bin/bench-run`.\n' +
   '- Context cap: stay < 200K tokens (analyze first, then targeted slices <= 160L; read cap tightens to 110L at 185K); wrap up and post if nearing 170K.';
@@ -157,7 +157,7 @@ const SUBAGENT_MCP_FOOTER =
   '  • `free_analyze_files` BEFORE reading >180L files/logs, large command/test/diff outputs, >=2 files >120L, or 3+ consecutive file reads (targeted slices <=160L after).\n' +
   '  • `free_write_draft` for new files >45L (tests/docs/scripts) or >75L (general), and test-file edits >45L.\n' +
   '  • Multi-file edits (>=3 files & >=100L, or >=4 files & >=80L): sync `free_agent_task` is capped at ~160s — use `background:true` + `free_agent_status` or CLI `~/.local/bin/free-router agent` (no 3-min MCP cap) for >2 min work; review `git diff` + verify.\n' +
-  '  • Large diffs (>150L) & first-pass reviews: `~/.local/bin/free-router ask --diff "<review prompt>"` (or `--diff-range` / MCP `free_ask`).\n' +
+  '  • Large diffs (>150L) & first-pass reviews: `~/.local/bin/free-router review --diff` / MCP `free_ask(mode="critic")` (or `~/.local/bin/free-router ask --diff "<review prompt>"` / `--diff-range`).\n' +
   '- CodeGraph: call `codegraph_explore` BEFORE grep/find/read_file when `.codegraph/` exists.\n' +
   '- Builds/tests: wrap heavy builds/tests with `~/.local/bin/bg-build` (`-j4`) and benchmarks with `~/.local/bin/bench-run`.';
 
@@ -431,6 +431,7 @@ const STATE_OBJECT_KEYS = [
   'diffEscapes',
   'editAgentEscapes',
   'testEditEscapes',
+  'writeOverwriteEscapes',
   'rgEscapes',
   'researchSubagentEscapes',
   'swarmSelfSwapEscapes',
@@ -1427,7 +1428,7 @@ export function handlePostToolUse(payload, nowMs = Date.now()) {
     const sig = normalizeCommandSignature(typeof cmdVal === 'string' ? cmdVal : '');
     const sigKey = sig ? crypto.createHash('sha256').update(sig).digest('hex').slice(0, 16) : '';
     const failed = extractCommandFailure(payload, typeof cmdVal === 'string' ? cmdVal : '');
-    const targets = errorText ? extractStandaloneFreeRouterTargets(cmdVal, cwd) : [];
+    const targets = failed ? extractStandaloneFreeRouterTargets(cmdVal, cwd) : [];
     const cli = !errorText && !failed ? extractVerifiedCliToolUsage(cmdVal, cwd) : null;
     const hasCliUsage = Boolean(
       cli &&
@@ -1673,9 +1674,70 @@ export function handleWriteGuard(payload, nowMs = Date.now()) {
       { resolved, base, lineCount, append, existsNow, channel: 'write_file' },
       nowMs
     );
-    if (verdict.allowed) resetConsecutiveReads(state);
-    if (verdict.dirty || swarmDirty || verdict.allowed) saveState(convId, state);
-    return verdict.allowed ? { decision: 'allow' } : { decision: 'deny', reason: verdict.reason };
+    if (!verdict.allowed) {
+      if (verdict.dirty || swarmDirty) saveState(convId, state);
+      return { decision: 'deny', reason: verdict.reason };
+    }
+
+    const norm = resolved.replace(/\\/g, '/');
+    const isPreExisting = existsNow && !state.createdFiles?.[resolved];
+    if (
+      isPreExisting &&
+      !ALLOWLIST_BASENAMES.has(base) &&
+      !WRITE_SKIP_PATH_RE.test(norm)
+    ) {
+      state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
+      state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
+      state.writeOverwriteEscapes = pruneTimestampMap(state.writeOverwriteEscapes, nowMs, ESCAPE_TTL_MS);
+      state.recentExistingEdits = pruneTimestampMap(state.recentExistingEdits, nowMs, AGENT_EDIT_WINDOW_MS);
+      const recentAgent =
+        Number(state.lastFreeAgentAt || 0) > 0 && nowMs - Number(state.lastFreeAgentAt) <= AGENT_EDIT_WINDOW_MS;
+      const draftedThisFile = Boolean(state.draftedFiles[resolved]);
+      const failedThisFile = Boolean(state.freeRouterFailed[resolved]);
+      const threshold = DRAFTABLE_FILE_RE.test(norm) ? MAX_NEW_DRAFTABLE_LINES : MAX_NEW_GENERAL_LINES;
+
+      if (
+        !append &&
+        lineCount > threshold &&
+        hasFreeRouterInstalled() &&
+        !draftedThisFile &&
+        !failedThisFile &&
+        !recentAgent
+      ) {
+        const digest = crypto.createHash('sha1').update(content).digest('hex').slice(0, 12);
+        const escapeKey = `overwrite:${resolved}:${digest}`;
+        if (state.writeOverwriteEscapes[escapeKey]) {
+          delete state.writeOverwriteEscapes[escapeKey];
+        } else {
+          state.writeOverwriteEscapes[escapeKey] = nowMs;
+          saveState(convId, state);
+          const isSwarm = Boolean(state.isSwarmWorker);
+          const mcpCall =
+            `call_mcp_tool(ServerName="free-router", ToolName="free_write_draft", ` +
+            `Arguments={"output_path": ${JSON.stringify(resolved)}, "instruction": "<updated file spec>", "context_paths": [${JSON.stringify(resolved)}]})`;
+          const cliCall = `\`~/.local/bin/free-router draft -o ${JSON.stringify(resolved)} -i "<spec>" -c ${JSON.stringify(resolved)}\``;
+          return {
+            decision: 'deny',
+            reason:
+              `[rule-guard] Full overwrite of existing file ${base} (${lineCount} lines > ${threshold}L threshold) via write_file. ` +
+              `${isSwarm ? 'Run Tier 0 ($0 quota) CLI FIRST' : 'Call Tier 0 ($0 quota) FIRST'}: ${isSwarm ? cliCall : `${mcpCall} — or ${cliCall}`}. ` +
+              `Only if a direct full overwrite is strictly needed right now, repeat this exact write once to override.`,
+          };
+        }
+      }
+
+      if (!recentAgent && lineCount > AGENT_EDIT_MICRO_EXEMPT_LINES) {
+        const prevEntry = state.recentExistingEdits[resolved];
+        state.recentExistingEdits[resolved] = {
+          ts: nowMs,
+          changedLines: Number(prevEntry?.changedLines || 0) + lineCount,
+        };
+      }
+    }
+
+    resetConsecutiveReads(state);
+    saveState(convId, state);
+    return { decision: 'allow' };
   });
 }
 
@@ -2042,6 +2104,124 @@ export function handleSwarmGuard(payload) {
 
 export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
   const args = payload?.toolCall?.args || {};
+  const subagentsKey = Array.isArray(args.Subagents)
+    ? 'Subagents'
+    : Array.isArray(args.subagents)
+      ? 'subagents'
+      : null;
+
+  if (subagentsKey) {
+    const entries = args[subagentsKey];
+    let anyOverwrite = false;
+    const updatedEntries = [];
+    const inheritIndices = [];
+    const expensiveResearch = [];
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const item = entries[i] && typeof entries[i] === 'object' ? entries[i] : {};
+      const typeName = String(item.TypeName ?? item.typeName ?? '').toLowerCase();
+      const modelRaw = String(item.Model ?? item.model ?? '');
+      const modelNorm = modelRaw.trim().toLowerCase();
+
+      if (modelRaw && FORBIDDEN_SWARM_MODEL_RE.test(modelRaw)) {
+        return {
+          decision: 'deny',
+          reason:
+            `[rule-guard] Subagent model "${modelRaw}" violates model ladder policy (never use Carbon/Opus or Helium xHigh). ` +
+            `Use "flash_lite" (trivial recon), "flash" (browser / bounded mid-scope), or "inherit" (sequentially; never parallel).`,
+        };
+      }
+
+      const promptKey = 'Prompt' in item ? 'Prompt' : 'prompt' in item ? 'prompt' : 'Prompt';
+      const promptVal = typeof item[promptKey] === 'string' ? item[promptKey] : '';
+      const shouldInjectMcpFooter =
+        typeName !== 'browser' &&
+        typeName !== 'image-generator' &&
+        typeName !== 'research' &&
+        promptVal.trim().length > 0 &&
+        !/free_analyze_files|free-router/i.test(promptVal);
+
+      if (shouldInjectMcpFooter) {
+        anyOverwrite = true;
+        updatedEntries.push({ ...item, [promptKey]: `${promptVal.trimEnd()}${SUBAGENT_MCP_FOOTER}` });
+      } else {
+        updatedEntries.push(item);
+      }
+
+      const isExpensiveResearchModel =
+        !modelNorm || modelNorm === 'inherit' || modelNorm === 'pro' || NEON_MODEL_RE.test(modelNorm);
+      const isWebOnlyResearch = /\b(?:search_web|web search|online docs|documentation url)\b|https?:\/\//i.test(promptVal);
+      if (typeName === 'research' && isExpensiveResearchModel && !isWebOnlyResearch && hasFreeRouterInstalled()) {
+        expensiveResearch.push({ modelNorm, promptVal });
+      }
+
+      const isInherit = !modelNorm || modelNorm === 'inherit';
+      if (isInherit && typeName !== 'browser' && typeName !== 'image-generator') {
+        inheritIndices.push(i);
+      }
+    }
+
+    if (inheritIndices.length >= 2) {
+      return {
+        decision: 'deny',
+        reason:
+          '[rule-guard] Blocked parallel `invoke_subagent` with Model="inherit" (GEMINI.md: "never parallel inherit"). ' +
+          'Use Model="flash" / "flash_lite" for bounded parallel recon, or run inherit subagents sequentially.',
+      };
+    }
+
+    const convId = payload?.conversationId || 'default';
+    if (expensiveResearch.length > 0) {
+      const researchDecision = withSessionLock(convId, () => {
+        const state = loadState(convId);
+        state.researchSubagentEscapes = pruneTimestampMap(state.researchSubagentEscapes, nowMs, ESCAPE_TTL_MS);
+        const batchSig = expensiveResearch.map((r) => `${r.modelNorm}:${r.promptVal.trim()}`).join('|');
+        const digest = crypto.createHash('sha1').update(batchSig).digest('hex').slice(0, 12);
+        if (state.researchSubagentEscapes[digest]) {
+          delete state.researchSubagentEscapes[digest];
+          saveState(convId, state);
+          return null;
+        }
+        state.researchSubagentEscapes[digest] = nowMs;
+        saveState(convId, state);
+        return {
+          decision: 'deny',
+          reason:
+            '[rule-guard] `invoke_subagent(TypeName="research")` runs in an offline sandbox without `free-router` access and burns 100% AGY quota on an expensive model. ' +
+            'For local codebase exploration, prefer `codegraph_explore` + `free_analyze_files` ($0 quota) directly, or pass `Model="flash_lite"` / `"flash"` if you need a separate research thread. ' +
+            'Only if an isolated high-tier research subagent is truly needed, repeat this exact call once to override.',
+        };
+      });
+      if (researchDecision) return researchDecision;
+    }
+
+    const allowBatch = () =>
+      anyOverwrite ? { decision: 'allow', overwrite: { [subagentsKey]: updatedEntries } } : { decision: 'allow' };
+
+    if (inheritIndices.length === 1) {
+      return withSessionLock(convId, () => {
+        const state = loadState(convId);
+        const recent = Array.isArray(state.recentInheritSubagents)
+          ? state.recentInheritSubagents.filter((ts) => nowMs - Number(ts) <= PARALLEL_INHERIT_WINDOW_MS)
+          : [];
+        if (recent.length >= 1) {
+          return {
+            decision: 'deny',
+            reason:
+              '[rule-guard] Blocked parallel `invoke_subagent` with Model="inherit" (GEMINI.md: "never parallel inherit"). ' +
+              'Use Model="flash" / "flash_lite" for bounded parallel recon, or run inherit subagents sequentially.',
+          };
+        }
+        recent.push(nowMs);
+        state.recentInheritSubagents = recent;
+        saveState(convId, state);
+        return allowBatch();
+      });
+    }
+
+    return allowBatch();
+  }
+
   const typeName = String(args.TypeName ?? args.typeName ?? '').toLowerCase();
   const modelRaw = String(args.Model ?? args.model ?? '');
   const modelNorm = modelRaw.trim().toLowerCase();

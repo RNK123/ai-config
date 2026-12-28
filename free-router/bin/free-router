@@ -290,16 +290,10 @@ def cmd_review(ns: argparse.Namespace) -> None:
         sys.exit(1)
 
     instruction = getattr(ns, "instruction", None)
-    header = (
-        "Perform an independent adversarial review of the following change(s).\n"
-        "List concrete defects (with locations), then give an overall verdict."
-    )
     body = "\n\n".join(sections)
-    prompt = f"{header}\n\n{body}"
-    if instruction:
-        prompt = f"{instruction}\n\n{prompt}"
+    prompt = f"{instruction}\n\n{body}" if instruction else body
 
-    args = {"prompt": prompt, "system": REVIEW_SYSTEM_PROMPT, "max_tokens": ns.max_tokens, "mode": "critic"}
+    args = {"prompt": prompt, "max_tokens": ns.max_tokens, "mode": "critic"}
     exclude_model = getattr(ns, "exclude_model", None)
     if exclude_model:
         args["exclude_model"] = exclude_model

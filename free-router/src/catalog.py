@@ -1116,14 +1116,14 @@ def _sync_free_configs(
                     pr = common.extract_raw_pricing_per_mtok(raw)
                     if pr is not None:
                         entry["cost"] = {"input": round(pr[0], 4), "output": round(pr[1], 4)}
-                    if meta.get("ctx", 0) > 0:
-                        entry["limit"] = {"context": meta["ctx"], "output": meta["max_out"]}
                 elif common.is_custom_free_provider(pname, oc_pdata):
                     pr = common.extract_raw_pricing_per_mtok(raw)
                     if common.is_raw_entry_zero_price(raw) or pr is None:
                         entry["cost"] = {"input": 0, "output": 0}
                     else:
                         entry["cost"] = {"input": round(pr[0], 4), "output": round(pr[1], 4)}
+                if meta.get("ctx", 0) > 0:
+                    entry["limit"] = {"context": meta["ctx"], "output": meta["max_out"]}
                 oc_models[mid] = entry
         existing_cp = {str(x.get("id") or "") for x in (c_providers.get(pname, {}).get("models") or [])}
         if mid not in existing_cp and pname in c_providers:
@@ -1209,15 +1209,18 @@ def _sync_free_configs(
                 subagent_entry["config"]["allowedModels"] = purged_allowed
             allowed_models = purged_allowed
 
-    # 4) Keep cordis.patch.yml allowedModels in 100% parity
-    if subagent_entry is not None and (retired_labels or added_http_labels):
+    # 4) Keep cordis.patch.yml allowedModels in 100% parity (only providers present in llm-pi-ai)
+    if subagent_entry is not None and (retired_labels or added_http_labels or c_providers):
         new_allowed = [
             row for row in allowed_models
             if f"{row.get('provider')}/{row.get('model')}" not in retired_labels
+            and (not c_providers or str(row.get("provider") or "") in c_providers)
         ]
         existing_pairs = {(row.get("provider"), row.get("model")) for row in new_allowed}
         for lbl in added_http_labels:
             p, m = lbl.split("/", 1)
+            if c_providers and p not in c_providers:
+                continue
             oc_p = oc_providers.get(p) if isinstance(oc_providers.get(p), dict) else None
             oc_m = (oc_p.get("models") or {}).get(m) if isinstance(oc_p, dict) else None
             if _is_allowed_subagent_pair(
@@ -1228,8 +1231,11 @@ def _sync_free_configs(
             ) and (p, m) not in existing_pairs:
                 new_allowed.append({"provider": p, "model": m})
                 existing_pairs.add((p, m))
-        if not dry_run:
-            subagent_entry["config"]["allowedModels"] = new_allowed
+        if new_allowed != list(allowed_models):
+            if not any("cordis.patch.yml" in c for c in changes):
+                changes.append("SYNC cordis.patch.yml allowedModels parity with llm-pi-ai providers")
+            if not dry_run:
+                subagent_entry["config"]["allowedModels"] = new_allowed
 
     # 5) Auto-heal retired dsh default, opencode.json model, and opencode.json agents.*
     infron_live_free_ids = sorted(
