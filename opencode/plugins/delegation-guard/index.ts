@@ -184,12 +184,12 @@ function tokenizeSimpleCommand(segment: string): string[] {
 const WRAPPER_VALUE_FLAGS: Record<string, Set<string>> = {
   sudo: new Set(["-u", "-g", "-C", "-D", "-R", "-T", "-h", "-p", "-r", "-t", "-U", "--user", "--group", "--close-from", "--chdir", "--chroot", "--command-timeout", "--host", "--prompt", "--role", "--type", "--other-user"]),
   doas: new Set(["-u", "-C"]),
-  env: new Set(["-u", "-C", "-S", "--unset", "--chdir", "--split-string"]),
+  env: new Set(["-u", "-C", "--unset", "--chdir"]),
   nice: new Set(["-n", "--adjustment"]),
   ionice: new Set(["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"]),
   stdbuf: new Set(["-i", "-o", "-e", "--input", "--output", "--error"]),
   exec: new Set(["-a"]),
-  time: new Set(["-f", "-o", "--format", "--output"]),
+  time: new Set(["-f", "--format"]),
   timeout: new Set(["-s", "-k", "--signal", "--kill-after"]),
 }
 
@@ -210,6 +210,21 @@ const WRAPPER_BINS = new Set([
   "timeout",
 ])
 
+function isCommandQuery(tokens: string[]): boolean {
+  if (tokens.length === 0) return false
+  const bin = tokens[0].split("/").pop() || tokens[0]
+  if (bin !== "command") return false
+  for (let i = 1; i < tokens.length; i++) {
+    const tok = tokens[i]
+    if (tok === "--") return false
+    if (!tok.startsWith("-") || tok === "-") return false
+    if (tok.startsWith("--")) continue
+    const flags = tok.slice(1)
+    if (flags.includes("v") || flags.includes("V")) return true
+  }
+  return false
+}
+
 function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
   let i = 0
   while (i < tokens.length) {
@@ -219,9 +234,13 @@ function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
     }
     const bin = tokens[i].split("/").pop() || tokens[i]
     if (!WRAPPER_BINS.has(bin)) break
+    const startIdx = i
     i++
     const valueFlags = WRAPPER_VALUE_FLAGS[bin]
     if (bin === "command") {
+      // `command -v foo` / `command -V foo` (incl. combined short flags like -pv/-pV) is a
+      // query, not a wrapper: never unwrap it so read-only classification stays honest.
+      if (isCommandQuery(tokens.slice(startIdx))) return tokens.slice(startIdx)
       while (i < tokens.length) {
         const tok = tokens[i]
         if (tok === "--") {
@@ -247,6 +266,24 @@ function stripLeadingEnvAndWrappers(tokens: string[]): string[] {
         break
       }
       if (!tok.startsWith("-") || tok === "-") break
+      if (
+        bin === "env" &&
+        (tok === "-S" ||
+          tok === "--split-string" ||
+          tok.startsWith("--split-string=") ||
+          (tok.startsWith("-S") && tok.length > 2))
+      ) {
+        return tokens.slice(startIdx)
+      }
+      if (
+        bin === "time" &&
+        (tok === "-o" ||
+          tok === "--output" ||
+          tok.startsWith("--output=") ||
+          (tok.startsWith("-o") && tok.length > 2))
+      ) {
+        return tokens.slice(startIdx)
+      }
       i++
       if (valueFlags && valueFlags.has(tok) && !tok.includes("=") && i < tokens.length) {
         i++
@@ -665,7 +702,15 @@ export function isReadOnlyShellCommand(cmd: string): boolean {
     const tokens = stripLeadingEnvAndWrappers(tokenizeSimpleCommand(seg))
     if (tokens.length === 0) continue
     const bin = tokens[0].split("/").pop() || tokens[0]
+    if (bin === "env") {
+      const hasSplit = tokens
+        .slice(1)
+        .some((t) => t === "-S" || t === "--split-string" || t.startsWith("--split-string=") || (t.startsWith("-S") && t.length > 2))
+      if (hasSplit) return false
+      continue
+    }
     if (READONLY_SHELL_BINS.has(bin)) continue
+    if (bin === "command" && isCommandQuery(tokens)) continue
     if (bin === "git") {
       const sub = tokens.slice(1).find((t) => !t.startsWith("-"))
       if (sub && READONLY_GIT_SUBCMDS.has(sub)) continue

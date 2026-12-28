@@ -219,7 +219,7 @@ test('large git diff / git show steered to free-router ask while compact/small/f
     'git diff --name-only',
     'git diff --shortstat',
     'git diff --numstat',
-    'git show --stat HEAD',
+    'git show -s --stat HEAD',
     'git show --no-patch HEAD',
     'git show HEAD:small.txt',
     'git diff | wc -l',

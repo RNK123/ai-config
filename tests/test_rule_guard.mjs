@@ -365,7 +365,8 @@ test('swarm/subagent model blocks', () => {
 // 6. Phase 2 regression tests
 function stateFileForTest(cid) {
   const safe = crypto.createHash('sha256').update(String(cid || 'default')).digest('hex').slice(0, 32);
-  return path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`, `${safe}.json`);
+  const stateDir = process.env.RULE_GUARD_STATE_DIR || path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
+  return path.join(stateDir, `${safe}.json`);
 }
 
 test('stale lock takeover succeeds; contended live lock fails closed without mutating state', () => {
@@ -1648,13 +1649,15 @@ test('STATE_DIR TTL pruning unlinks stale *.json (>7d) and orphaned *.lock (>LOC
   fs.writeFileSync(probe, 'export const ok = true;\n');
   const hookPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../antigravity/hooks/rule-guard.mjs');
   try {
+    const childEnv = { ...process.env, TMPDIR: isoTmp, RULE_GUARD_TELEMETRY_DISABLE: '1' };
+    delete childEnv.RULE_GUARD_STATE_DIR;
     const r = spawnSync(process.execPath, [hookPath, 'PreToolUse'], {
       input: JSON.stringify({
         conversationId: 'prune-test-conv',
         cwd: tmpDir,
         toolCall: { name: 'read_file', args: { Path: probe } },
       }),
-      env: { ...process.env, TMPDIR: isoTmp, RULE_GUARD_TELEMETRY_DISABLE: '1' },
+      env: childEnv,
       encoding: 'utf8',
     });
     assert.equal(r.status, 0);

@@ -43,7 +43,9 @@ function isolatedEnv(t, extra = {}) {
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'rg-regress-tmp-'));
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
-  return { env: { ...process.env, HOME: home, TMPDIR: tmp, RULE_GUARD_TELEMETRY_DISABLE: '1', ...extra }, tmp, home };
+  const env = { ...process.env, HOME: home, TMPDIR: tmp, RULE_GUARD_TELEMETRY_DISABLE: '1', ...extra };
+  if (!('RULE_GUARD_STATE_DIR' in extra)) delete env.RULE_GUARD_STATE_DIR;
+  return { env, tmp, home };
 }
 
 function runHook(mode, payload, env) {

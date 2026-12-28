@@ -1171,7 +1171,7 @@ def _is_non_rebaseable_push_failure(res: subprocess.CompletedProcess[str]) -> bo
         )
     ):
         return True
-    if any(
+    is_remote_reject = any(
         marker in combined
         for marker in (
             "non-fast-forward",
@@ -1179,7 +1179,10 @@ def _is_non_rebaseable_push_failure(res: subprocess.CompletedProcess[str]) -> bo
             "[rejected]",
             "updates were rejected",
         )
-    ):
+    )
+    if "[pre-push]" in combined and not is_remote_reject:
+        return True
+    if is_remote_reject:
         return False
     return False
 

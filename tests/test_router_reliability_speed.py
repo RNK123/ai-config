@@ -362,9 +362,9 @@ class TestReliabilityFixes(IsolatedHomeTestCase):
         def fake_bench_model(client, mid, quick=False, include_real_tasks=False):
             calls["n"] += 1
             if calls["n"] == 1:
-                os.kill(os.getpid(), signal.SIGTERM)
                 return dict(result_template, label=f"{client.name}/{mid}")
-            return dict(result_template, label=f"{client.name}/{mid}", overall=0.1)
+            os.kill(os.getpid(), signal.SIGTERM)
+            raise RuntimeError("sigterm-simulation")
 
         class FakeClient:
             def __init__(self, name):
@@ -389,6 +389,35 @@ class TestReliabilityFixes(IsolatedHomeTestCase):
         self.assertEqual(data["count"], 1)
         self.assertEqual(len(data["results"]), 1)
         self.assertEqual(data["results"][0]["label"], "provider-a/model-1")
+
+    def test_opencode_cooldowns_wlock_reclaim_verifies_inode_and_token(self):
+        """Stale lock reclaim uses .reclaim O_EXCL mutex and refuses to steal a live replacement lock."""
+        state_path = self.home / ".config/opencode/opencode-cooldowns.json"
+        lock_path = router._opencode_cooldowns_lock_path(state_path)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        # Seed a dead-PID lock so the reclaim branch triggers.
+        lock_path.write_text("99999999:1:dead\n", encoding="utf-8")
+
+        live_token = f"{os.getpid()}:{time.time_ns()}:live"
+        orig_open = os.open
+
+        def race_open(path, flags, mode=0o777, *args, **kwargs):
+            fd = orig_open(path, flags, mode, *args, **kwargs)
+            # Right when the reclaim mutex is acquired, simulate Node replacing the stale lock with a live lock.
+            if str(path).endswith(".reclaim"):
+                tmp_live = lock_path.with_name(f"{lock_path.name}.live.{os.getpid()}")
+                tmp_live.write_text(f"{live_token}\n", encoding="utf-8")
+                os.replace(tmp_live, lock_path)
+            return fd
+
+        with mock.patch.object(router.os, "open", side_effect=race_open):
+            with router._opencode_cooldowns_wlock(state_path, timeout_s=0.05, stale_s=10.0) as acquired:
+                self.assertFalse(acquired)
+
+        # Live replacement lock MUST remain untouched and .reclaim mutex MUST be cleaned up.
+        self.assertTrue(lock_path.exists())
+        self.assertEqual(lock_path.read_text(encoding="utf-8").strip(), live_token)
+        self.assertFalse(lock_path.with_name(f"{lock_path.name}.reclaim").exists())
 
 
 if __name__ == "__main__":

@@ -1472,16 +1472,43 @@ function hasExplicitLogLimit(args) {
 }
 
 const BOUNDED_DIFF_FLAGS = new Set(['--stat', '--shortstat', '--numstat', '--name-only', '--name-status', '--summary']);
-function hasBoundedGitDiffFlag(cleanSubArgs) {
+function isPatchEmittingFlag(tok) {
+  if (typeof tok !== 'string') return false;
+  return (
+    tok === '-p' ||
+    tok === '--patch' ||
+    tok === '-u' ||
+    tok === '--patch-with-stat' ||
+    tok === '--patch-with-raw' ||
+    tok.startsWith('-U') ||
+    tok.startsWith('--unified')
+  );
+}
+
+function hasBoundedGitDiffFlag(cleanSubArgs, subcmd = '') {
+  // Scan every token before `--` (no early return) so a later `-p`/`-U`/`--unified` can
+  // override an earlier `--stat`, and a later `-s`/`--no-patch` can override an earlier patch flag.
+  let hasBounded = false;
+  let hasPatch = false;
+  let hasNoPatch = false;
   for (const tok of cleanSubArgs || []) {
     if (tok === '--') break;
-    if (BOUNDED_DIFF_FLAGS.has(tok) || tok.startsWith('--stat=')) return true;
+    if (isPatchEmittingFlag(tok)) {
+      hasPatch = true;
+      continue;
+    }
+    if (tok === '-s' || tok === '--no-patch') {
+      hasNoPatch = true;
+      continue;
+    }
+    if (BOUNDED_DIFF_FLAGS.has(tok) || tok.startsWith('--stat=')) hasBounded = true;
   }
-  return false;
+  if (subcmd === 'show') return hasNoPatch && !hasPatch;
+  return hasNoPatch || (hasBounded && !hasPatch);
 }
 
 function defaultMeasureGitDiffLines(repoDir, subcmd, cleanSubArgs) {
-  if (hasUnsafeGitDiffFlag(cleanSubArgs) || hasBoundedGitDiffFlag(cleanSubArgs)) {
+  if (hasUnsafeGitDiffFlag(cleanSubArgs) || hasBoundedGitDiffFlag(cleanSubArgs, subcmd)) {
     return { diffLines: 0, fileCount: 0 };
   }
   try {
@@ -1601,6 +1628,7 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
             tok === '--patch-with-raw'
           ) {
             hasPatchFlag = true;
+            hasNoPatchFlag = false;
             continue;
           }
           if (
@@ -1615,8 +1643,23 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
             if (subcmd === 'log' && (tok === '--stat' || tok.startsWith('--stat=') || tok.startsWith('--format=') || tok.startsWith('--pretty='))) {
               continue;
             }
+            if (
+              subcmd === 'show' &&
+              (tok === '--stat' ||
+                tok.startsWith('--stat=') ||
+                tok === '--numstat' ||
+                tok === '--shortstat' ||
+                tok === '--name-only' ||
+                tok === '--name-status' ||
+                tok === '--summary' ||
+                tok.startsWith('--format=') ||
+                tok.startsWith('--pretty='))
+            ) {
+              continue;
+            }
+            // Never break early: a later `-p`/`--patch`/`-u`/`-U`/`--unified` may re-enable patches.
             isCompact = true;
-            break;
+            continue;
           }
           if (tok === '--staged' || tok === '--cached') {
             isStaged = true;
@@ -1633,6 +1676,10 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
             tok === '--no-ext-diff' ||
             tok === '--no-textconv'
           ) {
+            if (tok.startsWith('-U') || tok.startsWith('--unified')) {
+              hasPatchFlag = true;
+              hasNoPatchFlag = false;
+            }
             continue;
           }
           if (!tok.startsWith('-')) {
@@ -1641,7 +1688,9 @@ export function inspectShellLargeDiffBypass(cmdLine, cwd = process.cwd(), opts =
         }
         cleanSubArgs.push(tok);
       }
-      if (isCompact || hasUnsafeFlag) continue;
+      if (hasUnsafeFlag) continue;
+      if (hasNoPatchFlag && !hasPatchFlag) continue;
+      if (isCompact && !hasPatchFlag && subcmd !== 'show') continue;
       if (subcmd === 'log' && (!hasPatchFlag || hasNoPatchFlag)) continue;
 
       // Skip `git show <ref>:<file>` single-blob reads (handled separately, not a commit diff)

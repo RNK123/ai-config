@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import { detectUnboundedRootScan } from '../opencode/plugins/delegation-guard/index.ts'
+import { detectUnboundedRootScan, isReadOnlyShellCommand } from '../opencode/plugins/delegation-guard/index.ts'
 
 const ROOT = path.resolve(import.meta.dirname ?? path.dirname(new URL(import.meta.url).pathname), '..')
 const HOOKS = path.join(ROOT, 'antigravity', 'hooks')
@@ -124,4 +124,32 @@ test('subagent-model-guard: O_EXCL reclaim mutex + inode/token recheck + cold-ca
   assert.match(src, /cold|cache|ENOENT|retry/i)
   assert.match(src, /sleepSyncMs/)
   assert.match(src, /backoff/i)
+})
+
+test('delegation-guard: env -S, time -o, and command -v/-V handling', () => {
+  assert.equal(isReadOnlyShellCommand('env -S "rm -rf /tmp/x"'), false)
+  assert.equal(isReadOnlyShellCommand('env --split-string="rm -rf /tmp/x"'), false)
+  assert.equal(isReadOnlyShellCommand('env -S "grep -r foo /"'), false)
+  assert.equal(isReadOnlyShellCommand('time -o /tmp/out ls'), false)
+  assert.equal(isReadOnlyShellCommand('time --output=/tmp/out ls'), false)
+  assert.equal(isReadOnlyShellCommand('command -v python3'), true)
+  assert.equal(isReadOnlyShellCommand('command -V rm'), true)
+  assert.equal(detectUnboundedRootScan('command -v grep -r foo /'), null)
+  assert.equal(detectUnboundedRootScan('command -V grep -r foo /'), null)
+})
+
+test('rule-guard-shell: patch flags and git show --stat are not treated as bounded/compact', async () => {
+  const { inspectShellLargeDiffBypass } = await import(pathToFileURL(path.join(HOOKS, 'rule-guard-shell.mjs')).href)
+  const bigSpy = { measureGitDiffLines: () => ({ diffLines: 400, fileCount: 3 }) }
+  assert.equal(inspectShellLargeDiffBypass('git diff --stat -p', process.cwd(), bigSpy).length, 1)
+  assert.equal(inspectShellLargeDiffBypass('git diff --numstat --patch', process.cwd(), bigSpy).length, 1)
+  assert.equal(inspectShellLargeDiffBypass('git show --stat HEAD', process.cwd(), bigSpy).length, 1)
+  assert.equal(inspectShellLargeDiffBypass('git show --name-only HEAD', process.cwd(), bigSpy).length, 1)
+  const neverSpy = {
+    measureGitDiffLines: () => {
+      throw new Error('measureGitDiffLines must not be called for git show -s / --no-patch')
+    },
+  }
+  assert.deepEqual(inspectShellLargeDiffBypass('git show -s --stat HEAD', process.cwd(), neverSpy), [])
+  assert.deepEqual(inspectShellLargeDiffBypass('git show --no-patch HEAD', process.cwd(), neverSpy), [])
 })

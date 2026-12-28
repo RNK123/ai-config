@@ -803,19 +803,25 @@ def rollback_tool(name: str, state: dict[str, Any] | None = None) -> dict[str, A
                     os.replace(curr_tmp, opt_mold)
                     moved_cur = False
                 raise
-            # After os.replace(prev, opt_mold), verify both opt_mold/bin/mold and opt_mold/bin/ld.mold exist.
+            # After os.replace(prev, opt_mold), verify restored dir and swap symlinks atomically.
+            # On any error after prev -> opt_mold succeeds, move opt_mold back to prev FIRST so
+            # os.replace(curr_tmp, opt_mold) never fails with ENOTEMPTY and loses curr_tmp.
             try:
                 if not (opt_mold / "bin" / "mold").exists() or not (opt_mold / "bin" / "ld.mold").exists():
                     raise FileNotFoundError(f"restored mold missing bin/mold or bin/ld.mold at {opt_mold}")
+                # Atomically os.replace staged temp symlinks into bin_dir/link_name BEFORE moving curr_tmp -> prev.
+                for tmp_link, link_name in zip(staged_links, ("mold", "ld.mold")):
+                    os.replace(tmp_link, bin_dir / link_name)
+                staged_links.clear()
             except Exception:
-                if moved_cur and curr_tmp.exists():
-                    os.replace(curr_tmp, opt_mold)
-                    moved_cur = False
+                try:
+                    if opt_mold.exists() or opt_mold.is_symlink():
+                        os.replace(opt_mold, prev)
+                finally:
+                    if moved_cur and curr_tmp.exists():
+                        os.replace(curr_tmp, opt_mold)
+                        moved_cur = False
                 raise
-            # Atomically os.replace staged temp symlinks into bin_dir/link_name BEFORE moving curr_tmp -> prev.
-            for tmp_link, link_name in zip(staged_links, ("mold", "ld.mold")):
-                os.replace(tmp_link, bin_dir / link_name)
-            staged_links.clear()
             # Symmetric swap: preserve previous active dir as mold.prev so repeated rollbacks stay idempotent.
             if moved_cur and curr_tmp.exists():
                 os.replace(curr_tmp, prev)

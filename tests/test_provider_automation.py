@@ -346,6 +346,9 @@ class TestCatalogAndQualificationAutomation(unittest.TestCase):
         with (
             mock.patch.object(qualify, "load_candidate_cache", return_value={}),
             mock.patch.object(qualify, "save_candidate_cache"),
+            mock.patch("opencode_catalog.get_go_models", return_value={}),
+            mock.patch("benchmarks.refresh_public_benchmarks", return_value={}),
+            mock.patch("benchmarks.lookup_public_scores", return_value={}),
             mock.patch.object(
                 qualify,
                 "qualify_http_candidate",
@@ -387,6 +390,9 @@ class TestCatalogAndQualificationAutomation(unittest.TestCase):
         with (
             mock.patch.object(qualify, "load_candidate_cache", return_value={}),
             mock.patch.object(qualify, "save_candidate_cache"),
+            mock.patch("opencode_catalog.get_go_models", return_value={}),
+            mock.patch("benchmarks.refresh_public_benchmarks", return_value={}),
+            mock.patch("benchmarks.lookup_public_scores", return_value={}),
             mock.patch.object(qualify, "qualify_http_candidate", side_effect=_fake_q) as mock_q,
             mock.patch.object(qualify, "qualify_opencode_candidate", side_effect=AssertionError("no opencode")),
         ):
@@ -1289,7 +1295,7 @@ class TestDashboardCreditPoolSnapshot(unittest.TestCase):
             "anthropic/claude-haiku-5.5-batch": {"type": "language", "tags": ["tool-use"], "pricing": {"input": 0.4, "output": 2.0}},
             "openai/gpt-5.4-nano": {"type": "language", "tags": ["tool-use"], "pricing": {"input": 0.2, "output": 1.25}, "context_window": 400000},
         }
-        picked = pricing.select_credit_pool_candidates("vercel", raw_cat, max_candidates=5)
+        picked = pricing.select_credit_pool_candidates("vercel", raw_cat, max_candidates=5, public_cache={})
         self.assertEqual([c["label"] for c in picked], ["vercel/openai/gpt-5.4-nano"])
         lines = quota.format_quota_lines({
             "headers": {"tokenlab": {"remaining_requests": 29, "limit_requests": 30, "budget_remaining_usd": 1.5, "budget_limit_usd": 5.0, "updated_at": 1_800_000_000.0}},

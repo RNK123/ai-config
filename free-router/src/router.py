@@ -642,6 +642,17 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _unlink_if_same_inode(path: Path, expected_ino: int) -> None:
+    """Unlink `path` only when it still resolves to `expected_ino` (TOCTOU-safe reclaim)."""
+    try:
+        st = path.stat()
+        if st.st_ino != expected_ino:
+            return
+        path.unlink(missing_ok=True)
+    except OSError:
+        return
+
+
 @contextlib.contextmanager
 def _opencode_cooldowns_wlock(state_path: Path, timeout_s: float = 0.5, stale_s: float = 10.0):
     """Cross-language O_EXCL lock matching subagent-model-guard's `.opencode-cooldowns.wlock`."""
@@ -664,6 +675,7 @@ def _opencode_cooldowns_wlock(state_path: Path, timeout_s: float = 0.5, stale_s:
                 st = lock_path.stat()
                 age_s = time.time() - st.st_mtime
                 owner_dead = False
+                raw = ""
                 try:
                     raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
                     pid = int(raw.split(":", 1)[0])
@@ -672,13 +684,39 @@ def _opencode_cooldowns_wlock(state_path: Path, timeout_s: float = 0.5, stale_s:
                 except Exception as exc:
                     print(f"[free-router] WARN: failed to parse lock PID from {lock_path}: {exc}", file=sys.stderr)
                 if owner_dead or age_s > stale_s:
-                    stale_path = lock_path.with_name(f"{lock_path.name}.stale.{os.getpid()}.{time.time_ns()}")
+                    # Serialize stale-lock reclaim across concurrent processes via O_EXCL mutex
+                    # and re-verify inode + token before unlinking so we never steal a fresh lock.
+                    reclaim_path = lock_path.with_name(f"{lock_path.name}.reclaim")
+                    reclaim_fd = None
                     try:
-                        os.replace(lock_path, stale_path)
-                        stale_path.unlink(missing_ok=True)
+                        reclaim_fd = os.open(str(reclaim_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    except FileExistsError:
+                        try:
+                            rst = reclaim_path.stat()
+                            if time.time() - rst.st_mtime > stale_s:
+                                _unlink_if_same_inode(reclaim_path, rst.st_ino)
+                        except OSError:
+                            pass
+                    if reclaim_fd is not None:
+                        try:
+                            os.close(reclaim_fd)
+                            st2 = lock_path.stat()
+                            raw2 = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+                            age2 = time.time() - st2.st_mtime
+                            owner_dead2 = False
+                            try:
+                                pid2 = int(raw2.split(":", 1)[0])
+                                if pid2 > 0 and not _pid_alive(pid2):
+                                    owner_dead2 = True
+                            except Exception:
+                                owner_dead2 = False
+                            if st2.st_ino == st.st_ino and raw2 == raw and (owner_dead2 or age2 > stale_s):
+                                _unlink_if_same_inode(lock_path, st2.st_ino)
+                        except OSError:
+                            pass  # lock already gone or replaced
+                        finally:
+                            reclaim_path.unlink(missing_ok=True)
                         continue
-                    except OSError:
-                        pass
             except FileNotFoundError:
                 continue
             time.sleep(0.008)

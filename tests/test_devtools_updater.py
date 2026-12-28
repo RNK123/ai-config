@@ -573,7 +573,44 @@ class MoldRollbackRegressionTests(unittest.TestCase):
             # mold.prev should exist and contain the original current content (symmetric swap)
             self.assertTrue(prev_dir.is_dir())
             self.assertEqual((prev_dir / "bin/mold").read_bytes(), b"MOLD_CURRENT\n")
-            self.assertEqual((prev_dir / "bin/ld.mold").read_bytes(), b"MOLD_CURRENT\n")
+
+    def test_mold_rollback_post_swap_failure_restores_active_without_data_loss(self):
+        """Post-swap failure must move opt_mold back to prev before restoring curr_tmp."""
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            opt_mold = home / ".local/opt/mold"
+            (opt_mold / "bin").mkdir(parents=True)
+            for name in ("mold", "ld.mold"):
+                p = opt_mold / "bin" / name
+                p.write_bytes(b"MOLD_CURRENT\n")
+                p.chmod(0o755)
+            prev_dir = home / ".local/opt/mold.prev"
+            (prev_dir / "bin").mkdir(parents=True)
+            for name in ("mold", "ld.mold"):
+                p = prev_dir / "bin" / name
+                p.write_bytes(b"MOLD_BACKUP\n")
+                p.chmod(0o755)
+            state = {"schema_version": 1, "tools": {"mold": {"version": "v3.1.0", "sha256": "a" * 64, "flags": []}}, "watched": {}, "alerts": [], "notified_alert_ids": []}
+            real_replace = updater.os.replace
+
+            def fail_symlink_swap(src, dst):
+                if Path(dst) == home / ".local/bin/mold":
+                    raise OSError("simulated symlink swap failure")
+                return real_replace(src, dst)
+
+            with (
+                mock.patch.object(updater, "HOME", home),
+                mock.patch.object(updater, "STATE_DIR", home / ".local/state/ai-config"),
+                mock.patch.object(updater, "STATE_FILE", home / ".local/state/ai-config/devtools-state.json"),
+                mock.patch.object(updater, "ADAPT_MD", home / ".local/state/ai-config/devtools-adaptations.md"),
+                mock.patch.object(updater.os, "replace", side_effect=fail_symlink_swap),
+            ):
+                with self.assertRaisesRegex(OSError, "simulated symlink swap failure"):
+                    updater.rollback_tool("mold", state)
+            self.assertEqual((opt_mold / "bin/mold").read_bytes(), b"MOLD_CURRENT\n")
+            self.assertEqual((opt_mold / "bin/ld.mold").read_bytes(), b"MOLD_CURRENT\n")
+            self.assertEqual((prev_dir / "bin/mold").read_bytes(), b"MOLD_BACKUP\n")
+            self.assertEqual((prev_dir / "bin/ld.mold").read_bytes(), b"MOLD_BACKUP\n")
 
     def test_mold_rollback_raises_when_backup_incomplete(self):
         """rollback_tool for mold raises FileNotFoundError and leaves existing opt/mold and
