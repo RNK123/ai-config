@@ -70,6 +70,7 @@ export const PRIMARY_ROUTES = [
 export const BOSS_ROUTES = [
   "opencode-go/kimi-k3.1-pro",
   ...PRIMARY_ROUTES,
+  "opencode-go/kimi-k3.2-flash",
 ]
 
 export const ZEN_FREE_ROUTES = [
@@ -345,7 +346,7 @@ export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   explore: "opencode-go/beam-contributor",
   vision: "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
   mega: "opencode-go/deepseek-v4.1-flash",
-  boss: "opencode-go/kimi-k3.1-pro",
+  boss: "opencode-go/kimi-k3.2-flash",
   fast: "opencode-go/beam-contributor",
   summarizer: "opencode-go/beam-contributor",
   reviewer: "opencode-go/deepseek-v4.1-flash",

@@ -45,5 +45,31 @@
         ]
       }
     ]
+  },
+  "cloudroom-timers": {
+    "PreToolUse": [
+      {
+        "matcher": "schedule",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -n \"$ROOM_THREAD_ID\" ]; then echo '{\"decision\":\"deny\",\"reason\":\"Cloudroom cannot see this timer, so your reply would get lost. Run the shell command room-cli wake WHEN PROMPT instead, with a delay like 5m, 2h, or a time. For recurring work, use room-cli loop.\"}'; else echo '{\"decision\":\"allow\"}'; fi"
+          }
+        ]
+      }
+    ]
+  },
+  "cloudroom-media-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -z \"$ROOM_THREAD_ID\" ] || ! command -v python3 >/dev/null 2>&1; then echo '{\"decision\":\"allow\"}'; else python3 -c 'import json,os,sys\ntry:\n d=json.load(sys.stdin); a=(d.get(\"toolCall\") or {}).get(\"args\") or {}; p=os.path.expanduser(a.get(\"Path\") or a.get(\"path\") or \"\")\n if p and not os.path.isabs(p) and d.get(\"cwd\"): p=os.path.join(d[\"cwd\"],p)\n if os.path.splitext(p)[1].lower() in {\".mov\",\".mp4\",\".m4v\",\".webm\",\".mkv\",\".avi\",\".wmv\",\".flv\",\".png\",\".jpg\",\".jpeg\",\".webp\",\".gif\",\".heic\",\".heif\",\".bmp\",\".tiff\",\".tif\",\".avif\",\".wav\",\".mp3\",\".m4a\",\".ogg\",\".flac\",\".aac\",\".opus\",\".pdf\"} and os.path.isfile(p):\n  sz=os.path.getsize(p)\n  if sz>4194304:\n   print(json.dumps({\"decision\":\"deny\",\"reason\":f\"Blocked: {os.path.basename(p)} is {sz/1048576:.1f} MB (max 4 MB for read_file). Antigravity has a 24 MiB total inline media limit per thread and reading large raw media breaks the session. Extract small frames with ffmpeg or resize/compress under 4 MB first.\"})); sys.exit(0)\nexcept Exception: pass\nprint(\"{\\\"decision\\\":\\\"allow\\\"}\")'; fi"
+          }
+        ]
+      }
+    ]
   }
 }

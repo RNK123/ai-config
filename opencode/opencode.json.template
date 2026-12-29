@@ -49,7 +49,7 @@
     "boss": {
       "description": "Orchestrator: plans, decomposes, delegates to specialist subagents in parallel, then verifies results. Go Pro kimi-k3.1-pro (1M ctx, Terminal-Bench 59.7).",
       "mode": "primary",
-      "model": "opencode-go/kimi-k3.1-pro",
+      "model": "opencode-go/kimi-k3.2-flash",
       "color": "#4f9dff",
       "hidden": true,
       "steps": 25
