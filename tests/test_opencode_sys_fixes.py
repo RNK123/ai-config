@@ -106,7 +106,11 @@ class TestTemplate(unittest.TestCase):
         data = json.loads(TEMPLATE.read_text())
         self.assertTrue(data["compaction"]["background"])
         models = data["provider"]["apinex"]["models"]
-        self.assertEqual(len([m for m in models.values() if m.get("status") == "deprecated"]), 0)
+        active = [m for m in models.values() if isinstance(m, dict) and m.get("status") != "deprecated"]
+        self.assertGreater(len(active), 0, "apinex should keep active non-deprecated models")
+        for mid, m in models.items():
+            if isinstance(m, dict) and m.get("status") == "deprecated":
+                self.assertEqual(set(m.keys()), {"status"}, f"deprecated tombstone {mid} should not retain stale keys")
 
 class TestExportSync(unittest.TestCase):
     def test_preflight(self):
