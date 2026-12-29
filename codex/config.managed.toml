@@ -1,0 +1,19 @@
+# Managed slice for ~/.codex/config.toml (shared by Codex CLI & Codex Desktop GUI).
+# Initial defaults below apply only when creating a brand-new config.toml;
+# existing user model, approval_policy, sandbox_mode, projects, profiles, and
+# custom MCP servers are preserved verbatim by scripts/apply-config.py.
+# default: approval_policy = "on-request"
+# default: sandbox_mode = "workspace-write"
+
+[features]
+codex_hooks = true
+
+[mcp_servers.free-router]
+command = "python3"
+args = ["$HOME/.gemini/config/free-router/server.py"]
+startup_timeout_sec = 20
+
+[mcp_servers.codegraph]
+command = "$HOME/.local/bin/codegraph"
+args = ["serve", "--mcp", "--no-telemetry"]
+startup_timeout_sec = 20

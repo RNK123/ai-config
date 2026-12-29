@@ -27,6 +27,10 @@ from typing import Any
 HOME = Path.home()
 HOME_STR = str(HOME)
 REPO_DIR = Path(__file__).resolve().parent.parent
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import claude_codex_support  # noqa: E402
 
 # Explicit non-secret env keys that might match broad patterns (e.g. RPM limits)
 ENV_NON_SECRET_KEYS = {
@@ -195,6 +199,12 @@ MIRRORED_DIRS = (
         ".gemini/config/plugins/free-router-dashboard",
         {"", ".json", ".svg", ".html", ".js", ".css", ".py", ".md"},
     ),
+    ("shared/hooks-lib", ".local/share/ai-config/hooks-lib", {".mjs", ".js"}),
+    ("claude-code/hooks", ".claude/hooks", {".mjs", ".js"}),
+    ("claude-code/skills", ".claude/skills", {".md", ".json", ".sh", ".py", ".mjs", ".js"}),
+    ("codex/hooks", ".codex/hooks", {".mjs", ".js"}),
+    ("codex/rules", ".codex/rules", {".rules"}),
+    ("codex/skills", ".codex/skills", {".md", ".json", ".sh", ".py", ".mjs", ".js"}),
 )
 
 
@@ -223,7 +233,11 @@ def is_secret_key(key: str) -> bool:
 
 def normalize_home(text: str) -> str:
     """Replace absolute user home path with portable $HOME."""
-    return text.replace(HOME_STR, "$HOME")
+    home_now = str(HOME)
+    out = text.replace(home_now, "$HOME")
+    if HOME_STR != home_now:
+        out = out.replace(HOME_STR, "$HOME")
+    return out
 
 
 def strip_url_credentials(url: str) -> str:
@@ -340,6 +354,14 @@ def collect_live_secrets() -> set[str]:
                 if val[0] not in ('"', "'"):
                     val = val.split(" #", 1)[0].strip()
                 add_secret(val)
+
+    # 6) Claude Code (CLI+GUI), Codex (CLI+GUI), and OpenCode auth secrets (in-memory only, NEVER exported)
+    claude_codex_support.collect_claude_codex_secrets(
+        HOME,
+        add_secret=add_secret,
+        walk_json=walk_json,
+        harvest_raw_json_secrets=harvest_raw_json_secrets,
+    )
 
     return secrets
 
@@ -933,6 +955,77 @@ def build_export_plan(allow_dsh_drift: bool = False) -> dict[str, tuple[str, boo
         except Exception as exc:
             print(f"[WARN] routes_sync alignment skipped during export plan: {exc}", file=sys.stderr)
 
+    # 8) Shared hooks-lib, Claude Code (CLI+GUI) & Codex (CLI+GUI) — sanitized managed fragments only
+    plan.update(
+        collect_directory_plan(
+            HOME / ".local/share/ai-config/hooks-lib",
+            "shared/hooks-lib",
+            allowed_exts={".mjs", ".js"},
+        )
+    )
+    cc_md = HOME / ".claude/CLAUDE.md"
+    if cc_md.is_file() and not cc_md.is_symlink():
+        add_file("claude-code/CLAUDE.md", sanitize_text_file(cc_md))
+    plan.update(
+        collect_directory_plan(HOME / ".claude/hooks", "claude-code/hooks", allowed_exts={".mjs", ".js"})
+    )
+    plan.update(
+        collect_directory_plan(
+            HOME / ".claude/skills",
+            "claude-code/skills",
+            allowed_exts={".md", ".json", ".sh", ".py", ".mjs", ".js"},
+        )
+    )
+    cc_settings = HOME / ".claude/settings.json"
+    if cc_settings.is_file() and not cc_settings.is_symlink():
+        sanitized_cc_settings = claude_codex_support.sanitize_claude_settings(
+            cc_settings, normalize_home=normalize_home
+        )
+        if sanitized_cc_settings is not None:
+            add_file("claude-code/settings.managed.json", sanitized_cc_settings)
+    cc_json = HOME / ".claude.json"
+    if cc_json.is_file() and not cc_json.is_symlink():
+        sanitized_cc_mcp = claude_codex_support.sanitize_claude_mcp_servers(
+            cc_json,
+            scrub_json=_scrub_json,
+            repo_fallback=REPO_DIR / "claude-code/mcp_servers.managed.json",
+        )
+        if sanitized_cc_mcp is not None:
+            add_file("claude-code/mcp_servers.managed.json", sanitized_cc_mcp)
+
+    codex_md = HOME / ".codex/AGENTS.md"
+    if codex_md.is_file() and not codex_md.is_symlink():
+        add_file("codex/AGENTS.md", sanitize_text_file(codex_md))
+    plan.update(
+        collect_directory_plan(HOME / ".codex/hooks", "codex/hooks", allowed_exts={".mjs", ".js"})
+    )
+    plan.update(
+        collect_directory_plan(HOME / ".codex/rules", "codex/rules", allowed_exts={".rules"})
+    )
+    plan.update(
+        collect_directory_plan(
+            HOME / ".codex/skills",
+            "codex/skills",
+            allowed_exts={".md", ".json", ".sh", ".py", ".mjs", ".js"},
+        )
+    )
+    codex_hooks = HOME / ".codex/hooks.json"
+    if codex_hooks.is_file() and not codex_hooks.is_symlink():
+        sanitized_codex_hooks = claude_codex_support.sanitize_codex_hooks(
+            codex_hooks, normalize_home=normalize_home
+        )
+        if sanitized_codex_hooks is not None:
+            add_file("codex/hooks.json", sanitized_codex_hooks)
+    codex_toml = HOME / ".codex/config.toml"
+    if codex_toml.is_file() and not codex_toml.is_symlink():
+        sanitized_codex_toml = claude_codex_support.sanitize_codex_config_toml(
+            codex_toml,
+            scrub_json=_scrub_json,
+            repo_fallback=REPO_DIR / "codex/config.managed.toml",
+        )
+        if sanitized_codex_toml is not None:
+            add_file("codex/config.managed.toml", sanitized_codex_toml)
+
     return plan
 
 
@@ -947,7 +1040,9 @@ def apply_export_plan(plan: dict[str, tuple[str, bool]]) -> None:
     for rel, (content, is_exec) in sorted(plan.items()):
         write_if_changed(REPO_DIR / rel, content, executable=is_exec)
 
-    for dst_rel_dir, _, _ in MIRRORED_DIRS:
+    for dst_rel_dir, home_rel_dir, _ in MIRRORED_DIRS:
+        if not (HOME / home_rel_dir).is_dir():
+            continue
         dst_dir = REPO_DIR / dst_rel_dir
         if not dst_dir.is_dir():
             continue
@@ -983,7 +1078,9 @@ def compute_dry_run_changes(plan: dict[str, tuple[str, bool]]) -> list[str]:
         if current != content or (dst.stat().st_mode & 0o777) != expected_mode:
             changes.append(f"M  {rel}")
 
-    for dst_rel_dir, _, _ in MIRRORED_DIRS:
+    for dst_rel_dir, home_rel_dir, _ in MIRRORED_DIRS:
+        if not (HOME / home_rel_dir).is_dir():
+            continue
         dst_dir = REPO_DIR / dst_rel_dir
         if not dst_dir.is_dir():
             continue

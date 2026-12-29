@@ -45,10 +45,14 @@ _GIT_HOOK_ENV_VARS = (
 SRC_DIR = REPO_DIR / "free-router" / "src"
 if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+import claude_codex_support  # noqa: E402
 
 PROTECTED_BASENAMES = {
     "free-router.env", "service.json", ".credentials.yaml",
-    "byok-secrets.json", ".netrc",
+    "byok-secrets.json", ".netrc", ".credentials.json", "auth.json",
 }
 # High-volume roles stay on renewing-free / 0%-quota models.
 NON_HEAVY_AGENTS = (
@@ -934,6 +938,7 @@ def check_cross_layer() -> CheckResult:
         idx_verify = pre_push_src.find("verify-stack.py")
         if idx_unset < 0 or (idx_verify >= 0 and idx_unset > idx_verify):
             errors.append("git-hooks/pre-push must unset GIT_DIR before invoking verify-stack.py")
+    errors.extend(claude_codex_support.check_claude_codex_cross_layer(REPO_DIR, req, run_fn=_run))
     return _fail(name, errors) if errors else _pass(name, "cross-layer rules audit OK")
 
 
@@ -942,7 +947,7 @@ def check_cross_layer() -> CheckResult:
 # ---------------------------------------------------------------------------
 
 def _expand_home(text: str) -> str:
-    return text.replace("$HOME", HOME_STR)
+    return text.replace("$HOME", str(HOME))
 
 
 def check_parity() -> CheckResult:
@@ -1117,6 +1122,14 @@ def check_parity() -> CheckResult:
     for hook in ("codegraph-auto-sync.sh", "post-commit", "post-merge", "post-checkout", "pre-push"):
         compare_text(f"git-hooks/{hook}", HOME / ".local/share/git-hooks" / hook, exec_bit=True)
 
+    claude_codex_support.check_claude_codex_parity(
+        REPO_DIR,
+        HOME,
+        expand_home_fn=_expand_home,
+        compare_verbatim_fn=compare_verbatim,
+        problems=problems,
+    )
+
     if problems:
         return _fail(name, problems[:20])
     return _pass(name, "all managed repo files match live installation")
@@ -1272,6 +1285,7 @@ def check_security_and_timers() -> CheckResult:
         HOME / ".gemini" / "config" / "free-router" / "sync.log",
         HOME / ".gemini" / "config" / "free-router" / "bench.log",
         HOME / ".gemini" / "config" / "free-router" / "onboard.log",
+        *claude_codex_support.extra_claude_codex_sensitive_files(HOME),
     ]
     checked_files = 0
     for path in sensitive_files:
@@ -1416,9 +1430,15 @@ def check_mcp_schema_parity() -> CheckResult:
     guard_text = guard_path.read_text(encoding="utf-8")
     referenced: set[str] = set(re.findall(r'ToolName=["\'](free_[a-z0-9_]+)["\']', guard_text))
     referenced.update(re.findall(r'\b(?:toolName|mcpTool)\s*===\s*["\'](free_[a-z0-9_]+)["\']', guard_text))
+    for extra_path in claude_codex_support.extra_mcp_schema_files(REPO_DIR):
+        if extra_path.is_file():
+            extra_text = extra_path.read_text(encoding="utf-8", errors="replace")
+            referenced.update(
+                re.findall(r'(?:["\'`]|ToolName=["\'])(free_[a-z0-9_]+)["\'`]', extra_text)
+            )
     unknown = sorted(referenced - schema_tools)
     if unknown:
-        errors.append(f"rule-guard.mjs references unknown MCP tool(s): {unknown}")
+        errors.append(f"hooks/guides reference unknown MCP tool(s): {unknown}")
     if not referenced:
         errors.append("no free_* MCP tool references found in rule-guard.mjs")
     if errors:
@@ -1427,7 +1447,7 @@ def check_mcp_schema_parity() -> CheckResult:
 
 
 def check_cli_smoke() -> CheckResult:
-    """Lightweight local-only free-router --help smoke check (no network calls)."""
+    """Lightweight local-only free-router --help smoke check (+ non-blocking claude/codex --version)."""
     cli_bin = HOME / ".local" / "bin" / "free-router"
     cmd = (
         [str(cli_bin), "--help"]
@@ -1445,7 +1465,18 @@ def check_cli_smoke() -> CheckResult:
             f"exit={proc.returncode}",
             [f"{' '.join(cmd)} failed: rc={proc.returncode} stderr={(proc.stderr or '')[:200]}"],
         )
-    return CheckResult("cli_smoke", "PASS", f"{Path(cmd[0]).name} --help ok")
+    notes = [f"{Path(cmd[0]).name} --help ok"]
+    for cli_name in ("claude", "codex"):
+        cli_path = shutil.which(cli_name)
+        if not cli_path:
+            continue
+        try:
+            cproc = subprocess.run([cli_path, "--version"], capture_output=True, text=True, timeout=5, check=False)
+            ver = (cproc.stdout or cproc.stderr or "").strip().splitlines()[0][:40] if (cproc.stdout or cproc.stderr) else ""
+            notes.append(f"{cli_name}={ver}" if cproc.returncode == 0 and ver else f"{cli_name}=rc{cproc.returncode}")
+        except (OSError, subprocess.TimeoutExpired):
+            notes.append(f"{cli_name}=timeout")
+    return CheckResult("cli_smoke", "PASS", ", ".join(notes))
 
 
 def main(argv: list[str] | None = None) -> int:

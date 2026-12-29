@@ -33,6 +33,9 @@ export const PROTECTED_SECRET_REL_PATHS = [
   '.gemini/config/free-router.env',
   '.gemini/.env',
   '.config/opencode/service.json',
+  '.local/share/opencode/auth.json',
+  '.claude/.credentials.json',
+  '.codex/auth.json',
   '.dsh/.credentials.yaml',
   '.config/antigravity/byok-secrets.json',
   '.netrc',
@@ -160,6 +163,8 @@ const CIRCUIT_BREAKER_EXACT_PATHS = new Set(
   [
     '.gemini/config/hooks.json',
     '.gemini/config/agy-guard.json',
+    '.claude/settings.json',
+    '.codex/hooks.json',
   ].flatMap((rel) => {
     const joined = path.join(HOME_DIR, rel);
     return [path.normalize(joined), realpathSafe(joined)];
@@ -170,6 +175,10 @@ const CIRCUIT_BREAKER_DIRS = [
   '.gemini/config/hooks',
   '.config/opencode/plugins',
   '.local/share/git-hooks',
+  '.claude/hooks',
+  '.codex/hooks',
+  '.codex/rules',
+  '.local/share/ai-config/hooks-lib',
 ].flatMap((rel) => {
   const joined = path.join(HOME_DIR, rel);
   return [...new Set([path.normalize(joined), realpathSafe(joined)])];

@@ -19,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +38,8 @@ ALL_COMPONENTS = (
     "devtools",
     "git-hooks",
     "antigravity",
+    "claude-code",
+    "codex",
     "free-router",
     "opencode",
     "dsh",
@@ -94,7 +97,7 @@ MANAGED_GIT_HOOKS = ("codegraph-auto-sync.sh", "post-commit", "post-merge", "pos
 
 
 def expand_home(text: str) -> str:
-    return text.replace("$HOME", HOME_STR)
+    return text.replace("$HOME", str(HOME))
 
 
 def is_placeholder(value: str) -> bool:
@@ -1150,6 +1153,739 @@ def apply_antigravity(tr: Tracker) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Component: claude-code (CLI + Desktop GUI)
+# ---------------------------------------------------------------------------
+
+
+def _claude_desktop_config_path() -> Path:
+    if sys.platform == "darwin":
+        return HOME / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    return HOME / ".config" / "Claude" / "claude_desktop_config.json"
+
+
+def _ensure_shared_hooks_lib(tr: Tracker) -> None:
+    if getattr(tr, "_shared_hooks_lib_done", False):
+        return
+    tr._shared_hooks_lib_done = True
+    src_dir = REPO_DIR / "shared" / "hooks-lib"
+    dst_dir = HOME / ".local" / "share" / "ai-config" / "hooks-lib"
+    if not src_dir.is_dir():
+        return
+    for src in sorted(src_dir.rglob("*")):
+        if src.is_symlink() or not src.is_file():
+            continue
+        if src.suffix not in (".mjs", ".js"):
+            continue
+        rel = src.relative_to(src_dir)
+        tr.copy(src, dst_dir / rel, executable=os.access(src, os.X_OK))
+
+
+def _filter_managed_mcp_servers(
+    template_servers: dict[str, Any],
+    tr: Tracker,
+    *,
+    planned_components: set[str],
+    target_label: str,
+) -> dict[str, Any]:
+    filtered: dict[str, Any] = {}
+    for key, val in template_servers.items():
+        if key == "free-router":
+            if (HOME / ".gemini" / "config" / "free-router" / "server.py").is_file() or "free-router" in planned_components:
+                filtered[key] = copy.deepcopy(val)
+            else:
+                print(
+                    f"{tr.prefix}[WARN] free-router server.py not found; skipping {target_label} MCP entry.",
+                    file=sys.stderr,
+                )
+            continue
+        if key == "codegraph":
+            cg_bin = find_codegraph_bin()
+            if cg_bin:
+                v = copy.deepcopy(val)
+                if isinstance(v, dict):
+                    v["command"] = cg_bin
+                filtered[key] = v
+            elif tr.dry_run and (tr.codegraph_planned or "codegraph" in planned_components):
+                filtered[key] = copy.deepcopy(val)
+            else:
+                print(
+                    f"{tr.prefix}[WARN] codegraph binary not found; skipping {target_label} MCP entry.",
+                    file=sys.stderr,
+                )
+            continue
+        filtered[key] = copy.deepcopy(val)
+    return filtered
+
+
+def _is_managed_hook_group(group: Any, marker: str) -> bool:
+    if not isinstance(group, dict) or not isinstance(group.get("hooks"), list):
+        return False
+    return any(
+        isinstance(h, dict) and marker in str(h.get("command", ""))
+        for h in group["hooks"]
+    )
+
+
+def _merge_managed_hooks_dict(
+    existing_hooks: Any,
+    managed_hooks: dict[str, Any],
+    *,
+    marker: str,
+    tr: Tracker,
+    dst: Path,
+) -> dict[str, Any] | None:
+    if existing_hooks is None:
+        result: dict[str, Any] = {}
+    elif not isinstance(existing_hooks, dict):
+        tr.record_error(f"expected 'hooks' object in {dst}; refusing to overwrite.")
+        return None
+    else:
+        result = copy.deepcopy(existing_hooks)
+
+    for event_name, managed_groups in managed_hooks.items():
+        if not isinstance(managed_groups, list):
+            managed_groups = [managed_groups]
+        ev_list = result.get(event_name)
+        if ev_list is None:
+            ev_list = []
+        elif not isinstance(ev_list, list):
+            tr.record_error(f"expected 'hooks.{event_name}' list in {dst}; refusing to overwrite.")
+            return None
+
+        new_list: list[Any] = []
+        replaced = False
+        for group in ev_list:
+            if _is_managed_hook_group(group, marker):
+                if not replaced:
+                    new_list.extend(copy.deepcopy(managed_groups))
+                    replaced = True
+                # Drop any extra duplicate managed groups.
+                continue
+            new_list.append(group)
+        if not replaced:
+            new_list.extend(copy.deepcopy(managed_groups))
+        result[event_name] = new_list
+    return result
+
+
+def _merge_claude_settings(
+    existing: dict[str, Any],
+    managed: dict[str, Any],
+    tr: Tracker,
+    dst: Path,
+) -> dict[str, Any] | None:
+    result: dict[str, Any] = copy.deepcopy(existing)
+    if "$schema" not in result and "$schema" in managed:
+        result["$schema"] = managed["$schema"]
+
+    managed_perms = managed.get("permissions")
+    if not isinstance(managed_perms, dict):
+        managed_perms = {}
+    if "permissions" in result:
+        if not isinstance(result["permissions"], dict):
+            tr.record_error(f"expected 'permissions' object in {dst}; refusing to overwrite.")
+            return None
+        perms = result["permissions"]
+    else:
+        perms = {}
+        if managed_perms:
+            result["permissions"] = perms
+
+    cur_deny = perms.get("deny")
+    if cur_deny is None:
+        deny: list[Any] = []
+    elif not isinstance(cur_deny, list):
+        tr.record_error(f"expected 'permissions.deny' list in {dst}; refusing to overwrite.")
+        return None
+    else:
+        deny = cur_deny
+
+    for entry in managed_perms.get("deny", []) or []:
+        if entry not in deny:
+            deny.append(entry)
+    if deny or "deny" in perms:
+        perms["deny"] = deny
+
+    managed_hooks = managed.get("hooks")
+    if isinstance(managed_hooks, dict) and managed_hooks:
+        merged_hooks = _merge_managed_hooks_dict(
+            result.get("hooks"),
+            managed_hooks,
+            marker="claude-guard.mjs",
+            tr=tr,
+            dst=dst,
+        )
+        if merged_hooks is None:
+            return None
+        result["hooks"] = merged_hooks
+
+    return result
+
+
+def _merge_claude_mcp_json(
+    dst: Path,
+    managed_servers: dict[str, Any],
+    tr: Tracker,
+    *,
+    label: str,
+) -> None:
+    if dst.is_symlink():
+        tr.record_error(f"refusing symlink {dst}")
+        return
+    existing: dict[str, Any] = {}
+    if _is_regular_non_symlink(dst):
+        raw = read_text_safe(dst)
+        if raw is None:
+            tr.record_error(f"failed to read {dst}; refusing to overwrite.")
+            return
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            tr.record_error(f"malformed JSON in {dst} ({exc}); refusing to overwrite.")
+            return
+        if not isinstance(parsed, dict):
+            tr.record_error(f"expected JSON object in {dst}; refusing to overwrite.")
+            return
+        existing = parsed
+
+    raw_servers = existing.get("mcpServers")
+    if raw_servers is None:
+        existing_servers: dict[str, Any] = {}
+    elif isinstance(raw_servers, dict):
+        existing_servers = raw_servers
+    else:
+        tr.record_error(f"expected 'mcpServers' object in {dst}; refusing to overwrite.")
+        return
+
+    for key, val in managed_servers.items():
+        if isinstance(val, dict) and isinstance(existing_servers.get(key), dict):
+            existing_servers[key] = _merge_dict(
+                val,
+                existing_servers[key],
+                tr,
+                prefix=f"{label}:{key}",
+                preserve_extra_local=True,
+                preserve_all_extra=True,
+            )
+        else:
+            existing_servers[key] = copy.deepcopy(val)
+
+    if managed_servers or "mcpServers" in existing:
+        existing["mcpServers"] = existing_servers
+
+    content = json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
+    tr.write(dst, content, mode=0o600)
+
+
+def apply_claude_code(tr: Tracker, *, planned_components: set[str] | None = None) -> None:
+    planned = set(planned_components or ())
+    _ensure_shared_hooks_lib(tr)
+
+    src_dir = REPO_DIR / "claude-code"
+    dst_dir = HOME / ".claude"
+
+    claude_md = src_dir / "CLAUDE.md"
+    if claude_md.is_file() and not claude_md.is_symlink():
+        tr.copy(claude_md, dst_dir / "CLAUDE.md")
+
+    hooks_src = src_dir / "hooks"
+    if hooks_src.is_dir():
+        for src in sorted(hooks_src.rglob("*")):
+            if src.is_symlink() or not src.is_file():
+                continue
+            rel = src.relative_to(hooks_src)
+            tr.copy(
+                src,
+                dst_dir / "hooks" / rel,
+                executable=(src.suffix == ".mjs" or os.access(src, os.X_OK)),
+            )
+
+    skills_src = src_dir / "skills"
+    if skills_src.is_dir():
+        for src in sorted(skills_src.rglob("*")):
+            if src.is_symlink() or not src.is_file():
+                continue
+            rel = src.relative_to(skills_src)
+            tr.copy(src, dst_dir / "skills" / rel, executable=os.access(src, os.X_OK))
+
+    # Merge managed settings into ~/.claude/settings.json (preserve user prefs).
+    settings_src = src_dir / "settings.managed.json"
+    settings_dst = dst_dir / "settings.json"
+    if _is_regular_non_symlink(settings_src):
+        try:
+            parsed_managed = json.loads(read_text_safe(settings_src) or "{}")
+        except json.JSONDecodeError:
+            parsed_managed = None
+        if isinstance(parsed_managed, dict):
+            managed = _expand_json(parsed_managed)
+            existing_settings: dict[str, Any] | None = {}
+            if settings_dst.is_symlink():
+                tr.record_error(f"refusing symlink {settings_dst}")
+                existing_settings = None
+            elif _is_regular_non_symlink(settings_dst):
+                raw_existing = read_text_safe(settings_dst)
+                if raw_existing is None:
+                    tr.record_error(f"failed to read {settings_dst}; refusing to overwrite.")
+                    existing_settings = None
+                else:
+                    try:
+                        parsed_existing = json.loads(raw_existing)
+                    except json.JSONDecodeError as exc:
+                        tr.record_error(f"malformed JSON in {settings_dst} ({exc}); refusing to overwrite.")
+                        existing_settings = None
+                    else:
+                        if isinstance(parsed_existing, dict):
+                            existing_settings = parsed_existing
+                        else:
+                            tr.record_error(f"expected JSON object in {settings_dst}; refusing to overwrite.")
+                            existing_settings = None
+            if existing_settings is not None:
+                merged_settings = _merge_claude_settings(existing_settings, managed, tr, settings_dst)
+                if merged_settings is not None:
+                    content = json.dumps(merged_settings, indent=2, ensure_ascii=False) + "\n"
+                    tr.write(settings_dst, content, mode=0o600)
+
+    mcp_src = src_dir / "mcp_servers.managed.json"
+    if _is_regular_non_symlink(mcp_src):
+        try:
+            parsed_mcp = json.loads(read_text_safe(mcp_src) or "{}")
+        except json.JSONDecodeError:
+            parsed_mcp = None
+        if isinstance(parsed_mcp, dict):
+            expanded_mcp = _expand_json(parsed_mcp)
+            raw_servers = expanded_mcp.get("mcpServers", {})
+            template_servers = raw_servers if isinstance(raw_servers, dict) else {}
+            managed_servers = _filter_managed_mcp_servers(
+                template_servers,
+                tr,
+                planned_components=planned,
+                target_label="Claude",
+            )
+            _merge_claude_mcp_json(
+                HOME / ".claude.json",
+                managed_servers,
+                tr,
+                label=".claude.json",
+            )
+            desktop_cfg = _claude_desktop_config_path()
+            if desktop_cfg.parent.is_dir():
+                _merge_claude_mcp_json(
+                    desktop_cfg,
+                    managed_servers,
+                    tr,
+                    label="claude_desktop_config.json",
+                )
+
+
+# ---------------------------------------------------------------------------
+# Component: codex (CLI + Desktop GUI)
+# ---------------------------------------------------------------------------
+
+
+_TOML_ASSIGN_RE = re.compile(
+    r'^(\s*)("(?:[^"\\]|\\.)*"|\'[^\']*\'|[A-Za-z0-9_-]+)\s*=(.*)$'
+)
+
+
+def _format_toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, str):
+        return json.dumps(val, ensure_ascii=False)
+    if isinstance(val, list):
+        return "[" + ", ".join(_format_toml_value(v) for v in val) + "]"
+    if isinstance(val, dict):
+        return "{" + ", ".join(
+            f"{_format_toml_key(k)} = {_format_toml_value(v)}" for k, v in val.items()
+        ) + "}"
+    raise TypeError(f"unsupported TOML value type: {type(val).__name__}")
+
+
+def _format_toml_key(key: str) -> str:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return key
+    return json.dumps(key, ensure_ascii=False)
+
+
+def _format_toml_header(path: tuple[str, ...]) -> str:
+    parts = []
+    for seg in path:
+        if re.fullmatch(r"[A-Za-z0-9_-]+", seg):
+            parts.append(seg)
+        else:
+            parts.append(json.dumps(seg, ensure_ascii=False))
+    return f"[{'.'.join(parts)}]"
+
+
+def _toml_probe_path(parsed: Any, prefix: tuple[str, ...] = ()) -> tuple[str, ...] | None:
+    if isinstance(parsed, dict):
+        if "__ai_cfg_probe__" in parsed:
+            return prefix
+        for k, v in parsed.items():
+            found = _toml_probe_path(v, prefix + (str(k),))
+            if found is not None:
+                return found
+    return None
+
+
+def _parse_toml_table_header(line: str) -> tuple[str, ...] | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    if not stripped.startswith("[") or stripped.startswith("[["):
+        return None
+    try:
+        parsed = tomllib.loads(f"{stripped}\n__ai_cfg_probe__ = 1")
+    except tomllib.TOMLDecodeError:
+        return None
+    return _toml_probe_path(parsed)
+
+
+def _is_toml_array_table_header(line: str) -> bool:
+    stripped = line.strip()
+    if not stripped.startswith("[[") or stripped.startswith("#"):
+        return False
+    try:
+        tomllib.loads(f"{stripped}\n__ai_cfg_probe__ = 1")
+        return True
+    except tomllib.TOMLDecodeError:
+        return False
+
+
+def _toml_update_scan_state(
+    line: str, in_triple: str | None, depth: int
+) -> tuple[str | None, int]:
+    i = 0
+    n = len(line)
+    while i < n:
+        c = line[i]
+        if in_triple is not None:
+            if in_triple == '"""' and c == "\\":
+                i += 2
+                continue
+            if line.startswith(in_triple, i):
+                i += 3
+                in_triple = None
+                continue
+            i += 1
+            continue
+        if c == "#":
+            break
+        if c in ('"', "'"):
+            triple = c * 3
+            if line.startswith(triple, i):
+                in_triple = triple
+                i += 3
+                continue
+            q = c
+            i += 1
+            while i < n:
+                if q == '"' and line[i] == "\\":
+                    i += 2
+                    continue
+                if line[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        if c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth = max(0, depth - 1)
+        i += 1
+    return in_triple, depth
+
+
+def _unquote_toml_key(token: str) -> str:
+    if token.startswith('"') and token.endswith('"'):
+        try:
+            return str(json.loads(token))
+        except json.JSONDecodeError:
+            return token[1:-1]
+    if token.startswith("'") and token.endswith("'"):
+        return token[1:-1]
+    return token
+
+
+def _merge_toml_managed(
+    existing_text: str,
+    managed_tables: dict[tuple[str, ...], dict[str, Any]],
+    *,
+    initial_defaults: list[str] | None = None,
+) -> str:
+    if existing_text.strip():
+        tomllib.loads(existing_text)
+    elif initial_defaults:
+        existing_text = "\n".join(initial_defaults) + "\n"
+
+    lines = existing_text.splitlines()
+    segments: list[tuple[tuple[str, ...] | None, str | None, list[str]]] = []
+    cur_sec: tuple[str, ...] | None = None
+    cur_header: str | None = None
+    cur_body: list[str] = []
+    in_triple: str | None = None
+    depth = 0
+    seen_sections: set[tuple[str, ...]] = set()
+
+    for line in lines:
+        stripped = line.strip()
+        if in_triple is None and depth == 0 and stripped.startswith("["):
+            header_path = _parse_toml_table_header(line)
+            if header_path is not None:
+                segments.append((cur_sec, cur_header, cur_body))
+                cur_sec, cur_header, cur_body = header_path, line, []
+                seen_sections.add(header_path)
+                continue
+            if _is_toml_array_table_header(line):
+                segments.append((cur_sec, cur_header, cur_body))
+                cur_sec = ("\x00array", str(len(segments)), line)
+                cur_header = line
+                cur_body = []
+                continue
+        cur_body.append(line)
+        in_triple, depth = _toml_update_scan_state(line, in_triple, depth)
+    segments.append((cur_sec, cur_header, cur_body))
+
+    out_lines: list[str] = []
+
+    for sec_path, header, body in segments:
+        if header is None:
+            out_lines.extend(body)
+            continue
+        out_lines.append(header)
+        if sec_path is None or sec_path not in managed_tables:
+            out_lines.extend(body)
+            continue
+
+        kv_map = managed_tables[sec_path]
+        placed: set[str] = set()
+        processed: list[str] = []
+        i = 0
+        while i < len(body):
+            line = body[i]
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                processed.append(line)
+                i += 1
+                continue
+            m = _TOML_ASSIGN_RE.match(line)
+            if not m:
+                processed.append(line)
+                i += 1
+                continue
+            indent = m.group(1)
+            key_token = m.group(2)
+            key_name = _unquote_toml_key(key_token)
+            end = i
+            s_triple, s_depth = _toml_update_scan_state(line, None, 0)
+            while (s_triple is not None or s_depth > 0) and end + 1 < len(body):
+                end += 1
+                s_triple, s_depth = _toml_update_scan_state(body[end], s_triple, s_depth)
+            if key_name in kv_map:
+                processed.append(
+                    f"{indent}{key_token} = {_format_toml_value(kv_map[key_name])}"
+                )
+                placed.add(key_name)
+            else:
+                processed.extend(body[i:end + 1])
+            i = end + 1
+
+        missing = [k for k in kv_map if k not in placed]
+        if missing:
+            last_nonblank = -1
+            for idx, ln in enumerate(processed):
+                if ln.strip():
+                    last_nonblank = idx
+            insert_at = last_nonblank + 1 if last_nonblank >= 0 else 0
+            new_lines = [
+                f"{_format_toml_key(k)} = {_format_toml_value(kv_map[k])}"
+                for k in missing
+            ]
+            processed[insert_at:insert_at] = new_lines
+        out_lines.extend(processed)
+
+    for sec_path, kv in managed_tables.items():
+        if sec_path in seen_sections:
+            continue
+        if out_lines and out_lines[-1].strip() != "":
+            out_lines.append("")
+        out_lines.append(_format_toml_header(sec_path))
+        for k, v in kv.items():
+            out_lines.append(f"{_format_toml_key(k)} = {_format_toml_value(v)}")
+
+    if not out_lines:
+        result = ""
+    else:
+        result = "\n".join(out_lines)
+        result = result.rstrip("\n") + "\n"
+
+    parsed = tomllib.loads(result)
+    for sec_path, kv in managed_tables.items():
+        cur: Any = parsed
+        for seg in sec_path:
+            if not isinstance(cur, dict) or seg not in cur:
+                raise ValueError(f"managed TOML table {sec_path!r} missing after merge")
+            cur = cur[seg]
+        if not isinstance(cur, dict):
+            raise ValueError(f"managed TOML path {sec_path!r} is not a table")
+        for k, v in kv.items():
+            if k not in cur or cur[k] != v:
+                raise ValueError(f"managed TOML key {sec_path!r}.{k} failed validation")
+    return result
+
+
+def _merge_codex_hooks_json(
+    existing: dict[str, Any],
+    managed: dict[str, Any],
+    tr: Tracker,
+    dst: Path,
+) -> dict[str, Any] | None:
+    result: dict[str, Any] = copy.deepcopy(existing)
+    managed_hooks = managed.get("hooks")
+    if isinstance(managed_hooks, dict) and managed_hooks:
+        merged_hooks = _merge_managed_hooks_dict(
+            result.get("hooks"),
+            managed_hooks,
+            marker="codex-guard.mjs",
+            tr=tr,
+            dst=dst,
+        )
+        if merged_hooks is None:
+            return None
+        result["hooks"] = merged_hooks
+    return result
+
+
+def apply_codex(tr: Tracker, *, planned_components: set[str] | None = None) -> None:
+    planned = set(planned_components or ())
+    _ensure_shared_hooks_lib(tr)
+
+    src_dir = REPO_DIR / "codex"
+    dst_dir = HOME / ".codex"
+
+    agents_md = src_dir / "AGENTS.md"
+    if agents_md.is_file() and not agents_md.is_symlink():
+        tr.copy(agents_md, dst_dir / "AGENTS.md")
+
+    hooks_src = src_dir / "hooks"
+    if hooks_src.is_dir():
+        for src in sorted(hooks_src.rglob("*")):
+            if src.is_symlink() or not src.is_file():
+                continue
+            rel = src.relative_to(hooks_src)
+            tr.copy(
+                src,
+                dst_dir / "hooks" / rel,
+                executable=(src.suffix == ".mjs" or os.access(src, os.X_OK)),
+            )
+
+    rules_src = src_dir / "rules" / "ai-config.rules"
+    if rules_src.is_file() and not rules_src.is_symlink():
+        tr.copy(rules_src, dst_dir / "rules" / "ai-config.rules")
+
+    skills_src = src_dir / "skills"
+    if skills_src.is_dir():
+        for src in sorted(skills_src.rglob("*")):
+            if src.is_symlink() or not src.is_file():
+                continue
+            rel = src.relative_to(skills_src)
+            tr.copy(src, dst_dir / "skills" / rel, executable=os.access(src, os.X_OK))
+
+    # Merge hooks.json (preserve third-party hooks and extra top-level keys).
+    hooks_json_src = src_dir / "hooks.json"
+    hooks_json_dst = dst_dir / "hooks.json"
+    if _is_regular_non_symlink(hooks_json_src):
+        try:
+            parsed_hooks_managed = json.loads(read_text_safe(hooks_json_src) or "{}")
+        except json.JSONDecodeError:
+            parsed_hooks_managed = None
+        if isinstance(parsed_hooks_managed, dict):
+            managed_hooks = _expand_json(parsed_hooks_managed)
+            existing_hooks_json: dict[str, Any] | None = {}
+            if hooks_json_dst.is_symlink():
+                tr.record_error(f"refusing symlink {hooks_json_dst}")
+                existing_hooks_json = None
+            elif _is_regular_non_symlink(hooks_json_dst):
+                raw_existing = read_text_safe(hooks_json_dst)
+                if raw_existing is None:
+                    tr.record_error(f"failed to read {hooks_json_dst}; refusing to overwrite.")
+                    existing_hooks_json = None
+                else:
+                    try:
+                        parsed_existing = json.loads(raw_existing)
+                    except json.JSONDecodeError as exc:
+                        tr.record_error(f"malformed JSON in {hooks_json_dst} ({exc}); refusing to overwrite.")
+                        existing_hooks_json = None
+                    else:
+                        if isinstance(parsed_existing, dict):
+                            existing_hooks_json = parsed_existing
+                        else:
+                            tr.record_error(f"expected JSON object in {hooks_json_dst}; refusing to overwrite.")
+                            existing_hooks_json = None
+            if existing_hooks_json is not None:
+                merged_hooks_json = _merge_codex_hooks_json(
+                    existing_hooks_json, managed_hooks, tr, hooks_json_dst
+                )
+                if merged_hooks_json is not None:
+                    content = json.dumps(merged_hooks_json, indent=2, ensure_ascii=False) + "\n"
+                    tr.write(hooks_json_dst, content)
+
+    # Merge managed tables into ~/.codex/config.toml (preserve user config/comments).
+    config_src = src_dir / "config.managed.toml"
+    if _is_regular_non_symlink(config_src):
+        template_raw = expand_home(read_text_safe(config_src) or "")
+        try:
+            template_toml = tomllib.loads(template_raw)
+        except tomllib.TOMLDecodeError:
+            template_toml = None
+        if isinstance(template_toml, dict):
+            managed_tables: dict[tuple[str, ...], dict[str, Any]] = {}
+            features = template_toml.get("features")
+            if isinstance(features, dict) and features:
+                managed_tables[("features",)] = features
+            raw_mcp = template_toml.get("mcp_servers")
+            template_servers = raw_mcp if isinstance(raw_mcp, dict) else {}
+            filtered_servers = _filter_managed_mcp_servers(
+                template_servers,
+                tr,
+                planned_components=planned,
+                target_label="Codex",
+            )
+            for srv_name, srv_val in filtered_servers.items():
+                if isinstance(srv_val, dict):
+                    managed_tables[("mcp_servers", srv_name)] = srv_val
+
+            cfg_dst = dst_dir / "config.toml"
+            if cfg_dst.is_symlink():
+                tr.record_error(f"refusing symlink {cfg_dst}")
+                return
+            if _is_regular_non_symlink(cfg_dst):
+                existing_text = read_text_safe(cfg_dst)
+                if existing_text is None:
+                    tr.record_error(f"failed to read {cfg_dst}; refusing to overwrite.")
+                    return
+                initial_defaults = None
+            else:
+                existing_text = ""
+                initial_defaults = [
+                    'approval_policy = "on-request"',
+                    'sandbox_mode = "workspace-write"',
+                ]
+            try:
+                merged_toml = _merge_toml_managed(
+                    existing_text,
+                    managed_tables,
+                    initial_defaults=initial_defaults,
+                )
+            except (tomllib.TOMLDecodeError, ValueError) as exc:
+                tr.record_error(f"malformed TOML in {cfg_dst} ({exc}); refusing to overwrite.")
+                return
+            tr.write(cfg_dst, merged_toml, mode=0o600)
+
+
+# ---------------------------------------------------------------------------
 # Component: free-router
 # ---------------------------------------------------------------------------
 
@@ -1849,6 +2585,10 @@ def main() -> int:
                 apply_git_hooks(tr)
             elif comp == "antigravity":
                 apply_antigravity(tr)
+            elif comp == "claude-code":
+                apply_claude_code(tr, planned_components=set(components))
+            elif comp == "codex":
+                apply_codex(tr, planned_components=set(components))
             elif comp == "free-router":
                 apply_free_router(tr, force_templates=args.force_templates, discovered_keys=discovered_keys)
             elif comp == "opencode":
