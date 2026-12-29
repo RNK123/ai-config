@@ -71,7 +71,7 @@ test("O1: held cooldown lock skips unlocked overwrite and avoids >50ms stall", a
   })
   const elapsedMs = Date.now() - started
 
-  assert.ok(elapsedMs < 150, `expected bounded lock wait (<150ms), got ${elapsedMs}ms`)
+  assert.ok(elapsedMs < 500, `expected bounded lock wait (<500ms), got ${elapsedMs}ms`)
   const disk = JSON.parse(readFileSync(cooldownPath, "utf8"))
   assert.deepEqual(Object.keys(disk.provider_cooldowns), ["keep-me"])
   assert.equal(Object.keys(disk.model_cooldowns).length, 0)

@@ -113,12 +113,12 @@ describe('Antigravity Hook Suite', () => {
   describe('Large Diff --stat Regression', () => {
     it('allows compound git -C <dir> show --stat/--numstat/--name-only while still catching -p', () => {
       const cwd = process.cwd();
-      const bigMeasure = () => 300;
+      const bigMeasureOpts = { measureGitDiffLines: () => ({ diffLines: 300, fileCount: 2 }) };
       for (const flag of ['--stat', '--shortstat', '--numstat', '--name-only', '--name-status', '--summary']) {
-        const res = inspectShellLargeDiffBypass(`echo "checking" ; git -C ${cwd} show ${flag} HEAD`, cwd, bigMeasure);
+        const res = inspectShellLargeDiffBypass(`echo "checking" ; git -C ${cwd} show ${flag} HEAD`, cwd, bigMeasureOpts);
         assert.strictEqual(res.length, 0, `git show ${flag} should be treated as compact`);
       }
-      const withPatch = inspectShellLargeDiffBypass(`echo "checking" ; git -C ${cwd} show --stat -p HEAD`, cwd, bigMeasure);
+      const withPatch = inspectShellLargeDiffBypass(`echo "checking" ; git -C ${cwd} show --stat -p HEAD`, cwd, bigMeasureOpts);
       assert.strictEqual(withPatch.length, 1, 'git show --stat -p with >150L should still be flagged');
     });
   });

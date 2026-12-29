@@ -597,12 +597,21 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
                 return None
             m_pct, w_pct = _pct(go.get("monthly")), _pct(go.get("weekly"))
             m_cap, w_cap = go.get("monthly_pace_cap"), go.get("weekly_pace_cap")
-            over = False
-            if m_pct is not None and isinstance(m_cap, (int, float)) and m_pct > float(m_cap):
-                over = True
-            if w_pct is not None and isinstance(w_cap, (int, float)) and w_pct > float(w_cap):
-                over = True
-            if over:
+            # monthly_pace_cap / weekly_pace_cap are rounded to 1 decimal place (±0.05)
+            # after quota.py compares against the unrounded float.
+            definitely_over = False
+            possibly_over = False
+            if m_pct is not None and isinstance(m_cap, (int, float)):
+                if m_pct > float(m_cap) + 0.05:
+                    definitely_over = True
+                if m_pct >= float(m_cap) - 0.05:
+                    possibly_over = True
+            if w_pct is not None and isinstance(w_cap, (int, float)):
+                if w_pct > float(w_cap) + 0.05:
+                    definitely_over = True
+                if w_pct >= float(w_cap) - 0.05:
+                    possibly_over = True
+            if definitely_over or (possibly_over and go.get("pace_limited") is True):
                 if go.get("pace_limited") is not True:
                     errors.append("over pace cap but pace_limited is not True")
                 if go.get("mode") != "conserve":
@@ -613,7 +622,7 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
                         errors.append(f"over-cap metered pacing wrong: demote={p_m.get('demote_primary')} rank={p_m.get('rank')}")
                 except Exception as exc:
                     errors.append(f"quota.get_provider_pacing(metered) raised: {exc}")
-            else:
+            elif not possibly_over:
                 if go.get("pace_limited") is not False:
                     errors.append("under pace caps but pace_limited is not False")
     # --- dynamic-routes.json: must exist and contain populated live pools
