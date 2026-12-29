@@ -9,7 +9,8 @@
       "options": {
         "chain": [
           "infron/z-ai/glm-5.3-flash-abliterated:free",
-          "infron/qwen/qwen4-35b-a3b-uncensored:free"
+          "infron/qwen/qwen4-35b-a3b-uncensored:free",
+          "routeway/gemma-4-26b-a4b-it-darksoul:free"
         ]
       }
     },
@@ -82,7 +83,7 @@
     "vision": {
       "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen renewing-free Inferaft vision route (explicit image modalities; avoids Zen free 429s).",
       "mode": "subagent",
-      "model": "inferaft/deepseek-v4.1-flash",
+      "model": "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
       "steps": 15,
       "permissions": [
         {
@@ -121,7 +122,7 @@
     "uncensored": {
       "description": "Authorized pentest/red-team only, when a standard model refuses or the task is genuinely sensitive. Free 1M abliterated.",
       "mode": "subagent",
-      "model": "infron/z-ai/glm-5.3-flash-abliterated:free",
+      "model": "routeway/gemma-4-26b-a4b-it-darksoul:free",
       "steps": 5,
       "permissions": [
         {
@@ -195,11 +196,7 @@
       },
       "models": {
         "free/claude-opus-4.6": {
-          "name": "free/claude-opus-4.6",
-          "limit": {
-            "context": 200000,
-            "output": 25000
-          }
+          "status": "deprecated"
         },
         "free/claude-sonnet-4.6": {
           "name": "free/claude-sonnet-4.6",
