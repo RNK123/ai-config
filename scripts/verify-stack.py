@@ -519,6 +519,244 @@ def opencode_model_invariant_errors(policy: Any, oc: dict) -> list[str]:
     return errors
 
 
+def _is_forbidden_infron_label(label: str) -> bool:
+    """Return True if label is a non-:free Infron model or malformed/bare free slug."""
+    norm = (label or "").strip().lower()
+    if not norm:
+        return False
+    if norm.startswith("infron_paid/"):
+        return True
+    if norm.startswith(("infron/", "infron.ai/")):
+        _, _, mid = norm.partition("/")
+        mid = mid.strip()
+        if (
+            not mid
+            or mid in ("free", "infron/free", "infron.ai/free", ":free")
+            or mid.startswith("~")
+            or mid.endswith("/:free")
+            or not mid.endswith(":free")
+        ):
+            return True
+    return False
+
+
+def _is_openrouter_paid_label(policy: Any, label: str) -> bool:
+    """Return True if label routes to paid OpenRouter credits."""
+    norm = (label or "").strip().lower()
+    if not norm:
+        return False
+    prov, sep, _ = norm.partition("/")
+    if prov == "openrouter_paid":
+        return True
+    if prov == "openrouter" and sep:
+        return policy.provider_cost_bucket(norm) == policy.BUCKET_PAID
+    return False
+
+
+def _env_routing_invariant_errors(policy: Any, env: dict[str, str], source_label: str) -> list[str]:
+    """Validate zero Infron credits and OpenRouter paid last-resort ordering in env configs."""
+    errors: list[str] = []
+    for key, val in env.items():
+        tokens = [t.strip() for t in val.split(",") if t.strip()]
+        if not tokens:
+            continue
+        for tok in tokens:
+            if _is_forbidden_infron_label(tok):
+                errors.append(f"{source_label} {key}: forbidden non-:free Infron model {tok}")
+        is_primary = (
+            key == "PRIMARY_MODELS"
+            or key.endswith("_PRIMARY")
+            or key in ("OPENCODE_MODEL", "OPENCODE_PRIMARY_MODELS")
+        )
+        if is_primary:
+            for tok in tokens:
+                if _is_openrouter_paid_label(policy, tok):
+                    errors.append(f"{source_label} {key}: forbidden openrouter_paid in primary: {tok}")
+        is_chain = (
+            (key.startswith("DEEPSEEK_") and key.endswith("_MODELS"))
+            or key in ("DEEPSEEK_FALLBACKS", "OPENCODE_FALLBACK_MODELS")
+        )
+        if is_chain:
+            first_paid: str | None = None
+            for tok in tokens:
+                if _is_openrouter_paid_label(policy, tok):
+                    if first_paid is None:
+                        first_paid = tok
+                elif first_paid is not None and policy.provider_cost_bucket(tok) != policy.BUCKET_PAID:
+                    errors.append(
+                        f"{source_label} {key}: openrouter_paid ({first_paid}) appears before non-paid model ({tok})"
+                    )
+                    break
+    return errors
+
+
+def _opencode_infron_and_routing_errors(policy: Any, oc: dict[str, Any], source_label: str) -> list[str]:
+    """Validate zero non-:free Infron models and no openrouter_paid in OpenCode plugin chains."""
+    errors: list[str] = []
+    providers = oc.get("provider") if isinstance(oc.get("provider"), dict) else {}
+    if "infron_paid" in providers:
+        errors.append(f"{source_label}: forbidden infron_paid provider definition")
+    for pkey in ("infron", "infron.ai"):
+        pcfg = providers.get(pkey)
+        if isinstance(pcfg, dict) and isinstance(pcfg.get("models"), dict):
+            for mid, mcfg in pcfg["models"].items():
+                cand = mid if str(mid).lower().startswith(("infron/", "infron.ai/", "infron_paid/")) else f"{pkey}/{mid}"
+                if _is_forbidden_infron_label(cand):
+                    errors.append(f"{source_label}: forbidden non-:free Infron model {cand}")
+                if isinstance(mcfg, dict) and isinstance(mcfg.get("id"), str):
+                    cid = mcfg["id"]
+                    cand2 = cid if cid.lower().startswith(("infron/", "infron.ai/", "infron_paid/")) else f"{pkey}/{cid}"
+                    if _is_forbidden_infron_label(cand2):
+                        errors.append(f"{source_label}: forbidden non-:free Infron model {cand2}")
+    plugins = oc.get("plugins") if isinstance(oc.get("plugins"), list) else []
+    for item in plugins:
+        if isinstance(item, dict) and isinstance(item.get("options"), dict):
+            chain = item["options"].get("chain")
+            if isinstance(chain, list):
+                for entry in chain:
+                    if isinstance(entry, str) and _is_openrouter_paid_label(policy, entry):
+                        errors.append(f"{source_label}: forbidden openrouter_paid in plugin chain: {entry}")
+
+    def walk(obj: Any) -> None:
+        if isinstance(obj, str):
+            if not any(c.isspace() for c in obj) and _is_forbidden_infron_label(obj):
+                errors.append(f"{source_label}: forbidden non-:free Infron model {obj}")
+        elif isinstance(obj, dict):
+            for k, v in obj.items():
+                if k in ("description", "name"):
+                    continue
+                walk(v)
+        elif isinstance(obj, list):
+            for item in obj:
+                walk(item)
+
+    walk(oc)
+    return errors
+
+
+def _cordis_invariant_errors(policy: Any, text: str, source_label: str) -> list[str]:
+    """Validate zero non-:free Infron models and no openrouter_paid in cordis defaultModel/allowedModels."""
+    errors: list[str] = []
+    data: Any = None
+    try:
+        import yaml  # type: ignore
+        data = yaml.safe_load(text)
+    except Exception:
+        data = None
+    if isinstance(data, (dict, list)):
+        def walk(obj: Any) -> None:
+            if isinstance(obj, str):
+                if not any(c.isspace() for c in obj) and _is_forbidden_infron_label(obj):
+                    errors.append(f"{source_label}: forbidden non-:free Infron model {obj}")
+            elif isinstance(obj, dict):
+                providers = obj.get("providers")
+                if isinstance(providers, dict):
+                    for prov_key, prov_cfg in providers.items():
+                        pkey = str(prov_key).strip().lower()
+                        if pkey == "infron_paid":
+                            errors.append(f"{source_label}: forbidden infron_paid provider")
+                        if pkey in ("infron", "infron.ai", "infron_paid") and isinstance(prov_cfg, dict):
+                            for m in (prov_cfg.get("models") or []):
+                                mid = m.get("id") if isinstance(m, dict) else (m if isinstance(m, str) else None)
+                                if isinstance(mid, str) and _is_forbidden_infron_label(f"{pkey}/{mid}"):
+                                    errors.append(f"{source_label}: forbidden non-:free Infron model {pkey}/{mid}")
+                prov = obj.get("provider")
+                model = obj.get("model")
+                if isinstance(prov, str) and isinstance(model, str) and prov.strip() and model.strip():
+                    lbl = f"{prov.strip()}/{model.strip()}"
+                    if _is_forbidden_infron_label(lbl):
+                        errors.append(f"{source_label}: forbidden non-:free Infron model {lbl}")
+                sec_id = obj.get("id")
+                cfg = obj.get("config")
+                if sec_id == "agent-default-model" and isinstance(cfg, dict):
+                    p2, m2 = cfg.get("provider"), cfg.get("model")
+                    if isinstance(p2, str) and isinstance(m2, str) and p2.strip() and m2.strip():
+                        lbl = f"{p2.strip()}/{m2.strip()}"
+                        if _is_openrouter_paid_label(policy, lbl):
+                            errors.append(f"{source_label}: forbidden openrouter_paid in agent-default-model: {lbl}")
+                if sec_id == "subagent-model-selection-settings" and isinstance(cfg, dict):
+                    dm = cfg.get("defaultModel")
+                    if isinstance(dm, dict) and isinstance(dm.get("provider"), str) and isinstance(dm.get("model"), str):
+                        lbl = f"{dm['provider'].strip()}/{dm['model'].strip()}"
+                        if _is_openrouter_paid_label(policy, lbl):
+                            errors.append(f"{source_label}: forbidden openrouter_paid in defaultModel: {lbl}")
+                    for am in (cfg.get("allowedModels") or []):
+                        if isinstance(am, dict) and isinstance(am.get("provider"), str) and isinstance(am.get("model"), str):
+                            lbl = f"{am['provider'].strip()}/{am['model'].strip()}"
+                            if _is_openrouter_paid_label(policy, lbl):
+                                errors.append(f"{source_label}: forbidden openrouter_paid in allowedModels: {lbl}")
+                for v in obj.values():
+                    walk(v)
+            elif isinstance(obj, list):
+                for item in obj:
+                    walk(item)
+
+        walk(data)
+        return errors
+
+    # Fallback text scanner when PyYAML is unavailable.
+    in_restricted = False
+    in_infron_models = False
+    prov_cur: str | None = None
+    for raw in text.splitlines():
+        code = raw.split(" #", 1)[0]
+        stripped = code.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("- id:"):
+            sec_name = stripped.split(":", 1)[1].strip().strip("\"'")
+            in_restricted = sec_name in ("agent-default-model", "subagent-model-selection-settings")
+            in_infron_models = False
+            prov_cur = None
+        if re.match(r"^(infron|infron\.ai|infron_paid)\s*:\s*$", stripped, re.I):
+            in_infron_models = True
+        elif in_infron_models and re.match(r"^[a-z0-9_.-]+\s*:\s*$", stripped, re.I) and not stripped.startswith(("models:", "compat:")):
+            in_infron_models = False
+        if in_infron_models:
+            m_id = re.match(r"^-\s*id\s*:\s*(.+)$", stripped)
+            if m_id:
+                mid = m_id.group(1).strip().strip("\"'")
+                if _is_forbidden_infron_label(f"infron/{mid}"):
+                    errors.append(f"{source_label}: forbidden non-:free Infron model infron/{mid}")
+        for tok in stripped.split():
+            if _is_forbidden_infron_label(tok.strip("\"',[]")):
+                errors.append(f"{source_label}: forbidden non-:free Infron model {tok}")
+        m_pm = re.match(r"^-?\s*(provider|model)\s*:\s*(.+)$", stripped)
+        if m_pm:
+            k_pm, v_pm = m_pm.group(1), m_pm.group(2).strip().strip("\"'")
+            if k_pm == "provider":
+                prov_cur = v_pm
+            elif prov_cur:
+                lbl = f"{prov_cur}/{v_pm}"
+                if _is_forbidden_infron_label(lbl):
+                    errors.append(f"{source_label}: forbidden non-:free Infron model {lbl}")
+                if in_restricted and _is_openrouter_paid_label(policy, lbl):
+                    errors.append(f"{source_label}: forbidden openrouter_paid in restricted cordis settings: {lbl}")
+                prov_cur = None
+    return errors
+
+
+def _dynamic_routes_infron_errors(obj: Any, source_label: str) -> list[str]:
+    """Validate zero non-:free Infron models anywhere in dynamic-routes.json."""
+    errors: list[str] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, str):
+            if not any(c.isspace() for c in node) and _is_forbidden_infron_label(node):
+                errors.append(f"{source_label}: forbidden non-:free Infron model {node}")
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str) and not any(c.isspace() for c in k) and _is_forbidden_infron_label(k):
+                    errors.append(f"{source_label}: forbidden non-:free Infron model key {k}")
+                walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(obj)
+    return errors
+
+
 def check_live_config(policy: Any, quota: Any) -> CheckResult:
     name = "live_config_invariants"
     errors: list[str] = []
@@ -539,6 +777,14 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
             for label in (p.strip() for p in env.get(key, "").split(",") if p.strip()):
                 if label.lower().startswith("opencode-go/") and not policy.is_go_off_quota(label):
                     errors.append(f"free-router.env {key}: metered Go model in primary: {label}")
+        errors.extend(_env_routing_invariant_errors(policy, env, "free-router.env"))
+    env_tpl_path = REPO_DIR / "free-router" / "free-router.env.template"
+    if env_tpl_path.is_file():
+        try:
+            tpl_env = _parse_env_file(env_tpl_path)
+            errors.extend(_env_routing_invariant_errors(policy, tpl_env, "free-router.env.template"))
+        except OSError as exc:
+            errors.append(f"cannot read free-router.env.template: {exc}")
     # --- opencode.json: default + high-volume agents must be RENEWING_FREE;
     # high-stakes agents may use metered opencode-go/* but never paid OpenRouter.
     oc_path = HOME / ".config/opencode/opencode.json"
@@ -552,18 +798,38 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
         except Exception as exc:
             errors.append(f"opencode.json corrupt/unparseable: {exc}"); oc = {}
         errors.extend(opencode_model_invariant_errors(policy, oc))
+        errors.extend(_opencode_infron_and_routing_errors(policy, oc, "opencode.json"))
+    oc_tpl_path = REPO_DIR / "opencode" / "opencode.json.template"
+    if oc_tpl_path.is_file():
+        try:
+            tpl_oc = json.loads(_read_text(oc_tpl_path))
+            if not isinstance(tpl_oc, dict):
+                raise ValueError("top level is not an object")
+            errors.extend(f"opencode.json.template: {e}" for e in opencode_model_invariant_errors(policy, tpl_oc))
+            errors.extend(_opencode_infron_and_routing_errors(policy, tpl_oc, "opencode.json.template"))
+        except Exception as exc:
+            errors.append(f"opencode.json.template corrupt/unparseable: {exc}")
     # --- cordis.patch.yml (optional): defaults must be RENEWING/SECONDARY free
     cordis_path = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
     if cordis_path.is_file():
         try:
+            cordis_txt = _read_text(cordis_path)
             labels = _cordis_defaults(cordis_path)
         except Exception as exc:
-            errors.append(f"cordis.patch.yml unparseable: {exc}"); labels = []
+            errors.append(f"cordis.patch.yml unparseable: {exc}"); labels = []; cordis_txt = ""
         if not labels:
             errors.append("cordis.patch.yml: no agent-default-model/subagent defaultModel found")
         for lbl in labels:
             if policy.provider_cost_bucket(lbl) not in (policy.BUCKET_RENEWING_FREE, policy.BUCKET_SECONDARY_FREE):
                 errors.append(f"cordis.patch.yml default {lbl} in forbidden bucket (GO_ECO/GO_PRO/PAID)")
+        if cordis_txt:
+            errors.extend(_cordis_invariant_errors(policy, cordis_txt, "cordis.patch.yml"))
+    cordis_tpl_path = REPO_DIR / "dsh" / "cordis.patch.yml.template"
+    if cordis_tpl_path.is_file():
+        try:
+            errors.extend(_cordis_invariant_errors(policy, _read_text(cordis_tpl_path), "cordis.patch.yml.template"))
+        except Exception as exc:
+            errors.append(f"cordis.patch.yml.template unparseable: {exc}")
     # --- quota-state.json + pacing
     q_path = HOME / ".gemini/config/free-router/quota-state.json"
     if not q_path.is_file():
@@ -595,38 +861,142 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
             def _pct(win: Any) -> float | None:
                 if isinstance(win, dict):
                     try:
-                        return float(win.get("percent"))
+                        val = win.get("percent")
+                        return float(val) if val is not None else None
                     except (TypeError, ValueError):
                         return None
                 return None
-            m_pct, w_pct = _pct(go.get("monthly")), _pct(go.get("weekly"))
+
+            def _hours_left(win: Any) -> float | None:
+                if isinstance(win, dict):
+                    hl = win.get("hours_left")
+                    if hl is not None:
+                        try:
+                            return float(hl)
+                        except (TypeError, ValueError):
+                            pass
+                    rt = win.get("reset_ts")
+                    if rt is not None and now_ts > 0.0:
+                        try:
+                            return max(0.0, (float(rt) - now_ts) / 3600.0)
+                        except (TypeError, ValueError):
+                            pass
+                return None
+
+            def _is_win_rl(win: Any) -> bool:
+                if not isinstance(win, dict):
+                    return False
+                if str(win.get("status") or "").lower() == "rate-limited":
+                    return True
+                p = _pct(win)
+                return p is not None and p >= 98.0
+
+            m_win, w_win, r_win = go.get("monthly"), go.get("weekly"), go.get("rolling")
+            m_pct, w_pct, r_pct = _pct(m_win), _pct(w_win), _pct(r_win)
+            m_h, w_h, r_h = _hours_left(m_win), _hours_left(w_win), _hours_left(r_win)
             m_cap, w_cap = go.get("monthly_pace_cap"), go.get("weekly_pace_cap")
+            rate_limited = bool(go.get("rate_limited")) or any(_is_win_rl(w) for w in (r_win, w_win, m_win))
+            rolling_conserve_pct = float(getattr(policy, "GO_ROLLING_CONSERVE_PCT", 80.0))
+            weekly_hard_pct = float(getattr(policy, "GO_WEEKLY_HARD_CONSERVE_PCT", 93.0))
+            monthly_hard_pct = float(getattr(policy, "GO_MONTHLY_HARD_CONSERVE_PCT", 95.0))
+            monthly_cycle_h = float(getattr(policy, "GO_MONTHLY_CYCLE_HOURS", 720.0))
+
+            hard_conserve_win = (
+                (r_pct is not None and r_pct >= rolling_conserve_pct and (r_h is None or r_h > 1.0))
+                or (w_pct is not None and w_pct >= weekly_hard_pct and (w_h is None or w_h > 12.0))
+                or (
+                    m_pct is not None
+                    and (
+                        (m_pct >= monthly_hard_pct and (m_h is None or m_h > 36.0))
+                        or (m_pct >= 90.0 and (m_h is None or m_h > 72.0))
+                    )
+                )
+            )
             # monthly_pace_cap / weekly_pace_cap are rounded to 1 decimal place (±0.05)
             # after quota.py compares against the unrounded float.
-            definitely_over = False
-            possibly_over = False
-            if m_pct is not None and isinstance(m_cap, (int, float)):
-                if m_pct > float(m_cap) + 0.05:
-                    definitely_over = True
-                if m_pct >= float(m_cap) - 0.05:
-                    possibly_over = True
-            if w_pct is not None and isinstance(w_cap, (int, float)):
-                if w_pct > float(w_cap) + 0.05:
-                    definitely_over = True
-                if w_pct >= float(w_cap) - 0.05:
-                    possibly_over = True
-            if definitely_over or (possibly_over and go.get("pace_limited") is True):
+            m_def_over = m_pct is not None and isinstance(m_cap, (int, float)) and m_pct > float(m_cap) + 0.05
+            m_poss_over = m_pct is not None and isinstance(m_cap, (int, float)) and m_pct >= float(m_cap) - 0.05
+            w_def_over = w_pct is not None and isinstance(w_cap, (int, float)) and w_pct > float(w_cap) + 0.05
+            w_poss_over = w_pct is not None and isinstance(w_cap, (int, float)) and w_pct >= float(w_cap) - 0.05
+
+            m_days_left = (m_h / 24.0) if m_h is not None else None
+            m_rem = (100.0 - m_pct) if m_pct is not None else None
+            m_elapsed_pct = (
+                max(0.0, min(100.0, (1.0 - (m_h / monthly_cycle_h)) * 100.0))
+                if m_h is not None else None
+            )
+            sustainable_base = (
+                not rate_limited
+                and not hard_conserve_win
+                and m_pct is not None
+                and m_pct < 85.0
+                and m_days_left is not None
+                and m_days_left >= 2.0
+                and m_rem is not None
+                and (m_rem / m_days_left) >= 2.2
+                and (r_pct is None or r_pct < 70.0)
+            )
+            definitely_sustainable = sustainable_base and (
+                not isinstance(w_cap, (int, float))
+                or (w_pct is not None and w_pct <= float(w_cap) - 0.05)
+            )
+            possibly_sustainable = sustainable_base and (
+                not isinstance(w_cap, (int, float))
+                or (w_pct is not None and w_pct <= float(w_cap) + 0.05)
+            )
+            definitely_early_spike = (
+                m_elapsed_pct is not None and m_elapsed_pct < 9.95 and m_pct is not None and m_pct > 20.0
+            )
+            possibly_early_spike = (
+                m_elapsed_pct is not None and m_elapsed_pct <= 10.05 and m_pct is not None and m_pct > 20.0
+            )
+
+            definitely_hard_pace = (not rate_limited) and (
+                hard_conserve_win
+                or w_def_over
+                or (m_def_over and not possibly_sustainable)
+            )
+            possibly_hard_pace = (not rate_limited) and (
+                hard_conserve_win
+                or w_poss_over
+                or (m_poss_over and not definitely_sustainable)
+            )
+
+            if definitely_hard_pace or (possibly_hard_pace and go.get("pace_limited") is True):
                 if go.get("pace_limited") is not True:
-                    errors.append("over pace cap but pace_limited is not True")
+                    errors.append("over pace cap without sustainable budget but pace_limited is not True")
                 if go.get("mode") != "conserve":
-                    errors.append("over pace cap but mode != conserve")
+                    errors.append("over pace cap without sustainable budget but mode != conserve")
                 try:
                     p_m = quota.get_provider_pacing(q_snap, "opencode-go", "opencode-go/deepseek-v4.1-flash", now=now_ts)
                     if not (p_m.get("demote_primary") is True and isinstance(p_m.get("rank"), (int, float)) and p_m["rank"] >= 2):
                         errors.append(f"over-cap metered pacing wrong: demote={p_m.get('demote_primary')} rank={p_m.get('rank')}")
                 except Exception as exc:
                     errors.append(f"quota.get_provider_pacing(metered) raised: {exc}")
-            elif not possibly_over:
+            elif (m_def_over or (m_poss_over and not rate_limited)) and definitely_sustainable:
+                if go.get("pace_limited") is not False:
+                    errors.append("sustainable monthly Go budget should keep pace_limited False")
+                if definitely_early_spike:
+                    if go.get("mode") != "conserve":
+                        errors.append("early-cycle Go spike should emit soft conserve mode")
+                    try:
+                        p_m = quota.get_provider_pacing(q_snap, "opencode-go", "opencode-go/deepseek-v4.1-flash", now=now_ts)
+                        if not (p_m.get("mode") == "conserve" and p_m.get("demote_primary") is False and p_m.get("rank") == 1):
+                            errors.append(
+                                f"early-cycle Go spike pacing wrong: mode={p_m.get('mode')} demote={p_m.get('demote_primary')} rank={p_m.get('rank')}"
+                            )
+                    except Exception as exc:
+                        errors.append(f"quota.get_provider_pacing(early-spike) raised: {exc}")
+                elif not possibly_early_spike:
+                    if go.get("mode") == "conserve":
+                        errors.append("sustainable non-spike Go budget should not be in conserve mode")
+                    try:
+                        p_m = quota.get_provider_pacing(q_snap, "opencode-go", "opencode-go/deepseek-v4.1-flash", now=now_ts)
+                        if p_m.get("demote_primary") is not False:
+                            errors.append(f"sustainable Go budget should not demote primary: demote={p_m.get('demote_primary')}")
+                    except Exception as exc:
+                        errors.append(f"quota.get_provider_pacing(sustainable) raised: {exc}")
+            elif not possibly_hard_pace and not rate_limited:
                 if go.get("pace_limited") is not False:
                     errors.append("under pace caps but pace_limited is not False")
     # --- dynamic-routes.json: must exist and contain populated live pools
@@ -661,6 +1031,14 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
                 )
                 if not has_go_pool:
                     errors.append("dynamic-routes.json: all Go pools (go_off_quota/go_eco/go_pro) are empty while Go is active")
+            errors.extend(_dynamic_routes_infron_errors(dr, "dynamic-routes.json"))
+    dr_tpl_path = REPO_DIR / "free-router" / "dynamic-routes.json"
+    if dr_tpl_path.is_file():
+        try:
+            tpl_dr = json.loads(_read_text(dr_tpl_path))
+            errors.extend(_dynamic_routes_infron_errors(tpl_dr, "free-router/dynamic-routes.json"))
+        except Exception as exc:
+            errors.append(f"free-router/dynamic-routes.json corrupt/unparseable: {exc}")
     return _fail(name, errors) if errors else _pass(name, "live env/opencode/cordis/quota/dynamic-routes invariants OK")
 
 
