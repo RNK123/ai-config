@@ -9,6 +9,7 @@
     },
     "opencode": {
       "driver": "opencode",
+      "displayName": "OpenCode Go/Zen",
       "enabled": true,
       "usageAccess": "allowed"
     },
@@ -19,6 +20,18 @@
     },
     "codex": {
       "driver": "codex",
+      "enabled": true,
+      "usageAccess": "allowed"
+    },
+    "antigravity_2": {
+      "driver": "antigravity",
+      "displayName": "Antigravity 2",
+      "enabled": true,
+      "usageAccess": "allowed"
+    },
+    "freerouter": {
+      "driver": "opencode",
+      "displayName": "FreeRouter",
       "enabled": true,
       "usageAccess": "allowed"
     }
