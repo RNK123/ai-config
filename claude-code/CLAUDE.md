@@ -22,6 +22,7 @@
    - Haiku (`CLAUDE_CODE_SUBAGENT_MODEL=haiku`): default exploratory/recon subagents.
    - Sonnet (`model: "sonnet"`, `effortLevel: "medium"`): default primary work and coding/review subagents; pass `model: "sonnet"` explicitly on Agent/Task.
    - Opus (`opus` or `opusplan` + high effort): strictly reserved for complex architecture, deep root-cause debugging, and security/final audits.
+5. **Cross-subscription delegation (T3 Code)**: In T3 Code, check `orchestrator_capabilities` once and delegate via `delegate_task` across your other active subscriptions instead of burning Claude quota solo—offload bulk coding/1M-context/vision to `opencode` (0%-quota Go / Eco) or `freerouter`, and use `codex` (`gpt-6-luna`) or `antigravity`/`antigravity_2` (`gemini-helium` → `gemini-4-neon`) for parallel work, second-opinion reviews, or when Claude quota is tight (always Tier 0 free first; skip unavailable providers cleanly).
 
 # Project State, Modularity & Git
 1. **`HANDOFF.md` & Compaction**: Read `<project>/HANDOFF.md` before scanning; update (< 40 lines: **Done**, **Current state**, **Uncertainties/Dead ends**, **Next**) at milestones and before `/compact`.

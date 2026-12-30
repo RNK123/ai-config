@@ -16,6 +16,7 @@ Applies globally to every primary agent (`build`, `plan`, etc.) and every model.
   - **Hard anti-duplicate rule**: never spawn two subagents with the same `provider/model` in one turn (`model` is mandatory on every parallel spawn).
   - **Spread across providers** (max 2 concurrent/provider; `apinex`/`routeway` max 1, 1–3 turns) without downgrading capability (keep 1M/Vision tasks on 1M/Vision routes).
 - **Caps & hygiene**: every brief must state *"Do not call `subagent` / never delegate further"*, a clear done-condition, and **≤ 35 steps** for `worker`/`general` (no polling > 2 min; wrap up before the final step when tools disable). Max **1 follow-up (`sessionID`)** per child — pass the exact full `ses_...` ID returned (never truncate/guess) or spawn fresh. When calling `edit`, never copy `N: ` line-number prefixes from `read` output into `oldString`. Consume or interrupt (`/api/session/<id>/interrupt`) all background children before finalizing.
+- **Cross-subscription delegation (T3 Code)**: When T3 Code's `delegate_task` is available, check `orchestrator_capabilities` once to offload or escalate across your other active subscriptions (`antigravity`/`antigravity_2`, `codex`, `claudeAgent`, `freerouter`) for second-opinion reviews, complex debugging, or when OpenCode Go quota is in `CONSERVE` (always prefer 0%-quota Go / Tier 0 free first; skip unavailable providers cleanly).
 
 ## 2. Routing Policy (Single Source of Truth = Code)
 

@@ -48,8 +48,30 @@ const TIER0_READ_TINY_BYTES = 1536
 const TIER0_READ_STREAK_DISTINCT = 3
 const TIER0_DIFF_LARGE_LINES = 150
 
-const DELEGATION_TOOLS = new Set(["subagent", "task"])
-const EXEMPT_TOOLS = new Set(["skill", "question", "todowrite", "todoread", "list"])
+const DELEGATION_TOOLS = new Set(["subagent", "task", "delegate_task"])
+const EXEMPT_TOOLS = new Set([
+  "skill",
+  "question",
+  "todowrite",
+  "todoread",
+  "list",
+  "orchestrator_capabilities",
+  "task_status",
+  "task_cancel",
+  "t3_thread_read",
+  "t3_thread_list",
+  "t3_environment_read",
+])
+const T3_DELEGATION_RE = /(?:^|[_:])delegate_task$/i
+const T3_EXEMPT_RE = /(?:^|[_:])(?:orchestrator_capabilities|task_status|task_cancel|t3_thread_read|t3_thread_list|t3_environment_read)$/i
+
+function isDelegationTool(name: string): boolean {
+  return DELEGATION_TOOLS.has(name) || T3_DELEGATION_RE.test(name)
+}
+
+function isExemptTool(name: string): boolean {
+  return EXEMPT_TOOLS.has(name) || T3_EXEMPT_RE.test(name)
+}
 const RECON_TOOLS = new Set(["read", "grep", "glob", "webfetch", "websearch"])
 const SHELL_TOOLS = new Set(["shell", "bash"])
 const STATEFUL_TOOLS = new Set(["shell", "edit", "write", "execute", "apply_patch", "patch", "bash"])
@@ -946,6 +968,7 @@ export default {
       logInfo("disabled via options.enabled=false")
       return () => {}
     }
+    if (!ctx.session && ctx?.client?.session) ctx.session = ctx.client.session
 
     const maxStateful = positiveInt(options.maxStateful, DEFAULT_MAX_STATEFUL)
     const maxRecon = positiveInt(options.maxRecon, DEFAULT_MAX_RECON)
@@ -1385,12 +1408,12 @@ export default {
       const sessionID = sessionIDOf(event)
 
       if (!sessionID) return
-      if (DELEGATION_TOOLS.has(name)) {
+      if (isDelegationTool(name)) {
         // Delegation is always allowed; counters reset in execute.after only
         // once the call actually succeeds (not rejected by another plugin).
         return
       }
-      if (EXEMPT_TOOLS.has(name)) return
+      if (isExemptTool(name)) return
       if (!(await isPrimarySession(sessionID))) return
 
       if (SHELL_TOOLS.has(name)) {
@@ -1452,7 +1475,7 @@ export default {
           }
         }
 
-        if (!DELEGATION_TOOLS.has(name)) return
+        if (!isDelegationTool(name)) return
         if (event?.status === "error" || Boolean(event?.error)) {
           const errStr =
             typeof event?.error === "string"
@@ -1491,6 +1514,32 @@ export default {
         // Never throw from the prompt hook.
         logWarn("prompt hook error (ignored)", errorMessage(error))
       }
+    }
+
+    // Support T3 Code / event-emitter style contexts that register handlers via
+    // `ctx.on(eventName, handler)` instead of `ctx.tool.hook`/`ctx.session.hook`.
+    if (typeof ctx?.on === "function") {
+      const clearState = () => {
+        counters.clear()
+        primaryCache.clear()
+        const sharedMap = getSharedPrimaryCache()
+        for (const sid of ownedSharedPrimaryKeys) sharedMap.delete(sid)
+        ownedSharedPrimaryKeys.clear()
+        subagentRefusedSessions.clear()
+        imageStateBySession.clear()
+        tier0BySession.clear()
+        loopGuard.clear()
+      }
+      try {
+        ctx.on("tool.execute.before", beforeTool)
+        ctx.on("tool.execute.after", afterTool)
+        try { ctx.on("prompt", onPrompt) } catch { /* ignore */ }
+        try { ctx.on("session.prompt", onPrompt) } catch { /* ignore */ }
+      } catch (error) {
+        clearState()
+        throw error
+      }
+      return clearState
     }
 
     return Promise.allSettled([

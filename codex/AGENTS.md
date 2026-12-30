@@ -21,6 +21,7 @@
    - `routine` / `subagent` profiles: `model = "gpt-5.4-mini"`, `model_reasoning_effort = "low"` for routine tasks and subagents (agents: `max_threads = 4`, `max_depth = 2`).
    - Default: `model_reasoning_effort = "medium"` for standard coding.
    - `deep` profile: `model_reasoning_effort = "high"` (or `xhigh`), strictly reserved for complex architecture, deep debugging, or final security/correctness audits.
+5. **Cross-subscription delegation (T3 Code)**: In T3 Code, check `orchestrator_capabilities` once and delegate via `delegate_task` across your other active subscriptions instead of burning Codex quota solo—offload bulk coding/1M-context/vision to `opencode` (0%-quota Go / Eco) or `freerouter`, and use `claudeAgent` (`sonnet`/`haiku`, `opus` complex-only) or `antigravity`/`antigravity_2` (`gemini-helium` → `gemini-4-neon`) for parallel work, second-opinion reviews, or when Codex quota is tight (always Tier 0 free first; skip unavailable providers cleanly).
 
 # Project State, Modularity & Git
 1. **`HANDOFF.md` & Compaction**: Read `<project>/HANDOFF.md` before scanning; update (< 40 lines: **Done**, **Current state**, **Uncertainties/Dead ends**, **Next**) at milestones and before compaction.

@@ -83,9 +83,9 @@ class TestApplyT3Code(unittest.TestCase):
         self.assertEqual(data["providerModelPreferences"], {"opencode": {"favoriteModel": "x"}})
         self.assertIs(data["deleteOldToolCalls"], True)
         self.assertEqual(data["idleCompaction"], "onReturn")
-        self.assertEqual(data["defaultTheme"], "ai-config")
-        theme_dst = userdata / "themes" / "ai-config.json"
-        self.assertTrue(theme_dst.is_file(), "missing installed ai-config theme")
+        self.assertEqual(data["defaultTheme"], "freerouter")
+        theme_dst = userdata / "themes" / "freerouter.json"
+        self.assertTrue(theme_dst.is_file(), "missing installed freerouter theme")
         # Managed providers merged, extra provider and unknown provider keys preserved.
         self.assertEqual(data["providerInstances"]["antigravity_2"]["driver"], "antigravity")
         self.assertIn("opencode", data["providerInstances"])

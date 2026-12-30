@@ -2959,4 +2959,31 @@ describe("subagent-model-guard extra behavioral", () => {
     assert.deepEqual(overlay.suggestionPools.worker, ["opencode-go/beam-contributor"])
     assert.equal(Object.prototype.hasOwnProperty.call(overlay.suggestionPools, "__proto__"), false)
   })
+
+  test("delegation-guard treats T3 Code delegate_task as delegation and orchestrator_capabilities as exempt", async () => {
+    const hooks = {}
+    const cleanup = delegationGuard.setup({
+      options: { maxStateful: 2, maxRecon: 3, maxTotal: 4 },
+      client: { session: { get: async () => ({ data: { id: "ses_t3_cross", parentID: null } }) } },
+      on(eventName, fn) {
+        hooks[eventName] = fn
+      },
+    })
+    try {
+      const sid = "ses_t3_cross"
+      // Exempt T3 orchestration reads must not burn stateful/recon counters
+      await hooks["tool.execute.before"]({ sessionID: sid, tool: "mcp_t3-code_orchestrator_capabilities", input: {} })
+      await hooks["tool.execute.before"]({ sessionID: sid, tool: "t3-code_task_status", input: {} })
+      // Use 2 stateful calls (at cap)
+      await hooks["tool.execute.before"]({ sessionID: sid, tool: "edit", input: {} })
+      await hooks["tool.execute.before"]({ sessionID: sid, tool: "edit", input: {} })
+      // Cross-provider delegate_task must still be allowed and reset counters on success
+      await hooks["tool.execute.before"]({ sessionID: sid, tool: "mcp_t3-code_delegate_task", input: {} })
+      hooks["tool.execute.after"]({ sessionID: sid, tool: "mcp_t3-code_delegate_task", status: "ok", input: {} })
+      // After reset, another stateful call succeeds
+      await hooks["tool.execute.before"]({ sessionID: sid, tool: "edit", input: {} })
+    } finally {
+      cleanup?.()
+    }
+  })
 })
