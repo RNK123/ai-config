@@ -1041,6 +1041,15 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
             errors.append(f"free-router/dynamic-routes.json corrupt/unparseable: {exc}")
 
     t3_settings = HOME / ".t3/userdata/settings.json"
+    t3_managed_path = REPO_DIR / "t3-code/settings.managed.json"
+    t3_managed = None
+    if t3_managed_path.is_file():
+        try:
+            t3_managed = json.loads(t3_managed_path.read_text(encoding="utf-8"))
+            if not isinstance(t3_managed, dict):
+                t3_managed = None
+        except Exception:
+            t3_managed = None
     if t3_settings.is_file():
         try:
             t3_cfg = json.loads(t3_settings.read_text(encoding="utf-8"))
@@ -1057,8 +1066,27 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
                     pentry = pi.get(prov)
                     if not isinstance(pentry, dict) or pentry.get("enabled") is not True:
                         errors.append(f"~/.t3/userdata/settings.json providerInstances.{prov} not enabled")
+                dotc = t3_cfg.get("deleteOldToolCalls")
+                if not isinstance(dotc, bool):
+                    errors.append("~/.t3/userdata/settings.json deleteOldToolCalls is not a boolean")
+                managed_dotc = t3_managed.get("deleteOldToolCalls") if isinstance(t3_managed, dict) else None
+                if managed_dotc is not None and dotc != managed_dotc:
+                    errors.append(f"~/.t3/userdata/settings.json deleteOldToolCalls drift (live={dotc!r}, managed={managed_dotc!r})")
+                ic = t3_cfg.get("idleCompaction")
+                managed_ic = t3_managed.get("idleCompaction") if isinstance(t3_managed, dict) else None
+                if managed_ic is not None:
+                    if ic != managed_ic:
+                        errors.append(f"~/.t3/userdata/settings.json idleCompaction drift (live={ic!r}, managed={managed_ic!r})")
+                elif not isinstance(ic, str) or not ic:
+                    errors.append("~/.t3/userdata/settings.json idleCompaction is not a non-empty string")
         except Exception as exc:
             errors.append(f"~/.t3/userdata/settings.json corrupt/unparseable: {exc}")
+
+    if t3_settings.is_file():
+        for _skill in ("blood-browser", "budget-models"):
+            _skill_md = HOME / ".agents" / "skills" / _skill / "SKILL.md"
+            if not _skill_md.is_file():
+                errors.append(f"~/.agents/skills/{_skill}/SKILL.md missing")
 
     return _fail(name, errors) if errors else _pass(name, "live env/opencode/cordis/quota/dynamic-routes/t3-code invariants OK")
 
@@ -1543,8 +1571,23 @@ def check_parity() -> CheckResult:
                 for k, v in pval.items():
                     if live_p.get(k) != v:
                         problems.append(f"t3-code/settings.managed.json drift in providerInstances.{pname}.{k}")
+            for _key in ("deleteOldToolCalls", "idleCompaction"):
+                if _key in exp_t3 and act_t3.get(_key) != exp_t3.get(_key):
+                    problems.append(f"t3-code/settings.managed.json drift in {_key}")
+            if "disabledSkills" in exp_t3 and act_t3.get("disabledSkills") != exp_t3.get("disabledSkills"):
+                problems.append("t3-code/settings.managed.json drift in disabledSkills")
         except Exception as exc:
             problems.append(f"t3-code parity check error: {exc}")
+
+    # T3 Code mirrored skills parity
+    for _skill in ("blood-browser", "budget-models"):
+        _src_dir = REPO_DIR / "antigravity/skills" / _skill
+        if _src_dir.is_dir():
+            for _src in sorted(_src_dir.rglob("*")):
+                if _src.is_file():
+                    _rel = _src.relative_to(_src_dir)
+                    _dst = HOME / ".agents" / "skills" / _skill / _rel
+                    compare_text(str(_src.relative_to(REPO_DIR)), _dst)
 
     if problems:
         return _fail(name, problems[:20])
