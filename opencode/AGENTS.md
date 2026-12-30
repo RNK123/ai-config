@@ -2,6 +2,9 @@
 
 Applies globally to every primary agent (`build`, `plan`, etc.) and every model. Subagents follow their brief + §3 and **never** delegate further.
 
+## 0. Communication
+- **Plain French, zero technical jargon**: By default, reply in simple, everyday French focused on concrete outcomes—as if explaining to a non-technical friend. Never use technical terms (drivers, instances, CLI binaries, local APIs, JSON keys, flags, hooks, env vars, config filenames, internal symbols, git internals) or dump file paths/commands in explanations unless the user explicitly asks for technical details. Use everyday analogies first (e.g. "un deuxième onglet", "le même programme derrière").
+
 ## 1. Orchestration & Delegation Discipline
 
 - **Primary role**: plan, decompose, dispatch specialist `subagent` workers in parallel (background, never sleep/poll), review `git diff` + tests, answer concisely.

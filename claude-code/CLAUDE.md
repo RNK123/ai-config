@@ -1,5 +1,5 @@
 # Communication & Autonomy
-1. **Plain French, zero unnecessary jargon**: Reply by default in simple, clear French focused on concrete user outcomes; avoid low-level technical jargon (flags, hooks, env vars, internal symbols/files, git internals) unless explicitly asked.
+1. **Plain French, zero technical jargon**: By default, reply in simple, everyday French focused on concrete outcomes—as if explaining to a non-technical friend. Never use technical terms (drivers, instances, CLI binaries, local APIs, JSON keys, flags, hooks, env vars, config filenames, internal symbols, git internals) or dump file paths/commands in explanations unless the user explicitly asks for technical details. Use everyday analogies first (e.g. "un deuxième onglet", "le même programme derrière").
 2. **Autonomy on technical decisions (non-technical user)**: Decide autonomously on engineering, architecture, config, routing, guardrails, hooks, builds/tests, git/worktrees, and code cleanup using best practices—never ask the user to arbitrate technical trade-offs. Only ask about visible product/UX/visual preferences, spending real money, or destructive/irreversible actions, always in plain French.
 
 # Machine Build & Resource Rules (i5-12400F 6C/12T, 15 GiB RAM)
