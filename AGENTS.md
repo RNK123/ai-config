@@ -1,11 +1,11 @@
 # ai-config — Project Guide (Codex)
 
-Sanitized, secret-free mirror of local AI coding configs (Antigravity, Claude Code CLI+GUI, Codex CLI+GUI, `free-router`, OpenCode, `dsh`, resource wrappers) with zero-leak scanning and secret-preserving restore.
+Sanitized, secret-free mirror of local AI coding configs (Antigravity, Claude Code CLI+GUI, Codex CLI+GUI, T3 Code, `free-router`, OpenCode, `dsh`, resource wrappers) with zero-leak scanning and secret-preserving restore.
 
 ## Layout
 - `scripts/export-sync.py` — export live configs → sanitize → scan against live secrets + regexes + `$HOME` → commit & push.
 - `scripts/apply-config.py` — idempotent local installer/updater; atomic `0600`-safe writes, installs `bin/` and `systemd/` units without overwriting existing local secrets or malformed JSON/TOML.
-- `antigravity/`, `claude-code/`, `codex/`, `shared/`, `rtk/`, `git-hooks/`, `free-router/`, `opencode/`, `dsh/`, `bin/`, `systemd/` — exported sanitized configs & templates.
+- `antigravity/`, `claude-code/`, `codex/`, `t3-code/`, `shared/`, `rtk/`, `git-hooks/`, `free-router/`, `opencode/`, `dsh/`, `bin/`, `systemd/` — exported sanitized configs & templates.
 - `scripts/verify-stack.py`, `bin/ai-config-verify` — full stack verification (`ai-config-verify`).
 
 ## Commands

@@ -28,6 +28,7 @@ def _load_module(name):
 
 
 apply_config = _load_module("apply-config")
+export_sync = _load_module("export-sync")
 verify_stack = _load_module("verify-stack")
 
 
@@ -127,6 +128,71 @@ class TestApplyT3Code(unittest.TestCase):
         self.assertEqual(tr.errors, [])
         self.assertFalse((self.home / ".t3/userdata/settings.json").exists())
         self.assertTrue((self.home / ".agents/skills/blood-browser/SKILL.md").is_file())
+
+
+class TestExportT3Code(unittest.TestCase):
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.home = Path(self.td.name) / "home"
+        self.home.mkdir()
+        self.patches = [
+            mock.patch.object(export_sync, "HOME", self.home),
+            mock.patch.object(export_sync, "HOME_STR", str(self.home)),
+        ]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.td.cleanup()
+
+    def test_export_preserves_display_name_and_strips_extra_provider_fields(self):
+        userdata = self.home / ".t3/userdata"
+        userdata.mkdir(parents=True)
+        (userdata / "settings.json").write_text(
+            json.dumps({
+                "deleteOldToolCalls": True,
+                "idleCompaction": "onReturn",
+                "providerInstances": {
+                    "antigravity_2": {
+                        "driver": "antigravity",
+                        "displayName": "Antigravity 2",
+                        "enabled": True,
+                        "usageAccess": "allowed",
+                        "apiKey": "dummy-secret-should-be-dropped",
+                    },
+                },
+                "mcpServers": {
+                    "free-router": {
+                        "enabled": True,
+                        "transport": {
+                            "type": "stdio",
+                            "command": "python3",
+                            "args": [f"{self.home}/.gemini/config/free-router/server.py"],
+                            "env": [],
+                        },
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        plan = export_sync.build_export_plan()
+        self.assertIn("t3-code/settings.managed.json", plan)
+        exported = json.loads(plan["t3-code/settings.managed.json"][0])
+        self.assertEqual(
+            exported["providerInstances"]["antigravity_2"],
+            {
+                "driver": "antigravity",
+                "displayName": "Antigravity 2",
+                "enabled": True,
+                "usageAccess": "allowed",
+            },
+        )
+        self.assertEqual(
+            exported["mcpServers"]["free-router"]["transport"]["args"],
+            ["$HOME/.gemini/config/free-router/server.py"],
+        )
 
 
 class _LiveConfigFixture(unittest.TestCase):

@@ -22,7 +22,7 @@ AI assistants charge every request against a quota, and most requests don't need
 ## What's inside
 
 - `free-router/` — the router that picks the model, with its benchmarks
-- `antigravity/`, `claude-code/`, `codex/`, `opencode/`, `dsh/` — the assistants (CLI & GUI), their instructions and guardrails
+- `antigravity/`, `claude-code/`, `codex/`, `t3-code/`, `opencode/`, `dsh/` — the assistants (CLI & GUI), their instructions and guardrails
 - `shared/hooks-lib/` — shared guard core for Claude Code and Codex hooks
 - `rtk/` — command-output compression
 - `scripts/`, `bin/`, `systemd/` — install, backup and verification for the whole setup

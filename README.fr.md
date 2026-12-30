@@ -22,7 +22,7 @@ Les assistants IA facturent chaque demande en quota, et la plupart des demandes 
 ## Ce qu’il y a dedans
 
 - `free-router/` — le routeur qui choisit le modèle, avec ses benchmarks
-- `antigravity/`, `claude-code/`, `codex/`, `opencode/`, `dsh/` — les assistants (CLI & GUI), leurs instructions et leurs garde-fous
+- `antigravity/`, `claude-code/`, `codex/`, `t3-code/`, `opencode/`, `dsh/` — les assistants (CLI & GUI), leurs instructions et leurs garde-fous
 - `shared/hooks-lib/` — noyau partagé des garde-fous pour Claude Code et Codex
 - `rtk/` — la compression des sorties de commandes
 - `scripts/`, `bin/`, `systemd/` — installation, sauvegarde et vérification de l’ensemble

@@ -1046,7 +1046,7 @@ def build_export_plan(allow_dsh_drift: bool = False) -> dict[str, tuple[str, boo
                         providers_out[pname] = {
                             k: v
                             for k, v in pval.items()
-                            if k in ("driver", "enabled", "usageAccess")
+                            if k in ("driver", "displayName", "enabled", "usageAccess")
                         }
                 if providers_out:
                     managed_t3["providerInstances"] = providers_out
