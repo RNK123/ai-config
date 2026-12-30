@@ -131,6 +131,21 @@ def _load_autoconfig() -> Any:
     return ds_autoconfig
 
 
+def _load_client_model_sync() -> Any:
+    """Lazy-import free-router/src/client_model_sync.py; returns None if absent."""
+    fr_src = str(REPO_DIR / "free-router" / "src")
+    if not (REPO_DIR / "free-router" / "src" / "client_model_sync.py").is_file():
+        return None
+    if fr_src not in sys.path:
+        sys.path.insert(0, fr_src)
+    try:
+        import client_model_sync as cms  # noqa: E402
+
+        return cms
+    except Exception:
+        return None
+
+
 def _match_provider_hint(hint: str) -> str | None:
     return _load_autoconfig().match_provider_alias(hint)
 
@@ -2015,6 +2030,17 @@ def apply_t3_code(tr: Tracker) -> None:
                     rel = f.relative_to(sdir)
                     dst = agents_skills_dst / skill_name / rel
                     tr.write(dst, expand_home(f.read_text(encoding="utf-8")), mode=0o644)
+
+    # Sync T3 client model selections (FreeRouter/OpenCode Go) — never breaks apply.
+    try:
+        cms = _load_client_model_sync()
+        if cms is not None and hasattr(cms, "sync_clients"):
+            cms.sync_clients(dry_run=getattr(tr, "dry_run", False))
+    except Exception as exc:
+        try:
+            tr.record_error(f"t3 client model sync failed: {exc}")
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------

@@ -1627,6 +1627,11 @@ def optimize_configs(
                 dry_run=is_dry_run,
             )
         )
+        try:
+            import client_model_sync as ds_client_sync
+            side.extend(ds_client_sync.sync_clients(dry_run=is_dry_run))
+        except Exception as _e:
+            side.append(f"client_model_sync failed: {_e}")
         return side
 
     if dry_run:
