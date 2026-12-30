@@ -244,7 +244,14 @@ class BloodBrowserWrapperTests(unittest.TestCase):
 
     @unittest.skipUnless(_have_bwrap(), "bwrap not available")
     def test_blocked_broad_fs_flags_fail_closed(self):
-        for flag in ["--allow-local-files", "--user-data-dir /tmp", "--download-dir=/tmp", "--cookie-jar /tmp/c.json"]:
+        for flag in [
+            "--allow-local-files",
+            "--user-data-dir /tmp",
+            "--download-dir=/tmp",
+            "--cookie-jar /tmp/c.json",
+            "--secret-service foo=https://example.com",
+            "--secret-service=foo=https://example.com",
+        ]:
             env = dict(os.environ)
             env["BLOOD_BROWSER_BIN"] = "/bin/true"
             cmd = [str(WRAPPER)] + flag.split()
