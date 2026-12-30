@@ -5,6 +5,7 @@
   "providerInstances": {
     "antigravity": {
       "driver": "antigravity",
+      "accentColor": "#25eb87",
       "enabled": true,
       "usageAccess": "allowed"
     },
@@ -27,6 +28,7 @@
     "antigravity_2": {
       "driver": "antigravity",
       "displayName": "Antigravity 2",
+      "accentColor": "#2563eb",
       "enabled": true,
       "usageAccess": "allowed"
     },
@@ -34,6 +36,12 @@
       "driver": "opencode",
       "displayName": "FreeRouter",
       "accentColor": "#10b981",
+      "enabled": true,
+      "usageAccess": "allowed"
+    },
+    "cursor": {
+      "driver": "cursor",
+      "displayName": "Grok Build",
       "enabled": true,
       "usageAccess": "allowed"
     }
