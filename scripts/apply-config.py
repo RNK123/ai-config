@@ -2534,6 +2534,7 @@ def apply_bin(tr: Tracker) -> None:
         "ai-config-verify",
         "ai-config-update-devtools",
         "agy-disk-cleanup",
+        "t3-quota",
     ):
         src = src_dir / name
         if src.is_file() and not src.is_symlink():

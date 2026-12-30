@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Show remaining T3 subscription quotas from local T3 cache files.
+
+Reads ~/.t3/caches/*.json (or T3_QUOTA_CACHE_DIR / T3_CACHE_DIR) and prints
+one compact line per known provider with remaining quota and reset time.
+Stdlib only. Exits 0 even when some caches are missing.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+PROVIDERS: list[tuple[str, str]] = [
+    ("antigravity", "Antigravity (compte 1)"),
+    ("antigravity_2", "Antigravity (compte 2)"),
+    ("claudeAgent", "Claude"),
+    ("codex", "Codex"),
+    ("opencode", "OpenCode Go/Zen"),
+    ("freerouter", "FreeRouter"),
+]
+
+STALE_MINUTES = 60
+
+
+def _cache_dir() -> Path:
+    raw = os.environ.get("T3_QUOTA_CACHE_DIR") or os.environ.get("T3_CACHE_DIR")
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".t3" / "caches"
+
+
+def _parse_iso(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    s = value.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _fmt_reset(value: Any) -> str | None:
+    dt = _parse_iso(value)
+    if dt is None:
+        return None
+    try:
+        local = dt.astimezone()
+    except Exception:
+        local = dt
+    return local.strftime("%m/%d %H:%M")
+
+
+def _age_minutes(checked_at: Any, now: datetime) -> int | None:
+    dt = _parse_iso(checked_at)
+    if dt is None:
+        return None
+    delta = now - dt.astimezone(timezone.utc)
+    mins = int(delta.total_seconds() // 60)
+    return max(0, mins)
+
+
+def _fmt_age(mins: int) -> str:
+    if mins < 60:
+        return f"relevé il y a {mins} min"
+    hours = mins // 60
+    if hours < 48:
+        rem = mins % 60
+        if rem:
+            return f"relevé il y a {hours} h {rem} min"
+        return f"relevé il y a {hours} h"
+    days = hours // 24
+    return f"relevé il y a {days} j"
+
+
+def _remaining_pct(used_percent: Any) -> float | None:
+    if not isinstance(used_percent, (int, float)) or isinstance(used_percent, bool):
+        return None
+    return 100.0 - float(used_percent)
+
+
+def _load_cache(path: Path) -> dict[str, Any] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _window_entry(window: dict[str, Any]) -> dict[str, Any]:
+    remaining = _remaining_pct(window.get("usedPercent"))
+    reset = _fmt_reset(window.get("resetsAt"))
+    label = window.get("label") or window.get("id") or "quota"
+    entry: dict[str, Any] = {
+        "id": window.get("id"),
+        "label": label,
+        "kind": window.get("kind"),
+        "used_percent": window.get("usedPercent"),
+        "remaining_percent": None if remaining is None else round(remaining, 2),
+        "resets_at": window.get("resetsAt"),
+        "reset_local": reset,
+        "window_duration_mins": window.get("windowDurationMins"),
+    }
+    return entry
+
+
+def _collect(cache_dir: Path, now: datetime) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for key, name in PROVIDERS:
+        path = cache_dir / f"{key}.json"
+        item: dict[str, Any] = {
+            "provider": key,
+            "name": name,
+            "status": "missing",
+            "auth_status": None,
+            "checked_at": None,
+            "age_minutes": None,
+            "windows": [],
+            "error": None,
+        }
+        if not path.exists():
+            item["error"] = "missing"
+            results.append(item)
+            continue
+        data = _load_cache(path)
+        if data is None:
+            item["status"] = "unreadable"
+            item["error"] = "unreadable"
+            results.append(item)
+            continue
+
+        status = data.get("status")
+        auth = data.get("auth")
+        auth_status = auth.get("status") if isinstance(auth, dict) else None
+        usage = data.get("usageLimits") if isinstance(data.get("usageLimits"), dict) else None
+        checked_at = usage.get("checkedAt") if usage else None
+        age = _age_minutes(checked_at, now)
+
+        item["status"] = status
+        item["auth_status"] = auth_status
+        item["checked_at"] = checked_at
+        item["age_minutes"] = age
+
+        windows_raw = usage.get("windows") if usage else None
+        if isinstance(windows_raw, list):
+            for w in windows_raw:
+                if isinstance(w, dict):
+                    item["windows"].append(_window_entry(w))
+        results.append(item)
+    return results
+
+
+def _is_connected(item: dict[str, Any]) -> bool:
+    if item["status"] == "missing" or item["status"] == "unreadable":
+        return False
+    if item.get("auth_status") == "unauthenticated":
+        return False
+    status = item.get("status")
+    if status not in (None, "ready", "ok", "authenticated"):
+        # allow unknown-but-authenticated statuses; only block explicit error/unauth
+        if status == "error":
+            return False
+    # consider connected if we have usable windows or auth is authenticated
+    if item.get("auth_status") == "authenticated":
+        return True
+    # fallback: if windows exist and no explicit unauthenticated/error
+    return bool(item.get("windows"))
+
+
+def _window_human(window: dict[str, Any]) -> str:
+    label = window.get("label") or window.get("id") or "quota"
+    remaining = window.get("remaining_percent")
+    if remaining is None:
+        part = f"{label}: ?"
+    else:
+        r = float(remaining)
+        r_round = int(round(r))
+        # clamp display
+        if r_round < 0:
+            r_round = 0
+        if r_round > 100:
+            r_round = 100
+        if r <= 0:
+            part = f"{label}: épuisé (0%)"
+            marker = " ⛔"
+        elif r <= 15:
+            part = f"{label}: {r_round}% restant"
+            marker = " ⚠️"
+        else:
+            part = f"{label}: {r_round}% restant"
+            marker = ""
+        reset = window.get("reset_local")
+        if reset:
+            part += f" (reset {reset})"
+        return part + marker
+
+    reset = window.get("reset_local")
+    if reset:
+        part += f" (reset {reset})"
+    return part
+
+
+def _human_line(item: dict[str, Any]) -> str:
+    name = item["name"]
+    if item["status"] in ("missing", "unreadable"):
+        return f"{name} — données absentes"
+    if item.get("auth_status") == "unauthenticated":
+        return f"{name} — non connecté (ignorer)"
+    status = item.get("status")
+    if status == "error" and not item.get("windows"):
+        return f"{name} — erreur/indisponible (ignorer)"
+
+    windows = item.get("windows") or []
+    if not windows:
+        age = item.get("age_minutes")
+        suffix = f" ({_fmt_age(age)})" if isinstance(age, int) and age >= STALE_MINUTES else ""
+        return f"{name} — aucune donnée de quota{suffix}"
+
+    parts = [_window_human(w) for w in windows]
+    line = f"{name} — " + " | ".join(parts)
+    age = item.get("age_minutes")
+    if isinstance(age, int) and age >= STALE_MINUTES:
+        line += f" ({_fmt_age(age)})"
+    return line
+
+
+def _pick_hint(items: list[dict[str, Any]]) -> str:
+    # choose connected subscription with most remaining quota (by min remaining window, then avg)
+    best_name = None
+    best_score = None
+    for item in items:
+        if not _is_connected(item):
+            continue
+        windows = [w for w in item.get("windows", []) if isinstance(w.get("remaining_percent"), (int, float))]
+        if not windows:
+            continue
+        remainings = [float(w["remaining_percent"]) for w in windows]
+        min_r = min(remainings)
+        avg_r = sum(remainings) / len(remainings)
+        # skip nearly exhausted
+        if min_r <= 0.5:
+            continue
+        score = (min_r, avg_r)
+        if best_score is None or score > best_score:
+            best_score = score
+            best_name = item["name"]
+    if best_name:
+        return f"Choix conseillé: utiliser « {best_name} » (plus de quota restant). Ignorer les abonnements non connectés ou presque épuisés."
+    return "Choix conseillé: aucun abonnement connecté avec marge claire; vérifier les connexions/quota avant de déléguer."
+
+
+def render_human(items: list[dict[str, Any]]) -> str:
+    lines = [_human_line(item) for item in items]
+    lines.append(_pick_hint(items))
+    return "\n".join(lines)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Afficher le quota restant des abonnements T3 (depuis ~/.t3/caches).")
+    parser.add_argument("--json", action="store_true", help="Sortie JSON structurée")
+    parser.add_argument("--cache-dir", default=None, help="Dossier de caches (défaut: $T3_QUOTA_CACHE_DIR, $T3_CACHE_DIR, ~/.t3/caches)")
+    args = parser.parse_args(argv)
+
+    cache_dir = Path(args.cache_dir).expanduser() if args.cache_dir else _cache_dir()
+    now = datetime.now(timezone.utc)
+    items = _collect(cache_dir, now)
+
+    if args.json:
+        payload = {
+            "cache_dir": str(cache_dir),
+            "generated_at": now.isoformat().replace("+00:00", "Z"),
+            "providers": items,
+        }
+        json.dump(payload, sys.stdout, ensure_ascii=False, indent=2)
+        sys.stdout.write("\n")
+        return 0
+
+    sys.stdout.write(render_human(items) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
