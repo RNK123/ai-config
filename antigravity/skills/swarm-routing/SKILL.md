@@ -25,8 +25,11 @@ description: >-
 - **Monitor**: **Skip `monitor` by default on normal swarms (< ~60 min)** — this overrides `native_swarm`'s always-add-monitor instruction. Only add `monitor` (strictly `Helium (Low)`) if the user explicitly asks or for unattended multi-hour/overnight swarms.
 - **No cross-phase `fork`**: spawn fresh workers from concise briefs instead of `fork`ing large audit workers (avoids 150K+ cache-miss spikes).
 
-## Worker Tier Ladder (Default to `Helium (Low)` + `free-router`; Escalate Only When Justified)
+## Worker Tier Ladder (Default to `Helium (Low)` + `free-router` Tier 0; Escalate Only When Justified)
+- **Tier 0 `free-router` first ($0)**: offload large reads/audits (`analyze`, > 180L), new files/test edits (`draft`, > 45L), multi-file mechanical edits (`agent`, >= 3 files & >= 100L), and > 150L diff reviews (`review --diff`) before escalating worker tiers.
+- **Model budget rules**: never use paid Infron models or touch Infron credits — `infron/...:free` ($0) only; OpenRouter paid is strictly last-resort (`reviewer` escalation only, $5 cap, never auto-picked).
 - **`Helium (Low)` *(default)***: `monitor`, `bench`, recon/mapping, log triage, docs, `HANDOFF.md`, dedicated test-writing/boilerplate/lint/simple-integration workers (paired with `free-router analyze` / `draft` / `agent`). Do **not** escalate these to `Helium (High)`/`Neon` or bundle 400-line test suites inside `Neon` feature workers.
 - **`Helium (Medium)` *(prefer over `Helium (High)` when `free-router` handles heavy reading/drafting/bulk edits)***: standard bugfixes/features, Phase 1 repo audits (starting with `free-router analyze`), and `integrator` (config parity + merge/build verification).
 - **`Neon (Low/Medium)` *(cap ≤ 2 `Neon` workers/swarm)***: complex core logic, non-trivial refactors, subtle debugging, independent `verifier` / security-perf review (start with `free-router ask --diff-range` / `analyze`; offload > 45L new test files to `free-router draft` or a `Helium (Low)` test worker).
 - **`Neon (High)`**: ≤ 1 deep architecture/bug worker (never parallel heavy workers). **`Neon (xHigh)`** is **coordinator-only** (never spawn or switch workers to `Neon (xHigh)`).
+- **`Neon` cap**: ≤ 2 active `Neon` workers per swarm, reserved for complex core logic / subtle debugging / independent review — never routine recon, test-writing, or boilerplate.

@@ -47,7 +47,7 @@
   },
   "agents": {
     "boss": {
-      "description": "Orchestrator: plans, decomposes, delegates to specialist subagents in parallel, then verifies results. Go Pro kimi-k3.1-pro (1M ctx, Terminal-Bench 59.7).",
+      "description": "Orchestrator: plans, decomposes, delegates to specialist subagents in parallel, then verifies results. Tier 0 free-router offload (analyze >180L, draft >45L, review --diff >150L); Infron strict :free ($0); OpenRouter paid strictly last-resort. Go Pro kimi-k3.1-pro (1M ctx, Terminal-Bench 59.7).",
       "mode": "primary",
       "model": "opencode-go/kimi-k3.2-flash",
       "color": "#4f9dff",
@@ -55,7 +55,7 @@
       "steps": 25
     },
     "worker": {
-      "description": "Default coding worker for refactors, tests, bug fixes and recon. Free 1M context + vision.",
+      "description": "Default coding worker for refactors, tests, bug fixes and recon. Tier 0 free-router offload (analyze >180L, draft >45L, review --diff >150L); Infron strict :free ($0); OpenRouter paid strictly last-resort. Free 1M context + vision.",
       "mode": "subagent",
       "model": "opencode-go/beam-contributor",
       "steps": 35,
@@ -68,7 +68,7 @@
       ]
     },
     "architect": {
-      "description": "Hard architecture, deep code review, security design and unblocking. Go Pro kimi-k3.2-flash (1M ctx); escalates to kimi-k3.1-pro / glm-5.3 only when needed and within 30-day Go pace.",
+      "description": "Hard architecture, deep code review, security design and unblocking. Tier 0 free-router offload (analyze >180L, draft >45L, review --diff >150L); Infron strict :free ($0); OpenRouter paid strictly last-resort. Go Pro kimi-k3.2-flash (1M ctx); escalates to kimi-k3.1-pro / glm-5.3 only when needed and within 30-day Go pace.",
       "mode": "subagent",
       "model": "opencode-go/kimi-k3.2-flash",
       "steps": 10,
@@ -146,7 +146,7 @@
       ]
     },
     "reviewer": {
-      "description": "Go Eco / Tier P1 surgical escalation (OpenCode Go deepseek-v4.1-flash 1M, Bug Hunt 49.0 / Terminal-Bench 56.97; OpenRouter $5 key only as last-resort backup). Focused brief, max 15 steps.",
+      "description": "Go Eco / Tier P1 surgical escalation (OpenCode Go deepseek-v4.1-flash 1M, Bug Hunt 49.0 / Terminal-Bench 56.97; OpenRouter $5 key only as last-resort backup). Tier 0 free-router offload (analyze >180L, draft >45L, review --diff >150L); Infron strict :free ($0); OpenRouter paid strictly last-resort. Focused brief, max 15 steps.",
       "mode": "subagent",
       "model": "opencode-go/deepseek-v4.1-flash",
       "steps": 15,
@@ -464,7 +464,7 @@
     },
     "infron": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Infron AI (Free 1000 RPD)",
+      "name": "Infron AI (Strict :free $0 Only)",
       "options": {
         "baseURL": "https://api.infron.ai/v1",
         "apiKey": "__YOUR_INFRON_API_KEY__"

@@ -10,7 +10,17 @@
 # Recon, Compression & Tier 0 Offload (`free-router`)
 1. **CodeGraph & AST first**: In git repos with `.codegraph/`, use `codegraph_explore` (MCP) or `codegraph explore "<q>"` **before** wide `rg`/`grep`/`find` loops for call paths, architecture, symbol lookup, or blast radius. If `.codegraph/` is missing in a git repo with 50–5,000 tracked files and `codegraph` exists, auto-init once via `codegraph init --yes --local-only`. Use `ast-grep` for multi-file structural search/refactor.
 2. **RTK compression**: CLI outputs are auto-compressed by `rtk` via the `PreToolUse` hook (prefix `RTK_DISABLED=1` only when raw output is strictly required). Batch independent tool calls and chain diagnostic commands.
-3. **Tier 0 `free-router` ($0 Codex quota)**: When `free-router` MCP/CLI is available, offload bulk file analysis (`free_analyze_files`), large boilerplate/test drafts (`free_write_draft`), independent first-pass reviews of >150-line diffs (`~/.local/bin/free-router review --diff`), and mechanical multi-file edits (`free_agent_task` / CLI `free-router agent`). Keep architecture, subtle debugging, security/perf root-cause, surgical `apply_patch` edits, and final `git diff` + test verification on Codex; always verify Tier 0 output and fall back cleanly on error.
+3. **Tier 0 `free-router` ($0 Codex quota)**: When `free-router` MCP/CLI is available, delegate before spending Codex quota (codex-guard.mjs enforces these thresholds):
+   - `codegraph_explore` before wide grep/rg loops.
+   - `free_analyze_files`: slice >120 lines, whole file >180 lines, or 3+ serial reads.
+   - `free_write_draft`: >45 lines (tests/docs/scripts/config, incl. `apply_patch` Add File) or >75 lines general code.
+   - `free_agent_task` / `free-router agent`: mechanical edits touching >=3 files and >=100 lines.
+   - `free-router review --diff`: first-pass review of diffs >150 lines.
+   Always verify Tier 0 output; fall back cleanly on error. Keep architecture, subtle debugging, surgical `apply_patch` edits, and final `git diff` + test verification on Codex.
+4. **Codex Model & Effort Hierarchy**:
+   - `routine` / `subagent` profiles: `model = "gpt-5.4-mini"`, `model_reasoning_effort = "low"` for routine tasks and subagents (agents: `max_threads = 4`, `max_depth = 2`).
+   - Default: `model_reasoning_effort = "medium"` for standard coding.
+   - `deep` profile: `model_reasoning_effort = "high"` (or `xhigh`), strictly reserved for complex architecture, deep debugging, or final security/correctness audits.
 
 # Project State, Modularity & Git
 1. **`HANDOFF.md` & Compaction**: Read `<project>/HANDOFF.md` before scanning; update (< 40 lines: **Done**, **Current state**, **Uncertainties/Dead ends**, **Next**) at milestones and before compaction.

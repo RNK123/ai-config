@@ -147,6 +147,30 @@ function isHeadlessWorker() {
   return raw === "1" || raw === "true"
 }
 
+export function isForbiddenInfronRef(model) {
+  const providerID = String(model?.providerID ?? model?.provider ?? model?.providerId ?? "").trim().toLowerCase()
+  const id = String(model?.id ?? model?.modelID ?? model?.modelId ?? "").trim().toLowerCase()
+  return providerID === "infron" && (!id.endsWith(":free") || id === "free" || id === ":free")
+}
+
+export function isOpenRouterPaidRef(model) {
+  const providerID = String(model?.providerID ?? model?.provider ?? model?.providerId ?? "").trim().toLowerCase()
+  const id = String(model?.id ?? model?.modelID ?? model?.modelId ?? "").trim().toLowerCase()
+  return providerID === "openrouter_paid" || (providerID === "openrouter" && !id.endsWith(":free"))
+}
+
+export function sanitizeFallbackChain(rawChain) {
+  const chain = Array.isArray(rawChain) ? rawChain : []
+  const forbidden = chain.filter((m) => isForbiddenInfronRef(m))
+  if (forbidden.length > 0) {
+    logWarn("stripped forbidden Infron routes from fallback chain:", forbidden.map((m) => `${m?.providerID ?? m?.provider}/${m?.id}`).join(", "))
+  }
+  const cleaned = chain.filter((m) => !isForbiddenInfronRef(m))
+  const free = cleaned.filter((m) => !isOpenRouterPaidRef(m))
+  const paid = cleaned.filter((m) => isOpenRouterPaidRef(m))
+  return free.concat(paid)
+}
+
 export default {
   id: "refusal-fallback",
   setup(ctx) {
@@ -167,7 +191,7 @@ export default {
       return () => {}
     }
 
-    const chain = options.chain
+    const chain = sanitizeFallbackChain(options.chain)
     const routerStatePath = typeof ctx.options?.routerStatePath === "string" && ctx.options.routerStatePath ? ctx.options.routerStatePath : DEFAULT_ROUTER_STATE_PATH
     const opencodeCooldownsPath =
       typeof ctx.options?.opencodeCooldownsPath === "string" && ctx.options.opencodeCooldownsPath
@@ -260,6 +284,9 @@ export default {
         const textFallback = tryOrder.filter((i) => !isVisionCapableCandidate(chain[i]))
         tryOrder = visionHealthy.concat(visionCooled, textFallback)
       }
+      const paidIdx = tryOrder.filter((i) => isOpenRouterPaidRef(chain[i]))
+      const freeIdx = tryOrder.filter((i) => !isOpenRouterPaidRef(chain[i]))
+      tryOrder = freeIdx.concat(paidIdx)
       let eligibleNonCooled = 0
       let eligibleCooled = 0
       const cooledSet = new Set(cooledIndices)

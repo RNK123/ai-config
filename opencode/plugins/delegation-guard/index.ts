@@ -16,8 +16,8 @@
 //
 // Subagent sessions (parentID set) are never guarded.
 
-import { readFileSync, statSync } from "node:fs"
-import { posix } from "node:path"
+import { existsSync, readFileSync, statSync } from "node:fs"
+import { dirname, posix, resolve } from "node:path"
 import {
   IMAGE_IN_FLIGHT_TTL_MS,
   collectImageBackgroundNotices,
@@ -40,6 +40,13 @@ const DEFAULT_MAX_STATEFUL = 2
 const DEFAULT_MAX_RECON = 3
 const DEFAULT_MAX_TOTAL = 4
 const MAX_TRACKED_SESSIONS = 500
+const TIER0_ANALYZE_TTL_MS = 30 * 60_000
+const TIER0_CODEGRAPH_TTL_MS = 20 * 60_000
+const TIER0_READ_LARGE_LINES = 120
+const TIER0_READ_TINY_LINES = 35
+const TIER0_READ_TINY_BYTES = 1536
+const TIER0_READ_STREAK_DISTINCT = 3
+const TIER0_DIFF_LARGE_LINES = 150
 
 const DELEGATION_TOOLS = new Set(["subagent", "task"])
 const EXEMPT_TOOLS = new Set(["skill", "question", "todowrite", "todoread", "list"])
@@ -955,6 +962,14 @@ export default {
     // ("Spawn imbriqué refusé"), never trap that session by blocking direct tools.
     const subagentRefusedSessions = new Set<string>()
     const loopGuard = createLoopGuard(options.loopGuard)
+    type Tier0SessionState = {
+      recentReadPaths: Set<string>
+      analyzedPaths: Map<string, number>
+      lastAnalyzeAllAt: number
+      lastCodegraphAt: number
+      lastDiffReviewAt: number
+    }
+    const tier0BySession = new Map<string, Tier0SessionState>()
     // sessionID -> generate_image in-flight jobs & completed verbatim signatures.
     type InFlightImageJob = { startedAt: number; signature: string; jobID: string }
     type SessionImageState = {
@@ -1030,10 +1045,215 @@ export default {
     }
 
     function resetCounters(sessionID: string, reason: string) {
+      const t0 = tier0BySession.get(sessionID)
+      if (t0) t0.recentReadPaths.clear()
       const entry = counters.get(sessionID)
       if (!entry || (entry.stateful === 0 && entry.recon === 0)) return
       counters.set(sessionID, { stateful: 0, recon: 0 })
       logInfo("reset", `session=${sessionID}`, reason, `(was stateful=${entry.stateful} recon=${entry.recon})`)
+    }
+
+    function getTier0State(sessionID: string): Tier0SessionState {
+      let st = tier0BySession.get(sessionID)
+      if (st) {
+        tier0BySession.delete(sessionID)
+        tier0BySession.set(sessionID, st)
+        return st
+      }
+      if (tier0BySession.size >= MAX_TRACKED_SESSIONS) {
+        const oldest = tier0BySession.keys().next().value as string | undefined
+        if (oldest !== undefined) tier0BySession.delete(oldest)
+      }
+      st = {
+        recentReadPaths: new Set(),
+        analyzedPaths: new Map(),
+        lastAnalyzeAllAt: 0,
+        lastCodegraphAt: 0,
+        lastDiffReviewAt: 0,
+      }
+      tier0BySession.set(sessionID, st)
+      return st
+    }
+
+    function normalizePathKey(rawPath: string): string {
+      const trimmed = rawPath.trim()
+      if (!trimmed) return ""
+      try {
+        return resolve(trimmed)
+      } catch {
+        return trimmed
+      }
+    }
+
+    function measureFileMeta(rawPath: string, lineCap = TIER0_READ_LARGE_LINES + 1): { lines: number; bytes: number } | null {
+      try {
+        const st = statSync(rawPath)
+        if (!st.isFile() || st.size > 2 * 1024 * 1024) return null
+        const content = readFileSync(rawPath, "utf8")
+        if (!content) return { lines: 0, bytes: st.size }
+        let lines = 1
+        let idx = -1
+        while ((idx = content.indexOf("\n", idx + 1)) !== -1) {
+          lines += 1
+          if (lines >= lineCap) break
+        }
+        return { lines, bytes: st.size }
+      } catch {
+        return null
+      }
+    }
+
+    function countTextLines(text: string, cap = TIER0_DIFF_LARGE_LINES + 1): number {
+      if (!text) return 0
+      let lines = 1
+      let idx = -1
+      while ((idx = text.indexOf("\n", idx + 1)) !== -1) {
+        lines += 1
+        if (lines >= cap) break
+      }
+      return lines
+    }
+
+    function findCodegraphRoot(startDir: string): string | null {
+      let cur = normalizePathKey(startDir)
+      if (!cur) return null
+      try {
+        if (existsSync(cur) && statSync(cur).isFile()) cur = dirname(cur)
+      } catch {
+        /* ignore */
+      }
+      for (let i = 0; i < 6; i++) {
+        if (existsSync(resolve(cur, ".codegraph", "codegraph.db")) || existsSync(resolve(cur, ".codegraph"))) {
+          return cur
+        }
+        const parent = dirname(cur)
+        if (!parent || parent === cur) break
+        cur = parent
+      }
+      return null
+    }
+
+    function isPathAnalyzed(st: Tier0SessionState, normPath: string, now: number): boolean {
+      if (st.lastAnalyzeAllAt > 0 && now - st.lastAnalyzeAllAt <= TIER0_ANALYZE_TTL_MS) return true
+      if (!normPath) return false
+      const ts = st.analyzedPaths.get(normPath)
+      if (ts === undefined) return false
+      if (now - ts > TIER0_ANALYZE_TTL_MS) {
+        st.analyzedPaths.delete(normPath)
+        return false
+      }
+      return true
+    }
+
+    function appendTier0Reminder(event: any, reminder: string) {
+      if (typeof event?.output === "string") {
+        if (!event.output.includes(reminder)) {
+          event.output = event.output ? `${event.output}\n\n${reminder}` : reminder
+        }
+      } else if (event?.result && typeof event.result.output === "string") {
+        if (!event.result.output.includes(reminder)) {
+          event.result.output = event.result.output ? `${event.result.output}\n\n${reminder}` : reminder
+        }
+      }
+    }
+
+    function applyTier0AfterTool(event: any, name: string, sessionID: string) {
+      if (process.env.OPENCODE_HEADLESS_WORKER === "1") return
+      const now = Date.now()
+      const st = getTier0State(sessionID)
+      const ok = event?.status !== "error" && !event?.error
+      const input = event?.input && typeof event.input === "object" ? event.input : {}
+      const cmd = SHELL_TOOLS.has(name) ? shellCommandOf(event) : ""
+
+      if (ok) {
+        if (name.includes("free_analyze_files")) {
+          const paths = Array.isArray(input.paths) ? input.paths : []
+          if (paths.length === 0) st.lastAnalyzeAllAt = now
+          for (const p of paths) {
+            if (typeof p === "string" && p.trim()) st.analyzedPaths.set(normalizePathKey(p), now)
+          }
+          st.recentReadPaths.clear()
+          return
+        }
+        if (SHELL_TOOLS.has(name) && /\bfree-router\b/.test(cmd)) {
+          if (/\banalyze\b/.test(cmd)) {
+            st.lastAnalyzeAllAt = now
+            st.recentReadPaths.clear()
+            return
+          }
+          if (/\b(?:review|ask)\b/.test(cmd) && /--diff/.test(cmd)) {
+            st.lastDiffReviewAt = now
+            return
+          }
+        }
+        if (name.includes("codegraph") || (SHELL_TOOLS.has(name) && /\bcodegraph\s+explore\b/.test(cmd))) {
+          st.lastCodegraphAt = now
+          return
+        }
+      }
+
+      if (name === "read") {
+        const rawPath = String(input.filePath ?? input.path ?? "").trim()
+        const normPath = normalizePathKey(rawPath)
+        const limitVal = Number(input.limit)
+        const hasLimit = Number.isFinite(limitVal) && limitVal > 0
+        const hasOffset = input.offset != null
+        const meta = rawPath ? measureFileMeta(rawPath) : null
+        const outStr = typeof event?.output === "string" ? event.output : typeof event?.result?.output === "string" ? event.result.output : ""
+        const outLines = outStr ? countTextLines(outStr, TIER0_READ_LARGE_LINES + 1) : 0
+        const isTiny =
+          (meta != null && meta.lines <= TIER0_READ_TINY_LINES && meta.bytes <= TIER0_READ_TINY_BYTES) ||
+          (hasLimit && limitVal <= TIER0_READ_TINY_LINES)
+        const isLarge =
+          (hasLimit && limitVal > TIER0_READ_LARGE_LINES) ||
+          (!hasLimit && !hasOffset && meta != null && meta.lines > TIER0_READ_LARGE_LINES) ||
+          outLines > TIER0_READ_LARGE_LINES
+
+        if (!isTiny && normPath) st.recentReadPaths.add(normPath)
+        if (!isPathAnalyzed(st, normPath, now) && (isLarge || st.recentReadPaths.size >= TIER0_READ_STREAK_DISTINCT)) {
+          const reason = isLarge ? "large-read" : `distinct-reads=${st.recentReadPaths.size}`
+          const reminder =
+            `[delegation-guard] Tier 0 ($0 quota) : pour les lectures >120L ou multi-fichiers (≥3 fichiers), ` +
+            `passe d'abord par \`~/.local/bin/free-router analyze -i "<question>" <fichiers...>\` ` +
+            `(ou MCP \`free_analyze_files\`) avant de lire des tranches ciblées.`
+          logInfo("tier0-nudge", `session=${sessionID}`, reason)
+          appendTier0Reminder(event, reminder)
+        }
+        return
+      }
+
+      const isRawSearch =
+        name === "grep" ||
+        name === "glob" ||
+        (SHELL_TOOLS.has(name) && /\b(?:rg|grep|egrep|fgrep|bgrep|find|fd|bfd)\b/.test(cmd) && !/\bcodegraph\b/.test(cmd))
+      if (isRawSearch) {
+        const searchRoot = String(
+          event?.cwd ?? input.path ?? input.directory ?? ctx?.directory ?? ctx?.location?.directory ?? process.cwd(),
+        )
+        if (findCodegraphRoot(searchRoot) && now - st.lastCodegraphAt > TIER0_CODEGRAPH_TTL_MS) {
+          const reminder =
+            `[delegation-guard] CodeGraph disponible (\`.codegraph/\`) : lance \`codegraph explore "<requête>"\` ` +
+            `(ou MCP \`codegraph_explore\`) avant \`grep\`/\`rg\`/\`read\`.`
+          logInfo("tier0-nudge", `session=${sessionID}`, "codegraph-before-grep")
+          appendTier0Reminder(event, reminder)
+        }
+        return
+      }
+
+      if (
+        SHELL_TOOLS.has(name) &&
+        /\bgit\s+(?:-\S+\s+)*diff\b/.test(cmd) &&
+        !/--(?:stat|numstat|shortstat|name-only|name-status|quiet|check)\b/.test(cmd)
+      ) {
+        const outStr = typeof event?.output === "string" ? event.output : typeof event?.result?.output === "string" ? event.result.output : ""
+        if (countTextLines(outStr, TIER0_DIFF_LARGE_LINES + 1) > TIER0_DIFF_LARGE_LINES && now - st.lastDiffReviewAt > TIER0_ANALYZE_TTL_MS) {
+          const reminder =
+            `[delegation-guard] Diff >150L détecté : délègue la première passe de revue à \`~/.local/bin/free-router review --diff\` ` +
+            `(ou \`free-router ask --diff\`, $0 quota).`
+          logInfo("tier0-nudge", `session=${sessionID}`, "large-diff-review")
+          appendTier0Reminder(event, reminder)
+        }
+      }
     }
 
     // Returns true for top-level (primary) sessions, false for subagent
@@ -1214,6 +1434,7 @@ export default {
         if (!sessionID) return
 
         loopGuard.afterTool(event)
+        applyTier0AfterTool(event, name, sessionID)
 
         const imgCall = extractGenerateImageCall(name, event?.input)
         if (imgCall) {
@@ -1262,6 +1483,8 @@ export default {
         loopGuard.onPrompt(sessionID)
         const imgSt = imageStateBySession.get(sessionID)
         if (imgSt) imgSt.completedSignatures.clear()
+        const t0 = tier0BySession.get(sessionID)
+        if (t0) t0.recentReadPaths.clear()
         if (!(await isPrimarySession(sessionID))) return
         resetCounters(sessionID, "new user prompt")
       } catch (error) {
@@ -1289,6 +1512,7 @@ export default {
         ownedSharedPrimaryKeys.clear()
         subagentRefusedSessions.clear()
         imageStateBySession.clear()
+        tier0BySession.clear()
         loopGuard.clear()
         for (const r of registrations) {
           try {

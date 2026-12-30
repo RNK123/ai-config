@@ -422,93 +422,195 @@ function readState(harness, sessionId) {
   } catch { return {}; }
 }
 function writeState(harness, sessionId, st) {
-  try { fs.writeFileSync(stateFile(harness, sessionId), JSON.stringify(st)); } catch {}
+  const file = stateFile(harness, sessionId);
+  const tmp = `${file}.tmp.${process.pid}.${Math.random().toString(36).slice(2)}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(st), { mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch {}
+    fs.renameSync(tmp, file);
+  } catch {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
+}
+
+export function withStateLock(harness, sessionId, fn) {
+  const file = stateFile(harness, sessionId);
+  const lock = `${file}.lock`;
+  const start = Date.now();
+  let fd = null;
+  while (true) {
+    try {
+      fd = fs.openSync(lock, 'wx', 0o600);
+      try { fs.writeFileSync(fd, String(process.pid)); } catch {}
+      break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') throw err;
+      let stale = false;
+      try {
+        const st = fs.statSync(lock);
+        if (Date.now() - st.mtimeMs > 2000) stale = true;
+      } catch { stale = true; }
+      if (stale) {
+        try { fs.unlinkSync(lock); } catch {}
+        continue;
+      }
+      if (Date.now() - start >= 600) {
+        throw new Error('state lock timeout');
+      }
+      const ms = Math.min(3 + Math.floor(Math.random() * 6), Math.max(1, 600 - (Date.now() - start)));
+      const sab = new SharedArrayBuffer(4);
+      const arr = new Int32Array(sab);
+      Atomics.wait(arr, 0, 0, ms);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try { if (fd !== null) fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(lock); } catch {}
+  }
+}
+
+export function updateState(harness, sessionId, mutator) {
+  return withStateLock(harness, sessionId, () => {
+    const st = prune(readState(harness, sessionId));
+    const res = typeof mutator === 'function' ? mutator(st) : undefined;
+    writeState(harness, sessionId, st);
+    return res;
+  });
 }
 const TTL = 10 * 60 * 1000;
+const ANALYZED_TTL = 30 * 60 * 1000;
+const DRAFTED_TTL = 15 * 60 * 1000;
+const AGENT_TTL = 15 * 60 * 1000;
+const DIFF_TTL = 15 * 60 * 1000;
+const CODEGRAPH_TTL = 20 * 60 * 1000;
+const FAILED_TTL = 5 * 60 * 1000;
+const MAX_BUCKET_ENTRIES = 32;
+
+function pruneBucket(bucket, ttlMs, now = Date.now()) {
+  if (!bucket || typeof bucket !== 'object' || Array.isArray(bucket)) return {};
+  const entries = Object.entries(bucket)
+    .filter(([, v]) => v && typeof v === 'object' && typeof v.ts === 'number' && (now - v.ts) <= ttlMs)
+    .sort((a, b) => b[1].ts - a[1].ts)
+    .slice(0, MAX_BUCKET_ENTRIES);
+  return Object.fromEntries(entries);
+}
 
 function prune(st) {
   const now = Date.now();
   for (const k of Object.keys(st)) {
-    if (st[k] && typeof st[k] === 'object' && st[k].ts && now - st[k].ts > TTL) delete st[k];
+    if (k === 'analyzedFiles' || k === 'analyzedReadLines') {
+      st[k] = pruneBucket(st[k], ANALYZED_TTL, now);
+    } else if (k === 'draftedFiles') {
+      st[k] = pruneBucket(st[k], DRAFTED_TTL, now);
+    } else if (k === 'editBatch' || k === 'editAgentEscapes') {
+      st[k] = pruneBucket(st[k], AGENT_TTL, now);
+    } else if (k === 'readEscapes') {
+      st[k] = pruneBucket(st[k], TTL, now);
+    } else if (k === 'consecutiveReads') {
+      if (Array.isArray(st[k])) {
+        st[k] = st[k].filter(e => e && typeof e.ts === 'number' && (now - e.ts) <= TTL).slice(-MAX_BUCKET_ENTRIES);
+      } else {
+        delete st[k];
+      }
+    } else if (k === 'freeRouterFailedAt') {
+      if (typeof st[k] !== 'number' || (now - st[k]) > FAILED_TTL) delete st[k];
+    } else if (k === 'lastFreeAgentAt' || k === 'lastFreeDiffAt') {
+      if (typeof st[k] !== 'number' || (now - st[k]) > AGENT_TTL) delete st[k];
+    } else if (k === 'lastCodegraphAt') {
+      if (typeof st[k] !== 'number' || (now - st[k]) > CODEGRAPH_TTL) delete st[k];
+    } else if (k === 'unguidedGrep') {
+      if (!st[k] || typeof st[k].ts !== 'number' || (now - st[k].ts) > TTL) delete st[k];
+    } else if (k === 'editAgentOverrides') {
+      if (!st[k] || typeof st[k].ts !== 'number' || (now - st[k].ts) > AGENT_TTL) delete st[k];
+    } else if (st[k] && typeof st[k] === 'object' && st[k].ts && now - st[k].ts > TTL) {
+      delete st[k];
+    }
   }
   return st;
 }
 
 export function recordCommandOutcome(harness, sessionId, cmd, failed) {
-  const st = prune(readState(harness, sessionId));
-  const key = `cmd:${cmd}`;
-  const e = st[key] || { failures: 0, ts: Date.now() };
-  if (failed) { e.failures = (e.failures || 0) + 1; e.ts = Date.now(); }
-  else { e.failures = 0; e.ts = Date.now(); }
-  st[key] = e;
-  writeState(harness, sessionId, st);
+  updateState(harness, sessionId, (st) => {
+    const key = `cmd:${cmd}`;
+    const e = st[key] || { failures: 0, ts: Date.now() };
+    if (failed) { e.failures = (e.failures || 0) + 1; e.ts = Date.now(); }
+    else { e.failures = 0; e.ts = Date.now(); }
+    st[key] = e;
+  });
 }
 
 export function checkCommandLoopGuard(harness, sessionId, cmd) {
-  const st = prune(readState(harness, sessionId));
-  const key = `cmd:${cmd}`;
-  const e = st[key];
-  if (e && e.failures >= 2) {
-    e.failures = 0;
-    e.ts = Date.now();
-    st[key] = e;
-    writeState(harness, sessionId, st);
-    return 'loop guard: repeated command failures';
-  }
-  return null;
+  let result = null;
+  updateState(harness, sessionId, (st) => {
+    const key = `cmd:${cmd}`;
+    const e = st[key];
+    if (e && e.failures >= 2) {
+      e.failures = 0;
+      e.ts = Date.now();
+      st[key] = e;
+      result = 'loop guard: repeated command failures';
+    }
+  });
+  return result;
 }
 
 export function recordEditOutcome(harness, sessionId, filePath, failed) {
-  const st = prune(readState(harness, sessionId));
-  const key = `edit:${filePath}`;
-  const e = st[key] || { failures: 0, ts: Date.now() };
-  if (failed) { e.failures = (e.failures || 0) + 1; e.ts = Date.now(); }
-  else { e.failures = 0; e.ts = Date.now(); }
-  st[key] = e;
-  writeState(harness, sessionId, st);
+  updateState(harness, sessionId, (st) => {
+    const key = `edit:${filePath}`;
+    const e = st[key] || { failures: 0, ts: Date.now() };
+    if (failed) { e.failures = (e.failures || 0) + 1; e.ts = Date.now(); }
+    else { e.failures = 0; e.ts = Date.now(); }
+    st[key] = e;
+  });
 }
 
 export function resetEditFailures(harness, sessionId, filePath) {
-  const st = prune(readState(harness, sessionId));
-  const key = `edit:${filePath}`;
-  if (st[key]) { st[key].failures = 0; st[key].ts = Date.now(); writeState(harness, sessionId, st); }
+  updateState(harness, sessionId, (st) => {
+    const key = `edit:${filePath}`;
+    if (st[key]) { st[key].failures = 0; st[key].ts = Date.now(); }
+  });
 }
 
 export function checkEditLoopGuard(harness, sessionId, filePath) {
-  const st = prune(readState(harness, sessionId));
-  const key = `edit:${filePath}`;
-  const e = st[key];
-  if (e && e.failures >= 2) {
-    e.failures = 0; e.ts = Date.now();
-    st[key] = e;
-    writeState(harness, sessionId, st);
-    return 'loop guard: repeated edit failures';
-  }
-  return null;
+  let result = null;
+  updateState(harness, sessionId, (st) => {
+    const key = `edit:${filePath}`;
+    const e = st[key];
+    if (e && e.failures >= 2) {
+      e.failures = 0; e.ts = Date.now();
+      st[key] = e;
+      result = 'loop guard: repeated edit failures';
+    }
+  });
+  return result;
 }
 
 export function getAdvisoryHint(toolName, cmdOrPath, cwd, harness, sessionId) {
-  const st = readState(harness, sessionId);
-  const hintKey = `hint:${toolName}:${cmdOrPath}`;
-  if (st[hintKey]) return null;
   let hint = null;
-  // codegraph
-  try {
-    const dbPath = path.join(cwd || process.cwd(), '.codegraph', 'codegraph.db');
-    if (fs.existsSync(dbPath)) {
-      if (toolName === 'Grep' || /\b(rg|grep)\b/.test(String(cmdOrPath))) {
-        hint = 'Consider codegraph_explore / codegraph explore for repo-wide search.';
+  withStateLock(harness, sessionId, () => {
+    const st = readState(harness, sessionId);
+    const hintKey = `hint:${toolName}:${cmdOrPath}`;
+    if (st[hintKey]) { hint = null; return; }
+    // codegraph
+    try {
+      const dbPath = path.join(cwd || process.cwd(), '.codegraph', 'codegraph.db');
+      if (fs.existsSync(dbPath)) {
+        if (toolName === 'Grep' || /\b(rg|grep)\b/.test(String(cmdOrPath))) {
+          hint = 'Consider codegraph_explore / codegraph explore for repo-wide search.';
+        }
       }
+    } catch {}
+    // git diff
+    if (!hint && /\bgit\s+(diff|show)\b/.test(String(cmdOrPath)) && !/--stat|--name-only|--shortstat/.test(String(cmdOrPath))) {
+      hint = 'For large diffs consider: free-router review --diff';
     }
-  } catch {}
-  // git diff
-  if (!hint && /\bgit\s+(diff|show)\b/.test(String(cmdOrPath)) && !/--stat|--name-only|--shortstat/.test(String(cmdOrPath))) {
-    hint = 'For large diffs consider: free-router review --diff';
-  }
-  if (hint) {
-    st[hintKey] = { ts: Date.now() };
-    writeState(harness, sessionId, st);
-  }
+    if (hint) {
+      st[hintKey] = { ts: Date.now() };
+      writeState(harness, sessionId, st);
+    }
+  });
   return hint;
 }
 
@@ -563,14 +665,647 @@ export function checkFileSyntax(filePath) {
   return null;
 }
 
+export function cleanPatchRawPath(raw) {
+  if (typeof raw !== 'string') return '';
+  let s = raw.trim();
+  if (s.length >= 2) {
+    const first = s.charAt(0);
+    const last = s.charAt(s.length - 1);
+    if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
+      s = s.slice(1, -1).trim();
+    }
+  }
+  return s;
+}
+
 export function extractPatchPaths(patchText, cwd = process.cwd()) {
   const paths = [];
   const re = /\*\*\* (?:Update|Add|Delete) File: (.+)|\*\*\* Move to: (.+)/g;
   let m;
   while ((m = re.exec(patchText)) !== null) {
-    const raw = (m[1] || m[2] || '').trim();
+    const raw = cleanPatchRawPath(m[1] || m[2] || '');
     if (!raw) continue;
     paths.push(resolveTargetPath(raw, cwd));
   }
   return paths;
+}
+
+function countTextLines(text) {
+  if (typeof text !== 'string' || text.length === 0) return 0;
+  const trimmed = text.endsWith('\n') ? text.slice(0, -1) : text;
+  if (trimmed.length === 0) return 0;
+  return trimmed.split(/\r?\n/).length;
+}
+
+function isDraftablePath(filePath) {
+  const p = String(filePath || '');
+  const base = path.basename(p);
+  const ext = path.extname(p).toLowerCase();
+  if (/(?:^|\/)(?:tests?|__tests__|spec)(?:\/|$)/i.test(p)) return true;
+  if (/^test_[^/]+$/i.test(base) || /\.(?:test|spec)\.[^.]+$/i.test(base) || /_test\.[^.]+$/i.test(base)) return true;
+  return new Set(['.md', '.mdx', '.rst', '.txt', '.sh', '.bash', '.zsh', '.ps1', '.json', '.yaml', '.yml', '.toml', '.ini', '.conf', '.cfg']).has(ext);
+}
+
+function isTestFilePath(filePath) {
+  const p = String(filePath || '');
+  const base = path.basename(p);
+  if (/(?:^|\/)(?:tests?|__tests__|spec)(?:\/|$)/i.test(p)) return true;
+  return /^test_[^/]+$/i.test(base) || /\.(?:test|spec)\.[^.]+$/i.test(base) || /_test\.[^.]+$/i.test(base);
+}
+
+export function isFreeRouterInstalled(opts = {}) {
+  if (typeof opts.freeRouterInstalled === 'boolean') return opts.freeRouterInstalled;
+  const env = opts.env || process.env;
+  if (env.AI_CONFIG_FORCE_FREE_ROUTER_OK === '1') return true;
+  if (env.AI_CONFIG_FORCE_FREE_ROUTER_OK === '0') return false;
+  const home = os.homedir();
+  const binPath = opts.freeRouterBin || path.join(home, '.local', 'bin', 'free-router');
+  const srvPath = opts.freeRouterServer || path.join(home, '.gemini', 'config', 'free-router', 'server.py');
+  try {
+    if (fs.existsSync(binPath) || fs.existsSync(srvPath)) return true;
+  } catch {}
+  return false;
+}
+
+export function parsePatchFileDetails(patchText, cwd = process.cwd()) {
+  if (typeof patchText !== 'string' || !patchText) return [];
+  const entries = [];
+  let cur = null;
+  for (const line of patchText.split(/\r?\n/)) {
+    const addM = line.match(/^\*\*\* Add File: (.+)$/);
+    if (addM) {
+      if (cur) entries.push(cur);
+      cur = { kind: 'add', path: resolveTargetPath(cleanPatchRawPath(addM[1]), cwd), addedLines: 0, changedLines: 0 };
+      continue;
+    }
+    const updM = line.match(/^\*\*\* Update File: (.+)$/);
+    if (updM) {
+      if (cur) entries.push(cur);
+      cur = { kind: 'update', path: resolveTargetPath(cleanPatchRawPath(updM[1]), cwd), addedLines: 0, changedLines: 0 };
+      continue;
+    }
+    const delM = line.match(/^\*\*\* Delete File: (.+)$/);
+    if (delM) {
+      if (cur) entries.push(cur);
+      cur = { kind: 'delete', path: resolveTargetPath(cleanPatchRawPath(delM[1]), cwd), addedLines: 0, changedLines: 0 };
+      continue;
+    }
+    const movM = line.match(/^\*\*\* Move to: (.+)$/);
+    if (movM) {
+      if (cur) cur.moveTo = resolveTargetPath(cleanPatchRawPath(movM[1]), cwd);
+      continue;
+    }
+    if (line.startsWith('*** End Patch')) {
+      if (cur) { entries.push(cur); cur = null; }
+      continue;
+    }
+    if (!cur) continue;
+    if (line.startsWith('@@')) continue;
+    if (cur.kind === 'add') {
+      if (line.length > 0 || cur.addedLines > 0) {
+        cur.addedLines += 1;
+        cur.changedLines += 1;
+      }
+    } else if (cur.kind === 'update') {
+      if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) {
+        cur.changedLines += 1;
+        if (line.startsWith('+')) cur.addedLines += 1;
+      }
+    }
+  }
+  if (cur) entries.push(cur);
+  return entries;
+}
+
+export function isToolResponseError(resp) {
+  if (!resp) return false;
+  if (typeof resp === 'string') {
+    if (/^(?:error|fatal|exception|traceback|panic)\b[:\s]/im.test(resp)) return true;
+    if (/\[error\]|\bexit(?:ed)?(?:\s+with)?\s+code\s+[1-9]\d*|\bHTTP\s+5\d\d\b|\bTraceback \(most recent call last\)/i.test(resp)) return true;
+    if (/^\s*"(?:is_error|isError)"\s*:\s*true\b/im.test(resp)) return true;
+    return false;
+  }
+  if (typeof resp !== 'object') return false;
+  if (resp.is_error === true || resp.isError === true || resp.interrupted === true || resp.ok === false || resp.success === false) return true;
+  const positiveExit = (v) =>
+    (typeof v === 'number' && Number.isFinite(v) && v > 0) ||
+    (typeof v === 'string' && /^\d+$/.test(v.trim()) && Number(v) > 0);
+  if (positiveExit(resp.exitCode)) return true;
+  if (positiveExit(resp.exit_code)) return true;
+  if (typeof resp.error === 'string' && resp.error.trim().length > 0) return true;
+  return false;
+}
+
+function splitAndResolveArgPaths(raw, cwd, out) {
+  if (typeof raw !== 'string' || !raw.trim()) return;
+  for (const part of raw.split(',')) {
+    const cleaned = cleanPatchRawPath(part);
+    if (!cleaned) continue;
+    const resolved = resolveTargetPath(cleaned, cwd);
+    if (resolved) out.push(resolved);
+  }
+}
+
+function extractShellArgPaths(cmd, subcmdRe, cwd, mode = '') {
+  const tokens = tokenizeShell(cmd);
+  const paths = [];
+  const draftMode = mode === 'draft' || (!mode && /draft/.test(String(subcmdRe || '')));
+  const draftOutputFlags = new Set(['-o', '--output', '--output-file']);
+  const draftSkipValueFlags = new Set([
+    '-c', '--context', '-i', '--instruction', '--instruction-file',
+    '-m', '--model', '--max-tokens', '-w', '--workspace', '--workdir',
+    '-T', '--task', '-t', '--timeout', '--profile', '--provider',
+    '--format', '-p', '--paths',
+  ]);
+  const analyzePathFlags = new Set(['-p', '--paths', '--path']);
+  const analyzeSkipValueFlags = new Set([
+    '-i', '--instruction', '--instruction-file', '-m', '--model',
+    '--max-tokens', '-w', '--workspace', '--workdir', '-T', '--task',
+    '-t', '--timeout', '-c', '--context', '-o', '--output',
+    '--profile', '--provider', '--format',
+  ]);
+
+  let afterSub = false;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (!afterSub) {
+      if (subcmdRe.test(t)) afterSub = true;
+      continue;
+    }
+    if (t === '|' || t === ';' || t === '&' || t === '&&' || t === '||') break;
+    if (!t) continue;
+    if (t.startsWith('-')) {
+      const eqIdx = t.indexOf('=');
+      const hasEq = eqIdx > 0;
+      const flag = hasEq ? t.slice(0, eqIdx) : t;
+      const val = hasEq ? t.slice(eqIdx + 1) : null;
+      if (draftMode) {
+        if (draftOutputFlags.has(flag)) {
+          if (val !== null) splitAndResolveArgPaths(val, cwd, paths);
+          else if (i + 1 < tokens.length) {
+            i++;
+            splitAndResolveArgPaths(tokens[i], cwd, paths);
+          }
+          continue;
+        }
+        if (draftSkipValueFlags.has(flag)) {
+          if (val === null && i + 1 < tokens.length) i++;
+          continue;
+        }
+        continue;
+      }
+      if (analyzePathFlags.has(flag)) {
+        if (val !== null) {
+          splitAndResolveArgPaths(val, cwd, paths);
+        } else if (i + 1 < tokens.length && !tokens[i + 1].startsWith('-')) {
+          i++;
+          splitAndResolveArgPaths(tokens[i], cwd, paths);
+        }
+        continue;
+      }
+      if (analyzeSkipValueFlags.has(flag)) {
+        if (val === null && i + 1 < tokens.length) i++;
+        continue;
+      }
+      continue;
+    }
+    if (draftMode) continue;
+    const resolved = resolveTargetPath(t, cwd);
+    if (resolved) paths.push(resolved);
+  }
+  return paths;
+}
+
+export function recordTier0Usage(harness, sessionId, toolName, toolInput = {}, toolResponse = {}, cwd = process.cwd()) {
+  const name = String(toolName || '');
+  const ti = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  const failed = isToolResponseError(toolResponse);
+  const now = Date.now();
+
+  updateState(harness, sessionId, (st) => {
+    const isFreeMcp = name.startsWith('mcp__free-router__') ||
+      ['free_analyze_files', 'free_write_draft', 'free_agent_task', 'free_ask'].includes(name);
+    const isCodegraphMcp = name.startsWith('mcp__codegraph__') || name === 'codegraph_explore';
+
+    if (isFreeMcp) {
+      if (failed) {
+        st.freeRouterFailedAt = now;
+        return;
+      }
+      delete st.freeRouterFailedAt;
+      const short = name.replace(/^mcp__free-router__/, '');
+      if (short === 'free_analyze_files') {
+        const rawPaths = Array.isArray(ti.paths) ? ti.paths : (Array.isArray(ti.files) ? ti.files : (ti.path ? [ti.path] : []));
+        st.analyzedFiles = st.analyzedFiles || {};
+        for (const p of rawPaths) {
+          const res = resolveTargetPath(String(p || ''), cwd);
+          if (res) st.analyzedFiles[res] = { ts: now };
+        }
+        st.analyzedFiles = pruneBucket(st.analyzedFiles, ANALYZED_TTL, now);
+        st.consecutiveReads = [];
+      } else if (short === 'free_write_draft') {
+        const rawPath = ti.output_path ?? ti.target_path ?? ti.path ?? ti.file_path ?? '';
+        const res = resolveTargetPath(String(rawPath), cwd);
+        if (res) {
+          st.draftedFiles = st.draftedFiles || {};
+          st.draftedFiles[res] = { ts: now };
+          st.draftedFiles = pruneBucket(st.draftedFiles, DRAFTED_TTL, now);
+        }
+        st.consecutiveReads = [];
+      } else if (short === 'free_agent_task') {
+        st.lastFreeAgentAt = now;
+        st.editBatch = {};
+        st.editAgentEscapes = {};
+        delete st.editAgentOverrides;
+        const rawPaths = Array.isArray(ti.paths) ? ti.paths : (Array.isArray(ti.files) ? ti.files : (Array.isArray(ti.target_files) ? ti.target_files : []));
+        if (rawPaths.length) {
+          st.draftedFiles = st.draftedFiles || {};
+          st.analyzedFiles = st.analyzedFiles || {};
+          for (const p of rawPaths) {
+            const res = resolveTargetPath(String(p || ''), cwd);
+            if (res) {
+              st.draftedFiles[res] = { ts: now };
+              st.analyzedFiles[res] = { ts: now };
+            }
+          }
+        }
+        st.consecutiveReads = [];
+      } else if (short === 'free_ask') {
+        st.lastFreeDiffAt = now;
+        st.consecutiveReads = [];
+      }
+    } else if (isCodegraphMcp) {
+      if (!failed) {
+        st.lastCodegraphAt = now;
+        delete st.unguidedGrep;
+      }
+    } else if (['Bash', 'shell', 'exec_command', 'shell_command'].includes(name)) {
+      const cmd = String(ti.command ?? ti.cmd ?? '');
+      if (/(?:^|\s|\/)free-router\s+(analyze|draft|agent|review|ask)\b/.test(cmd)) {
+        if (failed) {
+          st.freeRouterFailedAt = now;
+          return;
+        }
+        delete st.freeRouterFailedAt;
+        if (/\bfree-router\s+analyze\b/.test(cmd)) {
+          st.analyzedFiles = st.analyzedFiles || {};
+          for (const res of extractShellArgPaths(cmd, /^analyze$/, cwd, 'analyze')) {
+            st.analyzedFiles[res] = { ts: now };
+          }
+          st.analyzedFiles = pruneBucket(st.analyzedFiles, ANALYZED_TTL, now);
+          st.consecutiveReads = [];
+        } else if (/\bfree-router\s+draft\b/.test(cmd)) {
+          st.draftedFiles = st.draftedFiles || {};
+          for (const res of extractShellArgPaths(cmd, /^draft$/, cwd, 'draft')) {
+            st.draftedFiles[res] = { ts: now };
+          }
+          st.draftedFiles = pruneBucket(st.draftedFiles, DRAFTED_TTL, now);
+          st.consecutiveReads = [];
+        } else if (/\bfree-router\s+agent\b/.test(cmd)) {
+          st.lastFreeAgentAt = now;
+          st.editBatch = {};
+          st.editAgentEscapes = {};
+          delete st.editAgentOverrides;
+          st.consecutiveReads = [];
+        } else if (/\bfree-router\s+(?:review\b|ask\b[^;|&]*--diff(?:-range)?\b)/.test(cmd)) {
+          st.lastFreeDiffAt = now;
+          st.consecutiveReads = [];
+        }
+      } else if (/(?:^|\s|\/)codegraph\s+explore\b/.test(cmd) && !failed) {
+        st.lastCodegraphAt = now;
+        delete st.unguidedGrep;
+      }
+    }
+  });
+}
+
+export function checkDelegationRead(harness, sessionId, toolInput = {}, cwd = process.cwd(), opts = {}) {
+  if (!isFreeRouterInstalled(opts)) return null;
+  const ti = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  const rawPath = ti.file_path ?? ti.path ?? '';
+  const resolved = resolveTargetPath(rawPath, cwd);
+  if (!resolved) return null;
+
+  let stat;
+  try { stat = fs.statSync(resolved); } catch { return null; }
+  if (!stat.isFile() || stat.size > 2 * 1024 * 1024) return null;
+
+  let content;
+  try { content = fs.readFileSync(resolved, 'utf8'); } catch { return null; }
+  const totalLines = countTextLines(content);
+  const fileBytes = stat.size;
+
+  // Tiny config manifests (<= 35L and <= 1536B) are exempt from read caps and streaks.
+  if (totalLines <= 35 && fileBytes <= 1536) return null;
+
+  const limit = Number(ti.limit);
+  const offset = Number(ti.offset);
+  const startLine = Number(ti.StartLine ?? ti.start_line ?? ti.startLine);
+  const endLine = Number(ti.EndLine ?? ti.end_line ?? ti.endLine);
+
+  let requestedLines = totalLines;
+  let isBounded = false;
+  let sliceKey = 'all';
+  if (Number.isFinite(endLine) && endLine > 0) {
+    const s = Number.isFinite(startLine) && startLine > 0 ? startLine : 1;
+    requestedLines = Math.max(1, endLine - s + 1);
+    isBounded = true;
+    sliceKey = `${s}-${endLine}`;
+  } else if (Number.isFinite(limit) && limit > 0) {
+    const s = Number.isFinite(offset) && offset >= 0 ? offset : 1;
+    requestedLines = Math.min(limit, Math.max(1, totalLines));
+    isBounded = true;
+    sliceKey = `${s}+${limit}`;
+  }
+
+  const st = prune(readState(harness, sessionId));
+  const now = Date.now();
+  const hasRecentFailure = typeof st.freeRouterFailedAt === 'number';
+  const isAnalyzed = Boolean(st.analyzedFiles && st.analyzedFiles[resolved]);
+
+  const allowAndRecord = () => {
+    st.consecutiveReads = Array.isArray(st.consecutiveReads) ? st.consecutiveReads : [];
+    st.consecutiveReads.push({ path: resolved, unanalyzedLarge: !isAnalyzed && totalLines > 120, ts: now });
+    st.consecutiveReads = st.consecutiveReads.slice(-MAX_BUCKET_ENTRIES);
+    if (isAnalyzed) {
+      st.analyzedReadLines = st.analyzedReadLines || {};
+      const prev = st.analyzedReadLines[resolved]?.lines || 0;
+      st.analyzedReadLines[resolved] = { lines: prev + requestedLines, ts: now };
+      st.analyzedReadLines = pruneBucket(st.analyzedReadLines, ANALYZED_TTL, now);
+    }
+    writeState(harness, sessionId, st);
+    return null;
+  };
+
+  if (hasRecentFailure && requestedLines <= 60) {
+    return allowAndRecord();
+  }
+
+  if (!isAnalyzed) {
+    if (!isBounded && totalLines > 180) {
+      return `Whole-file read of ${path.basename(resolved)} has ${totalLines} lines (> 180L cap). Offload to free_analyze_files / free-router analyze first, or read a <=120L slice.`;
+    }
+    if (isBounded && requestedLines > 120) {
+      return `Slice read of ${path.basename(resolved)} requests ${requestedLines} lines (> 120L unanalyzed cap). Offload to free_analyze_files / free-router analyze first.`;
+    }
+  } else {
+    if (requestedLines > 160) {
+      return `Slice read of analyzed ${path.basename(resolved)} requests ${requestedLines} lines (> 160L analyzed slice cap). Narrow to <=160L or ask free_analyze_files.`;
+    }
+    const prev = st.analyzedReadLines?.[resolved]?.lines || 0;
+    if (prev + requestedLines > 500) {
+      return `Cumulative reads on ${path.basename(resolved)} would reach ${prev + requestedLines} lines (> 500L cap). Ask free_analyze_files instead.`;
+    }
+  }
+
+  const projected = [...(Array.isArray(st.consecutiveReads) ? st.consecutiveReads : []), {
+    path: resolved,
+    unanalyzedLarge: !isAnalyzed && totalLines > 120,
+    ts: now,
+  }];
+  const distinctFiles = new Set(projected.map(e => e.path)).size;
+  const distinctUnanalyzedOver120 = new Set(projected.filter(e => e.unanalyzedLarge).map(e => e.path)).size;
+
+  if ((projected.length >= 3 && distinctFiles >= 2) || (projected.length >= 2 && distinctUnanalyzedOver120 >= 2)) {
+    const escKey = `${resolved}:${sliceKey}`;
+    if (isBounded && requestedLines <= 60) {
+      if (st.readEscapes && st.readEscapes[escKey]) {
+        delete st.readEscapes[escKey];
+        return allowAndRecord();
+      }
+      st.readEscapes = st.readEscapes || {};
+      st.readEscapes[escKey] = { ts: now };
+      writeState(harness, sessionId, st);
+    }
+    return `Consecutive direct reads (${projected.length} calls across ${distinctFiles} distinct files). Batch file inspection with free_analyze_files / free-router analyze first.`;
+  }
+
+  return allowAndRecord();
+}
+
+export function checkDelegationWrite(harness, sessionId, toolName, toolInput = {}, cwd = process.cwd(), opts = {}) {
+  if (!isFreeRouterInstalled(opts)) return null;
+  const ti = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  const st = prune(readState(harness, sessionId));
+  if (typeof st.freeRouterFailedAt === 'number') return null;
+
+  if (toolName === 'apply_patch') {
+    const patch = ti.patch ?? ti.input ?? ti.raw ?? '';
+    for (const entry of parsePatchFileDetails(patch, cwd)) {
+      if (entry.kind !== 'add') continue;
+      const cap = isDraftablePath(entry.path) ? 45 : 75;
+      if (entry.addedLines > cap && !(st.draftedFiles && st.draftedFiles[entry.path])) {
+        return `New file ${path.basename(entry.path)} via apply_patch (${entry.addedLines}L > ${cap}L cap). Offload draft to free_write_draft / free-router draft first.`;
+      }
+    }
+    return null;
+  }
+
+  if (toolName === 'Write' || toolName === 'write_file') {
+    const rawPath = ti.file_path ?? ti.path ?? '';
+    const resolved = resolveTargetPath(rawPath, cwd);
+    if (!resolved) return null;
+    const content = ti.content ?? ti.contents ?? '';
+    const lines = countTextLines(content);
+    const cap = isDraftablePath(resolved) ? 45 : 75;
+    if (lines > cap && !(st.draftedFiles && st.draftedFiles[resolved])) {
+      return `Full-file write to ${path.basename(resolved)} (${lines}L > ${cap}L cap). Offload draft to free_write_draft / free-router draft first.`;
+    }
+  }
+  return null;
+}
+
+export function checkDelegationEditBatch(harness, sessionId, toolName, toolInput = {}, cwd = process.cwd(), opts = {}) {
+  if (!isFreeRouterInstalled(opts)) return null;
+  const ti = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  const st = prune(readState(harness, sessionId));
+  const now = Date.now();
+  const hasRecentFailure = typeof st.freeRouterFailedAt === 'number';
+
+  const targets = [];
+  if (toolName === 'apply_patch') {
+    const patch = ti.patch ?? ti.input ?? ti.raw ?? '';
+    for (const entry of parsePatchFileDetails(patch, cwd)) {
+      if (entry.kind === 'delete') continue;
+      targets.push({ path: entry.path, changedLines: entry.changedLines, ...(entry.kind === 'add' ? { isWriteOrAdd: true } : {}) });
+    }
+  } else if (toolName === 'MultiEdit') {
+    const rawPath = ti.file_path ?? ti.path ?? '';
+    const resolved = resolveTargetPath(rawPath, cwd);
+    let total = 0;
+    for (const ed of (Array.isArray(ti.edits) ? ti.edits : [])) {
+      total += Math.max(countTextLines(ed?.old_string ?? ed?.oldText ?? ''), countTextLines(ed?.new_string ?? ed?.newText ?? ''));
+    }
+    if (resolved) targets.push({ path: resolved, changedLines: total });
+  } else if (toolName === 'Edit' || toolName === 'edit_file' || toolName === 'NotebookEdit') {
+    const rawPath = ti.file_path ?? ti.notebook_path ?? ti.path ?? '';
+    const resolved = resolveTargetPath(rawPath, cwd);
+    const oldL = countTextLines(ti.old_string ?? ti.oldText ?? ti.Target ?? '');
+    const newL = countTextLines(ti.new_string ?? ti.newText ?? ti.Replacement ?? ti.new_source ?? '');
+    if (resolved) targets.push({ path: resolved, changedLines: Math.max(oldL, newL) });
+  } else if (toolName === 'Write' || toolName === 'write_file') {
+    const rawPath = ti.file_path ?? ti.path ?? '';
+    const resolved = resolveTargetPath(rawPath, cwd);
+    if (resolved) targets.push({ path: resolved, changedLines: countTextLines(ti.content ?? ti.contents ?? ''), isWriteOrAdd: true });
+  }
+
+  for (const t of targets) {
+    if (isTestFilePath(t.path) && t.changedLines > 45 && !hasRecentFailure && !(st.draftedFiles && st.draftedFiles[t.path])) {
+      return `Test-file edit on ${path.basename(t.path)} (${t.changedLines}L > 45L cap). Offload test draft to free_write_draft / free-router draft first.`;
+    }
+  }
+
+  const nonMicro = targets.filter(t => t.changedLines > 10 && !(t.isWriteOrAdd && st.draftedFiles && st.draftedFiles[t.path]));
+  if (nonMicro.length === 0) return null;
+  if (typeof st.lastFreeAgentAt === 'number' || hasRecentFailure) return null;
+
+  const projected = { ...(st.editBatch || {}) };
+  for (const t of nonMicro) {
+    const prev = projected[t.path]?.lines || 0;
+    projected[t.path] = { lines: prev + t.changedLines, ts: now };
+  }
+  const distinctFiles = Object.keys(projected).length;
+  const totalLines = Object.values(projected).reduce((sum, e) => sum + (e?.lines || 0), 0);
+
+  if ((distinctFiles >= 3 && totalLines >= 100) || (distinctFiles >= 4 && totalLines >= 80)) {
+    const escKey = nonMicro.map(t => `${t.path}:${t.changedLines}`).sort().join('|');
+    const overridesUsed = st.editAgentOverrides?.count || 0;
+    if (st.editAgentEscapes && st.editAgentEscapes[escKey] && overridesUsed < 2) {
+      delete st.editAgentEscapes[escKey];
+      st.editAgentOverrides = { count: overridesUsed + 1, ts: now };
+      st.editBatch = pruneBucket(projected, AGENT_TTL, now);
+      writeState(harness, sessionId, st);
+      return null;
+    }
+    if (overridesUsed < 2) {
+      st.editAgentEscapes = st.editAgentEscapes || {};
+      st.editAgentEscapes[escKey] = { ts: now };
+      writeState(harness, sessionId, st);
+    }
+    return `Bulk multi-file edit (${distinctFiles} files, ${totalLines}L). Offload mechanical edits to free_agent_task / free-router agent first.`;
+  }
+
+  st.editBatch = pruneBucket(projected, AGENT_TTL, now);
+  writeState(harness, sessionId, st);
+  return null;
+}
+
+function checkCodegraphSearchGuard(harness, sessionId, cwd) {
+  try {
+    if (!fs.existsSync(path.join(cwd || process.cwd(), '.codegraph', 'codegraph.db'))) return null;
+  } catch { return null; }
+  const st = prune(readState(harness, sessionId));
+  if (typeof st.lastCodegraphAt === 'number') return null;
+  const count = st.unguidedGrep?.count || 0;
+  if (count >= 1) {
+    return 'CodeGraph-first policy: .codegraph/codegraph.db exists. Use codegraph_explore / codegraph explore instead of repeated unguided grep/rg.';
+  }
+  st.unguidedGrep = { count: 1, ts: Date.now() };
+  writeState(harness, sessionId, st);
+  return null;
+}
+
+export function checkDelegationGrep(harness, sessionId, toolInput = {}, cwd = process.cwd()) {
+  void toolInput;
+  return checkCodegraphSearchGuard(harness, sessionId, cwd);
+}
+
+export function checkDelegationShell(harness, sessionId, cmdLine, cwd = process.cwd(), opts = {}) {
+  if (typeof cmdLine !== 'string' || !cmdLine.trim()) return null;
+  const trimmed = cmdLine.trim();
+  if (/\|\s*(?:\S+\/)?free-router\b/.test(trimmed)) return null;
+  if (/^\s*(?:\S+\/)?(?:free-router|codegraph)\b/.test(trimmed)) return null;
+
+  if (/(?:^|(?:&&|\|\||;)\s*)(?:env\s+\S+\s+)?(?:rg|grep)\b/.test(trimmed) && !/\bgit\s+grep\b/.test(trimmed)) {
+    const cgDeny = checkCodegraphSearchGuard(harness, sessionId, cwd);
+    if (cgDeny) return cgDeny;
+  }
+
+  if (!isFreeRouterInstalled(opts)) return null;
+  const st = prune(readState(harness, sessionId));
+  const hasRecentFailure = typeof st.freeRouterFailedAt === 'number';
+
+  // Shell large diff bypass
+  const isGitDiff = /\bgit\s+(?:diff|show)\b/.test(trimmed) || /\bgit\s+log\b[^;|&]*\s(?:-p|--patch)\b/.test(trimmed);
+  if (isGitDiff && !/--(?:stat|name-only|shortstat|numstat|summary)\b/.test(trimmed)) {
+    if (typeof st.lastFreeDiffAt !== 'number' && !hasRecentFailure) {
+      let diffLines = typeof opts.diffLineCount === 'number' ? opts.diffLineCount : null;
+      if (diffLines === null) {
+        const seg = trimmed.split(/[;|&]/)[0].trim();
+        const toks = tokenizeShell(seg);
+        if (toks[0] === 'git') {
+          try {
+            const out = execFileSync('git', toks.slice(1), { cwd, encoding: 'utf8', timeout: 1200, maxBuffer: 2 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] });
+            diffLines = countTextLines(out);
+          } catch {}
+        }
+      }
+      if (typeof diffLines === 'number' && diffLines > 150) {
+        return `Large git diff/show (${diffLines}L > 150L cap). Offload first-pass review to free-router review --diff or free-router ask --diff.`;
+      }
+    }
+  }
+
+  // Shell read bypass (cat / head / tail / sed / awk dumping >120L of >180L unanalyzed file)
+  if (!/\bsed\s+-i\b/.test(trimmed)) {
+    const seg = trimmed.split(/[|;&]/)[0].trim();
+    const toks = tokenizeShell(seg);
+    const cmd = path.basename(toks[0] || '');
+    if (['cat', 'head', 'tail', 'sed', 'awk'].includes(cmd)) {
+      let reqLimit = null;
+      const fileCands = [];
+      for (let i = 1; i < toks.length; i++) {
+        const t = toks[i];
+        if (cmd === 'head' || cmd === 'tail') {
+          if ((t === '-n' || t === '--lines') && i + 1 < toks.length) {
+            const n = Number(toks[i + 1]);
+            if (Number.isFinite(n) && n > 0) reqLimit = n;
+            i++;
+            continue;
+          }
+          const shortM = t.match(/^-(\d+)$/);
+          if (shortM) { reqLimit = Number(shortM[1]); continue; }
+        }
+        if (cmd === 'sed' && t === '-n' && i + 1 < toks.length) {
+          const rangeM = toks[i + 1].match(/^(\d+),(\d+)p$/);
+          if (rangeM) reqLimit = Math.max(1, Number(rangeM[2]) - Number(rangeM[1]) + 1);
+          i++;
+          continue;
+        }
+        if (cmd === 'sed' && (t === '-e' || t === '-f')) { i++; continue; }
+        if (t.startsWith('-')) continue;
+        if (cmd === 'awk' && fileCands.length === 0 && /[{}]/.test(t)) continue;
+        fileCands.push(t);
+      }
+      for (const raw of fileCands) {
+        const res = resolveTargetPath(raw, cwd);
+        if (!res) continue;
+        let stat;
+        try { stat = fs.statSync(res); } catch { continue; }
+        if (!stat.isFile() || stat.size > 2 * 1024 * 1024) continue;
+        let content;
+        try { content = fs.readFileSync(res, 'utf8'); } catch { continue; }
+        const totalLines = countTextLines(content);
+        if (totalLines <= 180) continue;
+        if (st.analyzedFiles && st.analyzedFiles[res]) continue;
+        const effectiveReq = reqLimit === null ? totalLines : reqLimit;
+        if (hasRecentFailure && effectiveReq <= 60) continue;
+        if (effectiveReq > 120) {
+          return `Shell ${cmd} dump of unanalyzed ${path.basename(res)} (${effectiveReq}L > 120L cap, file ${totalLines}L). Use free_analyze_files / free-router analyze instead.`;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export function getSubagentNudge(toolName, toolInput = {}) {
+  if (toolName !== 'Agent' && toolName !== 'Task') return null;
+  const ti = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  const model = String(ti.model || '').trim().toLowerCase();
+  if (!model || model.includes('opus')) {
+    return 'Model/Tier-0 hierarchy reminder: offload bulk reads/drafts/edits to free-router, default exploratory subagents to haiku (CLAUDE_CODE_SUBAGENT_MODEL=haiku), coding subagents to sonnet, and reserve opus strictly for complex architecture, deep debugging, or security/final audits.';
+  }
+  return null;
 }

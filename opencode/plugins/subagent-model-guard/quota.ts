@@ -46,6 +46,18 @@ const TOKEN_WINDOW_MIN_REMAINING = 32_000
 const TOKEN_WINDOW_MIN_REMAINING_RATIO = 0.03
 const QUOTA_CACHE_MAX_TTL_MS = 5_000
 const OPENROUTER_SHARED_DAILY_RESET_PROVIDERS = new Set(["openrouter", "infron", "routeway"])
+const GO_MONTHLY_CYCLE_HOURS = 720
+const GO_WEEKLY_CYCLE_HOURS = 168
+const GO_MONTHLY_PACE_MARGIN_PCT = 8
+const GO_WEEKLY_PACE_MARGIN_PCT = 10
+const GO_ROLLING_CONSERVE_PCT = 80
+const GO_WEEKLY_HARD_CONSERVE_PCT = 93
+const GO_MONTHLY_HARD_CONSERVE_PCT = 95
+const GO_SUSTAINABLE_MIN_DAILY_PCT = 2.2
+const GO_SUSTAINABLE_MIN_DAYS_LEFT = 2.0
+const GO_SUSTAINABLE_MAX_MONTHLY_PCT = 85
+const GO_SUSTAINABLE_MAX_WEEKLY_PCT = 85
+const GO_SUSTAINABLE_MAX_ROLLING_PCT = 70
 
 function tokenWindowMinRemaining(limit: number): number {
   if (!(limit > 0)) return 0
@@ -467,6 +479,168 @@ export function knownResetMsForProvider(
   return Math.max(0, Math.round((chosen - nowSec) * 1000))
 }
 
+export interface GoPaceEvaluation {
+  mode: GoPacingMode
+  paceLimited: boolean
+  rateLimited: boolean
+  monthlyPaceCap: number | null
+  weeklyPaceCap: number | null
+  monthlyElapsedPct: number | null
+  earlyCycleSpike: boolean
+  sustainableMonthly: boolean
+  reason: string
+}
+
+function goWindowHoursLeft(win: any, nowSec: number): number | null {
+  if (!win || typeof win !== "object") return null
+  const direct = Number(win.hours_left)
+  if (Number.isFinite(direct) && direct >= 0) return direct
+  const resetTs = windowResetTs(win)
+  if (resetTs > nowSec) return (resetTs - nowSec) / 3600
+  if (resetTs > 0 && resetTs <= nowSec) return 0
+  return null
+}
+
+function goWindowPercent(win: any): number | null {
+  if (!win || typeof win !== "object") return null
+  const pct = Number(win.percent)
+  return Number.isFinite(pct) ? Math.max(0, Math.min(100, pct)) : null
+}
+
+export function opencode_go_pace_status(go: any, nowSec: number): GoPaceEvaluation {
+  const rawMode = String(go?.mode || "normal")
+  let paceLimited = go?.pace_limited === true
+  let rateLimited = go?.rate_limited === true
+  let reason = typeof go?.reason === "string" ? go.reason : ""
+  let mode: GoPacingMode = paceLimited
+    ? "conserve"
+    : rawMode === "burn_heavy" || rawMode === "burn" || rawMode === "conserve"
+      ? rawMode
+      : "normal"
+
+  let monthlyPaceCap =
+    typeof go?.monthly_pace_cap === "number" && Number.isFinite(go.monthly_pace_cap) ? go.monthly_pace_cap : null
+  let weeklyPaceCap =
+    typeof go?.weekly_pace_cap === "number" && Number.isFinite(go.weekly_pace_cap) ? go.weekly_pace_cap : null
+
+  const rolling = go?.rolling && typeof go.rolling === "object" ? go.rolling : null
+  const weekly = go?.weekly && typeof go.weekly === "object" ? go.weekly : null
+  const monthly = go?.monthly && typeof go.monthly === "object" ? go.monthly : null
+
+  const mPct = goWindowPercent(monthly)
+  const mHours = goWindowHoursLeft(monthly, nowSec)
+  const wPct = goWindowPercent(weekly)
+  const wHours = goWindowHoursLeft(weekly, nowSec)
+  const rPct = goWindowPercent(rolling)
+  const rHours = goWindowHoursLeft(rolling, nowSec)
+
+  const monthlyElapsedPct =
+    mHours !== null ? Math.max(0, Math.min(100, (1 - mHours / GO_MONTHLY_CYCLE_HOURS) * 100)) : null
+  if (monthlyElapsedPct !== null) {
+    monthlyPaceCap = Math.min(100, Math.round((monthlyElapsedPct + GO_MONTHLY_PACE_MARGIN_PCT) * 10) / 10)
+  }
+  const weeklyElapsedPct =
+    wHours !== null ? Math.max(0, Math.min(100, (1 - wHours / GO_WEEKLY_CYCLE_HOURS) * 100)) : null
+  if (weeklyElapsedPct !== null) {
+    weeklyPaceCap = Math.min(100, Math.round((weeklyElapsedPct + GO_WEEKLY_PACE_MARGIN_PCT) * 10) / 10)
+  }
+
+  for (const win of [rolling, weekly, monthly]) {
+    if (!win) continue
+    const status = String(win.status || "").toLowerCase()
+    const pct = goWindowPercent(win)
+    const resetTs = windowResetTs(win)
+    if ((status === "rate-limited" || (pct !== null && pct >= 98)) && !(resetTs > 0 && resetTs <= nowSec)) {
+      rateLimited = true
+      mode = "conserve"
+    }
+  }
+
+  const hardConserve =
+    rateLimited ||
+    (rPct !== null && rPct >= GO_ROLLING_CONSERVE_PCT && (rHours === null || rHours > 1.0)) ||
+    (wPct !== null && wPct >= GO_WEEKLY_HARD_CONSERVE_PCT && (wHours === null || wHours > 12.0)) ||
+    (mPct !== null &&
+      ((mPct >= GO_MONTHLY_HARD_CONSERVE_PCT && (mHours === null || mHours > 36.0)) ||
+        (mPct >= 90 && (mHours === null || mHours > 72.0))))
+
+  let earlyCycleSpike = false
+  let sustainableMonthly = false
+
+  if (!hardConserve && mPct !== null && mHours !== null) {
+    const mDaysLeft = mHours / 24
+    const mRem = 100 - mPct
+    const wCapOk = weeklyPaceCap === null || wPct === null || wPct <= weeklyPaceCap
+    const wOk = wPct === null || (wPct < GO_SUSTAINABLE_MAX_WEEKLY_PCT && wCapOk)
+    const rOk = rPct === null || rPct < GO_SUSTAINABLE_MAX_ROLLING_PCT
+    sustainableMonthly =
+      mPct < GO_SUSTAINABLE_MAX_MONTHLY_PCT &&
+      mDaysLeft >= GO_SUSTAINABLE_MIN_DAYS_LEFT &&
+      mRem / mDaysLeft >= GO_SUSTAINABLE_MIN_DAILY_PCT &&
+      wOk &&
+      rOk
+
+    if (sustainableMonthly) {
+      if (monthlyElapsedPct !== null && monthlyElapsedPct < 10 && mPct > 20) {
+        earlyCycleSpike = true
+        mode = "conserve"
+        paceLimited = false
+        if (!reason) reason = `monthly pace ahead early-cycle spike (${mPct.toFixed(1)}% used)`
+      } else if (paceLimited || mode === "conserve") {
+        mode = "normal"
+        paceLimited = false
+        reason = "balanced (sustainable monthly rate)"
+      }
+    }
+  }
+
+  return {
+    mode,
+    paceLimited,
+    rateLimited,
+    monthlyPaceCap,
+    weeklyPaceCap,
+    monthlyElapsedPct,
+    earlyCycleSpike,
+    sustainableMonthly,
+    reason,
+  }
+}
+
+export function effectiveGoEcoStatus(pacing: QuotaPacing): {
+  usable: boolean
+  mode: GoPacingMode
+  softConserve: boolean
+  hardConserve: boolean
+} {
+  const hardConserve = pacing.rateLimited || pacing.paceLimited
+  const softConserve = pacing.mode === "conserve" && !hardConserve
+  return {
+    usable: !hardConserve,
+    mode: pacing.mode,
+    softConserve,
+    hardConserve,
+  }
+}
+
+export function computeGoScoreAdjustment(
+  pacing: QuotaPacing,
+  tier: "off_quota" | "eco" | "pro" = "eco",
+): number {
+  if (tier === "off_quota") return 0
+  const status = effectiveGoEcoStatus(pacing)
+  if (tier === "eco") {
+    if (status.hardConserve) return 6
+    if (status.softConserve) return 2
+    if (pacing.mode === "burn" || pacing.mode === "burn_heavy") return -1
+    return 0
+  }
+  if (status.hardConserve) return 8
+  if (status.softConserve) return 4
+  if (pacing.mode === "burn_heavy") return -1
+  return 0
+}
+
 export function readQuotaPacing(quotaPath?: string, nowMs: number = Date.now()): QuotaPacing {
   const target = quotaPath || DEFAULT_QUOTA_STATE_PATH
   const raw = loadQuotaJson(target)
@@ -521,32 +695,19 @@ export function readQuotaPacing(quotaPath?: string, nowMs: number = Date.now()):
     }
   }
 
-  const paceLimited = go.pace_limited === true
-  const rawMode = String(go.mode || "normal")
-  const mode: GoPacingMode = paceLimited
-    ? "conserve"
-    : rawMode === "burn_heavy" || rawMode === "burn" || rawMode === "conserve"
-      ? rawMode
-      : "normal"
-
-  const monthlyPaceCap = typeof go.monthly_pace_cap === "number" && Number.isFinite(go.monthly_pace_cap)
-    ? go.monthly_pace_cap
-    : null
-  const weeklyPaceCap = typeof go.weekly_pace_cap === "number" && Number.isFinite(go.weekly_pace_cap)
-    ? go.weekly_pace_cap
-    : null
+  const pace = opencode_go_pace_status(go, nowSec)
 
   return {
-    mode,
-    unlockReviewer: !paceLimited && mode !== "conserve" && (mode === "burn" || mode === "burn_heavy" || go.unlock_reviewer === true),
-    unlockHeavy: !paceLimited && mode !== "conserve" && (mode === "burn_heavy" || go.unlock_heavy === true),
-    rateLimited: go.rate_limited === true,
-    paceLimited,
-    monthlyPaceCap,
-    weeklyPaceCap,
+    mode: pace.mode,
+    unlockReviewer: !pace.paceLimited && pace.mode !== "conserve" && (pace.mode === "burn" || pace.mode === "burn_heavy" || go.unlock_reviewer === true),
+    unlockHeavy: !pace.paceLimited && pace.mode !== "conserve" && (pace.mode === "burn_heavy" || go.unlock_heavy === true),
+    rateLimited: pace.rateLimited,
+    paceLimited: pace.paceLimited,
+    monthlyPaceCap: pace.monthlyPaceCap,
+    weeklyPaceCap: pace.weeklyPaceCap,
     openrouterPaidBlocked,
     tokenWindows,
-    reason: typeof go.reason === "string" ? go.reason : "",
+    reason: pace.reason,
     stale: false,
     goActive,
     goResets,

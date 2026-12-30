@@ -18,8 +18,9 @@ Applies globally to every primary agent (`build`, `plan`, etc.) and every model.
 
 Exact pools, live quotas, and per-agent defaults are enforced automatically by `subagent-model-guard` (`~/.config/opencode/plugins/subagent-model-guard/`) + `~/.gemini/config/free-router/dynamic-routes.json` (run `free-router status` / `free-router quota` if needed — do not rely on stale hardcoded model lists).
 
-- **Ladder**: `0%-quota Go` (off-quota contributor tier) & renewing `$0` free first → **Go Eco** → **Go Pro** → **Secondary free** failover → **P1 paid OpenRouter** (`reviewer` surgical escalation only, $5 key cap) → **Go Heavy / P2** (**USER REQUEST ONLY**; Go Heavy unlocks automatically only in `BURN_HEAVY` near Go reset).
-- **Dynamic pacing**: `CONSERVE` steers metered Go back to `$0` + off-quota Go; `BURN` prioritizes Go; Infron is strictly `:free` ($0).
+- **Ladder**: `0%-quota Go` (`opencode-go/beam-contributor`, `opencode-go/iceman-contributor-free`) + renewing `$0` free first → **Go Eco** → **Go Pro** → **Secondary free** failover → **P1 paid OpenRouter** (`reviewer` surgical escalation only, $5 key cap) → **Go Heavy / P2** (**USER REQUEST ONLY**; Go Heavy unlocks automatically only in `BURN_HEAVY` near Go reset).
+- **Dynamic pacing**: `CONSERVE` steers metered Go back to `$0` + off-quota Go; `BURN` prioritizes Go; Infron is strictly `:free` ($0 — never touch Infron credits); OpenRouter paid strictly last-resort ($5 cap, `reviewer` escalation only).
+- **Tier 0 `free-router` offload (maximize without lowering quality)**: `~/.local/bin/free-router analyze` for >120L/multi-file reads; `free-router draft` for >45L new files/test edits; `free-router agent` for >=3 files & >=100L edits; `free-router review --diff` for >150L diffs; `codegraph explore` first when `.codegraph/` exists.
 - **Active workarounds** *(see `ai-config/HARNESS_DECISIONS.md` to prune on upgrades)*:
   - `[workaround:groq-8k-tpm|2026-12]` Never route subagents to Groq (7–8K TPM < ~9.5K agent prompt).
   - `[workaround:zen-go-429|2026-12]` Zen `opencode/*-free` hits `FreeLimitGoActiveError` 429 quickly while OpenCode Go is active — prefer 0%-quota Go / `inferaft` for single workers.

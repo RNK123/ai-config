@@ -5,8 +5,8 @@ import os from 'node:os';
 import fs from 'node:fs';
 
 const coreCandidates = [
-  path.join(os.homedir(), '.local', 'share', 'ai-config', 'hooks-lib', 'guard-core.mjs'),
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../shared/hooks-lib/guard-core.mjs'),
+  path.join(os.homedir(), '.local', 'share', 'ai-config', 'hooks-lib', 'guard-core.mjs'),
 ];
 let corePath = coreCandidates.find(p => fs.existsSync(p)) || coreCandidates[0];
 const core = await import(pathToFileURL(corePath).href);
@@ -27,6 +27,13 @@ const {
   recordEditOutcome,
   checkFileSyntax,
   recordCommandOutcome,
+  recordTier0Usage,
+  checkDelegationRead,
+  checkDelegationWrite,
+  checkDelegationEditBatch,
+  checkDelegationShell,
+  checkDelegationGrep,
+  getSubagentNudge,
 } = core;
 
 function deny(reason) {
@@ -46,10 +53,20 @@ export async function handleHook(eventName, payload, opts = {}) {
     if (toolName === 'Read' || toolName === 'Grep' || toolName === 'Glob') {
       const fp = toolInput.file_path ?? toolInput.path;
       if (fp && isProtectedSecretPath(fp, cwd)) return deny(`Protected secret path: ${fp}`);
+      if (toolName === 'Read') {
+        const readDeny = checkDelegationRead('claude', sessionId, toolInput, cwd, opts);
+        if (readDeny) return deny(readDeny);
+      }
       if (toolName === 'Grep') {
+        const grepDeny = checkDelegationGrep('claude', sessionId, toolInput, cwd);
+        if (grepDeny) return deny(grepDeny);
         const hint = getAdvisoryHint('Grep', fp, cwd, 'claude', sessionId);
         if (hint) return { stdoutObj: { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: hint } }, exitCode: 0, stderr: '' };
       }
+    }
+    if (toolName === 'Agent' || toolName === 'Task') {
+      const nudge = getSubagentNudge(toolName, toolInput);
+      if (nudge) return { stdoutObj: { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: nudge } }, exitCode: 0, stderr: '' };
     }
     if (['Edit', 'Write', 'MultiEdit', 'NotebookEdit'].includes(toolName)) {
       const raw = toolInput.file_path ?? toolInput.notebook_path ?? toolInput.path ?? '';
@@ -58,6 +75,12 @@ export async function handleHook(eventName, payload, opts = {}) {
       if (resolved && isCircuitBreakerPath(resolved, cwd)) return ask(`Circuit breaker path: ${raw}`);
       const guard = checkEditLoopGuard('claude', sessionId, resolved);
       if (guard) return deny(guard);
+      if (toolName === 'Write') {
+        const writeDeny = checkDelegationWrite('claude', sessionId, toolName, toolInput, cwd, opts);
+        if (writeDeny) return deny(writeDeny);
+      }
+      const batchDeny = checkDelegationEditBatch('claude', sessionId, toolName, toolInput, cwd, opts);
+      if (batchDeny) return deny(batchDeny);
     }
     if (toolName === 'Bash') {
       const cmd = toolInput.command ?? '';
@@ -67,6 +90,7 @@ export async function handleHook(eventName, payload, opts = {}) {
       r = checkForcePushCommand(cmd); if (r) return ask(r);
       r = checkCircuitBreakerCommand(cmd, cwd); if (r) return ask(r);
       r = checkCommandLoopGuard('claude', sessionId, cmd); if (r) return deny(r);
+      r = checkDelegationShell('claude', sessionId, cmd, cwd, opts); if (r) return deny(r);
       const { command: step1Cmd, reason: buildReason } = rewriteBuildOrBenchCommand(cmd, opts) || { command: cmd, changed: false, reason: '' };
       let finalCmd = step1Cmd;
       let rtkResult = null;
@@ -119,6 +143,12 @@ export async function handleHook(eventName, payload, opts = {}) {
         if (ec > 0) failed = true;
       }
       try { recordCommandOutcome('claude', sessionId, cmd, failed); } catch {}
+      try { recordTier0Usage('claude', sessionId, toolName, toolInput, resp, cwd); } catch {}
+    }
+    if (String(toolName || '').startsWith('mcp__free-router__') ||
+        String(toolName || '').startsWith('mcp__codegraph__') ||
+        ['free_analyze_files', 'free_write_draft', 'free_agent_task', 'free_ask', 'codegraph_explore'].includes(toolName)) {
+      try { recordTier0Usage('claude', sessionId, toolName, toolInput, payload?.tool_response, cwd); } catch {}
     }
   }
 

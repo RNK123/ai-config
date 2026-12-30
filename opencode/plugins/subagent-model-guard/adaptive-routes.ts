@@ -363,8 +363,20 @@ function conserveMode(ctx: AdaptiveRankContext): boolean {
   return ctx.mode === "conserve" || ctx.paceLimited === true
 }
 
+export function isForbiddenInfron(route: string): boolean {
+  const key = routeKey(route)
+  return key.startsWith("infron/") && (!key.endsWith(":free") || key === "infron/free" || key === "infron/:free")
+}
+
+export function isOpenRouterPaid(route: string): boolean {
+  const key = routeKey(route)
+  return key.startsWith("openrouter_paid/") || (key.startsWith("openrouter/") && !key.endsWith(":free"))
+}
+
 export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}): number {
   const key = routeKey(route)
+  if (isForbiddenInfron(key)) return 10_000
+  if (isOpenRouterPaid(key)) return 500
   const slow = ctx.slowDemoted?.(key) === true
   const peak = ctx.peakMultiplier?.(key) ?? 1
   const specialist = SPECIALIST_AGENTS.has(String(ctx.agent || "").toLowerCase())

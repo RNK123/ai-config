@@ -115,16 +115,37 @@ def collect_claude_codex_secrets(home, *, add_secret, walk_json, harvest_raw_jso
         pass
 
 
-def sanitize_claude_settings(src, *, normalize_home):
+def sanitize_claude_settings(src, *, normalize_home, repo_fallback=None):
     try:
         data = json.loads(src.read_text())
     except Exception:
         return None
     if not isinstance(data, dict):
         return None
+    fb_path = repo_fallback if repo_fallback is not None else (Path(__file__).resolve().parent.parent / "claude-code" / "settings.managed.json")
+    fb_data = {}
+    if fb_path is not None and Path(fb_path).is_file():
+        try:
+            parsed_fb = json.loads(Path(fb_path).read_text())
+            if isinstance(parsed_fb, dict):
+                fb_data = parsed_fb
+        except Exception:
+            fb_data = {}
     out = {}
     if isinstance(data.get("$schema"), str):
         out["$schema"] = data["$schema"]
+    elif isinstance(fb_data.get("$schema"), str):
+        out["$schema"] = fb_data["$schema"]
+    # Always export managed default_if_absent hierarchy values from repo_fallback (never copy local user overrides).
+    for default_key in ("model", "effortLevel"):
+        fb_val = fb_data.get(default_key)
+        if isinstance(fb_val, str) and fb_val.strip():
+            out[default_key] = fb_val.strip()
+    fb_env = fb_data.get("env")
+    if isinstance(fb_env, dict):
+        sub_model = fb_env.get("CLAUDE_CODE_SUBAGENT_MODEL")
+        if isinstance(sub_model, str) and sub_model.strip():
+            out["env"] = {"CLAUDE_CODE_SUBAGENT_MODEL": sub_model.strip()}
     perms = data.get("permissions")
     deny_items = []
     if isinstance(perms, dict):
@@ -260,11 +281,23 @@ def sanitize_codex_hooks(src, *, normalize_home):
     return json.dumps({"hooks": managed}, indent=2, ensure_ascii=False) + "\n"
 
 
+_ALLOWED_REASONING_EFFORTS = frozenset({"low", "medium", "high", "xhigh"})
+
+
 def sanitize_codex_config_toml(src, *, scrub_json, repo_fallback=None):
     try:
         data = tomllib.loads(src.read_text())
     except Exception:
         return None
+    fb_data = {}
+    if repo_fallback is not None and repo_fallback.is_file():
+        try:
+            parsed_fb = tomllib.loads(repo_fallback.read_text())
+            if isinstance(parsed_fb, dict):
+                fb_data = parsed_fb
+        except Exception:
+            fb_data = {}
+
     codex_hooks = None
     features = data.get("features")
     if isinstance(features, dict) and isinstance(features.get("codex_hooks"), bool):
@@ -277,33 +310,72 @@ def sanitize_codex_config_toml(src, *, scrub_json, repo_fallback=None):
         if name in mcp_servers and isinstance(mcp_servers[name], dict):
             managed[name] = scrub_json(mcp_servers[name], preserve_env_refs=True)
     # fallback
-    if repo_fallback is not None and repo_fallback.is_file():
-        try:
-            fb = tomllib.loads(repo_fallback.read_text())
-            fbs = fb.get("mcp_servers")
-            if isinstance(fbs, dict):
-                for name in ("free-router", "codegraph"):
-                    if name not in managed and name in fbs and isinstance(fbs[name], dict):
-                        managed[name] = scrub_json(fbs[name], preserve_env_refs=True)
-        except Exception:
-            pass
-    if codex_hooks is None and not managed:
+    fbs = fb_data.get("mcp_servers")
+    if isinstance(fbs, dict):
+        for name in ("free-router", "codegraph"):
+            if name not in managed and name in fbs and isinstance(fbs[name], dict):
+                managed[name] = scrub_json(fbs[name], preserve_env_refs=True)
+
+    # default_if_absent hierarchy keys (never export top-level user model or private profiles)
+    effort = data.get("model_reasoning_effort")
+    if not (isinstance(effort, str) and effort in _ALLOWED_REASONING_EFFORTS):
+        fb_effort = fb_data.get("model_reasoning_effort")
+        effort = fb_effort if isinstance(fb_effort, str) and fb_effort in _ALLOWED_REASONING_EFFORTS else None
+
+    src_profiles = data.get("profiles") if isinstance(data.get("profiles"), dict) else {}
+    fb_profiles = fb_data.get("profiles") if isinstance(fb_data.get("profiles"), dict) else {}
+    managed_profiles = {}
+    for pname in ("routine", "subagent", "deep"):
+        p_entry = {}
+        raw_p = src_profiles.get(pname) if isinstance(src_profiles.get(pname), dict) else {}
+        fb_p = fb_profiles.get(pname) if isinstance(fb_profiles.get(pname), dict) else {}
+        if pname in ("routine", "subagent"):
+            p_model = raw_p.get("model") if isinstance(raw_p.get("model"), str) and raw_p.get("model") else fb_p.get("model")
+            if isinstance(p_model, str) and p_model.strip() and not p_model.startswith("sk-"):
+                p_entry["model"] = p_model.strip()
+        p_eff = raw_p.get("model_reasoning_effort")
+        if not (isinstance(p_eff, str) and p_eff in _ALLOWED_REASONING_EFFORTS):
+            p_eff = fb_p.get("model_reasoning_effort")
+        if isinstance(p_eff, str) and p_eff in _ALLOWED_REASONING_EFFORTS:
+            p_entry["model_reasoning_effort"] = p_eff
+        if p_entry:
+            managed_profiles[pname] = p_entry
+
+    src_agents = data.get("agents") if isinstance(data.get("agents"), dict) else {}
+    fb_agents = fb_data.get("agents") if isinstance(fb_data.get("agents"), dict) else {}
+    managed_agents = {}
+    for akey in ("max_threads", "max_depth"):
+        aval = src_agents.get(akey)
+        if not (isinstance(aval, int) and not isinstance(aval, bool) and aval > 0):
+            aval = fb_agents.get(akey)
+        if isinstance(aval, int) and not isinstance(aval, bool) and aval > 0:
+            managed_agents[akey] = aval
+
+    if codex_hooks is None and not managed and effort is None and not managed_profiles and not managed_agents:
         return None
     if codex_hooks is None:
         codex_hooks = True
     # render canonical
     lines = [
         "# Managed slice for ~/.codex/config.toml (shared by Codex CLI & Codex Desktop GUI).",
+        "# Strictly enforced on every apply: [features] and [mcp_servers.*].",
+        "# default_if_absent (added only when missing, never overwritten): top-level",
+        "# model_reasoning_effort, [profiles.routine], [profiles.subagent], [profiles.deep], [agents].",
         "# Initial defaults below apply only when creating a brand-new config.toml;",
         "# existing user model, approval_policy, sandbox_mode, projects, profiles, and",
         "# custom MCP servers are preserved verbatim by scripts/apply-config.py.",
         "# default: approval_policy = \"on-request\"",
         "# default: sandbox_mode = \"workspace-write\"",
         "",
+    ]
+    if effort:
+        lines.append(f'model_reasoning_effort = {json.dumps(effort)}')
+        lines.append("")
+    lines.extend([
         "[features]",
         f"codex_hooks = {'true' if codex_hooks else 'false'}",
         "",
-    ]
+    ])
     if "free-router" in managed:
         e = managed["free-router"]
         lines.append("[mcp_servers.free-router]")
@@ -317,6 +389,20 @@ def sanitize_codex_config_toml(src, *, scrub_json, repo_fallback=None):
         lines.append(f'command = {json.dumps(e.get("command"))}')
         lines.append(f'args = {json.dumps(e.get("args", []))}')
         lines.append(f'startup_timeout_sec = {e.get("startup_timeout_sec", 20)}')
+        lines.append("")
+    for pname in ("routine", "subagent", "deep"):
+        if pname in managed_profiles:
+            pe = managed_profiles[pname]
+            lines.append(f"[profiles.{pname}]")
+            for k in ("model", "model_reasoning_effort"):
+                if k in pe:
+                    lines.append(f"{k} = {json.dumps(pe[k])}")
+            lines.append("")
+    if managed_agents:
+        lines.append("[agents]")
+        for k in ("max_threads", "max_depth"):
+            if k in managed_agents:
+                lines.append(f"{k} = {managed_agents[k]}")
         lines.append("")
     out = "\n".join(lines)
     try:
@@ -356,23 +442,56 @@ def check_claude_codex_cross_layer(repo_dir, req_fn, *, run_fn):
             for token in ("bg-build", "bench-run", "ai-config-verify", "HARNESS_DECISIONS.md"):
                 if token not in txt:
                     errors.append(f"{rel} missing {token}")
+            low = txt.lower()
+            if rel == "claude-code/CLAUDE.md":
+                for tier in ("opus", "sonnet", "haiku"):
+                    if tier not in low:
+                        errors.append(f"{rel} missing model tier {tier}")
+            if rel == "codex/AGENTS.md":
+                for tier in ("routine", "subagent", "deep"):
+                    if tier not in low:
+                        errors.append(f"{rel} missing effort profile {tier}")
         except Exception as e:
             errors.append(f"{rel}: {e}")
-    # JSON syntax
+    # JSON syntax + hierarchy/matcher checks
     for rel in ("claude-code/settings.managed.json", "claude-code/mcp_servers.managed.json", "codex/hooks.json"):
         p = repo_dir / rel
         try:
-            json.loads(p.read_text())
+            parsed = json.loads(p.read_text())
+            if rel == "claude-code/settings.managed.json":
+                if parsed.get("model") != "sonnet":
+                    errors.append("settings.managed.json model != sonnet")
+                if parsed.get("effortLevel") != "medium":
+                    errors.append("settings.managed.json effortLevel != medium")
+                if (parsed.get("env") or {}).get("CLAUDE_CODE_SUBAGENT_MODEL") != "haiku":
+                    errors.append("settings.managed.json CLAUDE_CODE_SUBAGENT_MODEL != haiku")
+                for ev in ("PreToolUse", "PostToolUse"):
+                    matchers = [g.get("matcher", "") for g in (parsed.get("hooks") or {}).get(ev, []) if isinstance(g, dict)]
+                    if not any("mcp__free-router__.*" in m for m in matchers):
+                        errors.append(f"settings.managed.json {ev} missing mcp__free-router__.* matcher")
+            if rel == "codex/hooks.json":
+                for ev in ("PreToolUse", "PostToolUse"):
+                    matchers = [g.get("matcher", "") for g in (parsed.get("hooks") or {}).get(ev, []) if isinstance(g, dict)]
+                    if not any("mcp__free-router__.*" in m for m in matchers):
+                        errors.append(f"codex/hooks.json {ev} missing mcp__free-router__.* matcher")
         except Exception as e:
             errors.append(f"{rel}: {e}")
     # TOML
     toml_path = repo_dir / "codex" / "config.managed.toml"
     try:
         d = tomllib.loads(toml_path.read_text())
+        if not isinstance(d.get("model_reasoning_effort"), str):
+            errors.append("config.managed.toml missing model_reasoning_effort")
         if not (isinstance(d.get("features"), dict) and d["features"].get("codex_hooks") is True):
             errors.append("config.managed.toml codex_hooks not true")
         if "free-router" not in d.get("mcp_servers", {}):
             errors.append("config.managed.toml missing free-router")
+        profs = d.get("profiles") if isinstance(d.get("profiles"), dict) else {}
+        for pname in ("routine", "subagent", "deep"):
+            if not isinstance(profs.get(pname), dict):
+                errors.append(f"config.managed.toml missing profiles.{pname}")
+        if not isinstance(d.get("agents"), dict):
+            errors.append("config.managed.toml missing agents")
     except Exception as e:
         errors.append(f"config.managed.toml: {e}")
     # Starlark
@@ -496,6 +615,15 @@ def check_claude_codex_parity(repo_dir, home, *, expand_home_fn, compare_verbati
                         problems.append(f"claude settings missing {event} claude-guard hook")
                     elif mg is not None and lg is not None and _norm_hook_group(mg) != _norm_hook_group(lg):
                         problems.append(f"claude settings {event} hook mismatch")
+                # default_if_absent hierarchy keys: check presence only (preserve user customization)
+                for default_key in ("model", "effortLevel"):
+                    if default_key in managed and not (isinstance(live.get(default_key), str) and live.get(default_key)):
+                        problems.append(f"claude settings missing {default_key}")
+                managed_env = managed.get("env") if isinstance(managed.get("env"), dict) else {}
+                live_env = live.get("env") if isinstance(live.get("env"), dict) else {}
+                for env_key in managed_env:
+                    if not (isinstance(live_env.get(env_key), str) and live_env.get(env_key)):
+                        problems.append(f"claude settings missing env.{env_key}")
         except Exception as e:
             problems.append(f"claude settings parity: {e}")
         # mcp parity on .claude.json
@@ -576,5 +704,15 @@ def check_claude_codex_parity(repo_dir, home, *, expand_home_fn, compare_verbati
                 if "codegraph" in ms and ((home / ".local/bin/codegraph").is_file() or shutil.which("codegraph")):
                     if ls.get("codegraph", {}).get("args") != ms["codegraph"].get("args"):
                         problems.append("codex config codegraph mismatch")
+                # default_if_absent hierarchy keys: check presence only (preserve user customization)
+                if "model_reasoning_effort" in managed and not (isinstance(live.get("model_reasoning_effort"), str) and live.get("model_reasoning_effort")):
+                    problems.append("codex config missing model_reasoning_effort")
+                mp = managed.get("profiles") if isinstance(managed.get("profiles"), dict) else {}
+                lp = live.get("profiles") if isinstance(live.get("profiles"), dict) else {}
+                for pname in ("routine", "subagent", "deep"):
+                    if pname in mp and not isinstance(lp.get(pname), dict):
+                        problems.append(f"codex config missing profiles.{pname}")
+                if isinstance(managed.get("agents"), dict) and not isinstance(live.get("agents"), dict):
+                    problems.append("codex config missing agents")
         except Exception as e:
             problems.append(f"codex config parity: {e}")

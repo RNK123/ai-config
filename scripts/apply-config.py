@@ -1277,6 +1277,21 @@ def _merge_claude_settings(
     result: dict[str, Any] = copy.deepcopy(existing)
     if "$schema" not in result and "$schema" in managed:
         result["$schema"] = managed["$schema"]
+    for default_key in ("model", "effortLevel"):
+        if default_key not in result and default_key in managed:
+            result[default_key] = managed[default_key]
+
+    managed_env = managed.get("env")
+    if isinstance(managed_env, dict) and managed_env:
+        cur_env = result.get("env")
+        if cur_env is None:
+            cur_env = {}
+            result["env"] = cur_env
+        elif not isinstance(cur_env, dict):
+            tr.record_error(f"expected 'env' object in {dst}; refusing to overwrite.")
+            return None
+        for env_key, env_val in managed_env.items():
+            cur_env.setdefault(env_key, env_val)
 
     managed_perms = managed.get("permissions")
     if not isinstance(managed_perms, dict):
@@ -1614,11 +1629,18 @@ def _merge_toml_managed(
     managed_tables: dict[tuple[str, ...], dict[str, Any]],
     *,
     initial_defaults: list[str] | None = None,
+    default_top: dict[str, Any] | None = None,
+    default_tables: dict[tuple[str, ...], dict[str, Any]] | None = None,
 ) -> str:
-    if existing_text.strip():
-        tomllib.loads(existing_text)
-    elif initial_defaults:
+    if not existing_text.strip() and initial_defaults:
         existing_text = "\n".join(initial_defaults) + "\n"
+    existing_parsed = tomllib.loads(existing_text)
+    default_top_missing = [
+        f"{_format_toml_key(k)} = {_format_toml_value(v)}"
+        for k, v in (default_top or {}).items()
+        if k not in existing_parsed
+    ]
+    default_tables = default_tables or {}
 
     lines = existing_text.splitlines()
     segments: list[tuple[tuple[str, ...] | None, str | None, list[str]]] = []
@@ -1652,14 +1674,22 @@ def _merge_toml_managed(
 
     for sec_path, header, body in segments:
         if header is None:
+            if default_top_missing:
+                last_nonblank = max((idx for idx, ln in enumerate(body) if ln.strip()), default=-1)
+                insert_at = last_nonblank + 1
+                body = body[:insert_at] + default_top_missing + body[insert_at:]
+                default_top_missing = []
             out_lines.extend(body)
             continue
         out_lines.append(header)
-        if sec_path is None or sec_path not in managed_tables:
+        if sec_path is not None and sec_path in managed_tables:
+            kv_map, fill_only = managed_tables[sec_path], False
+        elif sec_path is not None and sec_path in default_tables:
+            kv_map, fill_only = default_tables[sec_path], True
+        else:
             out_lines.extend(body)
             continue
 
-        kv_map = managed_tables[sec_path]
         placed: set[str] = set()
         processed: list[str] = []
         i = 0
@@ -1683,12 +1713,14 @@ def _merge_toml_managed(
             while (s_triple is not None or s_depth > 0) and end + 1 < len(body):
                 end += 1
                 s_triple, s_depth = _toml_update_scan_state(body[end], s_triple, s_depth)
-            if key_name in kv_map:
+            if key_name in kv_map and not fill_only:
                 processed.append(
                     f"{indent}{key_token} = {_format_toml_value(kv_map[key_name])}"
                 )
                 placed.add(key_name)
             else:
+                if key_name in kv_map:
+                    placed.add(key_name)
                 processed.extend(body[i:end + 1])
             i = end + 1
 
@@ -1706,7 +1738,7 @@ def _merge_toml_managed(
             processed[insert_at:insert_at] = new_lines
         out_lines.extend(processed)
 
-    for sec_path, kv in managed_tables.items():
+    for sec_path, kv in {**default_tables, **managed_tables}.items():
         if sec_path in seen_sections:
             continue
         if out_lines and out_lines[-1].strip() != "":
@@ -1733,6 +1765,17 @@ def _merge_toml_managed(
         for k, v in kv.items():
             if k not in cur or cur[k] != v:
                 raise ValueError(f"managed TOML key {sec_path!r}.{k} failed validation")
+    for sec_path, kv in default_tables.items():
+        if sec_path in managed_tables:
+            continue
+        cur = parsed
+        for seg in sec_path:
+            cur = cur.get(seg) if isinstance(cur, dict) else None
+        if not isinstance(cur, dict) or any(k not in cur for k in kv):
+            raise ValueError(f"default TOML table {sec_path!r} failed validation")
+    for k in default_top or {}:
+        if k not in parsed:
+            raise ValueError(f"default TOML key {k!r} failed validation")
     return result
 
 
@@ -1856,6 +1899,16 @@ def apply_codex(tr: Tracker, *, planned_components: set[str] | None = None) -> N
             for srv_name, srv_val in filtered_servers.items():
                 if isinstance(srv_val, dict):
                     managed_tables[("mcp_servers", srv_name)] = srv_val
+            default_top = {}
+            if "model_reasoning_effort" in template_toml:
+                default_top["model_reasoning_effort"] = template_toml["model_reasoning_effort"]
+            default_tables: dict[tuple[str, ...], dict[str, Any]] = {}
+            for sec_path in (("profiles", "routine"), ("profiles", "subagent"), ("profiles", "deep"), ("agents",)):
+                cur: Any = template_toml
+                for seg in sec_path:
+                    cur = cur.get(seg) if isinstance(cur, dict) else None
+                if isinstance(cur, dict) and cur:
+                    default_tables[sec_path] = cur
 
             cfg_dst = dst_dir / "config.toml"
             if cfg_dst.is_symlink():
@@ -1870,6 +1923,7 @@ def apply_codex(tr: Tracker, *, planned_components: set[str] | None = None) -> N
             else:
                 existing_text = ""
                 initial_defaults = [
+                    'model = "gpt-5.4-mini"',
                     'approval_policy = "on-request"',
                     'sandbox_mode = "workspace-write"',
                 ]
@@ -1878,6 +1932,8 @@ def apply_codex(tr: Tracker, *, planned_components: set[str] | None = None) -> N
                     existing_text,
                     managed_tables,
                     initial_defaults=initial_defaults,
+                    default_top=default_top,
+                    default_tables=default_tables,
                 )
             except (tomllib.TOMLDecodeError, ValueError) as exc:
                 tr.record_error(f"malformed TOML in {cfg_dst} ({exc}); refusing to overwrite.")

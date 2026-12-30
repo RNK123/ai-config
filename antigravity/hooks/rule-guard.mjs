@@ -2365,12 +2365,16 @@ export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
     const updatedEntries = [];
     const inheritIndices = [];
     const expensiveResearch = [];
+    let neonOrInheritNudge = false;
 
     for (let i = 0; i < entries.length; i += 1) {
       const item = entries[i] && typeof entries[i] === 'object' ? entries[i] : {};
       const typeName = String(item.TypeName ?? item.typeName ?? '').toLowerCase();
       const modelRaw = String(item.Model ?? item.model ?? '');
       const modelNorm = modelRaw.trim().toLowerCase();
+      if (typeName !== 'browser' && typeName !== 'image-generator' && (NEON_MODEL_RE.test(modelNorm) || !modelNorm || modelNorm === 'inherit')) {
+        neonOrInheritNudge = true;
+      }
 
       if (modelRaw && FORBIDDEN_SWARM_MODEL_RE.test(modelRaw)) {
         return {
@@ -2444,8 +2448,13 @@ export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
       if (researchDecision) return researchDecision;
     }
 
-    const allowBatch = () =>
-      anyOverwrite ? { decision: 'allow', overwrite: { [subagentsKey]: updatedEntries } } : { decision: 'allow' };
+    const allowBatch = () => {
+      const base = anyOverwrite ? { decision: 'allow', overwrite: { [subagentsKey]: updatedEntries } } : { decision: 'allow' };
+      if (neonOrInheritNudge) {
+        base.additionalContext = '[rule-guard] Tier-0 / model-ladder nudge: keep routine recon, test-writing, and boilerplate on Helium (Low) (or flash_lite/flash for invoke_subagent) + free-router (free_analyze_files / free_write_draft / free_agent_task), reserving Neon / inherit strictly for complex core logic or subtle debugging.';
+      }
+      return base;
+    };
 
     if (inheritIndices.length === 1) {
       return withSessionLock(convId, () => {
@@ -2474,6 +2483,8 @@ export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
   const typeName = String(args.TypeName ?? args.typeName ?? '').toLowerCase();
   const modelRaw = String(args.Model ?? args.model ?? '');
   const modelNorm = modelRaw.trim().toLowerCase();
+  const singleNeonOrInheritNudge =
+    typeName !== 'browser' && typeName !== 'image-generator' && (NEON_MODEL_RE.test(modelNorm) || !modelNorm || modelNorm === 'inherit');
 
   if (modelRaw && FORBIDDEN_SWARM_MODEL_RE.test(modelRaw)) {
     return {
@@ -2493,10 +2504,15 @@ export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
     promptVal.trim().length > 0 &&
     !/free_analyze_files|free-router/i.test(promptVal);
 
-  const allowResult = () =>
-    shouldInjectMcpFooter
+  const allowResult = () => {
+    const base = shouldInjectMcpFooter
       ? { decision: 'allow', overwrite: { [promptKey]: `${promptVal.trimEnd()}${SUBAGENT_MCP_FOOTER}` } }
       : { decision: 'allow' };
+    if (singleNeonOrInheritNudge) {
+      base.additionalContext = '[rule-guard] Tier-0 / model-ladder nudge: keep routine recon, test-writing, and boilerplate on Helium (Low) (or flash_lite/flash for invoke_subagent) + free-router (free_analyze_files / free_write_draft / free_agent_task), reserving Neon / inherit strictly for complex core logic or subtle debugging.';
+    }
+    return base;
+  };
 
   const isExpensiveResearchModel =
     !modelNorm || modelNorm === 'inherit' || modelNorm === 'pro' || NEON_MODEL_RE.test(modelNorm);

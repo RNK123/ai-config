@@ -6,8 +6,8 @@ import os from 'node:os';
 import fs from 'node:fs';
 
 const coreCandidates = [
-  path.join(os.homedir(), '.local', 'share', 'ai-config', 'hooks-lib', 'guard-core.mjs'),
   path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../shared/hooks-lib/guard-core.mjs'),
+  path.join(os.homedir(), '.local', 'share', 'ai-config', 'hooks-lib', 'guard-core.mjs'),
 ];
 let corePath = coreCandidates[0];
 if (!fs.existsSync(corePath)) corePath = coreCandidates[1];
@@ -31,6 +31,12 @@ const {
   checkFileSyntax,
   recordCommandOutcome,
   extractPatchPaths,
+  recordTier0Usage,
+  checkDelegationRead,
+  checkDelegationWrite,
+  checkDelegationEditBatch,
+  checkDelegationShell,
+  checkDelegationGrep,
 } = core;
 
 const SHELL_TOOLS = new Set(['Bash', 'shell', 'exec_command', 'shell_command']);
@@ -69,6 +75,21 @@ export async function handleHook(eventName, payload, opts = {}) {
       if (isRead(toolName)) {
         const p = toolInput.file_path ?? toolInput.path ?? '';
         if (isProtectedSecretPath(p, cwd)) return deny('Protected secret path');
+        const readDeny = checkDelegationRead('codex', sessionId, toolInput, cwd, opts);
+        if (readDeny) return deny(readDeny);
+        return { stdoutObj: {}, exitCode: 0, stderr: '' };
+      }
+
+      // Grep / Glob tools
+      if (toolName === 'Grep' || toolName === 'Glob') {
+        const p = toolInput.file_path ?? toolInput.path ?? '';
+        if (p && isProtectedSecretPath(p, cwd)) return deny('Protected secret path');
+        if (toolName === 'Grep') {
+          const grepDeny = checkDelegationGrep('codex', sessionId, toolInput, cwd);
+          if (grepDeny) return deny(grepDeny);
+          const hint = getAdvisoryHint('Grep', p, cwd, 'codex', sessionId);
+          if (hint) return { stdoutObj: { hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: hint } }, exitCode: 0, stderr: '' };
+        }
         return { stdoutObj: {}, exitCode: 0, stderr: '' };
       }
 
@@ -82,6 +103,10 @@ export async function handleHook(eventName, payload, opts = {}) {
           const r = checkEditLoopGuard('codex', sessionId, p);
           if (r) return deny(r);
         }
+        const writeDeny = checkDelegationWrite('codex', sessionId, toolName, toolInput, cwd, opts);
+        if (writeDeny) return deny(writeDeny);
+        const batchDeny = checkDelegationEditBatch('codex', sessionId, toolName, toolInput, cwd, opts);
+        if (batchDeny) return deny(batchDeny);
         return { stdoutObj: {}, exitCode: 0, stderr: '' };
       }
 
@@ -93,6 +118,12 @@ export async function handleHook(eventName, payload, opts = {}) {
         if (isCircuitBreakerPath(resolved, cwd)) return ask('Circuit breaker path');
         const r = checkEditLoopGuard('codex', sessionId, resolved);
         if (r) return deny(r);
+        if (toolName === 'Write' || toolName === 'write_file') {
+          const writeDeny = checkDelegationWrite('codex', sessionId, toolName, toolInput, cwd, opts);
+          if (writeDeny) return deny(writeDeny);
+        }
+        const batchDeny = checkDelegationEditBatch('codex', sessionId, toolName, toolInput, cwd, opts);
+        if (batchDeny) return deny(batchDeny);
         return { stdoutObj: {}, exitCode: 0, stderr: '' };
       }
 
@@ -107,6 +138,7 @@ export async function handleHook(eventName, payload, opts = {}) {
         r = checkForcePushCommand(cmd); if (r) return ask(r);
         r = checkCircuitBreakerCommand(cmd, cwd); if (r) return ask(r);
         r = checkCommandLoopGuard('codex', sessionId, cmd); if (r) return deny(r);
+        r = checkDelegationShell('codex', sessionId, cmd, cwd, opts); if (r) return deny(r);
 
         const rw = rewriteBuildOrBenchCommand(cmd, opts) || {};
         const step1Cmd = rw.command ?? cmd;
@@ -182,7 +214,15 @@ export async function handleHook(eventName, payload, opts = {}) {
         const tr = payload.tool_response ?? {};
         const failed = tr.is_error === true || (typeof tr.exit_code === 'number' && tr.exit_code > 0) || (typeof tr.exitCode === 'number' && tr.exitCode > 0);
         recordCommandOutcome('codex', sessionId, cmd, failed);
+        try { recordTier0Usage('codex', sessionId, toolName, toolInput, tr, cwd); } catch {}
         return { stdoutObj: {}, exitCode: 0, stderr: '' };
+      }
+
+      // Tier 0 MCP tools
+      if (String(toolName || '').startsWith('mcp__free-router__') ||
+          String(toolName || '').startsWith('mcp__codegraph__') ||
+          ['free_analyze_files', 'free_write_draft', 'free_agent_task', 'free_ask', 'codegraph_explore'].includes(toolName)) {
+        try { recordTier0Usage('codex', sessionId, toolName, toolInput, payload?.tool_response ?? {}, cwd); } catch {}
       }
 
       return { stdoutObj: {}, exitCode: 0, stderr: '' };

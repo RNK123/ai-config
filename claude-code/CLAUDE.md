@@ -10,7 +10,18 @@
 # Recon, Compression & Tier 0 Offload (`free-router`)
 1. **CodeGraph & AST first**: In git repos with `.codegraph/`, use `codegraph_explore` (MCP) or `codegraph explore "<q>"` **before** `Grep`/`Glob`/`Read` loops for call paths, architecture, symbol lookup, or blast radius. If `.codegraph/` is missing in a git repo with 50–5,000 tracked files and `codegraph` exists, auto-init once via `codegraph init --yes --local-only`. Use `ast-grep` for multi-file structural search/refactor.
 2. **RTK compression**: CLI outputs are auto-compressed by `rtk` via the `PreToolUse` hook (prefix `RTK_DISABLED=1` only when raw output is strictly required). Batch independent tool calls.
-3. **Tier 0 `free-router` ($0 Claude quota)**: When `free-router` MCP/CLI is available, offload bulk file analysis (`free_analyze_files`), large boilerplate/test drafts (`free_write_draft`), independent first-pass reviews of >150-line diffs (`~/.local/bin/free-router review --diff`), and mechanical multi-file edits (`free_agent_task` / CLI `free-router agent`). Keep architecture, subtle debugging, security/perf root-cause, surgical edits, and final `git diff` + test verification on Claude; always verify Tier 0 output and fall back cleanly on error.
+3. **Tier 0 `free-router` ($0 Claude quota)**: When `free-router` MCP/CLI is available, delegate before spending Claude quota:
+   - `codegraph_explore` first when `.codegraph/codegraph.db` exists (before Grep/Glob/Read loops).
+   - `free_analyze_files`: slice >120 lines, whole file >180 lines, or 3+ serial reads.
+   - `free_write_draft`: test/doc/script/config >45 lines, or general code >75 lines.
+   - `free_agent_task` / `free-router agent`: mechanical edits touching >=3 files and >=100 lines.
+   - `free-router review --diff`: first-pass review of diffs >150 lines.
+   Always verify Tier 0 output; fall back cleanly on error. Keep architecture, subtle debugging, surgical edits, and final `git diff` + test verification on Claude.
+4. **Model & Budget Hierarchy (1-2 Claude Team Standard seats shared with Antigravity & Codex)**:
+   - Tier 0: free-router ($0 Claude quota), see rule 3.
+   - Haiku (`CLAUDE_CODE_SUBAGENT_MODEL=haiku`): default exploratory/recon subagents.
+   - Sonnet (`model: "sonnet"`, `effortLevel: "medium"`): default primary work and coding/review subagents; pass `model: "sonnet"` explicitly on Agent/Task.
+   - Opus (`opus` or `opusplan` + high effort): strictly reserved for complex architecture, deep root-cause debugging, and security/final audits.
 
 # Project State, Modularity & Git
 1. **`HANDOFF.md` & Compaction**: Read `<project>/HANDOFF.md` before scanning; update (< 40 lines: **Done**, **Current state**, **Uncertainties/Dead ends**, **Next**) at milestones and before `/compact`.

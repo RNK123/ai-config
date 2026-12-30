@@ -867,6 +867,37 @@ function providerOf(route: ParsedRoute) {
   return route.provider
 }
 
+// --- forbidden / paid route helpers ---------------------------------------
+function isForbiddenInfronRoute(provider: any, key: any, id?: any): boolean {
+  const p = String(provider ?? "").trim().toLowerCase()
+  if (p !== "infron") return false
+  const k = String(key ?? "").trim().toLowerCase()
+  const modelId =
+    id != null
+      ? String(id).trim().toLowerCase()
+      : k.includes("/")
+        ? k.slice(k.indexOf("/") + 1)
+        : ""
+  if (k === "infron/free" || k === "infron/:free") return true
+  if (!k.endsWith(":free")) return true
+  if (modelId === "free" || modelId === ":free") return true
+  return false
+}
+
+function isForbiddenInfronRouteString(raw: any): boolean {
+  const parsed = parseRoute(raw)
+  if (!parsed) return false
+  return isForbiddenInfronRoute(parsed.provider, parsed.key, parsed.key.slice(parsed.provider.length + 1))
+}
+
+function isOpenRouterPaidRoute(provider: any, key: any): boolean {
+  const p = String(provider ?? "").trim().toLowerCase()
+  const k = String(key ?? "").trim().toLowerCase()
+  if (p === "openrouter_paid") return true
+  if (p === "openrouter" && !k.endsWith(":free")) return true
+  return false
+}
+
 // --- paid / forbidden classification ---------------------------------------
 type RouteClass =
   | { kind: "forbidden"; reason: string }
@@ -881,7 +912,7 @@ function classifyRoute(route: ParsedRoute, overlay: DynamicRouteOverlay = STATIC
   if (provider === "groq") {
     return { kind: "forbidden", reason: "Groq est interdit (7–8K TPM < prompt agent ~9.5K tokens, HTTP 413/429) ; réserve Groq aux micro-appels directs hors subagent." }
   }
-  if (provider === "infron" && !key.endsWith(":free")) {
+  if (isForbiddenInfronRoute(provider, key, (route as any)?.id)) {
     return { kind: "forbidden", reason: "budget Infron strictement $0 : seuls les modèles `infron/...:free` sont autorisés (jamais de modèle Infron payant)." }
   }
   if (provider === "inferaft" && !INFERAFT_FREE_MODELS.has(key.slice("inferaft/".length))) {
@@ -991,8 +1022,119 @@ export default {
       return HARD_LIMIT_DEFAULT_MS
     }
 
+    const sanitizeCache = new WeakMap<any, DynamicRouteOverlay>()
+    function sanitizeOverlay(rawOverlay: any): DynamicRouteOverlay {
+      if (!rawOverlay || typeof rawOverlay !== "object") return rawOverlay
+      const cached = sanitizeCache.get(rawOverlay)
+      if (cached) return cached
+      const stripForbidden = (value: any): any => {
+        if (value instanceof Set) {
+          const out = new Set()
+          for (const v of value) {
+            const parsed = parseRoute(v)
+            const forbidden = parsed
+              ? isForbiddenInfronRoute(parsed.provider, parsed.key, parsed.key.slice(parsed.provider.length + 1))
+              : isForbiddenInfronRouteString(v)
+            if (!forbidden) out.add(v)
+          }
+          return out
+        }
+        if (Array.isArray(value)) {
+          return value.filter((v) => {
+            const parsed = parseRoute(v)
+            const forbidden = parsed
+              ? isForbiddenInfronRoute(parsed.provider, parsed.key, parsed.key.slice(parsed.provider.length + 1))
+              : isForbiddenInfronRouteString(v)
+            return !forbidden
+          })
+        }
+        if (value && typeof value === "object") {
+          const out: Record<string, any> = {}
+          for (const [k, v] of Object.entries(value)) {
+            if (v instanceof Set) {
+              const s = new Set()
+              for (const item of v) {
+                const parsed = parseRoute(item)
+                const forbidden = parsed
+                  ? isForbiddenInfronRoute(parsed.provider, parsed.key, parsed.key.slice(parsed.provider.length + 1))
+                  : isForbiddenInfronRouteString(item)
+                if (!forbidden) s.add(item)
+              }
+              out[k] = s
+            } else if (Array.isArray(v)) {
+              out[k] = v.filter((item) => {
+                const parsed = parseRoute(item)
+                const forbidden = parsed
+                  ? isForbiddenInfronRoute(parsed.provider, parsed.key, parsed.key.slice(parsed.provider.length + 1))
+                  : isForbiddenInfronRouteString(item)
+                return !forbidden
+              })
+            } else if (typeof v === "string") {
+              const parsed = parseRoute(v)
+              const forbidden = parsed
+                ? isForbiddenInfronRoute(parsed.provider, parsed.key, parsed.key.slice(parsed.provider.length + 1))
+                : isForbiddenInfronRouteString(v)
+              const paid = isOpenRouterPaidRoute(
+                parsed ? parsed.provider : String(v).split("/")[0],
+                parsed ? parsed.key : v,
+              )
+              if (forbidden || paid) continue
+              out[k] = v
+            } else {
+              out[k] = v
+            }
+          }
+          return out
+        }
+        return value
+      }
+
+      const paidP2Keys = stripForbidden(rawOverlay.paidP2Keys) as Set<string>
+      const paidP1Keys = stripForbidden(rawOverlay.paidP1Keys) as Set<string>
+      const paidP1Routes = stripForbidden(rawOverlay.paidP1Routes) as string[]
+      const freeKeys = stripForbidden(rawOverlay.freeKeys) as Set<string>
+      const freeUnionRoutes = stripForbidden(rawOverlay.freeUnionRoutes) as string[]
+      const goOffQuotaKeys = stripForbidden(rawOverlay.goOffQuotaKeys) as Set<string>
+      const goProKeys = stripForbidden(rawOverlay.goProKeys) as Set<string>
+      const agentFreeKeys: Record<string, Set<string>> = {}
+      for (const [agent, set] of Object.entries(rawOverlay.agentFreeKeys ?? {})) {
+        agentFreeKeys[agent] = stripForbidden(set) as Set<string>
+      }
+      const suggestionPools: Record<string, string[]> = {}
+      for (const [agent, arr] of Object.entries(rawOverlay.suggestionPools ?? {})) {
+        suggestionPools[agent] = stripForbidden(arr) as string[]
+      }
+      const builtinAgentDefaults: Record<string, string> = {}
+      for (const [agent, route] of Object.entries(rawOverlay.builtinAgentDefaults ?? {})) {
+        const parsed = parseRoute(route)
+        const forbidden = parsed
+          ? isForbiddenInfronRoute(parsed.provider, parsed.key, parsed.key.slice(parsed.provider.length + 1))
+          : isForbiddenInfronRouteString(route)
+        if (forbidden) continue
+        if (isOpenRouterPaidRoute(parsed ? parsed.provider : String(route).split("/")[0], parsed ? parsed.key : route)) continue
+        builtinAgentDefaults[agent] = route
+      }
+
+      const result: DynamicRouteOverlay = {
+        ...rawOverlay,
+        paidP2Keys,
+        paidP1Keys,
+        paidP1Routes,
+        freeKeys,
+        freeUnionRoutes,
+        goOffQuotaKeys,
+        goProKeys,
+        agentFreeKeys,
+        suggestionPools,
+        builtinAgentDefaults,
+      }
+      sanitizeCache.set(rawOverlay, result)
+      return result
+    }
+
     function currentOverlay(): DynamicRouteOverlay {
-      return dynamicRoutes ? readDynamicRoutes(dynamicRoutesPath) : STATIC_ROUTE_OVERLAY
+      const raw = dynamicRoutes ? readDynamicRoutes(dynamicRoutesPath) : STATIC_ROUTE_OVERLAY
+      return sanitizeOverlay(raw)
     }
 
     function refreshLatencySources(now = Date.now()) {
@@ -1981,6 +2123,7 @@ export default {
       for (const candidate of pool) {
         const parsed = parseRoute(candidate)
         if (!parsed) continue
+        if (isOpenRouterPaidRoute(parsed.provider, parsed.key)) continue
         if (activeProviderCooldown(parsed.provider, nowAlts)) continue
         if (activeModelCooldown(parsed.key, nowAlts)) continue
         if (excludeKeys.has(parsed.key)) continue
@@ -2080,6 +2223,7 @@ export default {
       for (const candidate of ranked) {
         const parsed = parseRoute(candidate)
         if (!parsed) continue
+        if (isOpenRouterPaidRoute(parsed.provider, parsed.key)) continue
         if (excludeKeys.has(parsed.key)) continue
         if (excludeProviders.has(parsed.provider)) continue
         if (!routeHealthyNow(parsed, now)) continue
@@ -2108,6 +2252,7 @@ export default {
         for (const candidate of ranked) {
           const parsed = parseRoute(candidate)
           if (!parsed) continue
+          if (isOpenRouterPaidRoute(parsed.provider, parsed.key)) continue
           if (excludeKeys.has(parsed.key)) continue
           if (excludeProviders.has(parsed.provider)) continue
           if (!routeHealthyNow(parsed, now)) continue
