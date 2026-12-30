@@ -1282,7 +1282,12 @@ class SymbiosisTests(unittest.TestCase):
                     "deepseek-v4-pro": {"tier": "pro", "ctx": 1000000, "vision": False, "has_peak_multiplier": True},
                 }
             }
-            symbiosis.generate_dynamic_routes({}, meta, profiles, cat, output_path=dyn_p, dry_run=False)
+            from unittest import mock
+
+            with mock.patch.object(symbiosis, "parse_demoted_models", return_value=set()):
+                symbiosis.generate_dynamic_routes(
+                    {}, meta, profiles, cat, output_path=dyn_p, dry_run=False, router_state={}
+                )
             dyn = json.loads(dyn_p.read_text(encoding="utf-8"))
             self.assertIn("opencode-go/deepseek-v4.1-flash", dyn["go_peak_multipliers"])
             self.assertIn("opencode-go/muse-ember-1.1", dyn["suggestion_pools"]["vision"])

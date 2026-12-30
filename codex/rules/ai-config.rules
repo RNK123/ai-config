@@ -50,7 +50,7 @@ prefix_rule(
     pattern=["git", "push", "--force"],
     decision="prompt",
     justification="Force push can overwrite remote history",
-    match=["git push --force", "git push origin main --force"],
+    match=["git push --force", "git push --force origin main"],
     not_match=["git push", "git push origin main"],
 )
 
@@ -58,7 +58,7 @@ prefix_rule(
     pattern=["git", "push", "-f"],
     decision="prompt",
     justification="Force push can overwrite remote history",
-    match=["git push -f", "git push origin main -f"],
+    match=["git push -f", "git push -f origin main"],
     not_match=["git push", "git fetch"],
 )
 
@@ -66,7 +66,7 @@ prefix_rule(
     pattern=["git", "push", "--force-with-lease"],
     decision="prompt",
     justification="Force push can overwrite remote history",
-    match=["git push --force-with-lease", "git push origin main --force-with-lease"],
+    match=["git push --force-with-lease", "git push --force-with-lease origin main"],
     not_match=["git push", "git status"],
 )
 

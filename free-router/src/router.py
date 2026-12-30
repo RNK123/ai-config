@@ -456,10 +456,14 @@ def _write_state_unlocked(state_path: Path, state: dict[str, Any]) -> None:
 
 @contextlib.contextmanager
 def _read_state_locked(
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     now: float | None = None,
 ) -> Iterator[tuple[dict[str, Any], float]]:
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+", encoding="utf-8") as lock_fh:
         fcntl.flock(lock_fh.fileno(), fcntl.LOCK_SH)
@@ -473,10 +477,14 @@ def _read_state_locked(
 
 @contextlib.contextmanager
 def _locked_state(
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     now: float | None = None,
 ) -> Iterator[tuple[dict[str, Any], float]]:
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     state_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+", encoding="utf-8") as lock_fh:
@@ -1262,8 +1270,8 @@ def plan_and_claim_first(
     fallback_labels: list[str],
     cfg: dict[str, Any] | None = None,
     *,
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     now: float | None = None,
     quota_snapshot: dict[str, Any] | None = None,
     oc_providers: dict[str, Any] | None = None,
@@ -1284,6 +1292,10 @@ def plan_and_claim_first(
     - Deferred/cooling-down models appear last (ordered by soonest availability)
       only as a safety net.
     """
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     seen: set[str] = set()
     primaries: list[str] = []
     for lbl in primary_labels:
@@ -1496,13 +1508,17 @@ def try_claim_candidate(
     cfg: dict[str, Any] | None = None,
     *,
     allow_deferred: bool = False,
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     now: float | None = None,
     quota_snapshot: dict[str, Any] | None = None,
     oc_providers: dict[str, Any] | None = None,
 ) -> bool:
     """Atomically verify eligibility (unless allow_deferred) and claim a subsequent attempt."""
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     rpm_caps = _rpm_caps(cfg, quota_path=_quota_path_for(state_path))
     rpd_caps = _primary_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
     hard_rpd_caps = _hard_rpd_caps(cfg, quota_path=_quota_path_for(state_path))
@@ -1545,11 +1561,15 @@ def refund_claim(
     label: str,
     *,
     claimed_ts: float | None = None,
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     now: float | None = None,
 ) -> None:
     """Undo one prior RPM/RPD claim when pre-dispatch checks (token window / slot / deadline) reject the attempt."""
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     prov = provider_from_label(label)
     daily_key = "opencode-go:off_quota" if (prov == "opencode-go" and quota_tracker.is_opencode_go_off_quota(label)) else prov
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
@@ -1624,8 +1644,8 @@ def try_claim_maintenance(
     min_reserve: int | None = None,
     daily_maint_cap: int | None = None,
     est_tokens: int = 3500,
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     now: float | None = None,
     quota_snapshot: dict[str, Any] | None = None,
 ) -> tuple[bool, str]:
@@ -1636,6 +1656,10 @@ def try_claim_maintenance(
     ``reserve_frac`` of its quota. Interactive RPD budgets are protected by an
     untouchable reserve so maintenance cannot starve primary traffic.
     """
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     mc = _maintenance_cfg(cfg)
     eff_reserve_frac = (
         max(0.05, min(0.90, float(reserve_frac)))
@@ -1739,11 +1763,15 @@ def try_claim_maintenance(
 def refund_maintenance_claim(
     label: str,
     *,
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     now: float | None = None,
 ) -> None:
     """Undo a prior maintenance claim (both interactive RPM/RPD and the maintenance budget)."""
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     prov = provider_from_label(label)
     refund_claim(label, state_path=state_path, lock_path=lock_path, now=now)
     with _locked_state(state_path=state_path, lock_path=lock_path, now=now) as (state, ts):
@@ -1763,10 +1791,14 @@ def record_success(
     *,
     input_tokens: int = 0,
     output_tokens: int = 0,
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     now: float | None = None,
 ) -> None:
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     in_tok = max(0, int(input_tokens or 0))
     out_tok = max(0, int(output_tokens or 0))
     prov = provider_from_label(label)
@@ -2032,11 +2064,15 @@ def record_failure(
     latency_s: float = 0.0,
     input_tokens: int = 0,
     output_tokens: int = 0,
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     now: float | None = None,
     retry_after_s: float | None = None,
 ) -> None:
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     prov = provider_from_label(label)
     ts_eval = time.time() if now is None else now
     reason, base_cd, provider_level = _classify_failure(error_text, status_code, kind, now=ts_eval)
@@ -2262,7 +2298,11 @@ def record_failure(
             )
 
 
-def reset_cooldowns(*, state_path: Path = STATE_PATH, lock_path: Path = LOCK_PATH) -> None:
+def reset_cooldowns(*, state_path: Path | None = None, lock_path: Path | None = None) -> None:
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     with _locked_state(state_path=state_path, lock_path=lock_path) as (state, _ts):
         state["model_cooldowns"] = {}
         state["provider_cooldowns"] = {}
@@ -2272,7 +2312,7 @@ def reset_cooldowns(*, state_path: Path = STATE_PATH, lock_path: Path = LOCK_PAT
 def get_runtime_health(
     *,
     window_days: int = 3,
-    state_path: Path = STATE_PATH,
+    state_path: Path | None = None,
     now: float | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Return rolling per-model runtime reliability metrics from router-state.json.
@@ -2283,6 +2323,8 @@ def get_runtime_health(
     immediate feedback without being haunted by stale all-time counts once
     rolling buckets accumulate.
     """
+    if state_path is None:
+        state_path = STATE_PATH
     ts = float(now if now is not None else time.time())
     state = _read_state_unlocked(state_path, ts)
     days = max(1, int(window_days))
@@ -2393,11 +2435,15 @@ def get_runtime_health(
 def get_status_snapshot(
     cfg: dict[str, Any] | None = None,
     *,
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     refresh_quota: bool = False,
     quota_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     with _read_state_locked(state_path=state_path, lock_path=lock_path) as (state, ts):
         today = _today_str(ts)
         rpm_caps = _rpm_caps(cfg, quota_path=_quota_path_for(state_path))
@@ -2459,8 +2505,8 @@ def record_critic_verdict(
     verdict: str | None,
     *,
     reviewed_model: str | None = None,
-    state_path: Path = STATE_PATH,
-    lock_path: Path = LOCK_PATH,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
     now: float | None = None,
 ) -> None:
     """Record a parsed critic review verdict (PASS / CHANGES_REQUESTED / unknown).
@@ -2469,6 +2515,10 @@ def record_critic_verdict(
     on the reviewed generator model so critic rejections are distinguished from
     mere transport successes.
     """
+    if state_path is None:
+        state_path = STATE_PATH
+    if lock_path is None:
+        lock_path = LOCK_PATH
     if not label:
         return
     norm = str(verdict or "").strip().upper()
