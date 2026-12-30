@@ -1571,13 +1571,20 @@ def check_parity() -> CheckResult:
                 for k, v in pval.items():
                     if live_p.get(k) != v:
                         problems.append(f"t3-code/settings.managed.json drift in providerInstances.{pname}.{k}")
-            for _key in ("deleteOldToolCalls", "idleCompaction"):
+            for _key in ("deleteOldToolCalls", "idleCompaction", "defaultTheme"):
                 if _key in exp_t3 and act_t3.get(_key) != exp_t3.get(_key):
                     problems.append(f"t3-code/settings.managed.json drift in {_key}")
             if "disabledSkills" in exp_t3 and act_t3.get("disabledSkills") != exp_t3.get("disabledSkills"):
                 problems.append("t3-code/settings.managed.json drift in disabledSkills")
         except Exception as exc:
             problems.append(f"t3-code parity check error: {exc}")
+
+    # T3 Code themes parity
+    t3_themes_src = REPO_DIR / "t3-code/themes"
+    if t3_themes_src.is_dir() and (HOME / ".t3/userdata").is_dir():
+        for _theme in sorted(t3_themes_src.glob("*.json")):
+            if _theme.is_file():
+                compare_text(str(_theme.relative_to(REPO_DIR)), HOME / ".t3/userdata/themes" / _theme.name)
 
     # T3 Code mirrored skills parity
     for _skill in ("blood-browser", "budget-models"):

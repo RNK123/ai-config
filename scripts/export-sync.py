@@ -205,6 +205,7 @@ MIRRORED_DIRS = (
     ("codex/hooks", ".codex/hooks", {".mjs", ".js"}),
     ("codex/rules", ".codex/rules", {".rules"}),
     ("codex/skills", ".codex/skills", {".md", ".json", ".sh", ".py", ".mjs", ".js"}),
+    ("t3-code/themes", ".t3/userdata/themes", {".json"}),
 )
 
 
@@ -1036,7 +1037,7 @@ def build_export_plan(allow_dsh_drift: bool = False) -> dict[str, tuple[str, boo
             t3_raw = None
         if isinstance(t3_raw, dict):
             managed_t3: dict[str, object] = {}
-            for key in ("deleteOldToolCalls", "idleCompaction", "disabledSkills"):
+            for key in ("deleteOldToolCalls", "idleCompaction", "defaultTheme", "disabledSkills"):
                 if key in t3_raw:
                     managed_t3[key] = t3_raw[key]
             if isinstance(t3_raw.get("providerInstances"), dict):
@@ -1046,7 +1047,7 @@ def build_export_plan(allow_dsh_drift: bool = False) -> dict[str, tuple[str, boo
                         providers_out[pname] = {
                             k: v
                             for k, v in pval.items()
-                            if k in ("driver", "displayName", "enabled", "usageAccess")
+                            if k in ("driver", "displayName", "accentColor", "enabled", "usageAccess")
                         }
                 if providers_out:
                     managed_t3["providerInstances"] = providers_out
@@ -1062,6 +1063,22 @@ def build_export_plan(allow_dsh_drift: bool = False) -> dict[str, tuple[str, boo
             add_file(
                 "t3-code/settings.managed.json",
                 normalize_home(json.dumps(scrubbed_t3, indent=2) + "\n"),
+            )
+
+    t3_themes_dir = HOME / ".t3/userdata/themes"
+    if t3_themes_dir.is_dir() and not t3_themes_dir.is_symlink():
+        for theme_file in sorted(t3_themes_dir.glob("*.json")):
+            if not theme_file.is_file() or theme_file.is_symlink():
+                continue
+            try:
+                theme_raw = json.loads(theme_file.read_text(encoding="utf-8"))
+            except Exception as exc:
+                print(f"[WARN] failed to parse {theme_file}: {exc}", file=sys.stderr)
+                continue
+            scrubbed_theme = _scrub_json(theme_raw)
+            add_file(
+                f"t3-code/themes/{theme_file.name}",
+                normalize_home(json.dumps(scrubbed_theme, indent=2) + "\n"),
             )
 
     return plan

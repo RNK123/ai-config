@@ -1,6 +1,12 @@
-# ai-config
+<p align="center">
+  <img src="assets/logo.svg" alt="ai-config logo" width="112" height="112">
+</p>
 
-[English](README.md) · **Français**
+<h1 align="center">ai-config</h1>
+
+<p align="center">
+  <a href="README.md">English</a> · <strong>Français</strong>
+</p>
 
 **Coder avec l’IA en consommant beaucoup moins de quota, sans baisser la qualité.**
 

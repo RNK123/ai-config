@@ -83,6 +83,9 @@ class TestApplyT3Code(unittest.TestCase):
         self.assertEqual(data["providerModelPreferences"], {"opencode": {"favoriteModel": "x"}})
         self.assertIs(data["deleteOldToolCalls"], True)
         self.assertEqual(data["idleCompaction"], "onReturn")
+        self.assertEqual(data["defaultTheme"], "ai-config")
+        theme_dst = userdata / "themes" / "ai-config.json"
+        self.assertTrue(theme_dst.is_file(), "missing installed ai-config theme")
         # Managed providers merged, extra provider and unknown provider keys preserved.
         self.assertEqual(data["providerInstances"]["antigravity_2"]["driver"], "antigravity")
         self.assertIn("opencode", data["providerInstances"])
@@ -154,6 +157,7 @@ class TestExportT3Code(unittest.TestCase):
             json.dumps({
                 "deleteOldToolCalls": True,
                 "idleCompaction": "onReturn",
+                "defaultTheme": "ai-config",
                 "providerInstances": {
                     "antigravity_2": {
                         "driver": "antigravity",
@@ -177,9 +181,16 @@ class TestExportT3Code(unittest.TestCase):
             }),
             encoding="utf-8",
         )
+        (userdata / "themes").mkdir(parents=True)
+        (userdata / "themes" / "ai-config.json").write_text(
+            json.dumps({"version": 1, "name": "ai-config", "appearance": "dark"}),
+            encoding="utf-8",
+        )
         plan = export_sync.build_export_plan()
         self.assertIn("t3-code/settings.managed.json", plan)
+        self.assertIn("t3-code/themes/ai-config.json", plan)
         exported = json.loads(plan["t3-code/settings.managed.json"][0])
+        self.assertEqual(exported["defaultTheme"], "ai-config")
         self.assertEqual(
             exported["providerInstances"]["antigravity_2"],
             {

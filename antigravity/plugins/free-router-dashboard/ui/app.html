@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none';" />
   <title>Free Router — Tableau de bord</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2064%2064%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22b%22%20x1%3D%222%22%20y1%3D%222%22%20x2%3D%2262%22%20y2%3D%2262%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%230E1729%22%2F%3E%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23050811%22%2F%3E%3C%2FlinearGradient%3E%3ClinearGradient%20id%3D%22r%22%20x1%3D%2214%22%20y1%3D%2212%22%20x2%3D%2250%22%20y2%3D%2252%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%2334D399%22%2F%3E%3Cstop%20offset%3D%2250%25%22%20stop-color%3D%22%2322D3EE%22%2F%3E%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23818CF8%22%2F%3E%3C%2FlinearGradient%3E%3ClinearGradient%20id%3D%22s%22%20x1%3D%2222%22%20y1%3D%2220%22%20x2%3D%2244%22%20y2%3D%2244%22%20gradientUnits%3D%22userSpaceOnUse%22%3E%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23FFFFFF%22%2F%3E%3Cstop%20offset%3D%2255%25%22%20stop-color%3D%22%23A7F3D0%22%2F%3E%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%2338BDF8%22%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20x%3D%222%22%20y%3D%222%22%20width%3D%2260%22%20height%3D%2260%22%20rx%3D%2214%22%20fill%3D%22url%28%23b%29%22%20stroke%3D%22url%28%23r%29%22%20stroke-opacity%3D%220.45%22%20stroke-width%3D%221.5%22%2F%3E%3Cpath%20d%3D%22M48%2022.75L32%2013.5L16%2022.75V41.25L32%2050.5L48%2041.25%22%20fill%3D%22none%22%20stroke%3D%22url%28%23r%29%22%20stroke-width%3D%225.2%22%20stroke-linecap%3D%22round%22%20stroke-linejoin%3D%22round%22%2F%3E%3Cpath%20d%3D%22M33%2020.75C34%2028%2037%2031%2044.25%2032C37%2033%2034%2036%2033%2043.25C32%2036%2029%2033%2021.75%2032C29%2031%2032%2028%2033%2020.75Z%22%20fill%3D%22url%28%23s%29%22%2F%3E%3C%2Fsvg%3E" />
   <style>
     :root {
       color-scheme: dark light;
@@ -150,15 +151,16 @@
       width: 36px;
       height: 36px;
       border-radius: 10px;
-      background: linear-gradient(135deg, #6366f1 0%, #3b82f6 55%, #06b6d4 100%);
-      color: #fff;
-      font-weight: 800;
-      font-size: 13px;
-      letter-spacing: -0.02em;
       display: grid;
       place-items: center;
       flex-shrink: 0;
-      box-shadow: 0 4px 12px rgba(99, 102, 241, 0.28);
+      overflow: hidden;
+      box-shadow: 0 4px 12px rgba(20, 184, 166, 0.24);
+    }
+    .brand-mark svg {
+      width: 36px;
+      height: 36px;
+      display: block;
     }
 
     .brand-copy { min-width: 0; }
@@ -2295,7 +2297,7 @@ function renderTopbar(snap) {
   return `
     <header class="topbar">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">FR</div>
+        <div class="brand-mark" aria-hidden="true"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="frb-bg" x1="2" y1="2" x2="62" y2="62" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#0E1729"/><stop offset="100%" stop-color="#050811"/></linearGradient><linearGradient id="frb-ring" x1="14" y1="12" x2="50" y2="52" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#34D399"/><stop offset="50%" stop-color="#22D3EE"/><stop offset="100%" stop-color="#818CF8"/></linearGradient><linearGradient id="frb-spark" x1="22" y1="20" x2="44" y2="44" gradientUnits="userSpaceOnUse"><stop offset="0%" stop-color="#FFFFFF"/><stop offset="55%" stop-color="#A7F3D0"/><stop offset="100%" stop-color="#38BDF8"/></linearGradient></defs><rect x="1" y="1" width="62" height="62" rx="15" fill="url(#frb-bg)" stroke="url(#frb-ring)" stroke-opacity="0.45" stroke-width="1.5"/><path d="M48 22.75L32 13.5L16 22.75V41.25L32 50.5L48 41.25" fill="none" stroke="url(#frb-ring)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M33 20.75C34 28 37 31 44.25 32C37 33 34 36 33 43.25C32 36 29 33 21.75 32C29 31 32 28 33 20.75Z" fill="url(#frb-spark)"/></svg></div>
         <div class="brand-copy">
           <div class="brand-title">
             <span>Free Router</span>

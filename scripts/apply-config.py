@@ -1994,7 +1994,7 @@ def apply_t3_code(tr: Tracker) -> None:
                             tr.record_error(f"malformed JSON in {settings_dst} ({exc}); refusing to overwrite.")
                             parse_ok = False
                 if parse_ok:
-                    for key in ("deleteOldToolCalls", "idleCompaction"):
+                    for key in ("deleteOldToolCalls", "idleCompaction", "defaultTheme"):
                         if key in managed:
                             existing[key] = managed[key]
                     if isinstance(managed.get("providerInstances"), dict):
@@ -2018,6 +2018,19 @@ def apply_t3_code(tr: Tracker) -> None:
                                 cur_mcp[sname] = sval
                         existing["mcpServers"] = cur_mcp
                     tr.write(settings_dst, json.dumps(existing, indent=2) + "\n", mode=0o600)
+
+    # Install managed T3 Code custom themes (e.g., FreeRouter icon & ordering)
+    themes_src = REPO_DIR / "t3-code/themes"
+    t3_userdata = HOME / ".t3/userdata"
+    if themes_src.is_dir() and t3_userdata.is_dir():
+        themes_dst = t3_userdata / "themes"
+        for theme_file in sorted(themes_src.glob("*.json")):
+            if theme_file.is_file():
+                tr.write(
+                    themes_dst / theme_file.name,
+                    expand_home(theme_file.read_text(encoding="utf-8")),
+                    mode=0o644,
+                )
 
     # Mirror universal cross-agent skills to ~/.agents/skills/ for T3 Code / Codex / OpenCode / Claude Code
     skills_src = REPO_DIR / "antigravity/skills"

@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="ai-config logo">
+  <defs>
+    <linearGradient id="ac-bg" x1="16" y1="16" x2="496" y2="496" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0E1729"/>
+      <stop offset="55%" stop-color="#080E1A"/>
+      <stop offset="100%" stop-color="#050811"/>
+    </linearGradient>
+    <radialGradient id="ac-glow" cx="50%" cy="50%" r="52%">
+      <stop offset="0%" stop-color="#14B8A6" stop-opacity="0.30"/>
+      <stop offset="55%" stop-color="#06B6D4" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#080E1A" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ac-rim" x1="18" y1="18" x2="494" y2="494" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.58"/>
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="ac-ring" x1="112" y1="96" x2="400" y2="416" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="50%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="ac-spark" x1="184" y1="172" x2="344" y2="340" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="50%" stop-color="#A7F3D0"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+    <filter id="ac-spark-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="0" stdDeviation="10" flood-color="#2DD4BF" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Minimal dark squircle tile -->
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#ac-bg)"/>
+  <rect x="16" y="16" width="480" height="480" rx="112" fill="url(#ac-glow)"/>
+  <rect x="18" y="18" width="476" height="476" rx="110" fill="none" stroke="url(#ac-rim)" stroke-width="4"/>
+
+  <!-- Open hexagonal C (Config) -->
+  <path d="M 384 182 L 256 108 L 128 182 L 128 330 L 256 404 L 384 330"
+        fill="none" stroke="url(#ac-ring)" stroke-width="42" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Central 4-point AI spark -->
+  <g filter="url(#ac-spark-glow)">
+    <path d="M 264 166 C 272 224, 296 248, 354 256 C 296 264, 272 288, 264 346 C 256 288, 232 264, 174 256 C 232 248, 256 224, 264 166 Z"
+          fill="url(#ac-spark)"/>
+  </g>
+</svg>

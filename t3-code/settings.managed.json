@@ -1,6 +1,7 @@
 {
   "deleteOldToolCalls": true,
   "idleCompaction": "onReturn",
+  "defaultTheme": "ai-config",
   "providerInstances": {
     "antigravity": {
       "driver": "antigravity",
@@ -32,6 +33,7 @@
     "freerouter": {
       "driver": "opencode",
       "displayName": "FreeRouter",
+      "accentColor": "#10b981",
       "enabled": true,
       "usageAccess": "allowed"
     }
