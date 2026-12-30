@@ -27,7 +27,6 @@ description: >-
 ## pro
 - deepseek-v4-pro: $15.0/mo, ~358 turns/5h, ctx 1000000, peak *2=True, ZDR=True
 - deepseek-v4.1-flash-fast: $20.0/mo, ~952 turns/5h, ctx 1000000, peak *2=True, ZDR=True
-- gpt-5.6-luna: $15.0/mo, ~681 turns/5h, ctx 1050000, peak *2=False, ZDR=False
 - hy4: $15.0/mo, ~266 turns/5h, ctx 1048576, peak *2=False, ZDR=True
 - kimi-k3.1-pro: $60.0/mo, ~300 turns/5h, ctx 1048576, peak *2=False, ZDR=True
 - kimi-k3.2-flash: $15.0/mo, ~714 turns/5h, ctx 1048576, peak *2=False, ZDR=True

@@ -29,7 +29,6 @@ export const GO_PRO_ROUTES = [
   "opencode-go/deepseek-v4.1-flash-fast",
   "opencode-go/mimo-v2.6-pro",
   "opencode-go/kimi-k3.2-flash",
-  "opencode-go/gpt-5.6-luna",
   "opencode-go/deepseek-v4-pro",
   "opencode-go/kimi-k3.1-pro",
   "opencode-go/minimax-m4",
@@ -136,7 +135,6 @@ export const ARCHITECT_ROUTES = [
   "opencode-go/qwen3.7-plus",
   "opencode-go/minimax-m3",
   "opencode-go/longcat-2.5",
-  "opencode-go/gpt-5.6-luna",
   "opencode/muse-ember-1.1-free",
 ]
 

@@ -307,7 +307,7 @@ def newer_equal_or_better(
     older_label: str,
     metadata: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
-    """True when the newer model is same-bucket and not costlier or tighter-quota."""
+    """True when the newer model is in the same or cheaper bucket and not costlier or tighter-quota."""
     newer_meta = _meta_for(newer_label, metadata)
     older_meta = _meta_for(older_label, metadata)
     newer_prov, _ = split_label(newer_label)
@@ -316,7 +316,7 @@ def newer_equal_or_better(
     if newer_prov == "opencode-go" or older_prov == "opencode-go":
         if not (_has_explicit_tier(newer_meta) and _has_explicit_tier(older_meta)):
             return False
-    if _cost_bucket(newer_label, newer_meta) != _cost_bucket(older_label, older_meta):
+    if _cost_bucket(newer_label, newer_meta) > _cost_bucket(older_label, older_meta):
         return False
     newer_cost = _numeric_cost(newer_meta)
     older_cost = _numeric_cost(older_meta)

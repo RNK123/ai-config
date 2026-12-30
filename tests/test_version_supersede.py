@@ -180,6 +180,16 @@ class VersionSupersedeTests(unittest.TestCase):
         )
         self.assertEqual(kept_same, ["opencode-go/minimax-m4"])
 
+        cheaper_bucket_meta = {
+            **_go_meta("opencode-go/gpt-5.6-luna", tier="pro", cost=15.0, quota=681, bucket=3),
+            **_go_meta("opencode-go/gpt-6-luna", tier="eco", cost=15.0, quota=1500, bucket=2),
+        }
+        kept_cheaper = versions.drop_superseded_versions(
+            ["opencode-go/gpt-5.6-luna", "opencode-go/gpt-6-luna"],
+            metadata=cheaper_bucket_meta,
+        )
+        self.assertEqual(kept_cheaper, ["opencode-go/gpt-6-luna"])
+
     def test_go_sync_keeps_healthy_older_http_when_newer_degraded(self) -> None:
         chain = [
             "infron/demo-savant-1.4:free",
