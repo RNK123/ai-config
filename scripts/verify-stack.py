@@ -1039,7 +1039,28 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
             errors.extend(_dynamic_routes_infron_errors(tpl_dr, "free-router/dynamic-routes.json"))
         except Exception as exc:
             errors.append(f"free-router/dynamic-routes.json corrupt/unparseable: {exc}")
-    return _fail(name, errors) if errors else _pass(name, "live env/opencode/cordis/quota/dynamic-routes invariants OK")
+
+    t3_settings = HOME / ".t3/userdata/settings.json"
+    if t3_settings.is_file():
+        try:
+            t3_cfg = json.loads(t3_settings.read_text(encoding="utf-8"))
+            if not isinstance(t3_cfg, dict):
+                errors.append("~/.t3/userdata/settings.json root is not a JSON object")
+            else:
+                mcp = t3_cfg.get("mcpServers") or {}
+                for srv in ("free-router", "codegraph"):
+                    entry = mcp.get(srv)
+                    if not isinstance(entry, dict) or entry.get("enabled") is False:
+                        errors.append(f"~/.t3/userdata/settings.json missing or disabled mcpServers.{srv}")
+                pi = t3_cfg.get("providerInstances") or {}
+                for prov in ("antigravity", "opencode", "claudeAgent", "codex"):
+                    pentry = pi.get(prov)
+                    if not isinstance(pentry, dict) or pentry.get("enabled") is not True:
+                        errors.append(f"~/.t3/userdata/settings.json providerInstances.{prov} not enabled")
+        except Exception as exc:
+            errors.append(f"~/.t3/userdata/settings.json corrupt/unparseable: {exc}")
+
+    return _fail(name, errors) if errors else _pass(name, "live env/opencode/cordis/quota/dynamic-routes/t3-code invariants OK")
 
 
 # ---------------------------------------------------------------------------
@@ -1507,6 +1528,23 @@ def check_parity() -> CheckResult:
         compare_verbatim_fn=compare_verbatim,
         problems=problems,
     )
+
+    t3_managed = REPO_DIR / "t3-code/settings.managed.json"
+    t3_live = HOME / ".t3/userdata/settings.json"
+    if t3_managed.is_file() and t3_live.is_file():
+        try:
+            exp_t3 = json.loads(_expand_home(t3_managed.read_text(encoding="utf-8")))
+            act_t3 = json.loads(t3_live.read_text(encoding="utf-8"))
+            for sname, sval in (exp_t3.get("mcpServers") or {}).items():
+                if (act_t3.get("mcpServers") or {}).get(sname) != sval:
+                    problems.append(f"t3-code/settings.managed.json drift in mcpServers.{sname}")
+            for pname, pval in (exp_t3.get("providerInstances") or {}).items():
+                live_p = (act_t3.get("providerInstances") or {}).get(pname) or {}
+                for k, v in pval.items():
+                    if live_p.get(k) != v:
+                        problems.append(f"t3-code/settings.managed.json drift in providerInstances.{pname}.{k}")
+        except Exception as exc:
+            problems.append(f"t3-code parity check error: {exc}")
 
     if problems:
         return _fail(name, problems[:20])

@@ -1,0 +1,52 @@
+{
+  "deleteOldToolCalls": true,
+  "idleCompaction": "onReturn",
+  "providerInstances": {
+    "antigravity": {
+      "driver": "antigravity",
+      "enabled": true,
+      "usageAccess": "allowed"
+    },
+    "opencode": {
+      "driver": "opencode",
+      "enabled": true,
+      "usageAccess": "allowed"
+    },
+    "claudeAgent": {
+      "driver": "claudeAgent",
+      "enabled": true,
+      "usageAccess": "allowed"
+    },
+    "codex": {
+      "driver": "codex",
+      "enabled": true,
+      "usageAccess": "allowed"
+    }
+  },
+  "mcpServers": {
+    "free-router": {
+      "enabled": true,
+      "transport": {
+        "type": "stdio",
+        "command": "python3",
+        "args": [
+          "$HOME/.gemini/config/free-router/server.py"
+        ],
+        "env": []
+      }
+    },
+    "codegraph": {
+      "enabled": true,
+      "transport": {
+        "type": "stdio",
+        "command": "$HOME/.local/bin/codegraph",
+        "args": [
+          "serve",
+          "--mcp",
+          "--no-telemetry"
+        ],
+        "env": []
+      }
+    }
+  }
+}

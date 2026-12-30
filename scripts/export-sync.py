@@ -1026,6 +1026,44 @@ def build_export_plan(allow_dsh_drift: bool = False) -> dict[str, tuple[str, boo
         if sanitized_codex_toml is not None:
             add_file("codex/config.managed.toml", sanitized_codex_toml)
 
+    # 9) T3 Code — sanitized managed settings fragment only (never secrets, tokens, or sqlite)
+    t3_settings = HOME / ".t3/userdata/settings.json"
+    if t3_settings.is_file() and not t3_settings.is_symlink():
+        try:
+            t3_raw = json.loads(t3_settings.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"[WARN] failed to parse {t3_settings}: {exc}", file=sys.stderr)
+            t3_raw = None
+        if isinstance(t3_raw, dict):
+            managed_t3: dict[str, object] = {}
+            for key in ("deleteOldToolCalls", "idleCompaction", "disabledSkills"):
+                if key in t3_raw:
+                    managed_t3[key] = t3_raw[key]
+            if isinstance(t3_raw.get("providerInstances"), dict):
+                providers_out: dict[str, object] = {}
+                for pname, pval in t3_raw["providerInstances"].items():
+                    if isinstance(pval, dict):
+                        providers_out[pname] = {
+                            k: v
+                            for k, v in pval.items()
+                            if k in ("driver", "enabled", "usageAccess")
+                        }
+                if providers_out:
+                    managed_t3["providerInstances"] = providers_out
+            if isinstance(t3_raw.get("mcpServers"), dict):
+                managed_mcp: dict[str, object] = {}
+                for sname in ("free-router", "codegraph"):
+                    sval = t3_raw["mcpServers"].get(sname)
+                    if isinstance(sval, dict):
+                        managed_mcp[sname] = sval
+                if managed_mcp:
+                    managed_t3["mcpServers"] = managed_mcp
+            scrubbed_t3 = _scrub_json(managed_t3)
+            add_file(
+                "t3-code/settings.managed.json",
+                normalize_home(json.dumps(scrubbed_t3, indent=2) + "\n"),
+            )
+
     return plan
 
 

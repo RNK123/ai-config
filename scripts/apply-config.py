@@ -40,6 +40,7 @@ ALL_COMPONENTS = (
     "antigravity",
     "claude-code",
     "codex",
+    "t3-code",
     "free-router",
     "opencode",
     "dsh",
@@ -1942,6 +1943,81 @@ def apply_codex(tr: Tracker, *, planned_components: set[str] | None = None) -> N
 
 
 # ---------------------------------------------------------------------------
+# Component: t3-code
+# ---------------------------------------------------------------------------
+
+
+def apply_t3_code(tr: Tracker) -> None:
+    """Surgically merge managed providerInstances and mcpServers into ~/.t3/userdata/settings.json."""
+    managed_src = REPO_DIR / "t3-code/settings.managed.json"
+    if managed_src.is_file():
+        t3_userdata = HOME / ".t3/userdata"
+        settings_dst = t3_userdata / "settings.json"
+        if settings_dst.is_symlink():
+            tr.record_error(f"refusing symlink {settings_dst}")
+        elif t3_userdata.is_dir() or settings_dst.exists():
+            try:
+                managed = json.loads(expand_home(managed_src.read_text(encoding="utf-8")))
+            except Exception as exc:
+                tr.record_error(f"malformed managed template {managed_src} ({exc})")
+                managed = None
+            if isinstance(managed, dict):
+                existing: dict[str, object] = {}
+                parse_ok = True
+                if settings_dst.is_file():
+                    raw = read_text_safe(settings_dst)
+                    if raw is None:
+                        tr.record_error(f"failed to read {settings_dst}; refusing to overwrite.")
+                        parse_ok = False
+                    else:
+                        try:
+                            parsed = json.loads(raw)
+                            if not isinstance(parsed, dict):
+                                raise ValueError("root is not an object")
+                            existing = parsed
+                        except Exception as exc:
+                            tr.record_error(f"malformed JSON in {settings_dst} ({exc}); refusing to overwrite.")
+                            parse_ok = False
+                if parse_ok:
+                    for key in ("deleteOldToolCalls", "idleCompaction"):
+                        if key in managed:
+                            existing[key] = managed[key]
+                    if isinstance(managed.get("providerInstances"), dict):
+                        cur_pi = existing.get("providerInstances")
+                        if not isinstance(cur_pi, dict):
+                            cur_pi = {}
+                        for pname, pval in managed["providerInstances"].items():
+                            if isinstance(pval, dict):
+                                cur_entry = cur_pi.get(pname)
+                                if not isinstance(cur_entry, dict):
+                                    cur_entry = {}
+                                cur_entry.update(pval)
+                                cur_pi[pname] = cur_entry
+                        existing["providerInstances"] = cur_pi
+                    if isinstance(managed.get("mcpServers"), dict):
+                        cur_mcp = existing.get("mcpServers")
+                        if not isinstance(cur_mcp, dict):
+                            cur_mcp = {}
+                        for sname, sval in managed["mcpServers"].items():
+                            if isinstance(sval, dict):
+                                cur_mcp[sname] = sval
+                        existing["mcpServers"] = cur_mcp
+                    tr.write(settings_dst, json.dumps(existing, indent=2) + "\n", mode=0o600)
+
+    # Mirror universal cross-agent skills to ~/.agents/skills/ for T3 Code / Codex / OpenCode / Claude Code
+    skills_src = REPO_DIR / "antigravity/skills"
+    agents_skills_dst = HOME / ".agents/skills"
+    for skill_name in ("blood-browser", "budget-models"):
+        sdir = skills_src / skill_name
+        if sdir.is_dir():
+            for f in sorted(sdir.rglob("*")):
+                if f.is_file():
+                    rel = f.relative_to(sdir)
+                    dst = agents_skills_dst / skill_name / rel
+                    tr.write(dst, expand_home(f.read_text(encoding="utf-8")), mode=0o644)
+
+
+# ---------------------------------------------------------------------------
 # Component: free-router
 # ---------------------------------------------------------------------------
 
@@ -2645,6 +2721,8 @@ def main() -> int:
                 apply_claude_code(tr, planned_components=set(components))
             elif comp == "codex":
                 apply_codex(tr, planned_components=set(components))
+            elif comp == "t3-code":
+                apply_t3_code(tr)
             elif comp == "free-router":
                 apply_free_router(tr, force_templates=args.force_templates, discovered_keys=discovered_keys)
             elif comp == "opencode":
