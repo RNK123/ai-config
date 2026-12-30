@@ -94,8 +94,8 @@ class RouterReliabilityTests(unittest.TestCase):
         state["stats"]["apinex/mid"] = {"ok": 18, "err": 8, "avg_s": 20.0, "last_ok": now - 100}
         state["last_used"]["apinex/mid"] = now - 2000
 
-        state["stats"]["infron/good"] = {"ok": 34, "err": 0, "avg_s": 12.0, "last_ok": now - 10}
-        state["last_used"]["infron/good"] = now - 10
+        state["stats"]["infron/good:free"] = {"ok": 34, "err": 0, "avg_s": 12.0, "last_ok": now - 10}
+        state["last_used"]["infron/good:free"] = now - 10
 
         self.st.write_text(json.dumps(state))
 
@@ -103,7 +103,7 @@ class RouterReliabilityTests(unittest.TestCase):
             "tokenlab/broken",
             "opencode-go/flaky",
             "apinex/mid",
-            "infron/good",
+            "infron/good:free",
             "opencode-go/brandnew",
         ]
         plan, claimed = router.plan_and_claim_first(
@@ -112,7 +112,7 @@ class RouterReliabilityTests(unittest.TestCase):
         ordered = [lbl for lbl, _, _ in plan]
         self.assertEqual(
             ordered,
-            ["opencode-go/brandnew", "infron/good", "apinex/mid", "opencode-go/flaky", "tokenlab/broken"],
+            ["opencode-go/brandnew", "infron/good:free", "apinex/mid", "opencode-go/flaky", "tokenlab/broken"],
         )
         self.assertEqual(claimed, "opencode-go/brandnew")
 
@@ -124,14 +124,14 @@ class RouterReliabilityTests(unittest.TestCase):
 
         plan, _ = router.plan_and_claim_first(
             [],
-            ["tokenlab/bad_fb", "apinex/fb1", "infron/fb2"],
+            ["tokenlab/bad_fb", "groq/fb1", "infron/fb2:free"],
             {},
             state_path=self.st,
             lock_path=self.lk,
             now=now,
             quota_snapshot={},
         )
-        self.assertEqual([lbl for lbl, _, _ in plan], ["apinex/fb1", "infron/fb2", "tokenlab/bad_fb"])
+        self.assertEqual([lbl for lbl, _, _ in plan], ["groq/fb1", "infron/fb2:free", "tokenlab/bad_fb"])
 
     def test_streak_gradual_decay_on_success(self) -> None:
         now = 1_700_000_000.0

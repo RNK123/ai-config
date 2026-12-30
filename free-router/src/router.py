@@ -192,8 +192,19 @@ def provider_from_label(label: str) -> str:
         prov = prov.strip().lower()
         if prov == "openrouter":
             mid = rest.strip().lower()
-            if not (mid.endswith(":free") or mid == "openrouter/free"):
-                return "openrouter_paid"
+            if mid in ("free", "openrouter/free") or mid.endswith(":free"):
+                return "openrouter"
+            return "openrouter_paid"
+        if prov == "infron" or prov == "infron.ai" or prov.endswith(".infron.ai"):
+            mid = rest.strip().lower()
+            if (
+                not mid.endswith(":free")
+                or mid in ("free", "infron/free", "infron.ai/free", ":free")
+                or mid.startswith((":free", "~"))
+                or mid.rsplit("/", 1)[-1] in ("free", ":free")
+            ):
+                return "infron_paid"
+            return "infron"
         return prov
     return "tokenlab"
 
@@ -941,7 +952,10 @@ def _credit_pool_model_allowed_in_router(
 
     mode = str(pacing.get("mode") or "normal")
     if mode == "conserve":
-        cap = float(pool_cfg["max_conserve_turn_usd"])
+        if pacing.get("affordable_turn_usd") is not None:
+            cap = float(pacing["affordable_turn_usd"])
+        else:
+            cap = float(pool_cfg["max_conserve_turn_usd"])
     elif mode == "burn_heavy":
         cap = float(pool_cfg["max_burn_turn_usd"]) * 1.25
     elif mode == "burn":
@@ -968,6 +982,38 @@ def _check_eligibility(
     oc_providers: dict[str, Any] | None = None,
 ) -> tuple[str, float]:
     """Return (status, retry_at_ts): 'eligible', 'rpd_demoted', 'hard_rpd_exceeded', or 'deferred'."""
+    if prov == "infron_paid":
+        return "hard_rpd_exceeded", 0.0
+    if prov == "infron":
+        model_id = label.split("/", 1)[1] if "/" in label else label
+        model_id = common.normalize_catalog_model_id("infron", model_id)
+        mid = model_id.strip().lower()
+        mdata = None
+        oc_prov = (oc_providers or {}).get("infron") if isinstance(oc_providers, dict) else None
+        if isinstance(oc_prov, dict):
+            models = oc_prov.get("models")
+            if isinstance(models, dict):
+                mdata = models.get(model_id)
+                if mdata is None:
+                    for mname, mmeta in models.items():
+                        if str(mname).strip().lower() == mid:
+                            mdata = mmeta
+                            break
+        if not isinstance(mdata, dict):
+            mdata = None
+        pricing = common.extract_model_cost_per_mtok(mdata)
+        if pricing is None:
+            try:
+                import pricing as ds_pricing
+                pricing = ds_pricing.get_cached_model_pricing("infron", model_id)
+            except Exception:
+                pricing = None
+        if pricing is not None:
+            try:
+                if float(pricing[0]) > 0.0 or float(pricing[1]) > 0.0:
+                    return "hard_rpd_exceeded", 0.0
+            except (TypeError, ValueError, IndexError):
+                pass
     cp_zero_budget_exempt = False
     if pacing and pacing.get("is_credit_pool"):
         cp_allowed, cp_is_zero = _credit_pool_model_allowed_in_router(
@@ -1117,6 +1163,100 @@ def _go_burn_promotion_rank(
     return None
 
 
+def _resolve_oc_model_meta_for_label(
+    label: str,
+    prov: str,
+    oc_providers: dict[str, Any] | None,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    oc_prov = (oc_providers or {}).get(prov) if isinstance(oc_providers, dict) else None
+    if not isinstance(oc_prov, dict):
+        return None, None
+    model_id = label.split("/", 1)[1] if "/" in label else label
+    mid_norm = common.normalize_catalog_model_id(prov, model_id)
+    mid = mid_norm.strip().lower()
+    models = oc_prov.get("models")
+    mdata = None
+    if isinstance(models, dict):
+        mdata = models.get(mid_norm) or models.get(model_id)
+        if mdata is None:
+            for mname, mmeta in models.items():
+                if str(mname).strip().lower() == mid:
+                    mdata = mmeta
+                    break
+    return oc_prov, mdata if isinstance(mdata, dict) else None
+
+
+def _label_cost_bucket(
+    label: str,
+    prov: str,
+    oc_providers: dict[str, Any] | None,
+) -> int:
+    oc_prov, mdata = _resolve_oc_model_meta_for_label(label, prov, oc_providers)
+    go_tier = None
+    off_quota_set = None
+    if prov == "opencode-go":
+        try:
+            import opencode_catalog as _oc_cat
+            info = _oc_cat.get_go_model_info(label)
+            go_tier = str((info or {}).get("tier") or "").strip() or None
+            off_quota_set = set(_oc_cat.get_go_off_quota_ids())
+        except Exception:
+            pass
+    try:
+        return common.provider_cost_bucket(
+            label,
+            go_tier=go_tier,
+            off_quota_set=off_quota_set,
+            oc_provider=oc_prov,
+            model_meta=mdata,
+        )
+    except Exception:
+        return common.BUCKET_PAID
+
+
+def _is_paid_last_resort_label(
+    label: str,
+    prov: str,
+    oc_providers: dict[str, Any] | None,
+) -> bool:
+    if prov == "openrouter_paid":
+        return True
+    if prov in ("opencode-go", "openrouter", "infron", "apinex", "routeway", "groq", "inferaft", "cheapllm", "requesty"):
+        return False
+    oc_prov, _mdata = _resolve_oc_model_meta_for_label(label, prov, oc_providers)
+    try:
+        if common.is_credit_pool_provider(prov, oc_prov) or common.is_custom_free_provider(prov, oc_prov):
+            return False
+    except Exception:
+        pass
+    return _label_cost_bucket(label, prov, oc_providers) == common.BUCKET_PAID
+
+
+def _fallback_cost_tier(
+    label: str,
+    prov: str,
+    pacing: dict[str, Any],
+    oc_providers: dict[str, Any] | None,
+) -> int:
+    oc_prov, _mdata = _resolve_oc_model_meta_for_label(label, prov, oc_providers)
+    try:
+        metered_cp = bool(pacing.get("is_credit_pool")) or common.is_credit_pool_provider(
+            prov, oc_prov
+        )
+    except Exception:
+        metered_cp = bool(pacing.get("is_credit_pool"))
+    if metered_cp:
+        return 1
+    bucket = _label_cost_bucket(label, prov, oc_providers)
+    if bucket in (common.BUCKET_RENEWING_FREE, common.BUCKET_SECONDARY_FREE):
+        return 0
+    if bucket == common.BUCKET_GO_ECO:
+        return 1
+    if bucket == common.BUCKET_GO_PRO:
+        return 2
+    return 3
+
+
 def plan_and_claim_first(
     primary_labels: list[str],
     fallback_labels: list[str],
@@ -1180,9 +1320,12 @@ def plan_and_claim_first(
         eligible_primary: list[tuple[tuple[int, tuple[float, int], int, int, float, int], str]] = []
         rpd_demoted_primary: list[str] = []
         deferred_primary: list[tuple[tuple[float, int], str]] = []
+        last_resort_paid_eligible_scored: list[tuple[tuple[int, tuple[float, int], int, int], str]] = []
+        last_resort_paid_deferred: list[tuple[tuple[float, int], str]] = []
         for idx, lbl in enumerate(primaries):
             prov = provider_from_label(lbl)
             pacing = quota_tracker.get_provider_pacing(q_snap, prov, lbl, now=ts, cfg=cfg)
+            is_last_resort_paid = _is_paid_last_resort_label(lbl, prov, oc_providers)
             status, retry_at = _check_eligibility(
                 state,
                 lbl,
@@ -1198,6 +1341,15 @@ def plan_and_claim_first(
                 oc_providers=oc_providers,
             )
             if status == "hard_rpd_exceeded":
+                continue
+            if is_last_resort_paid:
+                if status == "eligible":
+                    health_tier, err_rate, streak = _model_health(state, lbl, now=ts)
+                    degraded_key = (0.0, 0) if health_tier == 0 else (err_rate, streak)
+                    fb_cost_tier = _fallback_cost_tier(lbl, prov, pacing, oc_providers)
+                    last_resort_paid_eligible_scored.append(((health_tier, degraded_key, fb_cost_tier, idx), lbl))
+                else:
+                    last_resort_paid_deferred.append(((retry_at, idx), lbl))
                 continue
             if status == "eligible":
                 health_tier, err_rate, streak = _model_health(state, lbl, now=ts)
@@ -1219,13 +1371,14 @@ def plan_and_claim_first(
 
         deferred_primary.sort(key=lambda item: item[0])
 
-        eligible_fallback_scored: list[tuple[tuple[int, tuple[float, int], int], str]] = []
+        eligible_fallback_scored: list[tuple[tuple[int, tuple[float, int], int, int], str]] = []
         deferred_fallback: list[tuple[tuple[float, int], str]] = []
         promoted_go_eco = 0
         promoted_go_pro = 0
         for idx, lbl in enumerate(fallbacks):
             prov = provider_from_label(lbl)
             pacing = quota_tracker.get_provider_pacing(q_snap, prov, lbl, now=ts, cfg=cfg)
+            is_last_resort_paid = _is_paid_last_resort_label(lbl, prov, oc_providers)
             status, retry_at = _check_eligibility(
                 state,
                 lbl,
@@ -1282,18 +1435,29 @@ def plan_and_claim_first(
                             )
                             eligible_primary.append((promo_score, lbl))
                             continue
-                eligible_fallback_scored.append(((health_tier, degraded_key, idx), lbl))
+                fb_cost_tier = _fallback_cost_tier(lbl, prov, pacing, oc_providers)
+                score = (health_tier, degraded_key, fb_cost_tier, len(primaries) + idx)
+                if is_last_resort_paid:
+                    last_resort_paid_eligible_scored.append((score, lbl))
+                else:
+                    eligible_fallback_scored.append((score, lbl))
             else:
-                deferred_fallback.append(((retry_at, idx), lbl))
+                if is_last_resort_paid:
+                    last_resort_paid_deferred.append(((retry_at, len(primaries) + idx), lbl))
+                else:
+                    deferred_fallback.append(((retry_at, idx), lbl))
 
         eligible_primary.sort(key=lambda item: item[0])
         eligible_fallback_scored.sort(key=lambda item: item[0])
+        last_resort_paid_eligible_scored.sort(key=lambda item: item[0])
         eligible_fallback = [lbl for _, lbl in eligible_fallback_scored]
         deferred_fallback.sort(key=lambda item: item[0])
+        last_resort_paid_deferred.sort(key=lambda item: item[0])
 
         eligible_count = len(eligible_primary) + len(rpd_demoted_primary) + len(eligible_fallback)
         deferred_primary_kept = deferred_primary
         deferred_fallback_kept = deferred_fallback
+        last_resort_paid_deferred_kept = last_resort_paid_deferred
         if eligible_count > 0:
             # Keep cooling models as last resort, but never re-hit an overloaded
             # model while at least one non-cooling candidate is available.
@@ -1306,6 +1470,9 @@ def plan_and_claim_first(
 
             deferred_primary_kept = [item for item in deferred_primary if _keep_deferred(item)]
             deferred_fallback_kept = [item for item in deferred_fallback if _keep_deferred(item)]
+            last_resort_paid_deferred_kept = [
+                item for item in last_resort_paid_deferred if _keep_deferred(item)
+            ]
 
         plan: list[tuple[str, bool, bool]] = (
             [(lbl, True, False) for _, lbl in eligible_primary]
@@ -1313,6 +1480,8 @@ def plan_and_claim_first(
             + [(lbl, False, False) for lbl in eligible_fallback]
             + [(lbl, False, True) for _, lbl in deferred_primary_kept]
             + [(lbl, False, True) for _, lbl in deferred_fallback_kept]
+            + [(lbl, False, False) for _, lbl in last_resort_paid_eligible_scored]
+            + [(lbl, False, True) for _, lbl in last_resort_paid_deferred_kept]
         )
 
         claimed = plan[0][0] if plan else None
@@ -1991,7 +2160,12 @@ def record_failure(
             p402[prov] = models_402
             is_multi_model_402 = len(models_402) >= 2
 
-        if provider_level and (
+        gemini_model_only_429 = prov == "gemini" and reason in (
+            "http_429",
+            "http_429_daily",
+            "http_429_5h",
+        )
+        if provider_level and not gemini_model_only_429 and (
             (reason == "http_429" and prov in CAPPED_RPM_PROVIDERS)
             or reason in ("http_401", "http_429_daily", "http_429_5h")
             or (

@@ -87,11 +87,7 @@ _CODING_RE = re.compile(
     re.IGNORECASE,
 )
 
-_OPENROUTER_PAID_ALLOWLIST_DEFAULT = common.OPENROUTER_DEFAULT_PAID_ALLOWLIST | frozenset({
-    "reflection/beam-1.0-501b-a23b",
-    "mistralai/mistral-5-nano",
-    "meta/muse-ember-1.1",
-})
+_OPENROUTER_PAID_ALLOWLIST_DEFAULT = common.OPENROUTER_DEFAULT_PAID_ALLOWLIST
 
 _OPENCODE_GO_ALLOWLIST_DEFAULT = common.OPENCODE_GO_DEFAULT_ALLOWLIST
 
@@ -153,6 +149,33 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
             {"id": "deepseek/deepseek-v4.1-flash-1017:free", "name": "DeepSeek V4.1 Flash (Free)", "ctx": 1_000_000, "vision": True},
             {"id": "qwen/qwen3.8-27b:free", "name": "Qwen 3.8 27B (Free)", "ctx": 262_144, "vision": False},
         ),
+    ),
+    "cloudflare": ProviderSpec(
+        id="cloudflare",
+        name="Cloudflare Workers AI",
+        base_url="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/ai/v1",
+        env_vars=("CLOUDFLARE_API_KEY",),
+        aliases=("cloudflare", "workers.ai"),
+        cost_tier=TIER_FREE_TIER,
+        default_rpm=10,
+    ),
+    "cohere": ProviderSpec(
+        id="cohere",
+        name="Cohere",
+        base_url="https://api.cohere.ai/compatibility/v1",
+        env_vars=("COHERE_API_KEY",),
+        aliases=("cohere", "api.cohere.ai"),
+        cost_tier=TIER_FREE_TIER,
+        default_rpm=15,
+    ),
+    "modelscope": ProviderSpec(
+        id="modelscope",
+        name="ModelScope",
+        base_url="https://api-inference.modelscope.cn/v1",
+        env_vars=("MODELSCOPE_API_KEY",),
+        aliases=("modelscope", "api-inference.modelscope.cn"),
+        cost_tier=TIER_FREE_TIER,
+        default_rpm=15,
     ),
     "apinex": ProviderSpec(
         id="apinex",
@@ -1097,9 +1120,18 @@ def _is_chat_model(provider_id: str, model_id: str, raw: dict[str, Any]) -> bool
     if raw.get("status") == "deprecated":
         return False
     # Provider-specific filtering
-    if provider_id == "infron":
+    prov_low = (provider_id or "").strip().lower()
+    prov_norm = "infron" if (prov_low == "infron.ai" or prov_low.endswith(".infron.ai")) else prov_low
+    if prov_norm == "infron":
         pin, pout = _parse_price(raw)
-        return low.endswith(":free") and pin == 0.0 and pout == 0.0
+        return (
+            low.endswith(":free")
+            and low not in ("free", "infron/free", "infron.ai/free", ":free")
+            and not low.startswith((":free", "~"))
+            and low.rsplit("/", 1)[-1] not in ("free", ":free")
+            and pin == 0.0
+            and pout == 0.0
+        )
     if provider_id == "routeway":
         return low.endswith(":free")
     if provider_id == "apinex":
@@ -2197,7 +2229,22 @@ def _run_autoconfig_impl(
                 go_active = "opencode-go" in providers or _is_env_key_configured(
                     env_kv.get("OPENCODE_GO_API_KEY", "")
                 )
+                import optimize as ds_optimize
+
                 merged = go_sync.prefer_go_head_when_go_active(key, merged, go_active=go_active)
+                keep_openrouter_paid = (
+                    (key.endswith("_MODELS") and not key.endswith("_PRIMARY_MODELS"))
+                    or key in ("DEEPSEEK_FALLBACKS", "OPENCODE_FALLBACK_MODELS")
+                )
+                merged = [
+                    lbl for lbl in merged
+                    if not ds_optimize._is_infron_paid_label(lbl)
+                ]
+
+                merged = ds_optimize._move_openrouter_paid_last(
+                    merged,
+                    keep_openrouter_paid=keep_openrouter_paid,
+                )
                 if merged and merged != cur_items:
                     new_lines.append(f"{key}={','.join(merged)}")
                     env_changed = True

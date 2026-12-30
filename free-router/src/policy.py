@@ -677,13 +677,21 @@ def is_account_wide_403_reason(text: str) -> bool:
     return any(tok in low for tok in ACCOUNT_WIDE_403_PATTERNS)
 
 
+def normalize_provider_id(provider: str) -> str:
+    """Normalize host/domain provider aliases (e.g. 'infron.ai' / '*.infron.ai' -> 'infron')."""
+    prov = (provider or "").strip().lower()
+    if prov == "infron.ai" or prov.endswith(".infron.ai"):
+        return "infron"
+    return prov
+
+
 def is_credit_pool_provider(
     provider: str,
     oc_provider: dict[str, Any] | None = None,
 ) -> bool:
     """Return True if *provider* uses renewing credit_pool budget pacing."""
-    prov = (provider or "").strip().lower()
-    if not prov or prov in ("infron", "openrouter", "openrouter_paid", "requesty"):
+    prov = normalize_provider_id(provider)
+    if not prov or prov in ("infron", "infron_paid", "openrouter", "openrouter_paid", "requesty"):
         return False
     pol = get_provider_policy(prov, oc_provider)
     return str(pol.get("free_mode") or "").strip().lower() == "credit_pool" or prov in CREDIT_POOL_PROVIDERS
@@ -694,11 +702,11 @@ def resolve_credit_pool_provider(
     oc_providers: dict[str, Any] | None = None,
 ) -> str | None:
     """Resolve a provider name or base URL to a credit_pool provider ID, or None."""
-    target = (prov_or_base or "").strip().lower()
+    target = normalize_provider_id(prov_or_base)
     if not target:
         return None
     oc_map = oc_providers if isinstance(oc_providers, dict) else {}
-    if target in ("infron", "openrouter", "openrouter_paid", "requesty"):
+    if target in ("infron", "infron_paid", "openrouter", "openrouter_paid", "requesty"):
         return None
     if is_credit_pool_provider(target, oc_map.get(target)):
         return target
@@ -708,8 +716,8 @@ def resolve_credit_pool_provider(
     for pname, pdata in oc_map.items():
         if not isinstance(pdata, dict):
             continue
-        pnorm = str(pname).strip().lower()
-        if pnorm in ("infron", "openrouter", "openrouter_paid", "requesty"):
+        pnorm = normalize_provider_id(str(pname))
+        if pnorm in ("infron", "infron_paid", "openrouter", "openrouter_paid", "requesty"):
             continue
         opts = pdata.get("options") if isinstance(pdata.get("options"), dict) else {}
         base = str(opts.get("baseURL") or opts.get("baseUrl") or "").strip().lower().rstrip("/")
@@ -903,8 +911,8 @@ def is_auto_managed_provider(
     oc_provider: dict[str, Any] | None = None,
 ) -> bool:
     """Return True if *provider* participates in automatic sync/qualification/bench."""
-    prov = (provider or "").strip().lower()
-    if not prov or prov == "openrouter_paid":
+    prov = normalize_provider_id(provider)
+    if not prov or prov in ("openrouter_paid", "infron_paid"):
         return False
     pol = get_provider_policy(prov, oc_provider)
     if pol.get("auto_sync") or pol.get("auto_qualify") or pol.get("auto_bench"):
@@ -993,7 +1001,7 @@ def is_catalog_entry_free(
     include_burn: bool = False,
 ) -> bool:
     """Return True if a live /models catalog entry is eligible as a free chat LLM."""
-    prov = (provider or "").strip().lower()
+    prov = normalize_provider_id(provider)
     mid = normalize_catalog_model_id(prov, model_id)
     mid_low = mid.lower()
     entry = raw if isinstance(raw, dict) else {}
@@ -1020,7 +1028,12 @@ def is_catalog_entry_free(
         return mid_low in allowed_set
 
     if prov in FREE_TAG_PROVIDERS or free_mode == "tag":
-        if not mid_low.endswith(":free") or mid_low == "openrouter/free" or mid_low.startswith("~"):
+        if (
+            not mid_low.endswith(":free")
+            or mid_low in ("openrouter/free", "infron/free", "infron.ai/free", "free", ":free")
+            or mid_low.startswith((":free", "~"))
+            or mid_low.rsplit("/", 1)[-1] in ("free", ":free")
+        ):
             return False
         pricing = entry.get("pricing") or {}
         if isinstance(pricing, dict) and pricing:
@@ -1029,6 +1042,9 @@ def is_catalog_entry_free(
                     return False
             except (TypeError, ValueError):
                 pass
+        raw_pr = extract_raw_pricing_per_mtok(entry)
+        if raw_pr is not None and (raw_pr[0] > 0.0 or raw_pr[1] > 0.0):
+            return False
         return True
     if prov == "apinex" or free_mode == "prefix_free":
         return mid_low.startswith("free/")
@@ -1168,6 +1184,7 @@ def get_effective_provider_caps(
 
 ZERO_COST_FREE_ONLY_PROVIDERS: frozenset[str] = frozenset({"infron"})
 ZERO_COST_FREE_ONLY_HOSTS: tuple[str, ...] = ("infron.ai",)
+INFRON_ALLOW_PAID: bool = False
 INFERAFT_DEFAULT_FREE_MODELS: frozenset[str] = frozenset({"deepseek-v4.1-flash"})
 INFERAFT_HOSTS: tuple[str, ...] = ("inferaft.com", "inferaft.ai")
 FREE_ALLOWLIST_PROVIDERS: dict[str, frozenset[str]] = {
@@ -1176,10 +1193,13 @@ FREE_ALLOWLIST_PROVIDERS: dict[str, frozenset[str]] = {
 
 OPENROUTER_DEFAULT_PAID_ALLOWLIST: frozenset[str] = frozenset(
     {
+        "reflection/beam-1.0-501b-a23b",
+        "mistralai/mistral-5-flash",
+        "mistralai/mistral-5-nano",
         "deepseek/deepseek-v4.1-flash-1214",
         "anthropic/claude-haiku-5.5",
         "openai/gpt-6-luna",
-        "mistralai/mistral-5-flash",
+        "meta/muse-ember-1.1",
     }
 )
 OPENCODE_GO_OFF_QUOTA_DEFAULT: frozenset[str] = frozenset(
@@ -1201,8 +1221,8 @@ OPENCODE_GO_DEFAULT_ALLOWLIST: frozenset[str] = frozenset(
 
 GO_MONTHLY_CYCLE_HOURS = 720.0
 GO_WEEKLY_CYCLE_HOURS = 168.0
-GO_MONTHLY_PACE_MARGIN_PCT = 2.5
-GO_WEEKLY_PACE_MARGIN_PCT = 6.0
+GO_MONTHLY_PACE_MARGIN_PCT = 8.0
+GO_WEEKLY_PACE_MARGIN_PCT = 10.0
 GO_ROLLING_CONSERVE_PCT = 80.0
 GO_WEEKLY_HARD_CONSERVE_PCT = 93.0
 GO_MONTHLY_HARD_CONSERVE_PCT = 95.0
@@ -1244,10 +1264,28 @@ def is_free_provider_model(
     model_meta: dict[str, Any] | None = None,
 ) -> bool:
     """Return whether the provider/model pair is free under zero-cost policy."""
-    prov = (provider or "").strip().lower()
+    prov = normalize_provider_id(provider)
     mid = normalize_catalog_model_id(prov, model_id).lower()
+    if prov == "openrouter" and mid in ("free", "openrouter/free"):
+        return True
+    if prov == "infron" and (
+        mid in ("free", "infron/free", "infron.ai/free", ":free")
+        or mid.startswith((":free", "~"))
+        or mid.rsplit("/", 1)[-1] in ("free", ":free")
+    ):
+        return False
     if prov in FREE_TAG_PROVIDERS:
-        return mid.endswith(":free") and mid != "openrouter/free" and not mid.startswith("~")
+        if not (
+            mid.endswith(":free")
+            and mid not in ("openrouter/free", "infron/free", "infron.ai/free", "free", ":free")
+            and not mid.startswith((":free", "~"))
+            and mid.rsplit("/", 1)[-1] not in ("free", ":free")
+        ):
+            return False
+        cost = extract_model_cost_per_mtok(model_meta)
+        if cost is not None and (cost[0] > 0.0 or cost[1] > 0.0):
+            return False
+        return True
     if prov == "apinex":
         return mid.startswith("free/")
     if prov == "opencode":
@@ -1312,6 +1350,7 @@ def provider_cost_bucket(
     provider, separator, model_id = normalized.partition("/")
     if not separator:
         provider, model_id = "tokenlab", normalized
+    provider = normalize_provider_id(provider)
     tier = go_tier.strip().lower() if go_tier else None
 
     if provider == "opencode-go":
@@ -1321,9 +1360,9 @@ def provider_cost_bucket(
             return BUCKET_GO_ECO
         return BUCKET_GO_PRO
     if provider == "openrouter":
-        free = model_id.endswith(":free") and model_id != "openrouter/free"
+        free = model_id in ("free", "openrouter/free") or model_id.endswith(":free")
         return BUCKET_RENEWING_FREE if free else BUCKET_PAID
-    if provider == "openrouter_paid":
+    if provider in ("openrouter_paid", "infron_paid"):
         return BUCKET_PAID
     if provider == "opencode":
         free = model_id.endswith("-free") or model_id == "big-pickle"

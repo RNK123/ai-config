@@ -394,6 +394,48 @@ def _resolve_oc_provider_and_meta(
     return oc_provider if isinstance(oc_provider, dict) else None, model_meta if isinstance(model_meta, dict) else None, oc_providers
 
 
+def _is_infron_paid_label(label: str) -> bool:
+    normalized = (label or "").strip().lower()
+    if "/" in normalized:
+        prov, mid = normalized.split("/", 1)
+    else:
+        prov, mid = normalized, ""
+    if prov == "infron_paid":
+        return True
+    if not (prov in ("infron", "infron.ai") or prov.endswith(".infron.ai")):
+        return False
+    return (
+        not mid.endswith(":free")
+        or mid in ("free", "infron/free", "infron.ai/free", ":free")
+        or mid.startswith((":free", "~"))
+        or mid.rsplit("/", 1)[-1] in ("free", ":free")
+    )
+
+
+def _is_openrouter_paid_label(label: str) -> bool:
+    normalized = (label or "").strip().lower()
+    if not normalized.startswith("openrouter/"):
+        return False
+    mid = normalized.split("/", 1)[1].strip()
+    return not (mid.endswith(":free") or mid in ("free", "openrouter/free"))
+
+
+def _move_openrouter_paid_last(items: list[str], keep_openrouter_paid: bool = True) -> list[str]:
+    """Keep automatic chains free of paid Infron and reserved multimodal labels, with OpenRouter paid last."""
+    filtered: list[str] = []
+    paid: list[str] = []
+    for label in items:
+        normalized = (label or "").strip().lower()
+        if _is_infron_paid_label(normalized) or normalized == "openrouter/meta/muse-glimmer-1.5":
+            continue
+        if _is_openrouter_paid_label(normalized):
+            if keep_openrouter_paid:
+                paid.append(label)
+            continue
+        filtered.append(label)
+    return filtered + paid
+
+
 def _is_paid_label(
     label: str,
     *,
@@ -405,6 +447,8 @@ def _is_paid_label(
     normalized = (label or "").strip().lower()
     if not normalized:
         return False
+    if _is_infron_paid_label(normalized):
+        return True
     if normalized.startswith("opencode-go/"):
         return True
     prov, sep, model_id = normalized.partition("/")
@@ -644,7 +688,13 @@ def _rank_candidates(
         prov = lbl.split("/", 1)[0]
         clean_tier = 0 if _is_uncensored_label(lbl) else 1
         # Prefer renewing free + 0%-quota Go over finite-credit / low-RPM flaky free (tokenlab, apinex)
-        renewing_tier = 1 if common.provider_cost_bucket(lbl) == common.BUCKET_RENEWING_FREE else 0
+        bucket = common.provider_cost_bucket(lbl)
+        if bucket == common.BUCKET_RENEWING_FREE:
+            renewing_tier = 2
+        elif bucket == common.BUCKET_SECONDARY_FREE and not common.is_credit_pool_provider(prov):
+            renewing_tier = 1
+        else:
+            renewing_tier = 0
         if not p:
             return (0, clean_tier, renewing_tier, 0, 0.50, -30.0)
         rt_degraded = bool(p.get("runtime_degraded"))
@@ -856,8 +906,12 @@ def _select_primaries(
 
 
 def _split_paid_tail(items: list[str], *, local_providers: set[str] | frozenset[str] | None = None) -> tuple[list[str], list[str]]:
-    free_items = [x for x in items if not _is_paid_label(x, local_providers=local_providers)]
-    paid_items = [x for x in items if _is_paid_label(x, local_providers=local_providers)]
+    safe_items = [
+        x for x in items
+        if not _is_infron_paid_label(x) and (x or "").strip().lower() != "openrouter/meta/muse-glimmer-1.5"
+    ]
+    free_items = [x for x in safe_items if not _is_paid_label(x, local_providers=local_providers)]
+    paid_items = [x for x in safe_items if _is_paid_label(x, local_providers=local_providers)]
     return free_items, paid_items
 
 
@@ -1514,6 +1568,7 @@ def optimize_configs(
         )
         go_active = bool(live_go_set) or bool(str(env_cfg.get("OPENCODE_GO_API_KEY") or "").strip())
         new_items = go_sync.prefer_go_head_when_go_active(key, new_items, go_active=go_active)
+        new_items = _move_openrouter_paid_last(new_items, keep_openrouter_paid=keep_paid)
 
         if new_items and new_items != orig_items:
             env_changed = True

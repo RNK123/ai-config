@@ -810,7 +810,10 @@ def _is_credit_pool_model_allowed(
     elif mode == "burn":
         cap = max_burn
     elif mode == "conserve":
-        cap = max_conserve
+        if pacing.get("affordable_turn_usd") is not None:
+            cap = float(pacing["affordable_turn_usd"])
+        else:
+            cap = max_conserve
     elif mode == "hard_block":
         cap = 0.0
     else:
@@ -883,16 +886,84 @@ def _is_zero_cost_allowed(
         )[0]
 
     if target in ZERO_COST_FREE_ONLY_PROVIDERS or any(h in target for h in ZERO_COST_FREE_ONLY_HOSTS):
-        return mid.endswith(":free")
+        if not mid.endswith(":free"):
+            return False
+        if (
+            mid in ("free", "infron/free", "infron.ai/free", ":free")
+            or mid.startswith((":free", "~"))
+            or mid.rsplit("/", 1)[-1] in ("free", ":free")
+        ):
+            return False
+        oc = load_opencode_providers()
+        inf_data = oc.get("infron") if isinstance(oc, dict) else None
+        model_meta = None
+        if isinstance(inf_data, dict):
+            models = inf_data.get("models")
+            if isinstance(models, dict):
+                for mname, mmeta in models.items():
+                    if str(mname).strip().lower() == mid:
+                        model_meta = mmeta
+                        break
+        model_cost = common.extract_model_cost_per_mtok(
+            model_meta if isinstance(model_meta, dict) else None
+        )
+        if model_cost is not None and (
+            float(model_cost[0]) > 0.0 or float(model_cost[1]) > 0.0
+        ):
+            return False
+        try:
+            import pricing as ds_pricing
+            cached_cost = ds_pricing.get_cached_model_pricing("infron", model_id)
+        except Exception:
+            cached_cost = None
+        if cached_cost is not None:
+            try:
+                if float(cached_cost[0]) > 0.0 or float(cached_cost[1]) > 0.0:
+                    return False
+            except (TypeError, ValueError, IndexError):
+                pass
+        return True
     if target == "inferaft" or any(h in target for h in common.INFERAFT_HOSTS):
         return mid in _inferaft_free_models(cfg)
     if target == "openrouter" or "openrouter.ai" in target:
-        if mid.endswith(":free") or mid == "openrouter/free":
+        if mid.endswith(":free") or mid in ("free", "openrouter/free"):
             return True
         return mid in _openrouter_paid_allowlist(cfg)
     if target == "opencode-go" or "opencode.ai/" in target:
         return mid in _opencode_go_allowlist(cfg)
     return True
+
+
+def _is_infron_paid_target(label: str, base: str = "", model: str = "") -> bool:
+    low_label = (label or "").strip().lower()
+    base_low = (base or "").strip().lower()
+    prov = smart_router.provider_from_label(label or "")
+    if prov == "infron_paid" or low_label.startswith("infron_paid/"):
+        return True
+    if low_label.startswith(("infron/", "infron.ai/")) or "infron.ai" in base_low:
+        mid = (model or "").strip().lower()
+        if not mid:
+            mid = low_label.split("/", 1)[1] if "/" in low_label else low_label
+        return not (
+            mid.endswith(":free")
+            and mid not in ("free", "infron/free", "infron.ai/free", ":free")
+            and not mid.startswith((":free", "~"))
+            and mid.rsplit("/", 1)[-1] not in ("free", ":free")
+        )
+    return False
+
+
+def _is_openrouter_paid_target(label: str, base: str = "", model: str = "") -> bool:
+    if smart_router.provider_from_label(label or "") == "openrouter_paid":
+        return True
+    base_low = (base or "").strip().lower()
+    if "openrouter.ai" in base_low:
+        mid = (model or "").strip().lower()
+        if not mid:
+            low_label = (label or "").strip().lower()
+            mid = low_label.split("/", 1)[1] if low_label.startswith("openrouter/") else low_label
+        return not (mid.endswith(":free") or mid in ("free", "openrouter/free"))
+    return False
 
 
 def _is_opencode_model_allowed(model_spec: str, cfg: dict | None = None) -> bool:
@@ -901,6 +972,8 @@ def _is_opencode_model_allowed(model_spec: str, cfg: dict | None = None) -> bool
         return False
     prov, model_id = spec.split("/", 1)
     if not prov.strip() or not model_id.strip():
+        return False
+    if _is_infron_paid_target(spec, model=model_id):
         return False
     return _is_zero_cost_allowed(prov, model_id, cfg=cfg)
 
@@ -964,6 +1037,8 @@ def _run_opencode_once(
 ) -> str:
     import subprocess
 
+    if _is_infron_paid_target(model):
+        raise RuntimeError(f"Sécurité budget: modèle bloqué en routage auto ({model}).")
     if not _is_opencode_model_allowed(model, cfg=cfg):
         raise RuntimeError(f"Sécurité budget: modèle bloqué en routage auto ({model}).")
     cmd = [
@@ -1299,6 +1374,8 @@ def start_background_agent_job(args: dict) -> dict:
         "error": "",
         "model": "",
     }
+    if "allow_paid" in args and args.get("allow_paid") is not None:
+        job["allow_paid"] = bool(args.get("allow_paid"))
     _write_agent_job(job)
     log_path.touch(exist_ok=True)
     os.chmod(log_path, 0o600)
@@ -1361,14 +1438,17 @@ def run_agent_job(job_id: str) -> int:
         job["started_at"] = job.get("started_at") or time.time()
         _write_agent_job(job)
     try:
+        forwarded_args = {
+            "workspace_dir": job.get("workspace_dir"),
+            "task": job.get("task"),
+            "timeout_seconds": job.get("timeout_seconds") or CLI_AGENT_DEFAULT_TIMEOUT_S,
+            "background": False,
+        }
+        if "allow_paid" in job and job.get("allow_paid") is not None:
+            forwarded_args["allow_paid"] = bool(job["allow_paid"])
         result = handle_tool_call(
             "free_agent_task",
-            {
-                "workspace_dir": job.get("workspace_dir"),
-                "task": job.get("task"),
-                "timeout_seconds": job.get("timeout_seconds") or CLI_AGENT_DEFAULT_TIMEOUT_S,
-                "background": False,
-            },
+            forwarded_args,
             mcp_transport=False,
         )
         text = "\n".join(
@@ -1487,6 +1567,8 @@ def call_opencode(
     task_id: str | None = None,
     attempts_out: list[dict] | None = None,
     redactions_out: list[int] | None = None,
+    allow_paid: bool = False,
+    last_resort_paid_only: bool = False,
 ) -> tuple[str, str]:
     import shutil
 
@@ -1511,13 +1593,22 @@ def call_opencode(
 
     primary_models = [
         m.strip() for m in (cfg.get("OPENCODE_PRIMARY_MODELS") or "").split(",")
-        if m.strip() and _is_opencode_model_allowed(m.strip(), cfg=cfg)
+        if m.strip()
+        and not _is_infron_paid_target(m.strip())
+        and _is_opencode_model_allowed(m.strip(), cfg=cfg)
     ]
-    if not primary_models and cfg.get("OPENCODE_MODEL") and _is_opencode_model_allowed(cfg["OPENCODE_MODEL"], cfg=cfg):
+    if (
+        not primary_models
+        and cfg.get("OPENCODE_MODEL")
+        and not _is_infron_paid_target(cfg["OPENCODE_MODEL"])
+        and _is_opencode_model_allowed(cfg["OPENCODE_MODEL"], cfg=cfg)
+    ):
         primary_models = [cfg["OPENCODE_MODEL"]]
     fallback_models = [
         m.strip() for m in (cfg.get("OPENCODE_FALLBACK_MODELS") or "").split(",")
-        if m.strip() and _is_opencode_model_allowed(m.strip(), cfg=cfg)
+        if m.strip()
+        and not _is_infron_paid_target(m.strip())
+        and _is_opencode_model_allowed(m.strip(), cfg=cfg)
     ]
     if exclude_models:
         excl = {str(x).strip() for x in exclude_models if str(x).strip()}
@@ -1526,8 +1617,27 @@ def call_opencode(
         if fp or ff:
             primary_models, fallback_models = fp, ff
 
+    if last_resort_paid_only:
+        primary_models = [
+            m for m in primary_models
+            if smart_router.provider_from_label(m) == "openrouter_paid"
+        ]
+        fallback_models = [
+            m for m in fallback_models
+            if smart_router.provider_from_label(m) == "openrouter_paid"
+        ]
+    elif not allow_paid:
+        primary_models = [
+            m for m in primary_models
+            if smart_router.provider_from_label(m) != "openrouter_paid"
+        ]
+        fallback_models = [
+            m for m in fallback_models
+            if smart_router.provider_from_label(m) != "openrouter_paid"
+        ]
+
     smart = str(cfg.get("DEEPSEEK_SMART_ROUTING", "1")).strip().lower() not in ("0", "false", "no", "off")
-    if smart and primary_models:
+    if last_resort_paid_only or (smart and primary_models):
         plan, _claimed = smart_router.plan_and_claim_first(primary_models, fallback_models, cfg)
     else:
         seen: set[str] = set()
@@ -1536,6 +1646,9 @@ def call_opencode(
             if m and m not in seen:
                 seen.add(m)
                 plan.append((m, False, True))
+
+    if last_resort_paid_only:
+        plan = plan[:1]
 
     cfg_min_remaining = max(8, int(cfg.get("DEEPSEEK_MIN_REMAINING_TIMEOUT", "18") or "18"))
     if timeout_override is not None:
@@ -1737,6 +1850,8 @@ def _resolve_spec_list(raw_specs: str, cfg: dict, providers: dict) -> list[tuple
             continue
         # Otherwise treat as another model on the primary base URL
         primary_base = cfg["DEEPSEEK_API_BASE"].rstrip("/")
+        if not _is_zero_cost_allowed(primary_base, spec, cfg=cfg, allow_burn_for_pool_load=True):
+            continue
         if not _ds_autoconfig()._is_local_url(primary_base) and _is_placeholder_key(cfg.get("DEEPSEEK_API_KEY", "")):
             continue
         resolved.append((primary_base, cfg["DEEPSEEK_API_KEY"], spec, spec))
@@ -1792,11 +1907,38 @@ def _resolve_http_pools(
     fallbacks: list[tuple[str, str, str, str]] = []
     seen: set[tuple[str, str]] = set()
 
+    def _normalize_pool_item(item: tuple[str, str, str, str]) -> tuple[str, str, str, str]:
+        base, key, model_id, label = item
+        base_low = (base or "").strip().lower()
+        lbl_low = (label or "").strip().lower()
+        if "openrouter.ai" in base_low and not lbl_low.startswith("openrouter/"):
+            label = f"openrouter/{label}"
+        elif any(h in base_low for h in ZERO_COST_FREE_ONLY_HOSTS) and not lbl_low.startswith(("infron/", "infron.ai/")):
+            label = f"infron/{label}"
+        return (base, key, model_id, label)
+
     def _add(dest: list[tuple[str, str, str, str]], item: tuple[str, str, str, str]) -> None:
+        item = _normalize_pool_item(item)
         dedup_key = (item[0], item[2])
         if dedup_key not in seen:
             seen.add(dedup_key)
             dest.append(item)
+
+    def _finalize_pools(
+        p_list: list[tuple[str, str, str, str]],
+        f_list: list[tuple[str, str, str, str]],
+    ) -> tuple[list[tuple[str, str, str, str]], list[tuple[str, str, str, str]]]:
+        p_clean = [i for i in p_list if not _is_infron_paid_target(i[3], i[0], i[2])]
+        f_clean = [i for i in f_list if not _is_infron_paid_target(i[3], i[0], i[2])]
+        paid_or = [i for i in p_clean if _is_openrouter_paid_target(i[3], i[0], i[2])]
+        if paid_or:
+            p_clean = [i for i in p_clean if i not in paid_or]
+            existing_fb = {(i[0], i[2]) for i in f_clean}
+            for item in paid_or:
+                if (item[0], item[2]) not in existing_fb:
+                    f_clean.append(item)
+                    existing_fb.add((item[0], item[2]))
+        return p_clean, f_clean
 
     raw_primary = (cfg.get(primary_key) or "").strip() if primary_key else ""
     if raw_primary:
@@ -1809,7 +1951,7 @@ def _resolve_http_pools(
         for item in _resolve_spec_list(raw_chain, cfg, providers):
             _add(dest, item)
         if primaries or fallbacks:
-            return primaries, fallbacks
+            return _finalize_pools(primaries, fallbacks)
 
     # Default primary + DEEPSEEK_FALLBACKS when no task-specific chain is set
     primary_base = cfg["DEEPSEEK_API_BASE"].rstrip("/")
@@ -1839,7 +1981,7 @@ def _resolve_http_pools(
             if not _ds_autoconfig()._is_local_url(b) and _is_placeholder_key(k):
                 continue
             _add(primaries, (b, k, m, lbl))
-    return primaries, fallbacks
+    return _finalize_pools(primaries, fallbacks)
 
 
 _DEGEN_NUM_RE = re.compile(r"\d+")
@@ -2767,6 +2909,7 @@ def call_openai_http(
     per_attempt_timeout_override: int | None = None,
     reasoning_effort: str | None = None,
     allow_paid: bool = True,
+    last_resort_paid_only: bool = False,
     exclude_models: set[str] | None = None,
     task_id: str | None = None,
     attempts_out: list[dict] | None = None,
@@ -2801,9 +2944,20 @@ def call_openai_http(
     )
     deadline = time.monotonic() + total_timeout
     primaries, fallbacks = _resolve_http_pools(cfg, chain_key=chain_key, primary_key=primary_key)
-    if not allow_paid:
-        primaries = [item for item in primaries if smart_router.provider_from_label(item[3]) != "openrouter_paid"]
-        fallbacks = [item for item in fallbacks if smart_router.provider_from_label(item[3]) != "openrouter_paid"]
+    primaries = [item for item in primaries if not _is_infron_paid_target(item[3], item[0], item[2])]
+    fallbacks = [item for item in fallbacks if not _is_infron_paid_target(item[3], item[0], item[2])]
+    if last_resort_paid_only:
+        primaries = [
+            item for item in primaries
+            if _is_openrouter_paid_target(item[3], item[0], item[2])
+        ]
+        fallbacks = [
+            item for item in fallbacks
+            if _is_openrouter_paid_target(item[3], item[0], item[2])
+        ]
+    elif not allow_paid:
+        primaries = [item for item in primaries if not _is_openrouter_paid_target(item[3], item[0], item[2])]
+        fallbacks = [item for item in fallbacks if not _is_openrouter_paid_target(item[3], item[0], item[2])]
     if exclude_models:
         excl = {str(x).strip() for x in exclude_models if str(x).strip()}
         fp = [item for item in primaries if item[3] not in excl]
@@ -2874,6 +3028,7 @@ def call_openai_http(
             "primary_key": primary_key,
             "reasoning_effort": reasoning_effort,
             "allow_paid": bool(allow_paid),
+            "last_resort_paid_only": bool(last_resort_paid_only),
             "exclude": sorted(exclude_models or ()),
             "targets": [(item[3], item[0], item[2]) for item in primaries + fallbacks],
         }
@@ -2934,7 +3089,7 @@ def call_openai_http(
             inflight_ev.set()
 
     smart = str(cfg.get("DEEPSEEK_SMART_ROUTING", "1")).strip().lower() not in ("0", "false", "no", "off")
-    use_smart = smart and bool(primary_key) and bool(cfg.get(primary_key))
+    use_smart = last_resort_paid_only or (smart and bool(primary_key) and bool(cfg.get(primary_key)))
     if use_smart:
         plan, claimed_first = smart_router.plan_and_claim_first(
             [item[3] for item in primaries],
@@ -2944,6 +3099,9 @@ def call_openai_http(
     else:
         plan = [(item[3], False, True) for item in primaries + fallbacks]
         claimed_first = None
+
+    if last_resort_paid_only:
+        plan = plan[:1]
 
     if len(plan) >= 2 and total_timeout > min_remaining + 10:
         per_attempt_timeout = min(
@@ -3217,6 +3375,35 @@ def call_openai_http(
     raise RuntimeError("Tous les modèles configurés ont échoué: " + " | ".join(errors))
 
 
+def _call_opencode_compat(messages: list, cfg: dict, **oc_kwargs) -> tuple[str, str]:
+    kwargs = dict(oc_kwargs)
+    for _ in range(6):
+        try:
+            return call_opencode(messages, cfg, **kwargs)
+        except TypeError as exc:
+            msg = str(exc)
+            drop = [
+                k for k in (
+                    "task_id",
+                    "attempts_out",
+                    "redactions_out",
+                    "last_resort_paid_only",
+                    "allow_paid",
+                    "exclude_models",
+                )
+                if k in kwargs and k in msg
+            ]
+            if not drop:
+                m = re.search(r"unexpected keyword argument ['\"]([^'\"]+)['\"]", msg)
+                if m and m.group(1) in kwargs:
+                    drop = [m.group(1)]
+            if not drop:
+                raise
+            for k in drop:
+                kwargs.pop(k, None)
+    return call_opencode(messages, cfg, **kwargs)
+
+
 def call_llm(
     messages: list,
     max_tokens: int = 4096,
@@ -3226,6 +3413,7 @@ def call_llm(
     per_attempt_timeout_override: int | None = None,
     reasoning_effort: str | None = None,
     allow_paid: bool = True,
+    last_resort_paid_only: bool = False,
     exclude_models: set[str] | None = None,
     cfg: dict | None = None,
     task_id: str | None = None,
@@ -3236,7 +3424,9 @@ def call_llm(
     if cfg is None:
         cfg = load_config()
     if cfg["DEEPSEEK_BACKEND"].lower() == "opencode":
-        oc_kwargs: dict = {}
+        oc_kwargs: dict = {"allow_paid": allow_paid}
+        if last_resort_paid_only:
+            oc_kwargs["last_resort_paid_only"] = True
         if exclude_models:
             oc_kwargs["exclude_models"] = exclude_models
         if task_id is not None:
@@ -3245,15 +3435,7 @@ def call_llm(
             oc_kwargs["attempts_out"] = attempts_out
         if redactions_out is not None:
             oc_kwargs["redactions_out"] = redactions_out
-        try:
-            return call_opencode(messages, cfg, **oc_kwargs)
-        except TypeError as exc:
-            if any(k in str(exc) for k in ("task_id", "attempts_out", "redactions_out")):
-                oc_kwargs.pop("task_id", None)
-                oc_kwargs.pop("attempts_out", None)
-                oc_kwargs.pop("redactions_out", None)
-                return call_opencode(messages, cfg, **oc_kwargs)
-            raise
+        return _call_opencode_compat(messages, cfg, **oc_kwargs)
     http_kwargs: dict = {
         "chain_key": chain_key,
         "primary_key": primary_key,
@@ -3263,6 +3445,8 @@ def call_llm(
         "allow_paid": allow_paid,
         "exclude_models": exclude_models,
     }
+    if last_resort_paid_only:
+        http_kwargs["last_resort_paid_only"] = True
     if task_id is not None:
         http_kwargs["task_id"] = task_id
     if attempts_out is not None:
@@ -3540,6 +3724,7 @@ TOOLS = [
                         "test suites, or refactors expected to take >2 minutes."
                     ),
                 },
+                "allow_paid": {"type": "boolean", "description": "Allow fallback to paid OpenRouter models (default false)."},
             },
             "required": ["workspace_dir", "task"],
         },
@@ -3607,6 +3792,173 @@ def _validate_draft_output_path(out_path: Path) -> None:
         )
 
 
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        chain.append(cur)
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return chain
+
+
+def _last_resort_paid_within_budget(cfg: dict) -> bool:
+    min_floor = float(getattr(quota_tracker, "OPENROUTER_PAID_MIN_REMAINING_USD", 0.25))
+    try:
+        q_snap = quota_tracker.read_quota_snapshot(cfg)
+        if isinstance(q_snap, dict):
+            orr = q_snap.get("openrouter")
+            if isinstance(orr, dict):
+                if bool(orr.get("paid_blocked")):
+                    return False
+                rem = orr.get("limit_remaining")
+                if rem is not None:
+                    try:
+                        if float(rem) <= min_floor:
+                            return False
+                    except (TypeError, ValueError):
+                        pass
+            cps = q_snap.get("credit_pools")
+            if isinstance(cps, dict):
+                for key in ("openrouter_paid", "openrouter"):
+                    cp = cps.get(key)
+                    if isinstance(cp, dict) and cp.get("balance_usd") is not None:
+                        try:
+                            if float(cp["balance_usd"]) <= min_floor:
+                                return False
+                        except (TypeError, ValueError):
+                            pass
+        pacing = quota_tracker.get_provider_pacing(
+            q_snap, "openrouter_paid", "openrouter_paid", cfg=cfg
+        )
+        if pacing.get("hard_block"):
+            return False
+    except Exception:
+        pass
+    try:
+        state_path = smart_router.STATE_PATH
+        if state_path.is_file():
+            now = time.time()
+            lock_path = smart_router.LOCK_PATH
+            with smart_router._read_state_locked(
+                state_path=state_path, lock_path=lock_path, now=now
+            ) as (state, ts):
+                caps = smart_router._hard_rpd_caps(
+                    cfg, quota_path=smart_router._quota_path_for(state_path)
+                )
+                cap = caps.get("openrouter_paid")
+                if cap is None:
+                    cap = common.DEFAULT_PROVIDER_HARD_RPD_CAPS.get("openrouter_paid", 25)
+                if cap > 0 and smart_router._provider_daily_count(
+                    state, "openrouter_paid", smart_router._today_str(ts)
+                ) >= cap:
+                    return False
+    except Exception:
+        pass
+    return True
+
+
+def _exception_is_upstream_provider_failure(exc: BaseException, attempts_out: list[dict]) -> bool:
+    for err in _exception_chain(exc):
+        if isinstance(err, (ValueError, FileNotFoundError, IsADirectoryError, NotADirectoryError, PermissionError)):
+            return False
+        if getattr(err, "status_code", None) == 400:
+            return False
+    text = str(exc)
+    if re.search(r"\bHTTP\s*400\b", text, re.IGNORECASE):
+        return False
+    if "Critic requested changes" in text:
+        return False
+    for attempt in attempts_out or []:
+        if not isinstance(attempt, dict):
+            continue
+        status = str(attempt.get("status") or "").strip().lower()
+        if status in ("ok", "accepted", "changes_requested", "cache_hit"):
+            return False
+        if attempt.get("verdict") == "CHANGES_REQUESTED":
+            return False
+        err_text = str(attempt.get("error") or "")
+        if re.search(r"\bHTTP\s*400\b", err_text, re.IGNORECASE):
+            return False
+    return True
+
+
+def _resolve_allow_paid(args: dict, cfg: dict, env_key: str) -> tuple[bool, bool]:
+    if "allow_paid" in args and args.get("allow_paid") is not None:
+        if not bool(args.get("allow_paid")):
+            return False, True
+        return True, False
+    return _truthy_flag(cfg.get(env_key, cfg.get("DEEPSEEK_ALLOW_PAID", "0"))), False
+
+
+def _should_attempt_last_resort_paid(
+    args: dict,
+    cfg: dict,
+    initial_allow_paid: bool,
+    exc: BaseException,
+    attempts_out: list[dict],
+) -> bool:
+    try:
+        if "allow_paid" in args and args.get("allow_paid") is not None and not bool(args.get("allow_paid")):
+            return False
+        if initial_allow_paid:
+            return False
+        raw_allow = cfg.get("DEEPSEEK_ALLOW_PAID")
+        if raw_allow is None:
+            raw_allow = os.environ.get("DEEPSEEK_ALLOW_PAID", "1")
+        if str(raw_allow).strip().lower() == "0":
+            return False
+        raw_last_resort = cfg.get("DEEPSEEK_OPENROUTER_LAST_RESORT")
+        if raw_last_resort is None:
+            raw_last_resort = os.environ.get("DEEPSEEK_OPENROUTER_LAST_RESORT", "1")
+        if str(raw_last_resort).strip().lower() in ("0", "false", "no", "off", ""):
+            return False
+        if not _last_resort_paid_within_budget(cfg):
+            return False
+        if not _exception_is_upstream_provider_failure(exc, attempts_out):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _mark_last_resort_paid_success(attempts_out: list[dict], model_used: str) -> None:
+    if (
+        not attempts_out
+        or str(attempts_out[-1].get("status") or "").strip().lower() not in ("ok", "accepted")
+    ):
+        attempts_out.append(
+            task_ledger.make_attempt(len(attempts_out) + 1, model_used, "ok")
+        )
+    attempts_out[-1]["last_resort_paid"] = True
+
+
+def _attempt_last_resort_paid(
+    args: dict,
+    cfg: dict,
+    initial_allow_paid: bool,
+    exc: BaseException,
+    attempts_out: list[dict],
+    invoke,
+) -> tuple[str, str] | None:
+    if not _should_attempt_last_resort_paid(
+        args, cfg, initial_allow_paid, exc, attempts_out
+    ):
+        return None
+    try:
+        res = invoke()
+    except Exception:
+        return None
+    if isinstance(res, tuple):
+        reply = res[0] if len(res) > 0 else ""
+        model_used = res[1] if len(res) > 1 else ""
+    else:
+        reply, model_used = res, ""
+    _mark_last_resort_paid_success(attempts_out, str(model_used or ""))
+    return reply, model_used
+
+
 def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> dict:
     try:
         if not isinstance(args, dict):
@@ -3667,10 +4019,7 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 ask_chain_key = "DEEPSEEK_ASK_MODELS"
                 ask_max_tokens = max(2048, int(args.get("max_tokens") or 4096))
             ask_effort = None if effort_raw in ("", "off") else effort_raw
-            allow_paid_ask = bool(args.get("allow_paid", False)) or (
-                str(cfg.get("DEEPSEEK_ALLOW_PAID_ASK", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
-                in ("1", "true", "yes", "on")
-            )
+            allow_paid_ask, _explicit_no_paid_ask = _resolve_allow_paid(args, cfg, "DEEPSEEK_ALLOW_PAID_ASK")
             call_kwargs: dict = {
                 "max_tokens": ask_max_tokens,
                 "chain_key": ask_chain_key,
@@ -3686,18 +4035,39 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
             exclude_raw = str(args.get("exclude_model") or "").strip()
             if exclude_raw:
                 call_kwargs["exclude_models"] = {exclude_raw}
+            last_resort_used = False
             try:
                 reply, model_used = call_llm(messages, cfg=cfg, **call_kwargs)
             except Exception as exc:
-                _record_ledger_safe(
-                    task_id,
-                    "critic" if mode == "critic" else "ask",
+                esc = _attempt_last_resort_paid(
+                    args,
+                    cfg,
+                    allow_paid_ask,
+                    exc,
                     attempts_out,
-                    "failed",
-                    redactions=sum(redactions_out),
-                    note=str(exc)[:200],
+                    lambda: call_llm(
+                        messages,
+                        cfg=cfg,
+                        **{
+                            **call_kwargs,
+                            "allow_paid": True,
+                            "last_resort_paid_only": True,
+                            "cacheable": False,
+                        },
+                    ),
                 )
-                raise
+                if esc is None:
+                    _record_ledger_safe(
+                        task_id,
+                        "critic" if mode == "critic" else "ask",
+                        attempts_out,
+                        "failed",
+                        redactions=sum(redactions_out),
+                        note=str(exc)[:200],
+                    )
+                    raise
+                reply, model_used = esc
+                last_resort_used = True
             if mode == "critic":
                 verdict = _parse_critic_verdict(reply)
                 if verdict is None:
@@ -3735,15 +4105,20 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                     attempts_out[-1]["verdict"] = verdict
                     if verdict == "CHANGES_REQUESTED":
                         attempts_out[-1]["status"] = "changes_requested"
+                critic_ledger_kwargs: dict = {
+                    "final_model": model_used,
+                    "verdict": verdict,
+                    "reviewed_task_id": reviewed_task_id,
+                    "redactions": sum(redactions_out),
+                }
+                if last_resort_used:
+                    critic_ledger_kwargs["note"] = "last_resort_paid=True"
                 _record_ledger_safe(
                     task_id,
                     "critic",
                     attempts_out,
                     decision["outcome"],
-                    final_model=model_used,
-                    verdict=verdict,
-                    reviewed_task_id=reviewed_task_id,
-                    redactions=sum(redactions_out),
+                    **critic_ledger_kwargs,
                 )
                 return {
                     "content": [
@@ -3760,13 +4135,18 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 }
             if not attempts_out:
                 attempts_out.append(task_ledger.make_attempt(1, model_used, "ok"))
+            ask_ledger_kwargs: dict = {
+                "final_model": model_used,
+                "redactions": sum(redactions_out),
+            }
+            if last_resort_used:
+                ask_ledger_kwargs["note"] = "last_resort_paid=True"
             _record_ledger_safe(
                 task_id,
                 "ask",
                 attempts_out,
                 "accepted",
-                final_model=model_used,
-                redactions=sum(redactions_out),
+                **ask_ledger_kwargs,
             )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
@@ -3799,46 +4179,68 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
             analyze_max_tokens = max(4096, int(args.get("max_tokens") or 6144))
             analyze_effort_raw = (cfg.get("DEEPSEEK_ANALYZE_REASONING_EFFORT", "low") or "low").strip().lower()
             analyze_effort = None if analyze_effort_raw in ("", "off") else analyze_effort_raw
-            allow_paid_analyze = bool(args.get("allow_paid", False)) or (
-                str(cfg.get("DEEPSEEK_ALLOW_PAID_ANALYZE", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
-                in ("1", "true", "yes", "on")
-            )
+            allow_paid_analyze, _explicit_no_paid_analyze = _resolve_allow_paid(args, cfg, "DEEPSEEK_ALLOW_PAID_ANALYZE")
             analyze_role = "analyze_mega" if use_mega else "analyze"
+            analyze_call_kwargs: dict = {
+                "max_tokens": analyze_max_tokens,
+                "chain_key": "DEEPSEEK_ANALYZE_MEGA_MODELS" if use_mega else "DEEPSEEK_ANALYZE_MODELS",
+                "primary_key": "DEEPSEEK_ANALYZE_MEGA_PRIMARY" if use_mega else "DEEPSEEK_ANALYZE_PRIMARY",
+                "allow_reasoning_fallback": False,
+                "per_attempt_timeout_override": 90 if use_mega else None,
+                "reasoning_effort": analyze_effort,
+                "allow_paid": allow_paid_analyze,
+                "cfg": cfg,
+                "task_id": task_id,
+                "attempts_out": attempts_out,
+                "redactions_out": redactions_out,
+                "cacheable": not _truthy_flag(args.get("no_cache")),
+            }
+            last_resort_used = False
             try:
-                reply, model_used = call_llm(
-                    messages,
-                    max_tokens=analyze_max_tokens,
-                    chain_key="DEEPSEEK_ANALYZE_MEGA_MODELS" if use_mega else "DEEPSEEK_ANALYZE_MODELS",
-                    primary_key="DEEPSEEK_ANALYZE_MEGA_PRIMARY" if use_mega else "DEEPSEEK_ANALYZE_PRIMARY",
-                    allow_reasoning_fallback=False,
-                    per_attempt_timeout_override=90 if use_mega else None,
-                    reasoning_effort=analyze_effort,
-                    allow_paid=allow_paid_analyze,
-                    cfg=cfg,
-                    task_id=task_id,
-                    attempts_out=attempts_out,
-                    redactions_out=redactions_out,
-                    cacheable=not _truthy_flag(args.get("no_cache")),
-                )
+                reply, model_used = call_llm(messages, **analyze_call_kwargs)
             except Exception as exc:
-                _record_ledger_safe(
-                    task_id,
-                    analyze_role,
+                esc = _attempt_last_resort_paid(
+                    args,
+                    cfg,
+                    allow_paid_analyze,
+                    exc,
                     attempts_out,
-                    "failed",
-                    redactions=sum(redactions_out),
-                    note=str(exc)[:200],
+                    lambda: call_llm(
+                        messages,
+                        **{
+                            **analyze_call_kwargs,
+                            "allow_paid": True,
+                            "last_resort_paid_only": True,
+                            "cacheable": False,
+                        },
+                    ),
                 )
-                raise
+                if esc is None:
+                    _record_ledger_safe(
+                        task_id,
+                        analyze_role,
+                        attempts_out,
+                        "failed",
+                        redactions=sum(redactions_out),
+                        note=str(exc)[:200],
+                    )
+                    raise
+                reply, model_used = esc
+                last_resort_used = True
             if not attempts_out:
                 attempts_out.append(task_ledger.make_attempt(1, model_used, "ok"))
+            analyze_ledger_kwargs: dict = {
+                "final_model": model_used,
+                "redactions": sum(redactions_out),
+            }
+            if last_resort_used:
+                analyze_ledger_kwargs["note"] = "last_resort_paid=True"
             _record_ledger_safe(
                 task_id,
                 analyze_role,
                 attempts_out,
                 "accepted",
-                final_model=model_used,
-                redactions=sum(redactions_out),
+                **analyze_ledger_kwargs,
             )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 
@@ -3872,10 +4274,7 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
             draft_max_tokens = max(4096, int(args.get("max_tokens") or 8192))
             draft_effort_raw = (cfg.get("DEEPSEEK_DRAFT_REASONING_EFFORT", "low") or "low").strip().lower()
             draft_effort = None if draft_effort_raw in ("", "off") else draft_effort_raw
-            allow_paid_draft = bool(args.get("allow_paid", False)) or (
-                str(cfg.get("DEEPSEEK_ALLOW_PAID_DRAFT", cfg.get("DEEPSEEK_ALLOW_PAID", "0"))).strip().lower()
-                in ("1", "true", "yes", "on")
-            )
+            allow_paid_draft, _explicit_no_paid_draft = _resolve_allow_paid(args, cfg, "DEEPSEEK_ALLOW_PAID_DRAFT")
             draft_call_kwargs = {
                 "max_tokens": draft_max_tokens,
                 "chain_key": "DEEPSEEK_ANALYZE_MEGA_MODELS" if use_mega_draft else "DEEPSEEK_DRAFT_MODELS",
@@ -3890,8 +4289,26 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
             }
             if use_mega_draft:
                 draft_call_kwargs["per_attempt_timeout_override"] = 90
+            last_resort_used = False
             try:
-                raw_content, model_used = call_llm(messages, **draft_call_kwargs)
+                try:
+                    raw_content, model_used = call_llm(messages, **draft_call_kwargs)
+                except Exception as exc:
+                    esc = _attempt_last_resort_paid(
+                        args,
+                        cfg,
+                        allow_paid_draft,
+                        exc,
+                        attempts_out,
+                        lambda: call_llm(
+                            messages,
+                            **{**draft_call_kwargs, "allow_paid": True, "last_resort_paid_only": True},
+                        ),
+                    )
+                    if esc is None:
+                        raise
+                    raw_content, model_used = esc
+                    last_resort_used = True
                 clean_content = sanitize_model_output(strip_outer_code_fence(sanitize_model_output(raw_content)))
                 if not clean_content or _is_corrupted_tool_xml_output(clean_content):
                     raise RuntimeError(
@@ -3995,14 +4412,19 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 raise
             if not attempts_out:
                 attempts_out.append(task_ledger.make_attempt(1, model_used, "ok", verdict=draft_verdict))
+            draft_ledger_kwargs: dict = {
+                "final_model": model_used,
+                "verdict": draft_verdict,
+                "redactions": sum(redactions_out),
+            }
+            if last_resort_used:
+                draft_ledger_kwargs["note"] = "last_resort_paid=True"
             _record_ledger_safe(
                 task_id,
                 "draft",
                 attempts_out,
                 "accepted",
-                final_model=model_used,
-                verdict=draft_verdict,
-                redactions=sum(redactions_out),
+                **draft_ledger_kwargs,
             )
             line_count = clean_content.count("\n") + 1
             return {
@@ -4052,9 +4474,28 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                 {"role": "system", "content": guardrails},
                 {"role": "user", "content": str(args["task"])},
             ]
+            allow_paid_agent, _explicit_no_paid_agent = _resolve_allow_paid(args, cfg, "DEEPSEEK_ALLOW_PAID_AGENT")
+            last_resort_used = False
             try:
-                try:
-                    reply, model_used = call_opencode(
+                reply, model_used = _call_opencode_compat(
+                    messages,
+                    cfg,
+                    cwd=str(ws),
+                    auto_approve=True,
+                    timeout_override=timeout_s,
+                    task_id=task_id,
+                    attempts_out=attempts_out,
+                    redactions_out=redactions_out,
+                    allow_paid=allow_paid_agent,
+                )
+            except Exception as exc:
+                esc = _attempt_last_resort_paid(
+                    args,
+                    cfg,
+                    allow_paid_agent,
+                    exc,
+                    attempts_out,
+                    lambda: _call_opencode_compat(
                         messages,
                         cfg,
                         cwd=str(ws),
@@ -4063,37 +4504,36 @@ def handle_tool_call(name: str, args: dict, *, mcp_transport: bool = False) -> d
                         task_id=task_id,
                         attempts_out=attempts_out,
                         redactions_out=redactions_out,
-                    )
-                except TypeError as exc:
-                    if any(k in str(exc) for k in ("task_id", "attempts_out", "redactions_out")):
-                        reply, model_used = call_opencode(
-                            messages,
-                            cfg,
-                            cwd=str(ws),
-                            auto_approve=True,
-                            timeout_override=timeout_s,
-                        )
-                    else:
-                        raise
-            except Exception as exc:
-                _record_ledger_safe(
-                    task_id,
-                    "agent",
-                    attempts_out,
-                    "failed",
-                    redactions=sum(redactions_out),
-                    note=str(exc)[:200],
+                        allow_paid=True,
+                        last_resort_paid_only=True,
+                    ),
                 )
-                raise
+                if esc is None:
+                    _record_ledger_safe(
+                        task_id,
+                        "agent",
+                        attempts_out,
+                        "failed",
+                        redactions=sum(redactions_out),
+                        note=str(exc)[:200],
+                    )
+                    raise
+                reply, model_used = esc
+                last_resort_used = True
             if not attempts_out:
                 attempts_out.append(task_ledger.make_attempt(1, model_used, "ok"))
+            agent_ledger_kwargs: dict = {
+                "final_model": model_used,
+                "redactions": sum(redactions_out),
+            }
+            if last_resort_used:
+                agent_ledger_kwargs["note"] = "last_resort_paid=True"
             _record_ledger_safe(
                 task_id,
                 "agent",
                 attempts_out,
                 "accepted",
-                final_model=model_used,
-                redactions=sum(redactions_out),
+                **agent_ledger_kwargs,
             )
             return {"content": [{"type": "text", "text": f"{reply}\n\n[free-router: {model_used}]"}], "isError": False}
 

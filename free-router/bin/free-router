@@ -136,8 +136,8 @@ def cmd_analyze(ns: argparse.Namespace) -> None:
     instruction = resolve_text(direct_instr, ns.instruction_file, "instruction")
     paths = [resolve_path(p) for p in raw_paths]
     args = {"paths": paths, "instruction": instruction, "max_tokens": ns.max_tokens}
-    if getattr(ns, "allow_paid", False):
-        args["allow_paid"] = True
+    if getattr(ns, "allow_paid", None) is not None:
+        args["allow_paid"] = bool(ns.allow_paid)
     dispatch("free_analyze_files", args)
 
 
@@ -158,8 +158,8 @@ def cmd_draft(ns: argparse.Namespace) -> None:
     }
     if context_paths:
         args["context_paths"] = context_paths
-    if getattr(ns, "allow_paid", False):
-        args["allow_paid"] = True
+    if getattr(ns, "allow_paid", None) is not None:
+        args["allow_paid"] = bool(ns.allow_paid)
     dispatch("free_write_draft", args)
 
 
@@ -173,6 +173,8 @@ def cmd_agent(ns: argparse.Namespace) -> None:
     }
     if getattr(ns, "background", False):
         args["background"] = True
+    if getattr(ns, "allow_paid", None) is not None:
+        args["allow_paid"] = bool(ns.allow_paid)
     dispatch("free_agent_task", args)
 
 
@@ -235,8 +237,8 @@ def cmd_ask(ns: argparse.Namespace) -> None:
     args = {"prompt": prompt, "max_tokens": ns.max_tokens}
     if ns.system:
         args["system"] = ns.system
-    if getattr(ns, "allow_paid", False):
-        args["allow_paid"] = True
+    if getattr(ns, "allow_paid", None) is not None:
+        args["allow_paid"] = bool(ns.allow_paid)
     dispatch("free_ask", args)
 
 
@@ -298,8 +300,8 @@ def cmd_review(ns: argparse.Namespace) -> None:
     exclude_model = getattr(ns, "exclude_model", None)
     if exclude_model:
         args["exclude_model"] = exclude_model
-    if getattr(ns, "allow_paid", False):
-        args["allow_paid"] = True
+    if getattr(ns, "allow_paid", None) is not None:
+        args["allow_paid"] = bool(ns.allow_paid)
     review_task_id = getattr(ns, "task_id", None)
     if review_task_id:
         args["reviewed_task_id"] = review_task_id
@@ -577,7 +579,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_analyze.add_argument("--instruction-file", help="Read instruction from file")
     p_analyze.add_argument("-p", "--paths", dest="flag_paths", action="extend", nargs="+", help="Alias for file paths to analyze")
     p_analyze.add_argument("--max-tokens", type=int, default=6144)
-    p_analyze.add_argument("--allow-paid", action="store_true", help="Allow fallback to paid OpenRouter models")
+    g_analyze_paid = p_analyze.add_mutually_exclusive_group()
+    g_analyze_paid.add_argument("--allow-paid", dest="allow_paid", action="store_const", const=True, default=None, help="Allow fallback to paid OpenRouter models")
+    g_analyze_paid.add_argument("--no-allow-paid", dest="allow_paid", action="store_const", const=False, help="Strictly forbid paid OpenRouter fallback even on total non-paid exhaustion")
     p_analyze.add_argument("paths", nargs="*", help="File paths to analyze (plus optional trailing instruction)")
     p_analyze.set_defaults(func=cmd_analyze)
 
@@ -587,7 +591,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_draft.add_argument("-i", "--instruction", help="Generation instruction (or '-' / stdin, or positional text)")
     p_draft.add_argument("--instruction-file", help="Read instruction from file")
     p_draft.add_argument("--max-tokens", type=int, default=8192)
-    p_draft.add_argument("--allow-paid", action="store_true", help="Allow fallback to paid OpenRouter models")
+    g_draft_paid = p_draft.add_mutually_exclusive_group()
+    g_draft_paid.add_argument("--allow-paid", dest="allow_paid", action="store_const", const=True, default=None, help="Allow fallback to paid OpenRouter models")
+    g_draft_paid.add_argument("--no-allow-paid", dest="allow_paid", action="store_const", const=False, help="Strictly forbid paid OpenRouter fallback even on total non-paid exhaustion")
     p_draft.add_argument("extra", nargs="*", help="Optional positional instruction and/or context file paths")
     p_draft.set_defaults(func=cmd_draft)
 
@@ -602,6 +608,9 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Start the agent job asynchronously and print job_id + log_path (poll with agent-status)",
     )
+    g_agent_paid = p_agent.add_mutually_exclusive_group()
+    g_agent_paid.add_argument("--allow-paid", dest="allow_paid", action="store_const", const=True, default=None, help="Allow fallback to paid OpenRouter models")
+    g_agent_paid.add_argument("--no-allow-paid", dest="allow_paid", action="store_const", const=False, help="Strictly forbid paid OpenRouter fallback even on total non-paid exhaustion")
     p_agent.set_defaults(func=cmd_agent)
 
     p_agent_status = sub.add_parser("agent-status", help="Poll a background free-router agent job")
@@ -611,7 +620,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_ask = sub.add_parser("ask", help="Long-form drafting, diff review, or independent second opinion")
     p_ask.add_argument("-s", "--system", help="Optional system prompt")
     p_ask.add_argument("--max-tokens", type=int, default=4096)
-    p_ask.add_argument("--allow-paid", action="store_true", help="Allow fallback to paid OpenRouter models")
+    g_ask_paid = p_ask.add_mutually_exclusive_group()
+    g_ask_paid.add_argument("--allow-paid", dest="allow_paid", action="store_const", const=True, default=None, help="Allow fallback to paid OpenRouter models")
+    g_ask_paid.add_argument("--no-allow-paid", dest="allow_paid", action="store_const", const=False, help="Strictly forbid paid OpenRouter fallback even on total non-paid exhaustion")
     p_ask.add_argument("--prompt-file", help="Read prompt from file")
     p_ask.add_argument("--diff", action="store_true", help="Attach current git diff (falls back to --cached, capped at 120K chars)")
     p_ask.add_argument("--staged", action="store_true", help="Attach staged git diff (--cached, capped at 120K chars)")
@@ -673,7 +684,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_review.add_argument("-i", "--instruction", help="Extra review instruction")
     p_review.add_argument("--exclude-model", help="Exclude a specific model from the review chain")
     p_review.add_argument("--max-tokens", type=int, default=4096)
-    p_review.add_argument("--allow-paid", action="store_true", help="Allow fallback to paid OpenRouter models")
+    g_review_paid = p_review.add_mutually_exclusive_group()
+    g_review_paid.add_argument("--allow-paid", dest="allow_paid", action="store_const", const=True, default=None, help="Allow fallback to paid OpenRouter models")
+    g_review_paid.add_argument("--no-allow-paid", dest="allow_paid", action="store_const", const=False, help="Strictly forbid paid OpenRouter fallback even on total non-paid exhaustion")
     p_review.add_argument("--task-id", help="Reviewed task id to correlate this critic review with in the task ledger")
     p_review.add_argument("--reviewed-model", help="Model label that produced the reviewed output (for critic verdict stats)")
     p_review.set_defaults(func=cmd_review)

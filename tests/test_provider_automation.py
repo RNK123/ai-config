@@ -1072,6 +1072,7 @@ class TestDynamicBudgetAwareGuardAndPaceAwareRouting(unittest.TestCase):
         scenarios = {
             "normal": (4.00, now - 10 * day, now + 20 * day),
             "conserve": (2.00, now - 10 * day, now + 20 * day),
+            "conserve_tight": (0.65, now - 10 * day, now + 20 * day),
             "burn": (1.50, now - 28 * day, now + 2 * day),
             "burn_heavy": (3.00, now - 29 * day, now + 1 * day),
             "hard_block": (0.10, now - 10 * day, now + 20 * day),
@@ -1118,11 +1119,19 @@ class TestDynamicBudgetAwareGuardAndPaceAwareRouting(unittest.TestCase):
                 )
             )
 
-            # conserve: $0 and ultra-cheap only (<= $0.002/turn)
+            # conserve ($2.00 over 20d -> $0.0925/d -> affordable_turn_usd ~$0.00617):
+            # value models stay affordable while expensive burn-tier models remain blocked
             self.assertTrue(allowed("conserve", "stealth/glyph-cluster")[0])
             self.assertTrue(allowed("conserve", "zai/glm-4.7-flashx")[0])
-            self.assertFalse(allowed("conserve", "deepseek/deepseek-v3.1")[0])
+            self.assertTrue(allowed("conserve", "deepseek/deepseek-v3.1")[0])
             self.assertFalse(allowed("conserve", "openai/gpt-5")[0])
+
+            # tight conserve ($0.65 over 20d -> $0.025/d < $0.03 -> $0.002/turn floor):
+            # only $0 and ultra-cheap (<= $0.002/turn) allowed
+            self.assertTrue(allowed("conserve_tight", "stealth/glyph-cluster")[0])
+            self.assertTrue(allowed("conserve_tight", "zai/glm-4.7-flashx")[0])
+            self.assertFalse(allowed("conserve_tight", "deepseek/deepseek-v3.1")[0])
+            self.assertFalse(allowed("conserve_tight", "openai/gpt-5")[0])
 
             # burn / burn_heavy: unlock burn tier, still reject $15/$75 Opus
             for mode in ("burn", "burn_heavy"):
@@ -1159,14 +1168,21 @@ class TestDynamicBudgetAwareGuardAndPaceAwareRouting(unittest.TestCase):
 
             conserve_plan, conserve_claimed = run_plan("conserve")
             labels = [p[0] for p in conserve_plan]
-            self.assertNotIn("vercel/deepseek/deepseek-v3.1", labels)
             self.assertNotIn("vercel/openai/gpt-5", labels)
-            # $0 providers lead ahead of demoted ultra-cheap credit-pool models
+            # $0 providers lead ahead of demoted affordable credit-pool models
             self.assertIn("requesty/google/gemma-4-31b-it", labels[:2])
             self.assertIn("vercel/stealth/glyph-cluster", labels[:2])
             self.assertGreater(labels.index("vercel/zai/glm-4.7-flashx"), labels.index("requesty/google/gemma-4-31b-it"))
             self.assertFalse(conserve_plan[labels.index("vercel/zai/glm-4.7-flashx")][1])
             self.assertNotEqual(conserve_claimed, "vercel/zai/glm-4.7-flashx")
+
+            sp.unlink(missing_ok=True)
+            tight_plan, tight_claimed = run_plan("conserve_tight")
+            tight_labels = [p[0] for p in tight_plan]
+            self.assertNotIn("vercel/deepseek/deepseek-v3.1", tight_labels)
+            self.assertNotIn("vercel/openai/gpt-5", tight_labels)
+            self.assertIn("vercel/zai/glm-4.7-flashx", tight_labels)
+            self.assertNotEqual(tight_claimed, "vercel/zai/glm-4.7-flashx")
 
             burn_plan, burn_claimed = run_plan("burn")
             burn_primaries = [p[0] for p in burn_plan if p[1]]

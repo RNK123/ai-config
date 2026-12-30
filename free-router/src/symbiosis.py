@@ -1418,6 +1418,7 @@ def regenerate_budget_models_skill(catalog, env_cfg=None, *, skill_path=BUDGET_M
             lines.append(f"- {mid}: {cost_str}, {turns_str}, ctx {ctx}, peak *2={bool(gm.get('has_peak_multiplier'))}, ZDR={bool(gm.get('zdr'))}{note}")
     lines.append("")
     lines.append("## Dynamic quota pacing")
+    lines.append("OpenCode Go Eco pacing uses sustainable remaining daily rate (>= 2.2%/d, widened 8% monthly / 10% weekly margins, and early-cycle spike guard) so Go Eco stays active smoothly until monthly reset.")
     lines.append(f"DEEPSEEK_OPENCODE_GO_RPM={env_cfg.get('DEEPSEEK_OPENCODE_GO_RPM','')}")
     lines.append(f"DEEPSEEK_OPENCODE_GO_PRIMARY_RPD={env_cfg.get('DEEPSEEK_OPENCODE_GO_PRIMARY_RPD','')}")
     lines.append(f"DEEPSEEK_INFRON_PRIMARY_RPD={env_cfg.get('DEEPSEEK_INFRON_PRIMARY_RPD','')}")
@@ -1429,10 +1430,10 @@ def regenerate_budget_models_skill(catalog, env_cfg=None, *, skill_path=BUDGET_M
     lines.append("Free `deepseek-v4.1-flash` only (1M ctx, vision, tools): 5M tokens/day (UTC), 2M tokens per 5h rolling window.")
     lines.append("")
     lines.append("## Infron AI")
-    lines.append("Free :free models, 1000 RPD shared.")
+    lines.append("Free :free models only ($0 guaranteed, 1000 RPD shared); paid/credit Infron models are strictly excluded across all routing and fallback chains.")
     lines.append("")
     lines.append("## OpenRouter")
-    lines.append("Free tier 1000 RPD; paid cap $5.")
+    lines.append("Free tier 1000 RPD; paid cap $5 (strictly last-resort fallback only on non-paid exhaustion, $0.25 floor, 25 RPD hard cap; meta/muse-glimmer-1.5 reserved for explicit on-demand 1M multimodal use).")
     text = "\n".join(lines) + "\n"
     # trim to <45 lines? just write
     try:

@@ -45,6 +45,7 @@ description: >-
 - kimi-k3.1-pro-fast: $20.0/mo, ~50 turns/5h, ctx 1048576, peak *2=False, ZDR=True
 
 ## Dynamic quota pacing
+OpenCode Go Eco pacing uses sustainable remaining daily rate (>= 2.2%/d, widened 8% monthly / 10% weekly margins, and early-cycle spike guard) so Go Eco stays active smoothly until monthly reset.
 DEEPSEEK_OPENCODE_GO_RPM=25
 DEEPSEEK_OPENCODE_GO_PRIMARY_RPD=250
 DEEPSEEK_INFRON_PRIMARY_RPD=700
@@ -56,7 +57,7 @@ DEEPSEEK_INFERAFT_DAILY_TOKENS=5000000
 Free `deepseek-v4.1-flash` only (1M ctx, vision, tools): 5M tokens/day (UTC), 2M tokens per 5h rolling window.
 
 ## Infron AI
-Free :free models, 1000 RPD shared.
+Free :free models only ($0 guaranteed, 1000 RPD shared); paid/credit Infron models are strictly excluded across all routing and fallback chains.
 
 ## OpenRouter
-Free tier 1000 RPD; paid cap $5.
+Free tier 1000 RPD; paid cap $5 (strictly last-resort fallback only on non-paid exhaustion, $0.25 floor, 25 RPD hard cap; meta/muse-glimmer-1.5 reserved for explicit on-demand 1M multimodal use).

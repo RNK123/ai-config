@@ -810,12 +810,42 @@ def _insert_before_paid_tail(items: list[str], lbl: str) -> None:
         return
     insert_at = len(items)
     for idx, existing in enumerate(items):
-        if existing.startswith("opencode-go/") or (
-            existing.startswith("openrouter/") and not existing.endswith(":free")
-        ):
+        if existing.startswith("openrouter/") and not existing.endswith(":free"):
             insert_at = idx
             break
     items.insert(insert_at, lbl)
+
+
+def _move_openrouter_paid_last(items: list[str], keep_openrouter_paid: bool = True) -> list[str]:
+    """Remove paid Infron/reserved multimodal entries and put all allowed OpenRouter paid entries last."""
+    filtered: list[str] = []
+    paid: list[str] = []
+    for label in items:
+        normalized = (label or "").strip().lower()
+        if "/" in normalized:
+            prov, mid = normalized.split("/", 1)
+        else:
+            prov, mid = normalized, ""
+        is_infron_paid = False
+        if prov == "infron_paid":
+            is_infron_paid = True
+        elif prov in ("infron", "infron.ai") or prov.endswith(".infron.ai"):
+            is_infron_paid = (
+                not mid.endswith(":free")
+                or mid in ("free", "infron/free", "infron.ai/free", ":free")
+                or mid.startswith((":free", "~"))
+                or mid.rsplit("/", 1)[-1] in ("free", ":free")
+            )
+        if is_infron_paid or normalized == "openrouter/meta/muse-glimmer-1.5":
+            continue
+        if prov == "openrouter":
+            is_free = mid in ("free", "openrouter/free") or mid.endswith(":free")
+            if not is_free:
+                if keep_openrouter_paid:
+                    paid.append(label)
+                continue
+        filtered.append(label)
+    return filtered + paid
 
 
 def _sync_free_configs(
@@ -1363,6 +1393,11 @@ def _sync_free_configs(
                 lbl.startswith("opencode-go/") for chains in env_models.values() for lbl in chains
             )
             items = go_sync.prefer_go_head_when_go_active(key, items, go_active=go_active)
+            keep_openrouter_paid = (
+                (key.endswith("_MODELS") and not key.endswith("_PRIMARY_MODELS"))
+                or key in ("DEEPSEEK_FALLBACKS", "OPENCODE_FALLBACK_MODELS")
+            )
+            items = _move_openrouter_paid_last(items, keep_openrouter_paid=keep_openrouter_paid)
             for lbl in before_supersede:
                 if lbl not in items and lbl not in dropped_superseded:
                     dropped_superseded.append(lbl)

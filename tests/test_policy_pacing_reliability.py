@@ -41,7 +41,28 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         }}
 
     def test_opencode_go_30day_monthly_pace_triggers_conserve_and_demotes_metered(self):
-        payload = self.usage((16.0, 3.8), (9.0, 109.0), (4.0, 717.6))
+        # Sustainable early usage (4% with 29.9d left) stays normal under calibrated 8% margin + sustainable rate
+        healthy_early = quota.compute_opencode_go_pacing(
+            self.usage((16.0, 3.8), (9.0, 109.0), (4.0, 717.6)), self.now
+        )
+        self.assertEqual(healthy_early["mode"], "normal")
+        self.assertFalse(healthy_early["pace_limited"])
+
+        # Early-cycle spike (<10% elapsed, >20% used) triggers soft conserve (rank=1, no demotion)
+        early_spike = quota.compute_opencode_go_pacing(
+            self.usage((16.0, 3.8), (9.0, 109.0), (25.0, 717.6)), self.now
+        )
+        self.assertEqual(early_spike["mode"], "conserve")
+        self.assertFalse(early_spike["pace_limited"])
+        spike_metered = quota.get_provider_pacing(
+            {"opencode_go": early_spike}, "opencode-go",
+            "opencode-go/deepseek-v4.1-flash", now=self.now,
+        )
+        self.assertFalse(spike_metered["demote_primary"])
+        self.assertEqual(spike_metered["rank"], 1)
+
+        # Unsustainable monthly pace (<2.2%/d remaining rate) triggers hard conserve and demotes metered Go
+        payload = self.usage((16.0, 3.8), (9.0, 109.0), (45.0, 717.6))
         res = quota.compute_opencode_go_pacing(payload, self.now)
         self.assertEqual(res["mode"], "conserve")
         self.assertTrue(res["pace_limited"])
@@ -70,7 +91,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         self.assertFalse(within["pace_limited"])
 
         ahead = quota.compute_opencode_go_pacing(
-            self.usage((10.0, 0.5), (40.0, 10.0), (60.0, 400.0)), self.now
+            self.usage((10.0, 0.5), (40.0, 10.0), (70.0, 400.0)), self.now
         )
         self.assertNotIn(ahead["mode"], ("burn", "burn_heavy"))
         self.assertEqual(ahead["mode"], "conserve")

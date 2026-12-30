@@ -291,11 +291,35 @@ def prefer_go_head_when_go_active(
     if key == "OPENCODE_FALLBACK_MODELS":
         non_zen_fb: list[str] = []
         zen_fb: list[str] = []
+        or_paid_fb: list[str] = []
         for lbl in cleaned:
+            low = lbl.strip().lower()
+            if "/" in low:
+                prov, mid_inf = low.split("/", 1)
+            else:
+                prov, mid_inf = low, ""
+            is_infron_paid = False
+            if prov == "infron_paid":
+                is_infron_paid = True
+            elif prov in ("infron", "infron.ai") or prov.endswith(".infron.ai"):
+                is_infron_paid = (
+                    not mid_inf.endswith(":free")
+                    or mid_inf in ("free", "infron/free", "infron.ai/free", ":free")
+                    or mid_inf.startswith((":free", "~"))
+                    or mid_inf.rsplit("/", 1)[-1] in ("free", ":free")
+                )
+            if is_infron_paid:
+                continue
+            if prov == "openrouter":
+                mid_or = mid_inf
+                if not (mid_or in ("free", "openrouter/free") or mid_or.endswith(":free")):
+                    if lbl not in or_paid_fb:
+                        or_paid_fb.append(lbl)
+                    continue
             bucket = zen_fb if is_zen_free_label(lbl) else non_zen_fb
             if lbl not in bucket:
                 bucket.append(lbl)
-        return [*non_zen_fb, *zen_fb]
+        return [*non_zen_fb, *zen_fb, *or_paid_fb]
     if key not in ("OPENCODE_MODEL", "OPENCODE_PRIMARY_MODELS"):
         return list(items)
     import quota as quota_tracker
@@ -340,15 +364,25 @@ def apply_go_chain_policy(
         excluded_primaries=excluded_primaries,
     )
     if add_missing:
-        for lbl in additions_for_key(
+        additions = additions_for_key(
             key,
             filtered,
             go_models,
             profiles=profiles,
             excluded_primaries=excluded_primaries,
-        ):
+        )
+        insert_idx = len(filtered)
+        for i, existing in enumerate(filtered):
+            low = existing.strip().lower()
+            if low.startswith("openrouter/"):
+                mid_or = low.split("/", 1)[1]
+                if not (mid_or in ("free", "openrouter/free") or mid_or.endswith(":free")):
+                    insert_idx = i
+                    break
+        for lbl in additions:
             if lbl not in filtered:
-                filtered.append(lbl)
+                filtered.insert(insert_idx, lbl)
+                insert_idx += 1
         filtered = filter_chain_go_models(
             filtered,
             go_models,

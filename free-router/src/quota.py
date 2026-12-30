@@ -654,20 +654,48 @@ def compute_opencode_go_pacing(usage_payload: dict[str, Any], now: float) -> dic
     if mode == "normal":
         if r_pct >= common.GO_ROLLING_CONSERVE_PCT and (r_h is None or r_h > 1.0):
             mode = "conserve"
+            pace_limited = True
             reason = f"rolling 5h high ({r_pct:.0f}%, {r_h or '?'}h left)"
         elif w_pct >= common.GO_WEEKLY_HARD_CONSERVE_PCT and (w_h is None or w_h > 12.0):
             mode = "conserve"
+            pace_limited = True
             reason = f"weekly high ({w_pct:.0f}%, {w_h or '?'}h left)"
-        elif m_pct >= common.GO_MONTHLY_HARD_CONSERVE_PCT and (m_h is None or m_h > 36.0):
-            mode = "conserve"
-            reason = f"monthly high ({m_pct:.0f}%, {m_h or '?'}h left)"
-        elif monthly_pace_cap is not None and m_pct > monthly_pace_cap:
+        elif (
+            (m_pct >= common.GO_MONTHLY_HARD_CONSERVE_PCT and (m_h is None or m_h > 36.0))
+            or (m_pct >= 90.0 and (m_h is None or m_h > 72.0))
+        ):
             mode = "conserve"
             pace_limited = True
-            reason = (
-                f"monthly pace ahead ({m_pct:.1f}% used vs {m_elapsed_pct:.1f}% elapsed, "
-                f"{(m_h or 0.0) / 24.0:.1f}d left)"
+            reason = f"monthly high ({m_pct:.0f}%, {m_h or '?'}h left)"
+        elif monthly_pace_cap is not None and m_pct > monthly_pace_cap:
+            sustainable_monthly = (
+                m_pct < 85.0
+                and m_h is not None
+                and (m_h / 24.0) >= 2.0
+                and (m_rem / (m_h / 24.0)) >= 2.2
+                and (weekly_pace_cap is None or w_pct <= weekly_pace_cap)
+                and r_pct < 70.0
+                and not rate_limited
             )
+            if sustainable_monthly:
+                if m_elapsed_pct is not None and m_elapsed_pct < 10.0 and m_pct > 20.0:
+                    mode = "conserve"
+                    pace_limited = False
+                    reason = (
+                        f"monthly pace ahead early-cycle spike ({m_pct:.1f}% used vs "
+                        f"{m_elapsed_pct:.1f}% elapsed, {(m_h or 0.0) / 24.0:.1f}d left)"
+                    )
+                else:
+                    mode = "normal"
+                    pace_limited = False
+                    reason = "balanced"
+            else:
+                mode = "conserve"
+                pace_limited = True
+                reason = (
+                    f"monthly pace ahead ({m_pct:.1f}% used vs {m_elapsed_pct:.1f}% elapsed, "
+                    f"{(m_h or 0.0) / 24.0:.1f}d left)"
+                )
         elif weekly_pace_cap is not None and w_pct > weekly_pace_cap:
             mode = "conserve"
             pace_limited = True
@@ -820,7 +848,7 @@ def compute_openrouter_pacing(key_payload: dict[str, Any], now: float) -> dict[s
     }
 
 
-def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
+def _compute_header_pacing_inner(entry: dict[str, Any], now: float) -> dict[str, Any]:
     """Derive mode, hard_block, demote_primary & defer_until from x-ratelimit-* HTTP headers."""
     base: dict[str, Any] = {
         "mode": "normal",
@@ -908,6 +936,12 @@ def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
     reset_day_at = float(entry.get("reset_day_at") or 0.0)
     if reset_day_at > 0.0 and reset_day_at <= now:
         rem_day = None
+    elif reset_day_at <= 0.0 and updated > 0.0 and rem_day is not None:
+        _reset_policy = common.get_provider_reset_policy(prov)
+        if _reset_policy == "pacific_midnight" and _next_pacific_midnight_ts(updated) <= now:
+            rem_day = None
+        elif _reset_policy == "utc_midnight" and _next_utc_midnight_ts(updated) <= now:
+            rem_day = None
     if rem_day is not None and lim_day and lim_day > 0:
         if rem_day <= 0:
             if common.get_provider_reset_policy(prov) == "pacific_midnight":
@@ -979,6 +1013,28 @@ def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
         return {**base, "mode": "conserve", "reason": f"tokens low ({rem_tok}/{lim_tok})", "defer_until": defer_until}
 
     return base
+
+
+def compute_header_pacing(entry: dict[str, Any], now: float) -> dict[str, Any]:
+    """Derive mode, hard_block, demote_primary & defer_until from x-ratelimit-* HTTP headers."""
+    res = _compute_header_pacing_inner(entry, now)
+    prov = str(entry.get("provider") or "").strip().lower()
+    status_code = int(entry.get("status_code") or 0)
+    if prov == "gemini" and status_code == 429:
+        updated = float(entry.get("updated_at") or 0.0)
+        reset_day_at = float(entry.get("reset_day_at") or 0.0)
+        rem_day = entry.get("remaining_day")
+        if reset_day_at > 0.0 and reset_day_at <= now:
+            rem_day = None
+        elif reset_day_at <= 0.0 and updated > 0.0 and rem_day is not None:
+            _reset_policy = common.get_provider_reset_policy(prov)
+            if _reset_policy == "pacific_midnight" and _next_pacific_midnight_ts(updated) <= now:
+                rem_day = None
+            elif _reset_policy == "utc_midnight" and _next_utc_midnight_ts(updated) <= now:
+                rem_day = None
+        if rem_day is None:
+            res = {**res, "hard_block": False, "defer_until": 0.0}
+    return res
 
 
 @contextlib.contextmanager
@@ -2541,7 +2597,14 @@ def compute_credit_pool_pacing(pool_entry: dict[str, Any] | None, policy: dict[s
         else:
             elapsed_pct = 0.0
 
-    pace_margin_pct = 12.0 if cycle_hours < 48.0 else 5.0
+    if cycle_hours < 48.0:
+        pace_margin_pct = 12.0
+    elif remaining_pct >= 50.0:
+        pace_margin_pct = round(
+            max(5.0, min(15.0, 5.0 + 10.0 * (1.0 - elapsed_pct / 100.0))), 2
+        )
+    else:
+        pace_margin_pct = 5.0
     pace_cap_pct = round(min(100.0, elapsed_pct + pace_margin_pct), 2)
     spendable_left = max(0.0, balance - floor)
     if cycle_hours < 48.0:
@@ -2627,6 +2690,31 @@ def compute_credit_pool_pacing(pool_entry: dict[str, Any] | None, policy: dict[s
                 rank = 0
                 reason = f"on pace (${balance:.2f}/${limit:.2f} left, ${daily_budget_usd:.2f}/d, {days_left:.1f}d left)"
 
+    max_conserve = float(
+        pol.get("max_conserve_turn_usd") or common.DEFAULT_CREDIT_POOL_MAX_CONSERVE_TURN_USD
+    )
+    max_normal = float(
+        pol.get("max_normal_turn_usd") or common.DEFAULT_CREDIT_POOL_MAX_NORMAL_TURN_USD
+    )
+    max_burn = float(
+        pol.get("max_burn_turn_usd") or common.DEFAULT_CREDIT_POOL_MAX_BURN_TURN_USD
+    )
+    if mode == "hard_block":
+        affordable_turn_usd = 0.0
+    elif mode == "burn_heavy":
+        affordable_turn_usd = round(max_burn * 1.25, 5)
+    elif mode == "burn":
+        affordable_turn_usd = round(max_burn, 5)
+    elif mode == "conserve":
+        if daily_budget_usd >= 0.03:
+            affordable_turn_usd = round(
+                min(max_normal, max(max_conserve, daily_budget_usd / 15.0)), 5
+            )
+        else:
+            affordable_turn_usd = round(max_conserve, 5)
+    else:
+        affordable_turn_usd = round(max_normal, 5)
+
     return {
         "provider": provider,
         "mode": mode,
@@ -2636,6 +2724,7 @@ def compute_credit_pool_pacing(pool_entry: dict[str, Any] | None, policy: dict[s
         "demote_primary": demote_primary,
         "lift_primary_rpd": lift_primary_rpd,
         "defer_until": defer_until,
+        "affordable_turn_usd": affordable_turn_usd,
         "unlock_burn": unlock_burn,
         "unlock_heavy": unlock_heavy,
         "balance_usd": balance,
@@ -2953,6 +3042,7 @@ def get_provider_pacing(
                 "daily_budget_usd": cp.get("daily_budget_usd"),
                 "days_left": cp.get("days_left"),
                 "cycle_reset_at": cp.get("cycle_reset_at"),
+                "affordable_turn_usd": cp.get("affordable_turn_usd"),
                 "is_credit_pool": True,
             }
             return result
