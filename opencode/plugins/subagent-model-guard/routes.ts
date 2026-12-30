@@ -41,7 +41,6 @@ export const GO_REVIEWER_ONLY_ROUTES = [
 ]
 
 export const GO_HEAVY_ROUTES = [
-  "opencode-go/qwen3.8-max",
   "opencode-go/glm-5.3-fast",
   "opencode-go/grok-4.7",
   "opencode-go/kimi-k3",
@@ -143,6 +142,8 @@ export const VISION_ROUTES = [
   "opencode/muse-ember-1.1-free",
   "opencode/mimo-v2.6-flash-free",
   "inferaft/deepseek-v4.1-flash",
+  "gemini/gemini-3.5-flash-lite",
+  "gemini/gemini-3.6-flash",
   "opencode-go/subq-savant-1.5",
   "opencode-go/mimo-v2.6-flash",
   "opencode-go/muse-ember-1.1",
@@ -342,9 +343,9 @@ export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   architect: "opencode-go/kimi-k3.2-flash",
   general: "opencode-go/beam-contributor",
   explore: "opencode-go/beam-contributor",
-  vision: "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-  mega: "opencode-go/deepseek-v4.1-flash",
-  boss: "opencode-go/kimi-k3.2-flash",
+  vision: "inferaft/deepseek-v4.1-flash",
+  mega: "opencode-go/muse-ember-1.1",
+  boss: "opencode-go/kimi-k3.1-pro",
   fast: "opencode-go/beam-contributor",
   summarizer: "opencode-go/beam-contributor",
   reviewer: "opencode-go/deepseek-v4.1-flash",

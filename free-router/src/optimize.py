@@ -822,6 +822,14 @@ def _is_broken_primary_profile(p: dict[str, Any] | None) -> bool:
     return False
 
 
+_WEAK_PRIMARY_LABELS = frozenset({
+    "tokenlab/gemma-4-31b-it",
+    "opencode-go/qwen3.8-flash",
+    "opencode/nemotron-3.5-super-vl-free",
+})
+_VISION_SPECIALIST_ONLY_RE = re.compile(r"minicpm-v", re.IGNORECASE)
+
+
 def _select_primaries(
     ranked: list[str],
     profiles: dict[str, dict[str, Any]],
@@ -841,6 +849,9 @@ def _select_primaries(
 
     def _eligible(lbl: str, thresh: float, *, require_samples: bool = True) -> bool:
         if not allow_uncensored and _is_uncensored_label(lbl):
+            return False
+        low = lbl.strip().lower()
+        if low in _WEAK_PRIMARY_LABELS or _VISION_SPECIALIST_ONLY_RE.search(low):
             return False
         p = profiles.get(lbl)
         if not p:
@@ -1128,6 +1139,12 @@ def _heal_opencode_agents(
             and best_p["samples"] >= 2
         )
         if need or decisive_upgrade:
+            # Never replace an agent with a broken or degraded candidate unless current is retired/missing.
+            if best_p is not None and reason != "retired_or_missing":
+                if _is_broken_primary_profile(best_p) or (
+                    best_p.get("status") == "degraded_temp" and float(best_p.get("overall", 0.0)) < 0.70
+                ):
+                    continue
             tag = reason if need else f"upgrade({score_fn(cur_p)*100:.0f}%->{score_fn(best_p)*100:.0f}%)"
             changes.append(f"HEAL opencode.json agents.{role} ({tag}): {cur} -> {best}")
             if not dry_run:
@@ -1343,8 +1360,21 @@ def optimize_configs(
                     "paid": False,
                 }
 
+    quarantined_402_provs: set[str] = (
+        ds_symbiosis._quarantined_402_providers(profiles) if ds_symbiosis is not None else set()
+    )
+    def _is_402_quarantined(lbl: str) -> bool:
+        prov = lbl.split("/", 1)[0].strip().lower() if "/" in lbl else ""
+        if prov not in quarantined_402_provs:
+            return False
+        p = profiles.get(lbl)
+        return not (isinstance(p, dict) and p.get("latest_ok") is True and float(p.get("overall", 0.0)) > 0.0)
+
     http_free = versions.drop_superseded_versions(
-        [lbl for lbl, m in meta.items() if not m["paid"] and m["provider"] != "opencode"],
+        [
+            lbl for lbl, m in meta.items()
+            if not m["paid"] and m["provider"] != "opencode" and not _is_402_quarantined(lbl)
+        ],
         profiles=profiles,
         metadata=supersede_meta,
         peers=supersede_peers,
@@ -1374,6 +1404,7 @@ def optimize_configs(
             lbl for lbl, m in meta.items()
             if not m["paid"]
             and m["provider"] not in ("groq", "routeway")
+            and not _is_402_quarantined(lbl)
             and not (0 < _provider_max_tpm(m["provider"]) <= 10000)
         ],
         profiles=profiles,
@@ -1568,6 +1599,18 @@ def optimize_configs(
         )
         go_active = bool(live_go_set) or bool(str(env_cfg.get("OPENCODE_GO_API_KEY") or "").strip())
         new_items = go_sync.prefer_go_head_when_go_active(key, new_items, go_active=go_active)
+        if key == "OPENCODE_FALLBACK_MODELS":
+            oc_prim_set = set(desired_free.get("OPENCODE_PRIMARY_MODELS") or [])
+            # Also exclude off-quota Go primaries that prefer_go_head_when_go_active places in OPENCODE_PRIMARY_MODELS
+            if go_active and isinstance(go_models_meta, dict):
+                oc_prim_set |= {
+                    f"opencode-go/{mid}"
+                    for mid, gm in go_models_meta.items()
+                    if isinstance(gm, dict) and gm.get("tier") == "off_quota" and f"opencode-go/{mid}" not in excluded_go_primaries
+                }
+            dedup_fb = [lbl for lbl in new_items if lbl not in oc_prim_set]
+            if dedup_fb:
+                new_items = dedup_fb
         new_items = _move_openrouter_paid_last(new_items, keep_openrouter_paid=keep_paid)
 
         if new_items and new_items != orig_items:

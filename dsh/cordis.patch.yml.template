@@ -279,15 +279,15 @@
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
-    provider: tokenlab
-    model: MiniCPM-V-4.7-35B-A3B
+    provider: openrouter
+    model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
 - id: subagent-model-selection-settings
   name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
   config:
     enabled: true
     defaultModel:
-      provider: tokenlab
-      model: MiniCPM-V-4.7-35B-A3B
+      provider: openrouter
+      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
     allowedModels:
     - provider: tokenlab
       model: DeepSeek-V4.1-Flash

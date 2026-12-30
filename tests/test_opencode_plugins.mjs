@@ -332,7 +332,10 @@ describe("subagent-model-guard/routes.ts invariants", () => {
     assert.equal(templateAgents.reviewer?.model, "opencode-go/deepseek-v4.1-flash")
     assert.ok(routes.GO_PRO_ROUTES.includes(templateAgents.architect?.model), `architect must stay on Go Pro, got ${templateAgents.architect?.model}`)
     assert.ok(routes.GO_PRO_ROUTES.includes(templateAgents.boss?.model), `boss must stay on Go Pro, got ${templateAgents.boss?.model}`)
-    assert.equal(templateAgents.mega?.model, "opencode-go/deepseek-v4.1-flash")
+    assert.ok(
+      routes.GO_ECO_ROUTES.includes(templateAgents.mega?.model) && routes.MEGA_ROUTES.includes(templateAgents.mega?.model),
+      `mega must stay on a 1M Go Eco route, got ${templateAgents.mega?.model}`,
+    )
     for (const role of ["worker", "general", "summarizer", "compaction"]) {
       assert.equal(templateAgents[role]?.model, "opencode-go/beam-contributor", `${role} must stay off-quota`)
     }

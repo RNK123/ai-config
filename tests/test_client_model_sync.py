@@ -116,7 +116,7 @@ class TestClientModelSync(unittest.TestCase):
                     "other": {"foo": "bar"},
                 },
                 "defaultModelSelection": {"instanceId": "antigravity", "model": "gemini-4-neon"},
-                "textGenerationModelSelection": {"instanceId": "opencode", "model": "openrouter/~openai/gpt-luna-latest"},
+                "textGenerationModelSelection": {"instanceId": "opencode", "model": "gemini/gemini-3.5-flash-lite"},
                 "providerInstances": {
                     "antigravity": {"driver": "antigravity", "enabled": True, "usageAccess": "allowed"},
                     "opencode": {"driver": "opencode", "enabled": True, "usageAccess": "allowed"},
@@ -171,9 +171,9 @@ class TestClientModelSync(unittest.TestCase):
             self.assertIn("freerouter", pis)
             self.assertEqual(pis["freerouter"]["displayName"], "FreeRouter")
             self.assertEqual(pis["opencode"].get("displayName"), "OpenCode Go/Zen")
-            # textGeneration moved to freerouter (model openrouter/...)
+            # textGeneration moved to freerouter (free non-Go model preserved)
             self.assertEqual(data["textGenerationModelSelection"]["instanceId"], "freerouter")
-            self.assertEqual(data["textGenerationModelSelection"]["model"], "openrouter/~openai/gpt-luna-latest")
+            self.assertEqual(data["textGenerationModelSelection"]["model"], "gemini/gemini-3.5-flash-lite")
             # mode 0600
             self.assertEqual(stat.S_IMODE(sp.stat().st_mode), 0o600)
 
@@ -194,6 +194,26 @@ class TestClientModelSync(unittest.TestCase):
             cms.sync_t3_settings(settings_path=sp, routes_path=rp, known_models=[], dry_run=False)
             data = json.loads(sp.read_text())
             self.assertEqual(data["textGenerationModelSelection"]["instanceId"], "opencode")
+
+    def test_sync_t3_remediates_paid_textgen_and_excludes_groq(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            routes = _routes()
+            routes["free_routes"] = ["groq/openai/gpt-oss-120b", "gemini/gemini-3.5-flash-lite"]
+            settings = {
+                "textGenerationModelSelection": {"instanceId": "freerouter", "model": "openrouter/~openai/gpt-luna-latest"},
+            }
+            sp = tmp / "settings.json"
+            sp.write_text(json.dumps(settings))
+            rp = tmp / "routes.json"
+            rp.write_text(json.dumps(routes))
+            known = ["groq/openai/gpt-oss-120b", "gemini/gemini-3.5-flash-lite", "opencode-go/beam-contributor"]
+            cms.sync_t3_settings(settings_path=sp, routes_path=rp, known_models=known, dry_run=False)
+            data = json.loads(sp.read_text())
+            self.assertNotIn("groq/openai/gpt-oss-120b", data["providerModelPreferences"]["freerouter"]["modelOrder"])
+            self.assertIn("groq/openai/gpt-oss-120b", data["providerModelPreferences"]["freerouter"]["hiddenModels"])
+            self.assertEqual(data["textGenerationModelSelection"]["model"], "gemini/gemini-3.5-flash-lite")
+            self.assertEqual(data["textGenerationModelSelection"]["instanceId"], "freerouter")
 
     def test_json_absent_invalid_fallbacks(self):
         with tempfile.TemporaryDirectory() as td:

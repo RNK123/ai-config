@@ -247,7 +247,7 @@ class RoutesDefaultAlignmentTests(unittest.TestCase):
         self.assertEqual(agents["reviewer"]["model"], "opencode-go/deepseek-v4.1-flash")
         self.assertIn(agents["architect"]["model"], {"opencode-go/kimi-k3.2-flash", "opencode-go/kimi-k3.1-pro"})
         self.assertIn(agents["boss"]["model"], {"opencode-go/kimi-k3.2-flash", "opencode-go/kimi-k3.1-pro"})
-        self.assertEqual(agents["mega"]["model"], "opencode-go/deepseek-v4.1-flash")
+        self.assertIn(agents["mega"]["model"], {"opencode-go/muse-ember-1.1", "opencode-go/deepseek-v4.1-flash", "opencode-go/hy4-flash"})
         self.assertEqual(agents["worker"]["model"], "opencode-go/beam-contributor")
         self.assertEqual(agents["general"]["model"], "opencode-go/beam-contributor")
         off_quota_go = {"opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"}
@@ -267,7 +267,7 @@ class RoutesDefaultAlignmentTests(unittest.TestCase):
                 'boss: "opencode-go/beam-contributor"',
             )
             .replace(
-                'mega: "opencode-go/deepseek-v4.1-flash"',
+                f'mega: "{agents["mega"]["model"]}"',
                 'mega: "opencode-go/beam-contributor"',
             )
             .replace(
@@ -283,12 +283,12 @@ class RoutesDefaultAlignmentTests(unittest.TestCase):
         defaults = routes_sync.parse_builtin_defaults(updated)
         self.assertEqual(defaults["architect"], agents["architect"]["model"])
         self.assertEqual(defaults["boss"], agents["boss"]["model"])
-        self.assertEqual(defaults["mega"], "opencode-go/deepseek-v4.1-flash")
+        self.assertEqual(defaults["mega"], agents["mega"]["model"])
         self.assertEqual(defaults["reviewer"], "opencode-go/deepseek-v4.1-flash")
         self.assertIn("opencode-go/kimi-k3.1-pro", routes_sync._array_entries(updated, "BOSS_ROUTES"))
         self.assertNotIn("opencode-go/kimi-k3.1-pro", routes_sync._array_entries(updated, "PRIMARY_ROUTES"))
         self.assertIn("opencode-go/kimi-k3.2-flash", routes_sync._array_entries(updated, "ARCHITECT_ROUTES"))
-        self.assertIn("opencode-go/deepseek-v4.1-flash", routes_sync._array_entries(updated, "MEGA_ROUTES"))
+        self.assertIn(agents["mega"]["model"], routes_sync._array_entries(updated, "MEGA_ROUTES"))
         self.assertIn("opencode-go/deepseek-v4.1-flash", routes_sync._array_entries(updated, "REVIEWER_FREE_ROUTES"))
 
 

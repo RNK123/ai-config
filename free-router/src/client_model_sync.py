@@ -113,14 +113,37 @@ def ordered_opencode_labels(routes: dict[str, Any] | None) -> list[str]:
     return out
 
 
+def _is_forbidden_or_paid_textgen(model: str) -> bool:
+    """Return True if a T3 textGenerationModelSelection points at paid OpenRouter or non-:free Infron."""
+    low = (model or "").strip().lower()
+    if not low:
+        return False
+    if low.startswith("openrouter_paid/"):
+        return True
+    if low.startswith("openrouter/"):
+        mid = low.split("/", 1)[1].strip()
+        return not (mid.endswith(":free") or mid in ("free", "openrouter/free"))
+    if low.startswith(("infron/", "infron.ai/", "infron_paid/")):
+        mid = low.split("/", 1)[1].strip()
+        return not (mid.endswith(":free") and mid not in ("free", ":free") and not mid.startswith("~"))
+    return False
+
+
 def split_labels(routes: dict[str, Any] | None) -> tuple[list[str], list[str]]:
-    """Return (api_labels, gozen_labels) based on opencode-go/ and opencode/ prefixes."""
+    """Return (api_labels, gozen_labels) based on opencode-go/ and opencode/ prefixes.
+
+    Excludes ``groq/*`` from ``api_labels`` because OpenCode's policy denies ``groq``,
+    so exposing Groq models inside T3 Code's OpenCode-backed FreeRouter instance always fails.
+    """
     ordered = ordered_opencode_labels(routes)
     api_labels: list[str] = []
     gozen_labels: list[str] = []
     for label in ordered:
-        if label.startswith("opencode-go/") or label.startswith("opencode/"):
+        low = label.lower()
+        if low.startswith("opencode-go/") or low.startswith("opencode/"):
             gozen_labels.append(label)
+        elif low.startswith("groq/"):
+            continue
         else:
             api_labels.append(label)
     return api_labels, gozen_labels
@@ -291,7 +314,8 @@ def sync_t3_settings(
 
     # favorites are user-managed; never modified by client_model_sync.
 
-    # textGenerationModelSelection
+    # textGenerationModelSelection: keep aligned with instanceId, and never leave it on a
+    # paid OpenRouter / forbidden Infron model that silently burns credits on thread titles.
     tgs = new_settings.get("textGenerationModelSelection")
     if isinstance(tgs, dict):
         iid = str(tgs.get("instanceId") or "").strip().lower()
@@ -299,10 +323,24 @@ def sync_t3_settings(
             model = tgs.get("model")
             if isinstance(model, str) and model.strip():
                 m = model.strip()
-                new_iid = "opencode" if (m.startswith("opencode-go/") or m.startswith("opencode/")) else "freerouter"
-                if new_iid != iid:
+                if _is_forbidden_or_paid_textgen(m):
+                    preferred_fast = (
+                        "gemini/gemini-3.5-flash-lite",
+                        "inferaft/deepseek-v4.1-flash",
+                        "opencode-go/beam-contributor",
+                    )
+                    replacement = next((c for c in preferred_fast if c in new_fr_order or c in new_oc_order), None)
+                    if replacement is None:
+                        replacement = (new_fr_order[0] if new_fr_order else (new_oc_order[0] if new_oc_order else "opencode-go/beam-contributor"))
+                    new_iid = "opencode" if (replacement.startswith("opencode-go/") or replacement.startswith("opencode/")) else "freerouter"
+                    tgs["model"] = replacement
                     tgs["instanceId"] = new_iid
-                    changes.append(f"t3: textGenerationModelSelection.instanceId -> {new_iid}")
+                    changes.append(f"t3: textGenerationModelSelection -> {new_iid}/{replacement} (replaced paid/forbidden {m})")
+                else:
+                    new_iid = "opencode" if (m.startswith("opencode-go/") or m.startswith("opencode/")) else "freerouter"
+                    if new_iid != iid:
+                        tgs["instanceId"] = new_iid
+                        changes.append(f"t3: textGenerationModelSelection.instanceId -> {new_iid}")
 
     if changes and not dry_run:
         text = json.dumps(new_settings, indent=2, ensure_ascii=False) + "\n"

@@ -1214,7 +1214,7 @@ OPENCODE_GO_DEFAULT_ALLOWLIST: frozenset[str] = frozenset(
         "qwen3.8-flash", "minimax-m3", "qwen3.7-plus",
         "claude-haiku-5-5", "gpt-6-luna", "minimax-m3.1-flash",
         "glm-5.3", "hy4", "deepseek-v4.1-flash-fast", "mimo-v2.6-pro",
-        "kimi-k3.2-flash", "gpt-5.6-luna", "deepseek-v4-pro",
+        "kimi-k3.2-flash", "deepseek-v4-pro",
         "kimi-k3.1-pro", "minimax-m4", "step-5",
     }
 )

@@ -695,6 +695,55 @@ def _find_refusal_plugins(opencode_data):
     return found
 
 
+def _is_profile_broken(prof: Any) -> bool:
+    """Return True if a rolling profile marks the model dead, unhealthy, or runtime-degraded."""
+    if not isinstance(prof, dict):
+        return False
+    if prof.get("hard_dead") or prof.get("unhealthy") or prof.get("runtime_degraded"):
+        return True
+    status = str(prof.get("status") or "").strip().lower()
+    if status in ("unhealthy", "hard_dead"):
+        return True
+    if int(prof.get("consecutive_failures") or 0) >= 2:
+        return True
+    if (
+        int(prof.get("samples") or 0) >= 1
+        and isinstance(prof.get("overall"), (int, float))
+        and float(prof["overall"]) <= 0.0
+        and prof.get("latest_ok") is False
+    ):
+        return True
+    return False
+
+
+def _quarantined_402_providers(profiles: dict[str, Any] | None) -> set[str]:
+    """Return providers whose benchmarked models are paywalled/hard-dead with zero passing models."""
+    if not isinstance(profiles, dict) or not profiles:
+        return set()
+    paywall_tokens = getattr(common, "PAYWALL_402_TOKENS", ("top up", "top-up", "subscription", "payment required", "insufficient credits"))
+    prov_402_paywall: set[str] = set()
+    prov_402_count: dict[str, int] = {}
+    prov_hard_dead_count: dict[str, int] = {}
+    prov_any_ok: set[str] = set()
+    for lbl, prof in profiles.items():
+        if not isinstance(prof, dict) or "/" not in str(lbl):
+            continue
+        prov = str(lbl).split("/", 1)[0].strip().lower()
+        if not prov:
+            continue
+        if prof.get("latest_ok") is True and float(prof.get("overall") or 0.0) > 0.0:
+            prov_any_ok.add(prov)
+        errs_low = [str(e).lower() for e in (prof.get("latest_errors") or [])]
+        if any("http_402" in e for e in errs_low):
+            prov_402_count[prov] = prov_402_count.get(prov, 0) + 1
+            if any(any(tok in e for tok in paywall_tokens) for e in errs_low):
+                prov_402_paywall.add(prov)
+        if str(prof.get("status") or "").strip().lower() == "hard_dead":
+            prov_hard_dead_count[prov] = prov_hard_dead_count.get(prov, 0) + 1
+    candidates = prov_402_paywall | {p for p, c in prov_402_count.items() if c >= 2} | {p for p, c in prov_hard_dead_count.items() if c >= 3}
+    return candidates - prov_any_ok
+
+
 def heal_refusal_fallback(opencode_data, meta, profiles, *, dry_run=False):
     changes = []
     # find chain
@@ -730,7 +779,7 @@ def heal_refusal_fallback(opencode_data, meta, profiles, *, dry_run=False):
         if m.get("provider") == "groq":
             continue
         prof = profiles.get(label) or {}
-        if prof.get("hard_dead") or prof.get("unhealthy") or prof.get("runtime_degraded"):
+        if _is_profile_broken(prof):
             continue
         score = prof.get("overall", 0)
         if not isinstance(score, (int, float)):
@@ -752,7 +801,7 @@ def heal_refusal_fallback(opencode_data, meta, profiles, *, dry_run=False):
             if not isinstance(m, dict):
                 continue
             prof = profiles.get(lbl) or {}
-            if prof.get("hard_dead") or prof.get("unhealthy") or prof.get("runtime_degraded"):
+            if _is_profile_broken(prof):
                 continue
             # also check meta status
             if m.get("status") in ("unhealthy", "hard_dead"):
@@ -864,11 +913,7 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
             if m.get("uncensored"):
                 continue
             prof = profiles.get(lbl) or {}
-            if prof.get("hard_dead") or prof.get("unhealthy") or prof.get("runtime_degraded"):
-                continue
-            if prof.get("status") in ("unhealthy", "hard_dead"):
-                continue
-            if prof.get("consecutive_failures", 0) >= 2:
+            if _is_profile_broken(prof):
                 continue
             if m.get("status") in ("unhealthy", "hard_dead"):
                 continue
@@ -949,22 +994,11 @@ def heal_cordis_defaults(cordis_path, meta, profiles, *, dry_run=False):
             if m.get("status") in ("unhealthy", "hard_dead"):
                 degraded = True
         prof = profiles.get(current) or {}
-        if prof.get("runtime_degraded"):
-            degraded = True
-        if prof.get("consecutive_failures", 0) >= 2:
-            degraded = True
-        if prof.get("status") in ("unhealthy", "hard_dead"):
+        if _is_profile_broken(prof):
             degraded = True
         if "overall" in prof and isinstance(prof.get("overall"), (int, float)) and prof["overall"] < MIN_PROMOTION_SCORE:
             degraded = True
         if isinstance(prof.get("avg_latency_s"), (int, float)) and prof["avg_latency_s"] > MAX_PROMOTION_LATENCY_S:
-            degraded = True
-        cur_ok_rate = _profile_runtime_ok_rate(prof)
-        if cur_ok_rate is not None and cur_ok_rate < MIN_PROMOTION_OK_RATE:
-            degraded = True
-        if 'overall' in prof and isinstance(prof.get('overall'), (int, float)) and prof['overall'] < MIN_PROMOTION_SCORE:
-            degraded = True
-        if isinstance(prof.get('avg_latency_s'), (int, float)) and prof['avg_latency_s'] > MAX_PROMOTION_LATENCY_S:
             degraded = True
         cur_ok_rate = _profile_runtime_ok_rate(prof)
         if cur_ok_rate is not None and cur_ok_rate < MIN_PROMOTION_OK_RATE:
@@ -1066,6 +1100,7 @@ def generate_dynamic_routes(
     changes = []
     degraded_set = set(runtime_degraded) if runtime_degraded else set()
     blocked_402_providers, blocked_402_models = _load_blocked_402_state(router_state)
+    blocked_402_providers |= _quarantined_402_providers(profiles)
     go_models = (catalog or {}).get("go_models") or {}
     # fallback to common defaults if empty
     if not go_models:
@@ -1093,8 +1128,11 @@ def generate_dynamic_routes(
     go_reviewer = [lbl for lbl in go_labels_by_tier("reviewer") if lbl not in demoted]
     go_heavy = [lbl for lbl in go_labels_by_tier("heavy") if lbl not in demoted]
     if _versions is not None:
-        go_eco = _versions.drop_superseded_versions(go_eco, metadata=go_meta, profiles=profiles, peers=go_eco)
-        go_pro = _versions.drop_superseded_versions(go_pro, metadata=go_meta, profiles=profiles, peers=go_pro)
+        all_go_peers = go_off_quota + go_eco + go_pro + go_reviewer + go_heavy
+        go_eco = _versions.drop_superseded_versions(go_eco, metadata=go_meta, profiles=profiles, peers=all_go_peers)
+        go_pro = _versions.drop_superseded_versions(go_pro, metadata=go_meta, profiles=profiles, peers=all_go_peers)
+        go_reviewer = _versions.drop_superseded_versions(go_reviewer, metadata=go_meta, profiles=profiles, peers=all_go_peers)
+        go_heavy = _versions.drop_superseded_versions(go_heavy, metadata=go_meta, profiles=profiles, peers=all_go_peers)
     # free routes
     free_routes = []
     for lbl, m in (meta or {}).items():
@@ -1123,8 +1161,12 @@ def generate_dynamic_routes(
         # If meta explicitly says free, keep it even when helpers lack context.
         if prov in blocked_402_providers or lbl in blocked_402_models:
             continue
+        if prov == "cheapllm":
+            prof_c = profiles.get(lbl) or {}
+            if str(prof_c.get("status") or "").strip().lower() in ("degraded_temp", "unhealthy", "hard_dead"):
+                continue
         prof = profiles.get(lbl) or {}
-        if lbl in degraded_set or prof.get("hard_dead") or prof.get("runtime_degraded"):
+        if lbl in degraded_set or _is_profile_broken(prof):
             continue
         if m.get("status") in ("unhealthy", "hard_dead"):
             continue
@@ -1212,9 +1254,15 @@ def generate_dynamic_routes(
             local_raw = prof.get("analyze", prof.get("overall"))
         else:
             local_raw = prof.get("overall")
-        local_val = None
-        if isinstance(local_raw, (int, float)) and float(local_raw) > 0:
-            local_val = float(local_raw)
+        # Distinguish "benchmarked and scored 0.0 / failed" from "unbenchmarked".
+        has_local = isinstance(local_raw, (int, float))
+        overall_raw = prof.get("overall")
+        has_overall = isinstance(overall_raw, (int, float))
+        local_val = float(local_raw) if has_local else None
+        if has_overall and float(overall_raw) <= 0.0:
+            return 0.0, 99.0
+        if has_local and local_val is not None and local_val <= 0.0:
+            return 0.0, 99.0
         pub_val = _public_role_score(lbl, role, prof)
         if local_val is not None and pub_val is not None:
             base = round(0.60 * local_val + 0.40 * pub_val, 4)
@@ -1224,19 +1272,27 @@ def generate_dynamic_routes(
             base = pub_val
         else:
             base = 0.72
-        lat = float(prof.get("avg_latency_s", 12.0) or 12.0)
+        if int(prof.get("consecutive_failures") or 0) >= 1 or prof.get("latest_ok") is False:
+            base = round(base * 0.5, 4)
+            lat = 99.0
+        else:
+            lat = float(prof.get("avg_latency_s", 12.0) or 12.0)
         return base, lat
 
     def _is_healthy_pool_lbl(lbl):
         if lbl in degraded_set:
             return False
         prof = profiles.get(lbl) or {}
-        if prof.get("hard_dead") or prof.get("runtime_degraded"):
+        if _is_profile_broken(prof):
             return False
-        if prof.get("status") in ("unhealthy", "hard_dead"):
+        if (
+            isinstance(prof.get("overall"), (int, float))
+            and float(prof["overall"]) < 0.50
+            and (int(prof.get("consecutive_failures") or 0) >= 1 or prof.get("latest_ok") is False)
+        ):
             return False
         prov = lbl.split("/", 1)[0] if "/" in lbl else ""
-        if prov in ("groq", "cheapllm"):
+        if prov in ("groq", "cheapllm") or prov in blocked_402_providers or lbl in blocked_402_models:
             return False
         if lbl.lower() in WEAK_DYNAMIC_LABELS:
             return False
@@ -1245,6 +1301,19 @@ def generate_dynamic_routes(
         if lbl in demoted:
             return False
         return True
+
+    def _go_tier_sort_key(lbl: str, role: str) -> tuple[int, int, float, str]:
+        prof = profiles.get(lbl) or {}
+        degraded_pen = 2 if (lbl in degraded_set or _is_profile_broken(prof)) else (1 if lbl.lower() in WEAK_DYNAMIC_LABELS else 0)
+        q, _ = _quality_score(lbl, role)
+        gm = go_models.get(lbl.split("/", 1)[-1]) or {}
+        feat_pen = 0 if gm.get("featured") else 1
+        return (degraded_pen, feat_pen, -q, lbl)
+
+    go_eco.sort(key=lambda lbl: _go_tier_sort_key(lbl, "worker"))
+    go_pro.sort(key=lambda lbl: _go_tier_sort_key(lbl, "architect"))
+    go_reviewer.sort(key=lambda lbl: _go_tier_sort_key(lbl, "reviewer"))
+    go_heavy.sort(key=lambda lbl: _go_tier_sort_key(lbl, "architect"))
 
     def _diversify(cands, limit=8, max_per_prov=3):
         out = []
@@ -1275,14 +1344,27 @@ def generate_dynamic_routes(
     all_go_allowed = [lbl for lbl in (go_off_quota + go_eco + go_pro) if _is_healthy_pool_lbl(lbl)]
     all_free_allowed = [lbl for lbl in free_routes if _is_healthy_pool_lbl(lbl)]
     all_candidates = list(dict.fromkeys(all_go_allowed + all_free_allowed))
+    go_active = bool(go_off_quota or go_eco or go_pro)
+
+    def _is_lightweight_high_stakes(lbl: str) -> bool:
+        low = lbl.lower()
+        return any(tok in low for tok in ("flash-lite", "-nano", "/nano", "minicpm-v"))
+
+    def _is_vision_only_specialist(lbl: str) -> bool:
+        return "minicpm-v" in lbl.lower()
 
     def _pool_rank(lbl: str) -> int:
-        return _pool_cost_rank(
+        rank = _pool_cost_rank(
             lbl,
             go_eco=go_eco,
             go_off_quota=go_off_quota,
             go_pro=go_pro,
         )
+        # While Go is active, Zen opencode/*-free hits FreeLimitGoActiveError 429;
+        # rank Zen behind healthy non-Zen free and Go Eco/off-quota routes.
+        if go_active and lbl.lower().startswith("opencode/"):
+            return max(rank, 5)
+        return rank
 
     # Role-specific suggestion pools with capability filtering and free/off-quota-first priority
     agents = ["boss", "worker", "architect", "vision", "mega", "fast", "uncensored", "summarizer", "reviewer", "compaction", "general", "explore"]
@@ -1290,7 +1372,7 @@ def generate_dynamic_routes(
     for ag in agents:
         if ag == "vision":
             filtered = [lbl for lbl in all_candidates if _caps_for(lbl)["vision"] and not _caps_for(lbl)["uncensored"]]
-            filtered.sort(key=lambda lbl: (_pool_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
+            filtered.sort(key=lambda lbl: (1 if (go_active and lbl.lower().startswith("opencode/")) else 0, _pool_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=3)
         elif ag == "mega":
             filtered = [lbl for lbl in all_candidates if _caps_for(lbl)["ctx"] >= 500_000 and not _caps_for(lbl)["uncensored"]]
@@ -1301,15 +1383,44 @@ def generate_dynamic_routes(
             unc.sort(key=lambda lbl: (-_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(unc + [lbl for lbl in all_candidates if lbl not in unc], limit=8, max_per_prov=3)
         elif ag in ("fast", "explore", "summarizer", "compaction"):
-            filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"] and _caps_for(lbl)["tier"] != "pro"]
+            filtered = [
+                lbl for lbl in all_candidates
+                if not _caps_for(lbl)["uncensored"]
+                and not _is_vision_only_specialist(lbl)
+                and _caps_for(lbl)["tier"] != "pro"
+                and _quality_score(lbl, ag)[0] >= 0.55
+            ]
+            if not filtered:
+                filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"] and _caps_for(lbl)["tier"] != "pro"]
             filtered.sort(key=lambda lbl: (_pool_rank(lbl), _quality_score(lbl, ag)[1], -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=2)
         elif ag in ("boss", "architect", "reviewer"):
-            filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
+            filtered = [
+                lbl for lbl in all_candidates
+                if not _caps_for(lbl)["uncensored"]
+                and not _is_vision_only_specialist(lbl)
+                and _quality_score(lbl, ag)[0] >= 0.65
+            ]
+            strong = [
+                lbl for lbl in filtered
+                if not _is_lightweight_high_stakes(lbl)
+                and not (go_active and lbl.lower().startswith("opencode/"))
+            ]
+            if len(strong) >= 3:
+                filtered = strong
+            elif not filtered:
+                filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
             filtered.sort(key=lambda lbl: (-_quality_score(lbl, ag)[0], _pool_rank(lbl), lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=3)
         else:
-            filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
+            filtered = [
+                lbl for lbl in all_candidates
+                if not _caps_for(lbl)["uncensored"]
+                and not _is_vision_only_specialist(lbl)
+                and _quality_score(lbl, ag)[0] >= 0.55
+            ]
+            if not filtered:
+                filtered = [lbl for lbl in all_candidates if not _caps_for(lbl)["uncensored"]]
             filtered.sort(key=lambda lbl: (_pool_rank(lbl), -_quality_score(lbl, ag)[0], lbl))
             pool = _diversify(filtered, limit=8, max_per_prov=2)
         if not pool:

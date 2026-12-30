@@ -48,15 +48,15 @@
   },
   "agents": {
     "boss": {
-      "description": "Orchestrator: plans, decomposes, delegates to specialist subagents in parallel, then verifies results. Tier 0 free-router offload (analyze >180L, draft >45L, review --diff >150L); Infron strict :free ($0); OpenRouter paid strictly last-resort. Go Pro kimi-k3.1-pro (1M ctx, Terminal-Bench 59.7).",
+      "description": "Orchestrator: plans, decomposes, delegates to specialist subagents in parallel, then verifies results. Tier 0 free-router offload (analyze >180L, draft >45L, review --diff >150L); Infron strict :free ($0); OpenRouter paid strictly last-resort. Go Pro kimi-k3.1-pro ($60/mo pool, 1M ctx, Terminal-Bench 59.7).",
       "mode": "primary",
-      "model": "opencode-go/kimi-k3.2-flash",
+      "model": "opencode-go/kimi-k3.1-pro",
       "color": "#4f9dff",
       "hidden": true,
       "steps": 25
     },
     "worker": {
-      "description": "Default coding worker for refactors, tests, bug fixes and recon. Tier 0 free-router offload (analyze >180L, draft >45L, review --diff >150L); Infron strict :free ($0); OpenRouter paid strictly last-resort. Free 1M context + vision.",
+      "description": "Default coding worker for refactors, tests, bug fixes and recon. Tier 0 free-router offload (analyze >180L, draft >45L, review --diff >150L); Infron strict :free ($0); OpenRouter paid strictly last-resort. 0%-quota Go 1M text+tools (route images/screenshots to vision).",
       "mode": "subagent",
       "model": "opencode-go/beam-contributor",
       "steps": 35,
@@ -82,9 +82,9 @@
       ]
     },
     "vision": {
-      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen renewing-free Inferaft vision route (explicit image modalities; avoids Zen free 429s).",
+      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen renewing-free Inferaft vision route (1M ctx, explicit image modalities; avoids Zen free 429s).",
       "mode": "subagent",
-      "model": "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+      "model": "inferaft/deepseek-v4.1-flash",
       "steps": 15,
       "permissions": [
         {
@@ -95,9 +95,9 @@
       ]
     },
     "mega": {
-      "description": "Mega-context worker for inputs from 250 KB up to 1M: logs, dumps, monorepos. Go Eco deepseek-v4.1-flash (1M ctx).",
+      "description": "Mega-context worker for inputs from 250 KB up to 1M: logs, dumps, monorepos. Go Eco muse-ember-1.1 (1M ctx, 10.4K turns/5h, no weekday x2 peak penalty; use subq-savant-1.5 for >1M).",
       "mode": "subagent",
-      "model": "opencode-go/deepseek-v4.1-flash",
+      "model": "opencode-go/muse-ember-1.1",
       "steps": 20,
       "permissions": [
         {
@@ -121,7 +121,7 @@
       ]
     },
     "uncensored": {
-      "description": "Authorized pentest/red-team only, when a standard model refuses or the task is genuinely sensitive. Free 1M abliterated.",
+      "description": "Authorized pentest/red-team only, when a standard model refuses or the task is genuinely sensitive. Free 62K uncensored (falls back to 1M Infron GLM abliterated for >40K prompts).",
       "mode": "subagent",
       "model": "routeway/gemma-4-26b-a4b-it-darksoul:free",
       "steps": 5,
@@ -535,13 +535,52 @@
       },
       "models": {
         "gemini-3.6-flash": {
-          "name": "Gemini 3.6 Flash (AI Studio Free 1M)"
+          "name": "Gemini 3.6 Flash (AI Studio Free 1M)",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          }
         },
         "gemini-3.5-flash-lite": {
-          "name": "Gemini 3.5 Flash Lite (AI Studio Free 1M)"
+          "name": "Gemini 3.5 Flash Lite (AI Studio Free 1M)",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          }
         },
         "gemini-3.1-flash-lite-preview": {
-          "name": "Gemini 3.1 Flash Lite Preview"
+          "name": "Gemini 3.1 Flash Lite Preview",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          }
         }
       }
     },
