@@ -38,10 +38,8 @@ description: >-
 - qwen4-max: $15.0/mo, ~148 turns/5h, ctx 1000000, peak *2=False, ZDR=True
 ## heavy
 - gemini-4-argon: $15.0/mo, ~42 turns/5h, ctx 1048576, peak *2=False, ZDR=False
-- glm-5.3-fast: $20.0/mo, ~69 turns/5h, ctx 1000000, peak *2=False, ZDR=True
 - grok-4.7: $15.0/mo, ~63 turns/5h, ctx 500000, peak *2=False, ZDR=False
 - kimi-k3: $15.0/mo, ~50 turns/5h, ctx 1048576, peak *2=False, ZDR=True
-- kimi-k3.1-pro-fast: $20.0/mo, ~50 turns/5h, ctx 1048576, peak *2=False, ZDR=True
 
 ## Dynamic quota pacing
 OpenCode Go Eco pacing uses sustainable remaining daily rate (>= 2.2%/d, widened 8% monthly / 10% weekly margins, and early-cycle spike guard) so Go Eco stays active smoothly until monthly reset.

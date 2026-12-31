@@ -351,20 +351,7 @@
       },
       "models": {
         "qwen4-35b-a3b": {
-          "name": "qwen4-35b-a3b",
-          "limit": {
-            "context": 500000,
-            "output": 62500
-          },
-          "modalities": {
-            "input": [
-              "text",
-              "image"
-            ],
-            "output": [
-              "text"
-            ]
-          }
+          "status": "deprecated"
         },
         "deepseek-v4.1-flash-1214-tee": {
           "name": "deepseek-v4.1-flash-1214-tee",
