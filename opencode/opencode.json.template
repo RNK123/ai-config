@@ -351,7 +351,68 @@
       },
       "models": {
         "qwen4-35b-a3b": {
-          "name": "Qwen4 35B A3B (Free, 1M)"
+          "name": "qwen4-35b-a3b",
+          "limit": {
+            "context": 500000,
+            "output": 62500
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        },
+        "deepseek-v4.1-flash-1214-tee": {
+          "name": "deepseek-v4.1-flash-1214-tee",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        },
+        "deepseek-v4.1-flash-latest": {
+          "name": "deepseek-v4.1-flash-latest",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          }
+        },
+        "deepseek-v4.1-flash-1017": {
+          "name": "deepseek-v4.1-flash-1017",
+          "limit": {
+            "context": 1048576,
+            "output": 65536
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          }
         }
       }
     },
@@ -663,6 +724,42 @@
             "output": 65536
           }
         }
+      }
+    },
+    "agentrouter": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "AgentRouter",
+      "options": {
+        "baseURL": "https://agentrouter.org/v1",
+        "apiKey": "__YOUR_AGENTROUTER_API_KEY__",
+        "headers": {
+          "User-Agent": "claude-cli/2.0.14 (external, cli)",
+          "x-app": "cli"
+        }
+      },
+      "models": {
+        "deepseek-v4.1-flash": {
+          "name": "DeepSeek V4.1 Flash (AgentRouter · crédit 175$)",
+          "limit": {
+            "context": 1000000,
+            "output": 262144
+          },
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "reasoning": true,
+          "tool_call": true
+        }
+      },
+      "freeRouter": {
+        "free_mode": "all",
+        "cost_tier": "free"
       }
     }
   },
