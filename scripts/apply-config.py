@@ -66,11 +66,11 @@ DEVTOOL_RELEASES: dict[str, tuple[str, str]] = {
         "mold",
     ),
     "blood-browser": (
-        "https://github.com/context-dot-dev/blood-browser/releases/download/v0.1.11/blood-browser-linux-x64.gz",
+        "https://github.com/context-dot-dev/blood-browser/releases/download/v0.1.14/blood-browser-linux-x64.gz",
         "gzip-libexec",
     ),
     "uq": (
-        "https://github.com/kaumnen/uq/releases/download/v0.3.1/uq_linux_amd64.tar.gz",
+        "https://github.com/kaumnen/uq/releases/download/v0.5.0/uq_linux_amd64.tar.gz",
         "tar.gz",
     ),
     "bgrep": (
@@ -643,8 +643,8 @@ def _find_tool(name: str) -> str | None:
 
 
 DEVTOOL_SHA256: dict[str, str] = {
-    "blood-browser": "ee26a44410ade43292d6c9982940797c5776414e367c0f4c4a4d90455a0bb5ac",
-    "uq": "4a67ac2e39034425f23504a3fc54f2693ff1e78bb0a0777419e0b0c1633e5380",
+    "blood-browser": "415e7da0b603b87ada0b6d73ee000b3125f3924b2be27360ba12cc6a5bdd13cd",
+    "uq": "be92afad714cf14e04093ae4fa6f6727ee0cc7e6d55546be99ac19ba17e65df4",
     "bgrep": "329abdc0d96467cb97d56cbfdc4f8c64dff051c97ae284deccbf1e81ac6d37fb",
     "bfd": "24678737810d733349fb859d10bc9365d0c903a0b89f4a674df3fc1b7a86306d",
     "bjq": "8757312032b4f1be78102a0773683cab7369937d70bacd451622c1c1d7fa939e",
