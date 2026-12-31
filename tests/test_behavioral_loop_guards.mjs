@@ -375,7 +375,7 @@ test("draftedFiles read credit allows reading large file", () => {
   const cid = convId()
   const cwd = tmpDir
   const f = makeFile(190)
-  const r0 = ruleGuard.handleReadGuard({ conversationId: convId(), cwd, toolCall: { name: "read_file", args: { Path: f, StartLine: 1, EndLine: 150 } } })
+  const r0 = ruleGuard.handleReadGuard({ conversationId: convId(), cwd, toolCall: { name: "read_file", args: { Path: f, StartLine: 1, EndLine: 130 } } })
   assert.equal(r0.decision, "deny")
   ruleGuard.handleMcpToolTracker({
     conversationId: cid,
@@ -389,7 +389,7 @@ test("draftedFiles read credit allows reading large file", () => {
       },
     },
   })
-  const r = ruleGuard.handleReadGuard({ conversationId: cid, cwd, toolCall: { name: "read_file", args: { Path: f, StartLine: 1, EndLine: 150 } } })
+  const r = ruleGuard.handleReadGuard({ conversationId: cid, cwd, toolCall: { name: "read_file", args: { Path: f, StartLine: 1, EndLine: 130 } } })
   assert.equal(r.decision, "allow")
 })
 
@@ -402,8 +402,8 @@ test("STEP_OUTPUT_PATH_RE excludes multi-read blocks", () => {
   fs.mkdirSync(path.dirname(stepPath2), { recursive: true })
   fs.writeFileSync(stepPath1, Array.from({ length: 150 }, (_, i) => `l${i}`).join("\n") + "\n", "utf8")
   fs.writeFileSync(stepPath2, Array.from({ length: 150 }, (_, i) => `l${i}`).join("\n") + "\n", "utf8")
-  const r1 = ruleGuard.handleReadGuard({ conversationId: cid, cwd, toolCall: { name: "read_file", args: { Path: stepPath1, StartLine: 1, EndLine: 100 } } })
-  const r2 = ruleGuard.handleReadGuard({ conversationId: cid, cwd, toolCall: { name: "read_file", args: { Path: stepPath2, StartLine: 1, EndLine: 100 } } })
+  const r1 = ruleGuard.handleReadGuard({ conversationId: cid, cwd, toolCall: { name: "read_file", args: { Path: stepPath1, StartLine: 1, EndLine: 70 } } })
+  const r2 = ruleGuard.handleReadGuard({ conversationId: cid, cwd, toolCall: { name: "read_file", args: { Path: stepPath2, StartLine: 1, EndLine: 70 } } })
   assert.equal(r1.decision, "allow")
   assert.equal(r2.decision, "allow")
 })

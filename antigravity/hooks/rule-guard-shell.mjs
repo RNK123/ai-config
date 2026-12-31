@@ -8,7 +8,7 @@ import path from 'node:path';
 
 export const HOME_DIR = os.homedir();
 export const FREE_ROUTER_BIN = path.join(HOME_DIR, '.local', 'bin', 'free-router');
-export const LARGE_DIFF_MIN_LINES = 150;
+export const LARGE_DIFF_MIN_LINES = 60;
 
 export const ALLOWLIST_BASENAMES = new Set([
   'SKILL.md',

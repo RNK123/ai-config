@@ -1172,7 +1172,7 @@ def check_cross_layer() -> CheckResult:
     guard = req("antigravity/hooks/rule-guard.mjs")
     if guard is not None:
         head = "\n".join(guard.splitlines()[:25])
-        for tok in ("> 250L", "> 200L", "> 60L", "> 100L", "215K"):
+        for tok in ("> 250L", "> 200L", "> 180L", "> 150L", "> 110L", "> 45L", "> 75L", "2 per-edit", "215K"):
             if tok in head:
                 errors.append(f"rule-guard.mjs first 25 lines contain stale token: {tok}")
         body = _extract_block(guard, "function handleInvokeSubagentGuard")

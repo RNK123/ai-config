@@ -69,60 +69,41 @@ function initTempGitRepo(dir) {
 }
 
 // 1. Multi-file edit_file threshold, micro-edit exemption, digest-keyed override cap, and unlocks
-test('multi-file edit_file enforces >=100L 3-file gate, micro-edit exemption, digest-keyed 2-override cap, and fallbacks', () => {
+test('multi-file edit_file enforces >=50L 2-file / >=40L 3-file gate, micro-edit exemption, digest-keyed 1-override cap, and fallbacks', () => {
   const files = ['m1.js', 'm2.js', 'm3.js', 'm4.js', 'm5.js', 'micro.js'].map((n) => {
     const p = path.join(tmpDir, n);
     writeFile(p, 20);
     return p;
   });
 
-  // 3 files x 30L = 90L (< 100L) all allowed on first try
   const cidSmall = convId();
   for (let i = 0; i < 3; i += 1) {
     const res = handleEditGuard({
       conversationId: cidSmall,
       cwd: tmpDir,
-      toolCall: { name: 'edit_file', args: { Path: files[i], Edits: [{ Target: 'line 1', Replacement: makeLines(30) }] } },
+      toolCall: { name: 'edit_file', args: { Path: files[i], Edits: [{ Target: 'line 1', Replacement: makeLines(4) }] } },
     });
-    assert.equal(res.decision, 'allow', `3 files totaling 90L (<100L) must stay allowed (file ${i})`);
+    assert.equal(res.decision, 'allow', `micro-edit on file ${i} must stay allowed`);
   }
 
-  // 3 files reaching 110L (>= 100L) denies 3rd file; different payload stays denied; exact repeat unlocks 1/2 only
   const cid = convId();
   assert.equal(
     handleEditGuard({
       conversationId: cid,
       cwd: tmpDir,
-      toolCall: { name: 'edit_file', args: { Path: files[0], Edits: [{ Target: 'line 1', Replacement: makeLines(40) }] } },
+      toolCall: { name: 'edit_file', args: { Path: files[0], Edits: [{ Target: 'line 1', Replacement: makeLines(25) }] } },
     }).decision,
     'allow'
   );
-  assert.equal(
-    handleEditGuard({
-      conversationId: cid,
-      cwd: tmpDir,
-      toolCall: { name: 'edit_file', args: { Path: files[1], Edits: [{ Target: 'line 1', Replacement: makeLines(40) }] } },
-    }).decision,
-    'allow'
-  );
+  const edit2A = { Path: files[1], Edits: [{ Target: 'line 1', Replacement: makeLines(25, 'a') }] };
+  const edit2B = { Path: files[1], Edits: [{ Target: 'line 1', Replacement: makeLines(25, 'b') }] };
+  const d2 = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit2A } });
+  assert.equal(d2.decision, 'deny');
+  assert.match(d2.reason || '', /1\/1; no blanket bypass/);
+  const d2Diff = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit2B } });
+  assert.equal(d2Diff.decision, 'deny', 'override must be keyed by exact edit digest');
+  assert.equal(handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit2A } }).decision, 'allow');
 
-  const edit3A = { Path: files[2], Edits: [{ Target: 'line 1', Replacement: makeLines(30, 'a') }] };
-  const edit3B = { Path: files[2], Edits: [{ Target: 'line 1', Replacement: makeLines(30, 'b') }] };
-  const d3 = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit3A } });
-  assert.equal(d3.decision, 'deny');
-  assert.match(d3.reason || '', /1\/2; no blanket bypass/);
-
-  // Different payload on same file must NOT consume override for edit3A
-  const d3Diff = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit3B } });
-  assert.equal(d3Diff.decision, 'deny', 'override must be keyed by exact edit digest');
-
-  // Exact repeat of edit3A succeeds (override 1/2)
-  assert.equal(
-    handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit3A } }).decision,
-    'allow'
-  );
-
-  // Micro-edit (<= 10L) on another file stays allowed even while over multi-file threshold
   assert.equal(
     handleEditGuard({
       conversationId: cid,
@@ -130,28 +111,21 @@ test('multi-file edit_file enforces >=100L 3-file gate, micro-edit exemption, di
       toolCall: { name: 'edit_file', args: { Path: files[5], Edits: [{ Target: 'line 1', Replacement: makeLines(5) }] } },
     }).decision,
     'allow',
-    '<= 10L surgical micro-edit must not force launching free-router agent'
+    '<= 6L surgical micro-edit must not force launching free-router agent'
   );
 
-  // 4th substantial file edit still denied first (NO 15m blanket bypass), then allowed via override 2/2
-  const edit4 = { Path: files[3], Edits: [{ Target: 'line 1', Replacement: makeLines(30, 'c') }] };
-  const d4 = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit4 } });
-  assert.equal(d4.decision, 'deny');
-  assert.match(d4.reason || '', /2\/2; no blanket bypass/);
-  assert.equal(
-    handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit4 } }).decision,
-    'allow'
-  );
+  const edit3 = { Path: files[2], Edits: [{ Target: 'line 1', Replacement: makeLines(15, 'c') }] };
+  const d3 = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit3 } });
+  assert.equal(d3.decision, 'deny');
+  assert.match(d3.reason || '', /1\/1 surgical overrides/);
 
-  // 5th substantial file edit hits hard cap (2/2 used): even exact repeat stays denied
-  const edit5 = { Path: files[4], Edits: [{ Target: 'line 1', Replacement: makeLines(30, 'd') }] };
-  const d5a = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit5 } });
-  assert.equal(d5a.decision, 'deny');
-  assert.match(d5a.reason || '', /2\/2 surgical overrides/);
-  const d5b = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit5 } });
-  assert.equal(d5b.decision, 'deny', '3rd override must stay blocked until free-router agent runs');
+  const edit4 = { Path: files[3], Edits: [{ Target: 'line 1', Replacement: makeLines(15, 'd') }] };
+  const d4a = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit4 } });
+  assert.equal(d4a.decision, 'deny');
+  assert.match(d4a.reason || '', /1\/1 surgical overrides/);
+  const d4b = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit4 } });
+  assert.equal(d4b.decision, 'deny', 'repeat must stay blocked until free-router agent runs');
 
-  // Running CLI `free-router agent` resets overrides and unlocks follow-up surgical edits
   assert.equal(
     handleRunCommandGuard({
       conversationId: cid,
@@ -160,32 +134,22 @@ test('multi-file edit_file enforces >=100L 3-file gate, micro-edit exemption, di
     }).decision,
     'allow'
   );
-  assert.equal(
-    handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit5 } }).decision,
-    'allow',
-    'CLI free-router agent must unlock follow-up surgical edits'
-  );
+  const afterAgent = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit4 } });
+  assert.equal(afterAgent.decision, 'allow', 'CLI free-router agent must unlock follow-up surgical edits');
 
-  // PostToolUse failure on free_agent_task unlocks __agent__ fallback
   const cidFail = convId();
   for (let i = 0; i < 2; i += 1) {
     assert.equal(
       handleEditGuard({
         conversationId: cidFail,
         cwd: tmpDir,
-        toolCall: { name: 'edit_file', args: { Path: files[i], Edits: [{ Target: 'line 1', Replacement: makeLines(45) }] } },
+        toolCall: { name: 'edit_file', args: { Path: files[i], Edits: [{ Target: 'line 1', Replacement: makeLines(20) }] } },
       }).decision,
       'allow'
     );
   }
-  assert.equal(
-    handleEditGuard({
-      conversationId: cidFail,
-      cwd: tmpDir,
-      toolCall: { name: 'edit_file', args: { Path: files[2], Edits: [{ Target: 'line 1', Replacement: makeLines(30) }] } },
-    }).decision,
-    'deny'
-  );
+  const failEdit = { Path: files[2], Edits: [{ Target: 'line 1', Replacement: makeLines(15) }] };
+  assert.equal(handleEditGuard({ conversationId: cidFail, cwd: tmpDir, toolCall: { name: 'edit_file', args: failEdit } }).decision, 'deny');
   handlePostToolUse({
     conversationId: cidFail,
     cwd: tmpDir,
@@ -195,18 +159,9 @@ test('multi-file edit_file enforces >=100L 3-file gate, micro-edit exemption, di
       args: { ServerName: 'free-router', ToolName: 'free_agent_task', Arguments: JSON.stringify({ workspace_dir: tmpDir, task: 'edit' }) },
     },
   });
-  assert.equal(
-    handleEditGuard({
-      conversationId: cidFail,
-      cwd: tmpDir,
-      toolCall: { name: 'edit_file', args: { Path: files[2], Edits: [{ Target: 'line 1', Replacement: makeLines(30) }] } },
-    }).decision,
-    'allow',
-    'free_agent_task failure must unlock automatic fallback'
-  );
+  assert.equal(handleEditGuard({ conversationId: cidFail, cwd: tmpDir, toolCall: { name: 'edit_file', args: failEdit } }).decision, 'allow');
 });
 
-// 2. Large raw `git diff` / `git show` -> `free-router ask`
 test('large git diff / git show steered to free-router ask while compact/small/filtered diffs stay allowed', () => {
   const repoDir = path.join(tmpDir, 'git-diff-repo');
   initTempGitRepo(repoDir);
@@ -422,7 +377,7 @@ test('shell guard blocks jq full-file dumps and large printf|tee writes while al
 });
 
 // 4. Multi-file narrow-slice salami-slicing (>=4 distinct >120L unanalyzed files & >=180L total)
-test('narrow <=60L slices across 3 large files stay allowed; 4th file (>=180L total) nudges free_analyze_files', () => {
+test('narrow <=40L slices across 2 large files stay allowed; 3rd file (>=120L total) nudges free_analyze_files', () => {
   const files = ['ns1.js', 'ns2.js', 'ns3.js', 'ns4.js', 'ns5.js'].map((n) => {
     const p = path.join(tmpDir, n);
     writeFile(p, 200);
@@ -430,39 +385,36 @@ test('narrow <=60L slices across 3 large files stay allowed; 4th file (>=180L to
   });
 
   const cid = convId();
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < 2; i += 1) {
     assert.equal(
       handleReadGuard({
         conversationId: cid,
         cwd: tmpDir,
-        toolCall: { name: 'read_file', args: { Path: files[i], StartLine: 1, EndLine: 50 } },
+        toolCall: { name: 'read_file', args: { Path: files[i], StartLine: 1, EndLine: 40 } },
       }).decision,
       'allow',
-      `narrow slice #${i + 1} (<= 3 files) must remain allowed`
+      `narrow slice #${i + 1} (<=40L, 2 files) must remain allowed`
     );
   }
 
-  // 4th distinct large unanalyzed file pushes narrow total to 200L (>= 180L) -> denied with batched analyze hint
-  const r4 = handleReadGuard({
+  const r3 = handleReadGuard({
     conversationId: cid,
     cwd: tmpDir,
-    toolCall: { name: 'read_file', args: { Path: files[3], StartLine: 1, EndLine: 50 } },
+    toolCall: { name: 'read_file', args: { Path: files[2], StartLine: 1, EndLine: 40 } },
   });
-  assert.equal(r4.decision, 'deny');
-  assert.match(r4.reason || '', /free_analyze_files/);
-  assert.match(r4.reason || '', /Narrow-slicing 4 distinct unanalyzed files/);
+  assert.equal(r3.decision, 'deny');
+  assert.match(r3.reason || '', /free_analyze_files/);
+  assert.match(r3.reason || '', /Narrow-slicing 3 distinct unanalyzed files/);
 
-  // 1-repeat override allowed for genuine surgical lookup
   assert.equal(
     handleReadGuard({
       conversationId: cid,
       cwd: tmpDir,
-      toolCall: { name: 'read_file', args: { Path: files[3], StartLine: 1, EndLine: 50 } },
+      toolCall: { name: 'read_file', args: { Path: files[2], StartLine: 1, EndLine: 40 } },
     }).decision,
     'allow'
   );
 
-  // Calling free_analyze_files clears narrow tracking so subsequent slices pass
   handleMcpToolTracker({
     conversationId: cid,
     cwd: tmpDir,
@@ -479,7 +431,7 @@ test('narrow <=60L slices across 3 large files stay allowed; 4th file (>=180L to
     handleReadGuard({
       conversationId: cid,
       cwd: tmpDir,
-      toolCall: { name: 'read_file', args: { Path: files[4], StartLine: 1, EndLine: 50 } },
+      toolCall: { name: 'read_file', args: { Path: files[4], StartLine: 1, EndLine: 40 } },
     }).decision,
     'allow'
   );

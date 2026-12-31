@@ -46,7 +46,7 @@
           - text
           - image
           reasoningEfforts:
-            off: none
+            'off': none
             low: low
             medium: medium
             high: high
@@ -92,13 +92,7 @@
         baseURL: https://cheapllm.shop/v1
         compat:
           maxTokensField: max_tokens
-        models:
-        - id: qwen4-35b-a3b
-          name: Qwen4 35B A3B (Free 1M Backup)
-          contextWindow: 1048576
-          maxTokens: 32768
-          input:
-          - text
+        models: []
       routeway:
         displayName: Routeway (Uncensored Backup)
         apiKeyEnv: ROUTEWAY_API_KEY
@@ -280,14 +274,14 @@
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
     provider: openrouter
-    model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+    model: nvidia/nemotron-3.5-super-vl:free
 - id: subagent-model-selection-settings
   name: '@deepseek-ai/dsh-tool-subagent/model-selection-settings'
   config:
     enabled: true
     defaultModel:
       provider: openrouter
-      model: nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free
+      model: nvidia/nemotron-3.5-super-vl:free
     allowedModels:
     - provider: tokenlab
       model: DeepSeek-V4.1-Flash
@@ -299,8 +293,6 @@
       model: Qwen4-35B-A3B
     - provider: tokenlab
       model: Qwen3.8-27B
-    - provider: cheapllm
-      model: qwen4-35b-a3b
     - provider: routeway
       model: gemma-4-26b-a4b-it-darksoul:free
     - provider: routeway

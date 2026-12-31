@@ -26,19 +26,26 @@ function writeTranscript(entries) {
   return p
 }
 
-test("rule-guard: /compact resets stale high-context tokens so read_file is not choked to 110L", () => {
+test("rule-guard: /compact resets stale high-context tokens so read_file is not choked to 80L", () => {
   const cid = convId()
   const transcriptPath = writeTranscript([
     { type: "PLANNER_RESPONSE", input_tokens: 180000, cache_read_tokens: 40000 },
   ])
   ruleGuard.handlePreInvocationGuard({ conversationId: cid, transcriptPath, lastUserInput: "hello" })
   const f1 = makeFile(250)
-  const r1 = ruleGuard.handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: "read_file", args: { Path: f1, StartLine: 1, EndLine: 115 } } })
+  ruleGuard.handleMcpToolTracker({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: {
+      name: "call_mcp_tool",
+      args: { ServerName: "free-router", ToolName: "free_write_draft", Arguments: JSON.stringify({ output_path: f1, instruction: "draft something long enough here" }) },
+    },
+  })
+  const r1 = ruleGuard.handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: "read_file", args: { Path: f1, StartLine: 1, EndLine: 130 } } })
   assert.equal(r1.decision, "deny")
   // compact
   ruleGuard.handlePreInvocationGuard({ conversationId: cid, transcriptPath, lastUserInput: "/compact continue work" })
-  const f2 = makeFile(250)
-  const r2 = ruleGuard.handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: "read_file", args: { Path: f2, StartLine: 1, EndLine: 115 } } })
+  const r2 = ruleGuard.handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: "read_file", args: { Path: f1, StartLine: 1, EndLine: 130 } } })
   assert.equal(r2.decision, "allow")
 })
 
@@ -68,7 +75,7 @@ test("rule-guard: handleReadGuard normalizes inverted StartLine > EndLine via ov
 test("rule-guard: handleReadGuard emits proactive heads-up on 1st unanalyzed >120L file and exempts step outputs from consecutive-read streak", () => {
   const cid = convId()
   const f = makeFile(160)
-  const r = ruleGuard.handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: "read_file", args: { Path: f, StartLine: 1, EndLine: 100 } } })
+  const r = ruleGuard.handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: "read_file", args: { Path: f, StartLine: 1, EndLine: 60 } } })
   assert.equal(r.decision, "allow")
   assert.match(String(r.additionalContext || r.systemMessage || ""), /Heads-up:/)
   // step outputs
@@ -76,7 +83,7 @@ test("rule-guard: handleReadGuard emits proactive heads-up on 1st unanalyzed >12
     const stepPath = path.join(tmpDir, ".system_generated", "steps", String(i), "output.txt")
     fs.mkdirSync(path.dirname(stepPath), { recursive: true })
     fs.writeFileSync(stepPath, Array.from({ length: 150 }, (_, k) => `l${k}`).join("\n") + "\n", "utf8")
-    const rr = ruleGuard.handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: "read_file", args: { Path: stepPath, StartLine: 1, EndLine: 90 } } })
+    const rr = ruleGuard.handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: "read_file", args: { Path: stepPath, StartLine: 1, EndLine: 60 } } })
     assert.equal(rr.decision, "allow")
   }
 })

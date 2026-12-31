@@ -51,11 +51,11 @@ test('write_file full overwrite on existing test/general file nudges free_write_
   const rRepeat = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: payloadA } });
   assert.equal(rRepeat.decision, 'allow');
 
-  // Small overwrite (<=75L general) stays allowed directly
+  // Small overwrite (<=25L draftable) stays allowed directly
   const rSmall = handleWriteGuard({
     conversationId: convId(),
     cwd: tmpDir,
-    toolCall: { name: 'write_file', args: { Path: codeFile, Content: makeLines(40), Overwrite: true } },
+    toolCall: { name: 'write_file', args: { Path: codeFile, Content: makeLines(20), Overwrite: true } },
   });
   assert.equal(rSmall.decision, 'allow');
 

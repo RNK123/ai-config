@@ -6,13 +6,13 @@
 //   1. PreToolUse(call_mcp_tool): validates & records free-router (analyze/draft/agent) & codegraph usage.
 //   2. PostToolUse(call_mcp_tool|run_command): tracks genuine free-router errors to unlock safe fallback.
 //   3. PreToolUse(read_file|view_file): hard-blocks protected secrets; enforces free_analyze_files for
-//      files > 180L (single > 120L, cumulative > 150L unanalyzed; <= 160L / 350L analyzed; <= 110L at >= 185K),
-//      >= 2 files > 120L in 10m, 3+ consecutive reads across >= 2 distinct files, large command/test/diff
-//      logs, and ByteOffset bypasses with NO blind 2x repeat escape hatch when free-router is installed.
+//      files > 120L (single > 80L, cumulative > 100L unanalyzed; <= 140L / 400L analyzed; <= 80L at >= 100K),
+//      >= 2 files > 80L in 10m, 3+ consecutive reads across >= 2 distinct files, large command/test/diff
+//      logs > 80L, and ByteOffset bypasses with NO blind 2x repeat escape hatch when free-router is installed.
 //   4. PreToolUse(write_file|write_to_file|edit_file|...): hard-blocks secret writes; enforces
-//      free_write_draft for new files > 45L (draftable) / > 75L (general), test-file edits > 45L, and
-//      free_agent_task / CLI agent for bulk edits (>= 3 files & >= 100L, or >= 4 files & >= 80L; capped
-//      at 2 per-edit surgical overrides, no 15m blanket bypass), with NO Append/stub/global bypasses.
+//      free_write_draft for new files > 25L (draftable) / > 40L (general), test-file edits > 25L, and
+//      free_agent_task / CLI agent for bulk edits (>= 2 files & >= 50L, or >= 3 files & >= 40L; capped
+//      at 1 per-edit surgical override, no 15m blanket bypass), with NO Append/stub/global bypasses.
 //   5. PreToolUse(run_command): blocks secret reads/env dumps; blocks shell read/write bypasses of
 //      free-router (cat/head/tail/sed/awk/jq/rtk read/heredocs/inline scripts/large git diff/show);
 //      asks on git push --force; verifies CLI free-router/codegraph usage; enforces codegraph before
@@ -51,7 +51,7 @@ function getShellMod() {
 
 const HOME_DIR = os.homedir();
 const FREE_ROUTER_BIN = path.join(HOME_DIR, '.local', 'bin', 'free-router');
-const LARGE_DIFF_MIN_LINES = 150;
+const LARGE_DIFF_MIN_LINES = 60;
 const ALLOWLIST_BASENAMES = new Set(['HANDOFF.md', 'GEMINI.md']);
 const BINARY_EXTS = new Set([
   '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp', '.ico', '.pdf', '.zip', '.gz', '.tar', '.7z',
@@ -95,44 +95,44 @@ export {
   rewriteBuildOrBenchCommand,
 };
 
-const LARGE_FILE_MIN_LINES = 180;
-const MULTI_FILE_MIN_LINES = 120;
-const MAX_UNANALYZED_SINGLE_LINES = 120;
-const MAX_UNANALYZED_CUMULATIVE_LINES = 150;
-const MAX_ANALYZED_SINGLE_LINES = 160;
-const MAX_ANALYZED_CUMULATIVE_LINES = 500;
-const HIGH_CTX_MAX_READ_LINES = 110;
-const HIGH_CTX_CUMULATIVE_LINES = 130;
-const HIGH_CTX_ANALYZED_CUMULATIVE_LINES = 220;
+const LARGE_FILE_MIN_LINES = 120;
+const MULTI_FILE_MIN_LINES = 80;
+const MAX_UNANALYZED_SINGLE_LINES = 80;
+const MAX_UNANALYZED_CUMULATIVE_LINES = 100;
+const MAX_ANALYZED_SINGLE_LINES = 140;
+const MAX_ANALYZED_CUMULATIVE_LINES = 400;
+const HIGH_CTX_MAX_READ_LINES = 80;
+const HIGH_CTX_CUMULATIVE_LINES = 100;
+const HIGH_CTX_ANALYZED_CUMULATIVE_LINES = 160;
 // [workaround:high-ctx-threshold|added:2026-12|prune:when the context window ladder is derived from model config] See HARNESS_DECISIONS.md.
-const HIGH_CTX_THRESHOLD = 130_000;
+const HIGH_CTX_THRESHOLD = 100_000;
 const MULTI_FILE_WINDOW_MS = 10 * 60 * 1000;
 const MULTI_FILE_MIN_SLICE = 40;
-const NARROW_SURGICAL_SLICE_MAX = 60;
-const NARROW_SLICE_MULTI_MIN_FILES = 4;
-const NARROW_SLICE_MULTI_MIN_LINES = 180;
-const MULTI_FILE_MAX_OTHER_FILES = 1; // 1st >120L file allowed (up to slice cap); 2nd triggers free_analyze_files
+const NARROW_SURGICAL_SLICE_MAX = 40;
+const NARROW_SLICE_MULTI_MIN_FILES = 3;
+const NARROW_SLICE_MULTI_MIN_LINES = 120;
+const MULTI_FILE_MAX_OTHER_FILES = 1; // 1st >80L file allowed (up to slice cap); 2nd triggers free_analyze_files
 const ANALYZED_TTL_MS = 30 * 60 * 1000;
 const FAILED_FALLBACK_TTL_MS = 5 * 60 * 1000;
-const MAX_NEW_DRAFTABLE_LINES = 45;
-const MAX_NEW_GENERAL_LINES = 75;
+const MAX_NEW_DRAFTABLE_LINES = 25;
+const MAX_NEW_GENERAL_LINES = 40;
 const DRAFT_ATTEMPT_TTL_MS = 15 * 60 * 1000;
 const CREATED_FILE_TTL_MS = 15 * 60 * 1000;
 const AGENT_EDIT_WINDOW_MS = 15 * 60 * 1000;
-const AGENT_EDIT_MIN_FILES = 3;
-const AGENT_EDIT_MIN_LINES = 100;
-const AGENT_EDIT_HARD_FILES = 4;
-const AGENT_EDIT_HARD_MIN_LINES = 80;
-const AGENT_EDIT_MICRO_EXEMPT_LINES = 10;
-const MAX_AGENT_SURGICAL_OVERRIDES = 2;
+const AGENT_EDIT_MIN_FILES = 2;
+const AGENT_EDIT_MIN_LINES = 50;
+const AGENT_EDIT_HARD_FILES = 3;
+const AGENT_EDIT_HARD_MIN_LINES = 40;
+const AGENT_EDIT_MICRO_EXEMPT_LINES = 6;
+const MAX_AGENT_SURGICAL_OVERRIDES = 1;
 const ASK_DIFF_TTL_MS = 15 * 60 * 1000;
 // [workaround:max-neon-workers-per-swarm|added:2026-12|prune:when swarm-routing natively enforces per-model worker caps] See HARNESS_DECISIONS.md.
 const MAX_NEON_WORKERS_PER_SWARM = 2;
 const CONSECUTIVE_READ_STREAK_MIN = 3;
 const CONSECUTIVE_READ_DISTINCT_MIN = 2;
 const CONSECUTIVE_READ_WINDOW_MS = 10 * 60 * 1000;
-const LARGE_LOG_MIN_LINES = 120;
-const MAX_TEST_EDIT_LINES = 45;
+const LARGE_LOG_MIN_LINES = 80;
+const MAX_TEST_EDIT_LINES = 25;
 const CODEGRAPH_TTL_MS = 20 * 60 * 1000;
 const CODEGRAPH_RG_MAX_WITHOUT_CALL = 1;
 const ESCAPE_TTL_MS = 3 * 60 * 1000;
@@ -147,8 +147,8 @@ const TELEMETRY_MAX_BACKUPS = 3;
 const STATE_PRUNE_INTERVAL_MS = 60 * 60 * 1000;
 const STATE_TTL_MS = 24 * 60 * 60 * 1000;
 const STATE_MAX_ENTRIES = 500;
-const CONSECUTIVE_READ_TINY_LINES = 35;
-const CONSECUTIVE_READ_TINY_BYTES = 1536;
+const CONSECUTIVE_READ_TINY_LINES = 25;
+const CONSECUTIVE_READ_TINY_BYTES = 1024;
 const READ_LINE_COUNT_CAP = Math.max(MAX_UNANALYZED_SINGLE_LINES, MAX_ANALYZED_SINGLE_LINES, 500) + 1;
 const READ_LINE_COUNT_MAX_BYTES = 2 * 1024 * 1024;
 const STATE_DIR = process.env.RULE_GUARD_STATE_DIR || path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
@@ -170,21 +170,21 @@ const UUID_CONV_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const SWARM_BRIEF_FOOTER =
   '\n\n[Mandatory rules — auto-enforced]\n' +
   '- Tier 0 (`~/.local/bin/free-router`, $0 quota — maximize usage without lowering quality; NO shell cat/heredoc bypasses):\n' +
-  '  • Analyze >180L files/logs, large command/test/diff outputs, >=2 files >120L, or 3+ consecutive file reads: `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
-  '  • Draft new files >45L (tests/docs/scripts) or >75L (general), and test-file edits >45L: `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
-  '  • Delegate bounded multi-file/bulk edits (>=3 files & >=100L, or >=4 files & >=80L of mechanical/refactor/test/doc work): `~/.local/bin/free-router agent -w "<dir>" -T "<spec>"` (always review `git diff` + run tests; CLI has no 3-min MCP cap)\n' +
-  '  • First-pass diff/code review (>150L diffs) & synthesis: `~/.local/bin/free-router review --diff-range <base>..HEAD` (independent critic) or `~/.local/bin/free-router ask --diff-range <base>..HEAD "<review prompt>"` (or `--diff` / `--staged`)\n' +
+  '  • Analyze >120L files/logs, large command/test/diff outputs, >=2 files >80L, or 3+ consecutive file reads: `~/.local/bin/free-router analyze -i "<question>" <file1> [file2...]`\n' +
+  '  • Draft new files >25L (tests/docs/scripts) or >40L (general), and test-file edits >25L: `~/.local/bin/free-router draft -o <out_path> -i "<spec>" -c <ref1> [ref2...]`\n' +
+  '  • Delegate bounded multi-file/bulk edits (>=2 files & >=50L, or >=3 files & >=40L of mechanical/refactor/test/doc work): `~/.local/bin/free-router agent -w "<dir>" -T "<spec>"` (always review `git diff` + run tests; CLI has no 3-min MCP cap)\n' +
+  '  • First-pass diff/code review (>60L diffs) & synthesis: `~/.local/bin/free-router review --diff-range <base>..HEAD` (independent critic) or `~/.local/bin/free-router ask --diff-range <base>..HEAD "<review prompt>"` (or `--diff` / `--staged`)\n' +
   '- CodeGraph: run `codegraph explore "<query>"` BEFORE grep/find/read_file whenever `.codegraph/` exists.\n' +
   '- Builds/tests/benchmarks: wrap builds/tests/linters with `~/.local/bin/bg-build` (cap `-j4`/`--maxWorkers=4`; serialized via lock) and benchmarks with `~/.local/bin/bench-run`.\n' +
-  '- Context cap: stay < 200K tokens (analyze first, then targeted slices <= 160L; read cap tightens to 110L at 185K); wrap up and post if nearing 170K.';
+  '- Context cap: stay < 200K tokens (analyze first, then targeted slices <= 140L; read cap tightens to 80L at 100K); wrap up and post if nearing 170K.';
 
 const SUBAGENT_MCP_FOOTER =
   '\n\n[Mandatory rules — auto-enforced]\n' +
   '- Tier 0 (`free-router` MCP, $0 quota — maximize usage without lowering quality):\n' +
-  '  • `free_analyze_files` BEFORE reading >180L files/logs, large command/test/diff outputs, >=2 files >120L, or 3+ consecutive file reads (targeted slices <=160L after).\n' +
-  '  • `free_write_draft` for new files >45L (tests/docs/scripts) or >75L (general), and test-file edits >45L.\n' +
-  '  • Multi-file edits (>=3 files & >=100L, or >=4 files & >=80L): sync `free_agent_task` is capped at ~160s — use `background:true` + `free_agent_status` or CLI `~/.local/bin/free-router agent` (no 3-min MCP cap) for >2 min work; review `git diff` + verify.\n' +
-  '  • Large diffs (>150L) & first-pass reviews: `~/.local/bin/free-router review --diff` / MCP `free_ask(mode="critic")` (or `~/.local/bin/free-router ask --diff "<review prompt>"` / `--diff-range`).\n' +
+  '  • `free_analyze_files` BEFORE reading >120L files/logs, large command/test/diff outputs, >=2 files >80L, or 3+ consecutive file reads (targeted slices <=140L after).\n' +
+  '  • `free_write_draft` for new files >25L (tests/docs/scripts) or >40L (general), and test-file edits >25L.\n' +
+  '  • Multi-file edits (>=2 files & >=50L, or >=3 files & >=40L): sync `free_agent_task` is capped at ~160s — use `background:true` + `free_agent_status` or CLI `~/.local/bin/free-router agent` (no 3-min MCP cap) for >2 min work; review `git diff` + verify.\n' +
+  '  • Large diffs (>60L) & first-pass reviews: `~/.local/bin/free-router review --diff` / MCP `free_ask(mode="critic")` (or `~/.local/bin/free-router ask --diff "<review prompt>"` / `--diff-range`).\n' +
   '- CodeGraph: call `codegraph_explore` BEFORE grep/find/read_file when `.codegraph/` exists.\n' +
   '- Builds/tests: wrap heavy builds/tests with `~/.local/bin/bg-build` (`-j4`) and benchmarks with `~/.local/bin/bench-run`.';
 
@@ -1078,7 +1078,7 @@ function evaluateReadBudget(state, opts, nowMs) {
   const isLargeFile = lineCount > LARGE_FILE_MIN_LINES;
   const isMultiEligible = lineCount > MULTI_FILE_MIN_LINES;
   const highCtx = Number(state.lastCtxTokens || 0) >= HIGH_CTX_THRESHOLD;
-  const ctxNote = highCtx ? ' (tightened because context >= 130K)' : '';
+  const ctxNote = highCtx ? ' (tightened because context >= 100K)' : '';
 
   state.analyzedFiles = pruneTimestampMap(state.analyzedFiles, nowMs, ANALYZED_TTL_MS);
   state.draftedFiles = pruneTimestampMap(state.draftedFiles, nowMs, DRAFT_ATTEMPT_TTL_MS);
@@ -1092,7 +1092,7 @@ function evaluateReadBudget(state, opts, nowMs) {
   const hasFailed = Boolean(state.freeRouterFailed[resolved]);
   const frInstalled = hasFreeRouterInstalled();
 
-  // Files <= 120L always pass whole reads (single cap applies only to > 180L files)
+  // Files <= 80L always pass whole reads (single cap applies only to > 120L files)
   if (!isMultiEligible && requestedLines <= MAX_ANALYZED_SINGLE_LINES) {
     return { allowed: true, dirty: false };
   }
@@ -2753,7 +2753,7 @@ export function handleRunCommandGuard(payload, nowMs = Date.now()) {
         }
       }
 
-      // Enforce Tier-0 first-pass review on large raw `git diff` / `git show` (> 150L)
+      // Enforce Tier-0 first-pass review on large raw `git diff` / `git show` (> 60L)
       if (shellLargeDiffs.length > 0 && hasFreeRouterInstalled()) {
         state.freeRouterFailed = pruneTimestampMap(state.freeRouterFailed, nowMs, FAILED_FALLBACK_TTL_MS);
         state.diffEscapes = pruneTimestampMap(state.diffEscapes, nowMs, ESCAPE_TTL_MS);

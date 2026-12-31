@@ -213,7 +213,6 @@ export const SUMMARIZER_ROUTES = [
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
   "tokenlab/Qwen4-35B-A3B",
-  "cheapllm/qwen4-35b-a3b",
 ]
 
 export const FREE_UNION_ROUTES = [

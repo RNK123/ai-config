@@ -1765,7 +1765,16 @@ def optimize_configs(
         oc_bak: Path | None = None
         try:
             if env_changed:
-                env_bak = _atomic_write_text(ENV_FILE, "\n".join(new_env_lines) + "\n", mode=0o600, backup=True)
+                _norm_lines: list[str] = []
+                for _ln in new_env_lines:
+                    _k, _sep, _v = _ln.partition("=")
+                    if _sep and _k.startswith(("DEEPSEEK_", "OPENCODE_")) and "://" not in _v:
+                        _items = [x.strip() for x in _v.split(",") if x.strip()]
+                        if _items and any("/" in x for x in _items):
+                            _norm_lines.append(f"{_k}=" + ",".join(_move_openrouter_paid_last(_items, keep_openrouter_paid=True)))
+                            continue
+                    _norm_lines.append(_ln)
+                env_bak = _atomic_write_text(ENV_FILE, "\n".join(_norm_lines) + "\n", mode=0o600, backup=True)
             if oc_changes:
                 oc_text = json.dumps(opencode_data, indent=2, ensure_ascii=False) + "\n"
                 json.loads(oc_text)
