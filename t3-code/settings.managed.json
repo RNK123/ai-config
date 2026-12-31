@@ -2,6 +2,21 @@
   "deleteOldToolCalls": true,
   "idleCompaction": "onReturn",
   "defaultTheme": "freerouter",
+  "defaultModelSelection": {
+    "instanceId": "opencode",
+    "model": "opencode-go/kimi-k3.2-flash",
+    "options": []
+  },
+  "fallbackModelSelection": {
+    "instanceId": "opencode",
+    "model": "opencode-go/deepseek-v4.1-flash",
+    "options": [
+      {
+        "id": "variant",
+        "value": "max"
+      }
+    ]
+  },
   "providerInstances": {
     "antigravity": {
       "driver": "antigravity",

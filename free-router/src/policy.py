@@ -184,6 +184,26 @@ PROVIDER_POLICIES: dict[str, dict[str, Any]] = {
         "auto_sync": True,
         "budget_note": "APInex free/ models (4 RPM, max 1 concurrent).",
     },
+    "agentrouter": {
+        "display_name": "AgentRouter",
+        "free_mode": "all",
+        "cost_tier": "free",
+        "credit_pool_usd": 175.0,
+        "credit_reset_policy": "header",
+        "credits_endpoint": "",
+        "budget_hard_floor_usd": 0.0,
+        "max_conserve_turn_usd": 1000.0,
+        "max_normal_turn_usd": 1000.0,
+        "max_burn_turn_usd": 1000.0,
+        "require_priced_catalog": False,
+        "rpm": 100000,
+        "concurrency": 1000,
+        "reset_policy": "per_minute",
+        "auto_qualify": False,
+        "auto_bench": False,
+        "auto_sync": False,
+        "budget_note": "AgentRouter: $175 prepaid credits; local limits removed (no real rate limit observed at 15 concurrent requests).",
+    },
     "routeway": {
         "display_name": "Routeway",
         "free_mode": "tag",
@@ -438,7 +458,7 @@ PROVIDER_POLICIES: dict[str, dict[str, Any]] = {
 }
 
 DEFAULT_PROVIDER_RPM_CAPS: dict[str, int] = {
-    "anthropic": 15, "apinex": 4, "cerebras": 15, "cheapllm": 10,
+    "anthropic": 15, "agentrouter": 100000, "apinex": 4, "cerebras": 15, "cheapllm": 10,
     "cloudflare": 10, "cohere": 15, "deepseek": 20, "fireworks": 15,
     "gemini": 12, "groq": 9, "huggingface": 10,
     "inferaft": 15, "infron": 15, "llm7": 8, "lmstudio": 60,
@@ -478,6 +498,7 @@ DEFAULT_PROVIDER_TOKEN_WINDOWS: dict[str, dict[str, int]] = {
 }
 DEFAULT_PROVIDER_CONCURRENCY_CAPS: dict[str, int] = {
     "amd-radeon": 2,
+    "agentrouter": 1000,
     "apinex": 1,
     "gemini": 2,
     "inferaft": 2,
@@ -943,6 +964,7 @@ def get_managed_free_providers(
         "openrouter",
         "requesty",
         "tokenlab",
+        "agentrouter",
         "apinex",
         "groq",
         "routeway",

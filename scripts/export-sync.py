@@ -1037,7 +1037,14 @@ def build_export_plan(allow_dsh_drift: bool = False) -> dict[str, tuple[str, boo
             t3_raw = None
         if isinstance(t3_raw, dict):
             managed_t3: dict[str, object] = {}
-            for key in ("deleteOldToolCalls", "idleCompaction", "defaultTheme", "disabledSkills"):
+            for key in (
+                "deleteOldToolCalls",
+                "idleCompaction",
+                "defaultTheme",
+                "disabledSkills",
+                "defaultModelSelection",
+                "fallbackModelSelection",
+            ):
                 if key in t3_raw:
                     managed_t3[key] = t3_raw[key]
             if isinstance(t3_raw.get("providerInstances"), dict):

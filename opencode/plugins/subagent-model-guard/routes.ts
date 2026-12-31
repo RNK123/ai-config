@@ -343,7 +343,7 @@ export const BUILTIN_AGENT_DEFAULTS: Record<string, string> = {
   architect: "opencode-go/kimi-k3.2-flash",
   general: "opencode-go/beam-contributor",
   explore: "opencode-go/beam-contributor",
-  vision: "inferaft/deepseek-v4.1-flash",
+  vision: "openrouter/nvidia/nemotron-3.5-super-vl:free",
   mega: "opencode-go/muse-ember-1.1",
   boss: "opencode-go/kimi-k3.1-pro",
   fast: "opencode-go/beam-contributor",

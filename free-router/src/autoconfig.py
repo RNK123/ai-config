@@ -260,6 +260,22 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
             {"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash (Inferaft)", "ctx": 1_048_560, "vision": True},
         ),
     ),
+    "agentrouter": ProviderSpec(
+        id="agentrouter",
+        name="AgentRouter",
+        base_url="https://agentrouter.org/v1",
+        env_vars=("AGENTROUTER_API_KEY",),
+        aliases=("agentrouter", "agentrouter.org"),
+        cost_tier=TIER_BUDGET,
+        npm="@ai-sdk/anthropic",
+        protocol="anthropic",
+        default_rpm=100000,
+        managed_template=False,
+        max_registered_models=1,
+        fallback_models=(
+            {"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash (AgentRouter)", "ctx": 1_000_000, "vision": True},
+        ),
+    ),
     "opencode-go": ProviderSpec(
         id="opencode-go",
         name="OpenCode Go",

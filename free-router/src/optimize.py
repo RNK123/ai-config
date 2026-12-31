@@ -46,6 +46,77 @@ MAINT_STATE_PATH = STATE_DIR / "maintenance-state.json"
 OPENCODE_JSON = Path.home() / ".config" / "opencode" / "opencode.json"
 CORDIS_YML = Path.home() / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
 ENV_FILE = Path.home() / ".gemini" / "config" / "free-router.env"
+
+import json as _ar_json
+import re as _ar_re
+
+AGENTROUTER_LABEL = "agentrouter/deepseek-v4.1-flash"
+AGENTROUTER_PRIORITY_CHAINS = (
+    "DEEPSEEK_ASK_MODELS",
+    "DEEPSEEK_DRAFT_MODELS",
+    "DEEPSEEK_ANALYZE_MODELS",
+    "DEEPSEEK_ANALYZE_MEGA_MODELS",
+    "DEEPSEEK_FALLBACKS",
+)
+AGENTROUTER_CREDIT_FILE = Path.home() / ".gemini" / "config" / "free-router" / "agentrouter-credit.json"
+AGENTROUTER_STATE_FILE = Path.home() / ".gemini" / "config" / "free-router" / "router-state.json"
+
+
+def agentrouter_credit_status() -> tuple[bool, float, float]:
+    """Retourne (priorité_active, dépensé_usd, restant_usd) depuis le crédit déclaré et les stats router."""
+    credit_usd = 174.80
+    threshold = 0.05
+    in_price, out_price = 8.0, 32.0
+    try:
+        cfg = _ar_json.loads(AGENTROUTER_CREDIT_FILE.read_text(encoding="utf-8"))
+        credit_usd = float(cfg.get("credit_usd", credit_usd))
+        threshold = float(cfg.get("priority_threshold_usd", threshold))
+        in_price = float(cfg.get("input_usd_per_mtok", in_price))
+        out_price = float(cfg.get("output_usd_per_mtok", out_price))
+    except Exception:
+        pass
+    spent = 0.0
+    try:
+        state = _ar_json.loads(AGENTROUTER_STATE_FILE.read_text(encoding="utf-8"))
+        st = (state.get("stats") or {}).get(AGENTROUTER_LABEL) or {}
+        in_tok = sum(float(st.get(k) or 0) for k in ("in_tok", "err_in_tok"))
+        out_tok = sum(float(st.get(k) or 0) for k in ("out_tok", "err_out_tok"))
+        spent = (in_tok * in_price + out_tok * out_price) / 1_000_000.0
+    except Exception:
+        pass
+    remaining = credit_usd - spent
+    return remaining > threshold, spent, remaining
+
+
+def pin_agentrouter_family_priority(items: list[str]) -> list[str]:
+    """Place AgentRouter en tête du groupe de modèles DeepSeek V4.1 Flash / 1214 déjà configurés."""
+    label = AGENTROUTER_LABEL
+
+    def _is_family(x: str) -> bool:
+        return x == label or bool(_ar_re.search(r"v4\.1|1214", x, _ar_re.I))
+
+    fam_others = [x for x in items if x != label and _is_family(x)]
+    if not fam_others and label not in items:
+        return items
+    out: list[str] = []
+    inserted = False
+    for x in items:
+        if _is_family(x):
+            if not inserted:
+                out.append(label)
+                out.extend(y for y in fam_others if y != label)
+                inserted = True
+            continue
+        out.append(x)
+    if not inserted:
+        out.append(label)
+    res: list[str] = []
+    seen: set[str] = set()
+    for x in out:
+        if x not in seen:
+            seen.add(x)
+            res.append(x)
+    return res
 OPENCODE_BIN = Path.home() / ".local" / "bin" / "opencode"
 ROUTES_TS = Path.home() / ".config" / "opencode" / "plugins" / "subagent-model-guard" / "routes.ts"
 
@@ -1612,6 +1683,12 @@ def optimize_configs(
             if dedup_fb:
                 new_items = dedup_fb
         new_items = _move_openrouter_paid_last(new_items, keep_openrouter_paid=keep_paid)
+        if key in AGENTROUTER_PRIORITY_CHAINS:
+            _ar_active, _ar_spent, _ar_remaining = agentrouter_credit_status()
+            if _ar_active:
+                new_items = pin_agentrouter_family_priority(new_items)
+            else:
+                new_items = [x for x in new_items if x != AGENTROUTER_LABEL]
 
         if new_items and new_items != orig_items:
             env_changed = True

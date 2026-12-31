@@ -1994,7 +1994,13 @@ def apply_t3_code(tr: Tracker) -> None:
                             tr.record_error(f"malformed JSON in {settings_dst} ({exc}); refusing to overwrite.")
                             parse_ok = False
                 if parse_ok:
-                    for key in ("deleteOldToolCalls", "idleCompaction", "defaultTheme"):
+                    for key in (
+                        "deleteOldToolCalls",
+                        "idleCompaction",
+                        "defaultTheme",
+                        "defaultModelSelection",
+                        "fallbackModelSelection",
+                    ):
                         if key in managed:
                             existing[key] = managed[key]
                     if isinstance(managed.get("providerInstances"), dict):

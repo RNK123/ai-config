@@ -2193,7 +2193,7 @@ def _estimate_messages_tokens(messages: list) -> int:
 
 def _is_anthropic_target(base: str, provider_name: str | None = None, providers: dict | None = None) -> bool:
     pname = (provider_name or "").strip().lower()
-    if pname == "anthropic" or "api.anthropic.com" in (base or "").lower():
+    if pname in ("anthropic", "agentrouter") or "api.anthropic.com" in (base or "").lower() or "agentrouter.org" in (base or "").lower():
         return True
     if providers and provider_name and isinstance(providers.get(provider_name), dict):
         npm = str(providers[provider_name].get("npm") or "").lower()
@@ -2543,13 +2543,22 @@ def _call_anthropic_once(
     if system_parts:
         payload["system"] = "\n\n".join(system_parts)
 
+    _agentrouter_route = (
+        (provider_name or "").strip().lower() == "agentrouter"
+        or "agentrouter.org" in (base or "").lower()
+    )
     headers = {
         "Content-Type": "application/json",
         "anthropic-version": "2023-06-01",
-        "User-Agent": "antigravity-free-router/1.2",
+        "User-Agent": "claude-cli/2.0.14 (external, cli)" if _agentrouter_route else "antigravity-free-router/1.2",
     }
+    if _agentrouter_route:
+        headers["x-app"] = "cli"
+        headers["anthropic-beta"] = "claude-code-20250219"
     if api_key and not _is_placeholder_key(api_key):
         headers["x-api-key"] = api_key
+        if _agentrouter_route:
+            headers["Authorization"] = f"Bearer {api_key}"
 
     url = f"{base.rstrip('/')}/messages"
     eff_prov = _infer_effective_provider(base, model, provider_name) or "anthropic"
@@ -2701,10 +2710,16 @@ def _call_openai_once(
     if _supports_openai_stop_param(model):
         payload["stop"] = list(_LEAKED_XML_STOP_SEQUENCES)
 
+    _agentrouter_route = (
+        (provider_name or "").strip().lower() == "agentrouter"
+        or "agentrouter.org" in (base or "").lower()
+    )
     headers = {
         "Content-Type": "application/json",
-        "User-Agent": "antigravity-free-router/1.2",
+        "User-Agent": "claude-cli/2.0.14 (external, cli)" if _agentrouter_route else "antigravity-free-router/1.2",
     }
+    if _agentrouter_route:
+        headers["x-app"] = "cli"
     if api_key and not _is_placeholder_key(api_key):
         headers["Authorization"] = f"Bearer {api_key}"
     if "openrouter.ai" in base:

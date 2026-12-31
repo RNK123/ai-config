@@ -82,9 +82,9 @@
       ]
     },
     "vision": {
-      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen renewing-free Inferaft vision route (1M ctx, explicit image modalities; avoids Zen free 429s).",
+      "description": "Vision & multimodal tasks: screenshots, UI/CSS bugs, diagrams, PDF. Non-Zen renewing-free vision route (1M ctx, explicit image modalities; avoids Zen free 429s).",
       "mode": "subagent",
-      "model": "inferaft/deepseek-v4.1-flash",
+      "model": "openrouter/nvidia/nemotron-3.5-super-vl:free",
       "steps": 15,
       "permissions": [
         {

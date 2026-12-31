@@ -1079,6 +1079,12 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
                         errors.append(f"~/.t3/userdata/settings.json idleCompaction drift (live={ic!r}, managed={managed_ic!r})")
                 elif not isinstance(ic, str) or not ic:
                     errors.append("~/.t3/userdata/settings.json idleCompaction is not a non-empty string")
+                for _sel_key in ("defaultModelSelection", "fallbackModelSelection"):
+                    managed_sel = t3_managed.get(_sel_key) if isinstance(t3_managed, dict) else None
+                    if managed_sel is not None and t3_cfg.get(_sel_key) != managed_sel:
+                        errors.append(
+                            f"~/.t3/userdata/settings.json {_sel_key} drift (live={t3_cfg.get(_sel_key)!r}, managed={managed_sel!r})"
+                        )
         except Exception as exc:
             errors.append(f"~/.t3/userdata/settings.json corrupt/unparseable: {exc}")
 
@@ -1571,7 +1577,13 @@ def check_parity() -> CheckResult:
                 for k, v in pval.items():
                     if live_p.get(k) != v:
                         problems.append(f"t3-code/settings.managed.json drift in providerInstances.{pname}.{k}")
-            for _key in ("deleteOldToolCalls", "idleCompaction", "defaultTheme"):
+            for _key in (
+                "deleteOldToolCalls",
+                "idleCompaction",
+                "defaultTheme",
+                "defaultModelSelection",
+                "fallbackModelSelection",
+            ):
                 if _key in exp_t3 and act_t3.get(_key) != exp_t3.get(_key):
                     problems.append(f"t3-code/settings.managed.json drift in {_key}")
             if "disabledSkills" in exp_t3 and act_t3.get("disabledSkills") != exp_t3.get("disabledSkills"):
