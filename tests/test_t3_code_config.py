@@ -84,14 +84,7 @@ class TestApplyT3Code(unittest.TestCase):
         self.assertIs(data["deleteOldToolCalls"], True)
         self.assertEqual(data["idleCompaction"], "onReturn")
         self.assertEqual(data["defaultTheme"], "freerouter")
-        self.assertEqual(
-            data["defaultModelSelection"],
-            {
-                "instanceId": "opencode",
-                "model": "opencode-go/kimi-k3.2-flash",
-                "options": [],
-            },
-        )
+        self.assertNotIn("defaultModelSelection", data)
         self.assertEqual(
             data["fallbackModelSelection"],
             {
@@ -147,6 +140,36 @@ class TestApplyT3Code(unittest.TestCase):
         self.assertEqual(tr.errors, [])
         self.assertFalse((self.home / ".t3/userdata/settings.json").exists())
         self.assertTrue((self.home / ".agents/skills/blood-browser/SKILL.md").is_file())
+
+    def test_apply_preserves_user_chosen_default_not_forced_to_3_2_flash(self):
+        userdata = self.home / ".t3/userdata"
+        userdata.mkdir(parents=True)
+        settings = userdata / "settings.json"
+        user_default = {
+            "instanceId": "antigravity",
+            "model": "gemini-4-neon",
+            "options": [{"id": "thought_level", "value": "medium"}],
+        }
+        initial = {
+            "defaultModelSelection": user_default,
+            "fallbackModelSelection": {
+                "instanceId": "opencode",
+                "model": "opencode-go/deepseek-v4.1-flash",
+                "options": [{"id": "variant", "value": "max"}],
+            },
+        }
+        settings.write_text(json.dumps(initial), encoding="utf-8")
+
+        tr = apply_config.Tracker(dry_run=False, no_backup=True)
+        apply_config.apply_t3_code(tr)
+        self.assertEqual(tr.errors, [])
+        data = json.loads(settings.read_text(encoding="utf-8"))
+        # User-chosen default is preserved, not overwritten/forced to 3.2 flash.
+        self.assertEqual(data["defaultModelSelection"], user_default)
+        self.assertNotEqual(
+            data.get("defaultModelSelection", {}).get("model"),
+            "opencode-go/kimi-k3.2-flash",
+        )
 
 
 class TestExportT3Code(unittest.TestCase):
@@ -219,14 +242,7 @@ class TestExportT3Code(unittest.TestCase):
         self.assertIn("t3-code/themes/ai-config.json", plan)
         exported = json.loads(plan["t3-code/settings.managed.json"][0])
         self.assertEqual(exported["defaultTheme"], "ai-config")
-        self.assertEqual(
-            exported["defaultModelSelection"],
-            {
-                "instanceId": "opencode",
-                "model": "opencode-go/kimi-k3.2-flash",
-                "options": [],
-            },
-        )
+        self.assertNotIn("defaultModelSelection", exported)
         self.assertEqual(
             exported["fallbackModelSelection"],
             {
@@ -356,18 +372,6 @@ class TestVerifyT3CodeLiveConfig(_LiveConfigFixture):
         self.assertEqual(res.status, "FAIL")
         self.assertTrue(any("deleteOldToolCalls drift" in e for e in res.errors), msg=f"{res.errors}")
 
-    def test_live_config_detects_default_model_selection_drift(self):
-        self._write_t3_settings(
-            defaultModelSelection={
-                "instanceId": "antigravity",
-                "model": "gemini-4-neon",
-                "options": [{"id": "thought_level", "value": "medium"}],
-            }
-        )
-        res = self._live_result()
-        self.assertEqual(res.status, "FAIL")
-        self.assertTrue(any("defaultModelSelection drift" in e for e in res.errors), msg=f"{res.errors}")
-
     def test_live_config_detects_fallback_model_selection_drift(self):
         self._write_t3_settings(
             fallbackModelSelection={
@@ -469,11 +473,6 @@ class TestVerifyT3CodeParity(unittest.TestCase):
         self.managed = {
             "deleteOldToolCalls": True,
             "idleCompaction": "onReturn",
-            "defaultModelSelection": {
-                "instanceId": "opencode",
-                "model": "opencode-go/kimi-k3.2-flash",
-                "options": [],
-            },
             "fallbackModelSelection": {
                 "instanceId": "opencode",
                 "model": "opencode-go/deepseek-v4.1-flash",
@@ -530,22 +529,6 @@ class TestVerifyT3CodeParity(unittest.TestCase):
         res = verify_stack.check_parity()
         self.assertEqual(res.status, "FAIL")
         self.assertTrue(any("drift in disabledSkills" in e for e in res.errors), msg=f"{res.errors}")
-
-    def test_parity_detects_default_model_selection_drift(self):
-        live = dict(
-            self.live_t3,
-            defaultModelSelection={
-                "instanceId": "antigravity",
-                "model": "gemini-4-neon",
-                "options": [],
-            },
-        )
-        self._put_home(".t3/userdata/settings.json", json.dumps(live))
-        res = verify_stack.check_parity()
-        self.assertEqual(res.status, "FAIL")
-        self.assertTrue(
-            any("drift in defaultModelSelection" in e for e in res.errors), msg=f"{res.errors}"
-        )
 
     def test_parity_detects_fallback_model_selection_drift(self):
         live = dict(

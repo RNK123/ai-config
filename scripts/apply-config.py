@@ -1998,7 +1998,6 @@ def apply_t3_code(tr: Tracker) -> None:
                         "deleteOldToolCalls",
                         "idleCompaction",
                         "defaultTheme",
-                        "defaultModelSelection",
                         "fallbackModelSelection",
                     ):
                         if key in managed:

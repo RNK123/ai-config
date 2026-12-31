@@ -1079,7 +1079,7 @@ def check_live_config(policy: Any, quota: Any) -> CheckResult:
                         errors.append(f"~/.t3/userdata/settings.json idleCompaction drift (live={ic!r}, managed={managed_ic!r})")
                 elif not isinstance(ic, str) or not ic:
                     errors.append("~/.t3/userdata/settings.json idleCompaction is not a non-empty string")
-                for _sel_key in ("defaultModelSelection", "fallbackModelSelection"):
+                for _sel_key in ("fallbackModelSelection",):
                     managed_sel = t3_managed.get(_sel_key) if isinstance(t3_managed, dict) else None
                     if managed_sel is not None and t3_cfg.get(_sel_key) != managed_sel:
                         errors.append(
@@ -1581,7 +1581,6 @@ def check_parity() -> CheckResult:
                 "deleteOldToolCalls",
                 "idleCompaction",
                 "defaultTheme",
-                "defaultModelSelection",
                 "fallbackModelSelection",
             ):
                 if _key in exp_t3 and act_t3.get(_key) != exp_t3.get(_key):

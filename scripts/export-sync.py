@@ -1042,7 +1042,6 @@ def build_export_plan(allow_dsh_drift: bool = False) -> dict[str, tuple[str, boo
                 "idleCompaction",
                 "defaultTheme",
                 "disabledSkills",
-                "defaultModelSelection",
                 "fallbackModelSelection",
             ):
                 if key in t3_raw:
