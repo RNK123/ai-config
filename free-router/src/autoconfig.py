@@ -461,8 +461,8 @@ KNOWN_PROVIDERS: dict[str, ProviderSpec] = {
         default_rpm=15,
         max_registered_models=5,
         fallback_models=(
-            {"id": "kimi-k2.5", "name": "Kimi K2.5", "ctx": 262_144, "vision": True},
-            {"id": "kimi-k2-turbo-preview", "name": "Kimi K2 Turbo", "ctx": 262_144, "vision": False},
+            {"id": "kimi-k3.2-flash", "name": "Kimi K3.2 Flash", "ctx": 1_048_576, "vision": True},
+            {"id": "kimi-k3.1-pro", "name": "Kimi K3.1 Pro", "ctx": 1_048_576, "vision": True},
         ),
     ),
     "zai": ProviderSpec(

@@ -15,6 +15,7 @@ import common
 import optimize
 import symbiosis
 import routes_sync
+import autoconfig
 
 apply_config_path = REPO_ROOT / "scripts" / "apply-config.py"
 spec = importlib.util.spec_from_file_location("apply_config_custom_test", apply_config_path)
@@ -40,6 +41,13 @@ class PolicyFreePaidTaxonomyTests(unittest.TestCase):
             self.assertEqual(policy.provider_cost_bucket(model), policy.BUCKET_PAID)
             provider, name = model.split("/", 1)
             self.assertFalse(policy.is_free_provider_model(provider, name))
+
+
+class MoonshotFallbackModelsTests(unittest.TestCase):
+    def test_moonshot_fallback_models_are_not_retired_k2(self):
+        ids = [m["id"] for m in autoconfig.KNOWN_PROVIDERS["moonshot"].fallback_models]
+        self.assertTrue(ids)
+        self.assertFalse(any(i.startswith("kimi-k2") for i in ids), ids)
 
 
 class OptimizeAndSymbiosisCustomModelsTests(unittest.TestCase):
