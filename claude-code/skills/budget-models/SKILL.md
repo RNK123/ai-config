@@ -2,7 +2,7 @@
 name: budget-models
 description: >-
   Model catalog, per-model allowances, peak windows, and RPD/token caps for OpenCode Go,
-  Infron AI and OpenRouter.
+  Inferaft, Infron AI, and OpenRouter.
 ---
 
 # OpenCode Go
@@ -49,6 +49,12 @@ DEEPSEEK_OPENCODE_GO_RPM=25
 DEEPSEEK_OPENCODE_GO_PRIMARY_RPD=250
 DEEPSEEK_INFRON_PRIMARY_RPD=700
 DEEPSEEK_OPENROUTER_PAID_RPD=25
+DEEPSEEK_INFERAFT_5H_TOKENS=2000000
+DEEPSEEK_INFERAFT_DAILY_TOKENS=5000000
+
+## Inferaft
+Free `deepseek-v4.1-flash` only (1M ctx, vision, tools): 5M tokens/day (UTC), 2M tokens per 5h rolling window.
+
 ## Infron AI
 Free :free models only ($0 guaranteed, 1000 RPD shared); paid/credit Infron models are strictly excluded across all routing and fallback chains.
 

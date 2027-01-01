@@ -189,7 +189,6 @@ export const FAST_ROUTES = [
 ]
 
 export const UNCENSORED_ROUTES = [
-  "infron/z-ai/glm-5.3-flash-abliterated:free",
   "routeway/gemma-4-26b-a4b-it-chimerax:free",
   "routeway/gemma-4-26b-a4b-it-darksoul:free",
   "infron/qwen/qwen4-35b-a3b-uncensored:free",

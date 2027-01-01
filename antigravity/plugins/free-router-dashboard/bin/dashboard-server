@@ -69,6 +69,7 @@ PROVIDER_META: dict[str, dict[str, str]] = {
     "openrouter": {"name": "OpenRouter Free", "tier": "free", "tier_label": "$0 Free", "accent": "#8B5CF6", "note": "Modèles :free gratuits (50 req/j, ou 1 000 req/j avec $10 de crédits déposés)."},
     "openrouter_paid": {"name": "OpenRouter Paid", "tier": "paid_cap", "tier_label": "Paid Cap", "accent": "#F59E0B", "note": "Filet de sécurité payant plafonné (allowlist ultra-cheap, cap $5)."},
     "groq": {"name": "Groq", "tier": "free", "tier_label": "$0 Free", "accent": "#F97316", "note": "Free tier permanent sans CB (quotas RPM/TPD par modèle)."},
+    "inferaft": {"name": "Inferaft", "tier": "free", "tier_label": "$0 · 5M tok/j", "accent": "#0EA5E9", "note": "Gratuit : 2M tokens/5h glissantes et 5M tokens/jour."},
     "infron": {"name": "Infron AI", "tier": "free", "tier_label": "$0 Free", "accent": "#06B6D4", "note": "Modèles :free gratuits renouvelés quotidiennement."},
     "apinex": {"name": "Apinex", "tier": "free", "tier_label": "$0 Free", "accent": "#10B981", "note": "Modèles gratuits (/free) avec quota quotidien."},
     "tokenlab": {"name": "TokenLab AMD", "tier": "free", "tier_label": "$5/mo Pool", "accent": "#EF4444", "note": "Pool gratuit $5/mois renouvelé mensuellement (AMD TokenLab)."},

@@ -26,7 +26,7 @@ Exact pools, live quotas, and per-agent defaults are enforced automatically by `
 - **Tier 0 `free-router` offload (maximize without lowering quality)**: `~/.local/bin/free-router analyze` for >120L/multi-file reads; `free-router draft` for >45L new files/test edits; `free-router agent` for >=3 files & >=100L edits; `free-router review --diff` for >150L diffs; `codegraph explore` first when `.codegraph/` exists.
 - **Active workarounds** *(see `ai-config/HARNESS_DECISIONS.md` to prune on upgrades)*:
   - `[workaround:groq-8k-tpm|2026-12]` Never route subagents to Groq (7–8K TPM < ~9.5K agent prompt).
-  - `[workaround:zen-go-429|2026-12]` Zen `opencode/*-free` hits `FreeLimitGoActiveError` 429 quickly while OpenCode Go is active — prefer 0%-quota Go for single workers.
+  - `[workaround:zen-go-429|2026-12]` Zen `opencode/*-free` hits `FreeLimitGoActiveError` 429 quickly while OpenCode Go is active — prefer 0%-quota Go / `inferaft` for single workers.
   - `[workaround:deepseek-peak-x2|2026-12]` DeepSeek Go models burn ×2 quota Mon–Fri `01:00–04:00` & `06:00–10:00 UTC` — prefer non-DeepSeek Go Eco / off-quota Go during peak.
   - `[workaround:low-rpm-free|2026-12]` `apinex` & `routeway` = 5 RPM shared (routeway 62K ctx < 40K prompt, no bash loops); max 1 active worker, 1–3 turns.
 

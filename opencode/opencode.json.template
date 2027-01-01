@@ -10,8 +10,7 @@
         "chain": [
           "infron/qwen/qwen4-35b-a3b-uncensored:free",
           "routeway/gemma-4-26b-a4b-it-darksoul:free",
-          "routeway/gemma-4-26b-a4b-it-chimerax:free",
-          "infron/z-ai/glm-5.3-flash-abliterated:free"
+          "routeway/gemma-4-26b-a4b-it-chimerax:free"
         ]
       }
     },
@@ -320,6 +319,9 @@
             "context": 262144,
             "output": 32768
           }
+        },
+        "free/hy4.1-flash": {
+          "name": "Hy4.1 Flash (Free)"
         }
       }
     },
@@ -354,20 +356,7 @@
           "status": "deprecated"
         },
         "deepseek-v4.1-flash-1214-tee": {
-          "name": "deepseek-v4.1-flash-1214-tee",
-          "limit": {
-            "context": 1048576,
-            "output": 65536
-          },
-          "modalities": {
-            "input": [
-              "text",
-              "image"
-            ],
-            "output": [
-              "text"
-            ]
-          }
+          "status": "deprecated"
         },
         "deepseek-v4.1-flash-latest": {
           "name": "deepseek-v4.1-flash-latest",
@@ -519,9 +508,6 @@
         "apiKey": "__YOUR_INFRON_API_KEY__"
       },
       "models": {
-        "z-ai/glm-5.3-flash-abliterated:free": {
-          "name": "GLM 5.3 Flash Abliterated (Free 1M)"
-        },
         "qwen/qwen4-35b-a3b-uncensored:free": {
           "name": "Qwen4 35B A3B Uncensored (Free 262K)"
         }
@@ -601,6 +587,9 @@
               "text"
             ]
           }
+        },
+        "gemini-4-helium": {
+          "name": "Gemini 4 Helium"
         }
       }
     },
