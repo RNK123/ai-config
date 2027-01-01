@@ -143,7 +143,7 @@ def answer_budget(label: str, size: int, wanted: int) -> int:
     """Answer tokens to request, or 0 when the input cannot fit this provider."""
     per_minute = policy().get("providers", {}).get(state.provider_of(label), {}).get("tokens_per_minute")
     if not per_minute:
-        return min(max(wanted, 2048), MAX_ANSWER)  # thinking models spend part of it before answering
+        return min(max(wanted, 16384), MAX_ANSWER)  # thinking counts too, and can take 8,000 before the first word
     room = int(per_minute - size / 3.2)
     return min(max(wanted, 512), room) if room >= 512 else 0
 

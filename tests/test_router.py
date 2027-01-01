@@ -189,6 +189,8 @@ class Engine(RouterTest):
         self.assertTrue(self.ask().truncated)
         self.assertEqual(engine.answer_budget("small/x", 30_000, 4096), 0)
         self.assertEqual(engine.answer_budget("small/x", 3_200, 4096), 4096)
+        # Seen for real: 8,400 tokens of thinking before a file of 100 lines, so 8,192 gave an empty answer.
+        self.assertGreaterEqual(engine.answer_budget("large/x", 3_200, 8192), 16384)
 
 
 class State(RouterTest):
