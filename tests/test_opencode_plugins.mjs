@@ -5,25 +5,25 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import * as detector from "../opencode/plugins/refusal-fallback/detector.ts"
-import refusalFallback from "../opencode/plugins/refusal-fallback/index.ts"
-import delegationGuard from "../opencode/plugins/delegation-guard/index.ts"
-import * as routes from "../opencode/plugins/subagent-model-guard/routes.ts"
-import { readQuotaPacing, knownResetMsForProvider, NORMAL_PACING } from "../opencode/plugins/subagent-model-guard/quota.ts"
+import * as detector from "../opencode-plugins/refusal-fallback/detector.ts"
+import refusalFallback from "../opencode-plugins/refusal-fallback/index.ts"
+import delegationGuard from "../opencode-plugins/delegation-guard/index.ts"
+import * as routes from "../opencode-plugins/subagent-model-guard/routes.ts"
+import { readQuotaPacing, knownResetMsForProvider, NORMAL_PACING } from "../opencode-plugins/subagent-model-guard/quota.ts"
 import {
   LatencyTracker,
   PRIMARY_MODEL_DIVERSITY_PENALTY,
   adaptiveRankScore,
   rankAdaptiveRoutes,
-} from "../opencode/plugins/subagent-model-guard/adaptive-routes.ts"
-import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
-import * as rtk from "../opencode/plugins/rtk/index.ts"
-import desktopNotify from "../opencode/plugins/desktop-notify/index.ts"
-import { readDynamicRoutes } from "../opencode/plugins/subagent-model-guard/dynamic-routes.ts"
+} from "../opencode-plugins/subagent-model-guard/adaptive-routes.ts"
+import subagentModelGuard from "../opencode-plugins/subagent-model-guard/index.ts"
+import * as rtk from "../opencode-plugins/rtk/index.ts"
+import desktopNotify from "../opencode-plugins/desktop-notify/index.ts"
+import { readDynamicRoutes } from "../opencode-plugins/subagent-model-guard/dynamic-routes.ts"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = join(__dirname, "..")
-const TEMPLATE_PATH = join(REPO_ROOT, "opencode", "opencode.json.template")
+const TEMPLATE_PATH = join(REPO_ROOT, "settings", "opencode.json")
 
 async function waitUntil(cond, timeoutMs = 2000) {
   const deadline = Date.now() + timeoutMs
@@ -242,7 +242,7 @@ describe("subagent-model-guard/routes.ts invariants", () => {
         routes.VISION_ROUTES.includes(routes.BUILTIN_AGENT_DEFAULTS.vision),
       `BUILTIN_AGENT_DEFAULTS.vision must stay on a non-Zen vision route (got ${routes.BUILTIN_AGENT_DEFAULTS.vision})`,
     )
-    const agentsMd = readFileSync(join(REPO_ROOT, "opencode", "AGENTS.md"), "utf8")
+    const agentsMd = readFileSync(join(REPO_ROOT, "instructions", "opencode.md"), "utf8")
     assert.ok(agentsMd.includes("opencode-go/subq-savant-1.5") || agentsMd.includes("subq-savant-1.5"))
     assert.equal(agentsMd.includes("opencode-go/subq-savant-1.4"), false)
     assert.equal(agentsMd.includes("`subq-savant-1.4`"), false)
@@ -274,7 +274,7 @@ describe("subagent-model-guard/routes.ts invariants", () => {
         }
       }
     }
-    const agentsMd = readFileSync(join(REPO_ROOT, "opencode", "AGENTS.md"), "utf8")
+    const agentsMd = readFileSync(join(REPO_ROOT, "instructions", "opencode.md"), "utf8")
     for (const bad of retired) {
       assert.ok(!agentsMd.includes(bad), `retired model "${bad}" found in opencode/AGENTS.md`)
     }
@@ -707,7 +707,7 @@ describe("plugin behavior smoke tests", () => {
   })
 
   test("dynamic-routes getGoPeakMultiplier evaluates UTC peak x2 windows accurately", async () => {
-    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const dynMod = await import("../opencode-plugins/subagent-model-guard/dynamic-routes.ts")
     const peakMon = Date.UTC(2026, 11, 21, 8, 30) // Mon 08:30 UTC -> peak x2
     const offMon = Date.UTC(2026, 11, 21, 12, 0)  // Mon 12:00 UTC -> 1x
     const sunPeakHr = Date.UTC(2026, 11, 20, 8, 30) // Sun 08:30 UTC -> 1x
@@ -721,7 +721,7 @@ describe("plugin behavior smoke tests", () => {
     const prev = process.env.OPENCODE_HEADLESS_WORKER
     process.env.OPENCODE_HEADLESS_WORKER = "1"
     try {
-      const mod = await import(new URL("../opencode/plugins/delegation-guard/index.ts", import.meta.url).href)
+      const mod = await import(new URL("../opencode-plugins/delegation-guard/index.ts", import.meta.url).href)
       let beforeHook = null
       const dispose = await mod.default.setup({
         options: { maxStateful: 1, maxRecon: 1, maxTotal: 1 },
@@ -914,7 +914,7 @@ describe("plugin behavior smoke tests", () => {
   })
 
   test("readDynamicRoutes treats fresh dynamic-routes.json as authoritative without leaking retired static routes", async () => {
-    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const dynMod = await import("../opencode-plugins/subagent-model-guard/dynamic-routes.ts")
     const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-auth-"))
     try {
       const nowSec = Math.floor(Date.now() / 1000)
@@ -1009,7 +1009,7 @@ describe("plugin behavior smoke tests", () => {
   })
 
   test("readDynamicRoutes falls back safely to STATIC_ROUTE_OVERLAY when missing, stale, or empty", async () => {
-    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const dynMod = await import("../opencode-plugins/subagent-model-guard/dynamic-routes.ts")
     const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-fallback-"))
     try {
       const nowSec = Math.floor(Date.now() / 1000)
@@ -1033,7 +1033,7 @@ describe("plugin behavior smoke tests", () => {
   })
 
   test("fresh dynamic-routes allows reviewer paid-p1 without leaking to non-reviewers", async () => {
-    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const dynMod = await import("../opencode-plugins/subagent-model-guard/dynamic-routes.ts")
     const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-reviewer-"))
     try {
       const nowSec = Math.floor(Date.now() / 1000)
@@ -1110,7 +1110,7 @@ describe("plugin behavior smoke tests", () => {
   })
 
   test("dynamic-routes does not leak static Go sets when live arrays are missing or malformed", async () => {
-    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const dynMod = await import("../opencode-plugins/subagent-model-guard/dynamic-routes.ts")
     const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-noleak-"))
     try {
       const nowSec = Math.floor(Date.now() / 1000)
@@ -1149,7 +1149,7 @@ describe("plugin behavior smoke tests", () => {
   })
 
   test("dynamic-routes does not widen empty vision or uncensored suggestion pools to all routes", async () => {
-    const dynMod = await import("../opencode/plugins/subagent-model-guard/dynamic-routes.ts")
+    const dynMod = await import("../opencode-plugins/subagent-model-guard/dynamic-routes.ts")
     const tmpDir = mkdtempSync(join(tmpdir(), "oc-dyn-pools-"))
     try {
       const nowSec = Math.floor(Date.now() / 1000)
@@ -1204,7 +1204,7 @@ describe("plugin behavior smoke tests", () => {
 
   test("desktop-notify includes -- separator before title and body", async () => {
     const src = readFileSync(
-      join(dirname(fileURLToPath(import.meta.url)), "../opencode/plugins/desktop-notify/index.ts"),
+      join(dirname(fileURLToPath(import.meta.url)), "../opencode-plugins/desktop-notify/index.ts"),
       "utf8",
     )
     assert.match(src, /"--",\s*\n\s*title,\s*\n\s*body/)
@@ -2806,7 +2806,7 @@ describe("desktop-notify behavioral", () => {
 // ---------------------------------------------------------------------------
 describe("refusal-fallback event stream resilience", () => {
   test("malformed event in subscribe stream does not stop session.deleted cleanup", async (t) => {
-    const { sharedState } = await import("../opencode/plugins/refusal-fallback/runtime.mjs")
+    const { sharedState } = await import("../opencode-plugins/refusal-fallback/runtime.mjs")
     const state = sharedState()
     state.pending.set("sess_del", { originalModel: { providerID: "opencode", id: "m" }, createdAt: Date.now() })
 

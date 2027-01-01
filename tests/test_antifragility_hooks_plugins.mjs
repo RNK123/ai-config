@@ -5,38 +5,20 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { capParallelismFlags, inspectShellReadBypass } from '../antigravity/hooks/rule-guard-shell.mjs';
-import refusalFallback from '../opencode/plugins/refusal-fallback/index.ts';
-import subagentModelGuard from '../opencode/plugins/subagent-model-guard/index.ts';
+import {
+  capParallelismFlags,
+} from '../guards/antigravity/rule-guard-shell.mjs';
+import refusalFallback from '../opencode-plugins/refusal-fallback/index.ts';
+import subagentModelGuard from '../opencode-plugins/subagent-model-guard/index.ts';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const TEMPLATE_PATH = path.join(REPO_ROOT, 'opencode', 'opencode.json.template');
+const TEMPLATE_PATH = path.join(REPO_ROOT, 'settings', 'opencode.json');
 
 function makeTmpDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-cfg-af-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
-
-test('P1-13: rtk cat/head/sed/awk/read unwrap catches shell read bypasses', (t) => {
-  const dir = makeTmpDir(t);
-  const big = path.join(dir, 'big.py');
-  fs.writeFileSync(big, Array.from({ length: 220 }, (_, i) => `x_${i} = ${i}`).join('\n') + '\n');
-
-  for (const cmd of [
-    'rtk cat big.py',
-    'rtk head -n 50 big.py',
-    'rtk sed -n 1,20p big.py',
-    "rtk awk '{print}' big.py",
-    'rtk read big.py',
-  ]) {
-    const hits = inspectShellReadBypass(cmd, dir);
-    assert.ok(
-      hits.some((h) => h.resolved === fs.realpathSync(big)),
-      `expected read bypass hit for: ${cmd}`,
-    );
-  }
-});
 
 test('P1-13: capParallelismFlags caps pytest -n/--numprocesses without touching head -n or git log -n', () => {
   assert.equal(capParallelismFlags('pytest -n 8 tests/'), 'pytest -n 4 tests/');

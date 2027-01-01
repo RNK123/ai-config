@@ -1,31 +1,13 @@
-import importlib.util
-import gzip
-import hashlib
-import io
 import os
 import shutil
-import stat
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WRAPPER = REPO_ROOT / "bin" / "blood-browser"
-
-
-def _load_module(name):
-    path = SCRIPTS_DIR / f"{name}.py"
-    spec = importlib.util.spec_from_file_location(name, path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-apply_config = _load_module("apply-config")
 
 
 def _have_bwrap():
@@ -264,102 +246,6 @@ class BloodBrowserWrapperTests(unittest.TestCase):
         env["BLOOD_BROWSER_BIN"] = "/bin/true"
         res = subprocess.run([str(WRAPPER), "--no-net", "--unsafe-no-sandbox"], capture_output=True, text=True, env=env)
         self.assertEqual(res.returncode, 2)
-
-    def test_apply_config_gzip_libexec_verified_install_and_sha_mismatch(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            home = tmp / "home"
-            home.mkdir()
-            data = b"dummy binary bytes"
-            gz = tmp / "bb.gz"
-            with open(gz, "wb") as f:
-                with gzip.GzipFile(fileobj=f, mode="wb") as gzout:
-                    gzout.write(data)
-            digest = hashlib.sha256(gz.read_bytes()).hexdigest()
-
-            def fake_urlopen(url, *args, **kwargs):
-                return open(gz, "rb")
-
-            # valid install
-            with mock.patch.object(apply_config, "HOME", home), \
-                 mock.patch.object(apply_config, "DEVTOOL_SHA256", {"blood-browser": digest}, create=True), \
-                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-                tr = apply_config.Tracker(dry_run=False, no_backup=True)
-                apply_config._install_release_tool("blood-browser", "https://example.invalid/bb.gz", "gzip-libexec", tr)
-                dst = home / ".local" / "libexec" / "blood-browser" / "blood-browser"
-                self.assertTrue(dst.is_file())
-                self.assertEqual(dst.read_bytes(), data)
-                self.assertTrue(os.access(dst, os.X_OK))
-                self.assertEqual(getattr(tr, "created", 0), 1)
-
-            # re-run detects existing
-            with mock.patch.object(apply_config, "HOME", home), \
-                 mock.patch.object(apply_config, "DEVTOOL_SHA256", {"blood-browser": digest}, create=True), \
-                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-                tr2 = apply_config.Tracker(dry_run=False, no_backup=True)
-                apply_config._install_release_tool("blood-browser", "https://example.invalid/bb.gz", "gzip-libexec", tr2)
-                self.assertEqual(getattr(tr2, "unchanged", 0), 1)
-
-            # wrong sha fails
-            with mock.patch.object(apply_config, "HOME", home), \
-                 mock.patch.object(apply_config, "DEVTOOL_SHA256", {"blood-browser": "0" * 64}, create=True), \
-                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-                # remove installed binary to force install attempt
-                (home / ".local" / "libexec" / "blood-browser" / "blood-browser").unlink(missing_ok=True)
-                tr3 = apply_config.Tracker(dry_run=False, no_backup=True)
-                apply_config._install_release_tool("blood-browser", "https://example.invalid/bb.gz", "gzip-libexec", tr3)
-                self.assertTrue(tr3.errors)
-                dst = home / ".local" / "libexec" / "blood-browser" / "blood-browser"
-                self.assertFalse(dst.exists())
-
-    def test_apply_config_blood_cli_devtools_pinned_and_tar_install(self):
-        import io, tarfile
-
-        blood_clis = ("uq", "bgrep", "bfd", "bjq", "bdu")
-        for tool in blood_clis:
-            self.assertIn(tool, apply_config.DEVTOOL_RELEASES)
-            url, kind = apply_config.DEVTOOL_RELEASES[tool]
-            self.assertEqual(kind, "tar.gz")
-            self.assertTrue(url.startswith("https://"))
-            digest = apply_config.DEVTOOL_SHA256.get(tool, "")
-            self.assertRegex(digest, r"^[0-9a-f]{64}$")
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp = Path(tmp)
-            home = tmp / "home"
-            home.mkdir()
-            tgz = tmp / "uq.tar.gz"
-            payload = b"#!/bin/sh\necho ok\n"
-            with tarfile.open(tgz, "w:gz") as tf:
-                ti = tarfile.TarInfo("uq")
-                ti.size = len(payload)
-                ti.mode = 0o755
-                tf.addfile(ti, io.BytesIO(payload))
-            good_sha = hashlib.sha256(tgz.read_bytes()).hexdigest()
-
-            def fake_urlopen(url, *args, **kwargs):
-                return open(tgz, "rb")
-
-            with mock.patch.object(apply_config, "HOME", home), \
-                 mock.patch.object(apply_config, "DEVTOOL_SHA256", {"uq": good_sha}), \
-                 mock.patch("shutil.which", return_value=None), \
-                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-                tr = apply_config.Tracker(dry_run=False, no_backup=True)
-                apply_config._install_release_tool("uq", "https://example.invalid/uq.tar.gz", "tar.gz", tr)
-                dst = home / ".local/bin/uq"
-                self.assertTrue(dst.is_file() and os.access(dst, os.X_OK))
-                self.assertEqual(dst.read_bytes(), payload)
-                self.assertEqual(tr.created, 1)
-
-            with mock.patch.object(apply_config, "HOME", home), \
-                 mock.patch.object(apply_config, "DEVTOOL_SHA256", {"uq": "0" * 64}), \
-                 mock.patch("shutil.which", return_value=None), \
-                 mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
-                (home / ".local/bin/uq").unlink()
-                tr_bad = apply_config.Tracker(dry_run=False, no_backup=True)
-                apply_config._install_release_tool("uq", "https://example.invalid/uq.tar.gz", "tar.gz", tr_bad)
-                self.assertTrue(tr_bad.errors)
-                self.assertFalse((home / ".local/bin/uq").exists())
 
 
 if __name__ == "__main__":

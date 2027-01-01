@@ -1,8 +1,8 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import delegationGuard from "../opencode/plugins/delegation-guard/index.ts"
-import refusalFallback from "../opencode/plugins/refusal-fallback/index.ts"
-import { sessionNeedsVision } from "../opencode/plugins/refusal-fallback/detector.ts"
+import delegationGuard from "../opencode-plugins/delegation-guard/index.ts"
+import refusalFallback from "../opencode-plugins/refusal-fallback/index.ts"
+import { sessionNeedsVision } from "../opencode-plugins/refusal-fallback/detector.ts"
 
 function makeDelegationHarness(messages = []) {
   const toolHooks = new Map()

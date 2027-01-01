@@ -9,13 +9,13 @@ import {
   MAX_TRACKED_MODELS,
   STALE_SAMPLE_AGE_MS,
   adaptiveRankScore,
-} from "../opencode/plugins/subagent-model-guard/adaptive-routes.ts"
-import { isDailyQuotaText, readQuotaPacing } from "../opencode/plugins/subagent-model-guard/quota.ts"
-import refusalFallback from "../opencode/plugins/refusal-fallback/index.ts"
-import { sharedState } from "../opencode/plugins/refusal-fallback/runtime.mjs"
-import delegationGuard, { detectUnboundedRootScan } from "../opencode/plugins/delegation-guard/index.ts"
-import desktopNotify from "../opencode/plugins/desktop-notify/index.ts"
-import { clearNoRewriteCacheForTest, runHookOpencode } from "../opencode/plugins/rtk/index.ts"
+} from "../opencode-plugins/subagent-model-guard/adaptive-routes.ts"
+import { isDailyQuotaText, readQuotaPacing } from "../opencode-plugins/subagent-model-guard/quota.ts"
+import refusalFallback from "../opencode-plugins/refusal-fallback/index.ts"
+import { sharedState } from "../opencode-plugins/refusal-fallback/runtime.mjs"
+import delegationGuard, { detectUnboundedRootScan } from "../opencode-plugins/delegation-guard/index.ts"
+import desktopNotify from "../opencode-plugins/desktop-notify/index.ts"
+import { clearNoRewriteCacheForTest, runHookOpencode } from "../opencode-plugins/rtk/index.ts"
 
 describe("zero-maint: adaptive-routes.ts", () => {
   test("ingestPersisted uses persistedSamples, deduplicates overlap, and refreshes demotion", () => {

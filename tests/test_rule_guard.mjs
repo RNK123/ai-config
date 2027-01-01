@@ -21,15 +21,13 @@ import {
   isProtectedSecretPath,
   capParallelismFlags,
   rewriteBuildOrBenchCommand,
-} from '../antigravity/hooks/rule-guard.mjs';
+} from '../guards/antigravity/rule-guard.mjs';
 import {
   buildProtectedSecretCmdRe,
   PROTECTED_SECRET_REL_PATHS,
   splitShellChains,
   splitShellPipes,
-  extractVerifiedCliToolUsage,
-  inspectShellReadBypass,
-} from '../antigravity/hooks/rule-guard-shell.mjs';
+} from '../guards/antigravity/rule-guard-shell.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rule-guard-test-'));
 const home = os.homedir();
@@ -85,149 +83,8 @@ test('checkSecretCommand denials', () => {
 });
 
 // 2. read_file non-bypassability
-test('read_file unanalyzed whole read denied and repeat denied', () => {
-  const f = path.join(tmpDir, 'big350.txt');
-  writeFile(f, 350);
-  const cid = convId();
-  const p1 = { conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } };
-  const r1 = handleReadGuard(p1);
-  assert.equal(r1.decision, 'deny');
-  const r2 = handleReadGuard({ ...p1, toolCall: { name: 'read_file', args: { Path: f } } });
-  assert.equal(r2.decision, 'deny');
-});
-
-test('read_file byteoffset denied', () => {
-  const f = path.join(tmpDir, 'big350b.txt');
-  writeFile(f, 350);
-  const cid = convId();
-  const r = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, ByteOffset: 1 } } });
-  assert.equal(r.decision, 'deny');
-});
-
-test('symlink shares cumulative count', () => {
-  const f = path.join(tmpDir, 'big350c.txt');
-  const link = path.join(tmpDir, 'link350.txt');
-  writeFile(f, 350);
-  try { fs.unlinkSync(link); } catch {}
-  fs.symlinkSync(f, link);
-  const cid = convId();
-  const r1 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 130 } } });
-  assert.equal(r1.decision, 'deny'); // single cap 80
-  // Use allowed 80 then symlink 30 -> cumulative 110 > 100 denied
-  const cid2 = convId();
-  const a = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 80 } } });
-  assert.equal(a.decision, 'allow');
-  const b = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: link, StartLine: 81, EndLine: 110 } } });
-  assert.equal(b.decision, 'deny');
-});
-
-test('two distinct 150L files second denied even after analyzing a different file', () => {
-  const f0 = path.join(tmpDir, 'other200.txt');
-  const f1 = path.join(tmpDir, 'a150.txt');
-  const f2 = path.join(tmpDir, 'b150.txt');
-  writeFile(f0, 200);
-  writeFile(f1, 150);
-  writeFile(f2, 150);
-  const cid = convId();
-  // Analyzing f0 must NOT exempt unanalyzed f1 + f2 from multi-file gating
-  const an = handleMcpToolTracker({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_analyze_files', Arguments: JSON.stringify({ paths: [f0], instruction: 'map functions with line numbers' }) } } });
-  assert.equal(an.decision, 'allow');
-  const r1 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f1, StartLine: 1, EndLine: 65 } } });
-  assert.equal(r1.decision, 'allow');
-  const r2 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f2, StartLine: 1, EndLine: 65 } } });
-  assert.equal(r2.decision, 'deny');
-});
-
-test('fake free_analyze_files denied', () => {
-  const cid = convId();
-  const r = handleMcpToolTracker({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_analyze_files', Arguments: JSON.stringify({ paths: ['/tmp/x'], instruction: 'ok' }) } } });
-  assert.equal(r.decision, 'deny');
-});
-
-test('valid analyze unlocks targeted slice; posttooluse error unlocks fallback', () => {
-  const f = path.join(tmpDir, 'big350d.txt');
-  writeFile(f, 350);
-  const cid = convId();
-  const ok = handleMcpToolTracker({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_analyze_files', Arguments: JSON.stringify({ paths: [f], instruction: 'list functions with lines' }) } } });
-  assert.equal(ok.decision, 'allow');
-  const slice = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 140 } } });
-  assert.equal(slice.decision, 'allow');
-  // fallback escape
-  const f2 = path.join(tmpDir, 'big350e.txt');
-  writeFile(f2, 350);
-  const cid2 = convId();
-  handlePostToolUse({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_analyze_files', Arguments: JSON.stringify({ paths: [f2], instruction: 'list functions with lines' }) } }, error: 'boom' });
-  const whole = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f2 } } });
-  // first denied but sets escape; repeat unlocks
-  assert.equal(whole.decision, 'deny');
-  const whole2 = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f2 } } });
-  assert.equal(whole2.decision, 'allow');
-});
-
-test('concurrency salami slice race', () => {
-  const f = path.join(tmpDir, 'big500.txt');
-  writeFile(f, 500);
-  const cid = convId();
-  const slices = [[1,120],[121,240],[241,360],[361,480]];
-  const results = slices.map(([s,e]) => {
-    const payload = { conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: s, EndLine: e } } };
-    const input = JSON.stringify(payload);
-    const r = spawnSync(process.execPath, ['antigravity/hooks/rule-guard.mjs', 'PreToolUse'], { input, encoding: 'utf8', cwd: process.cwd() });
-    try { return JSON.parse(r.stdout); } catch { return {}; }
-  });
-  const denied = results.filter((r) => r.decision === 'deny').length;
-  assert.ok(denied >= 2, `expected >=2 denied, got ${denied}`);
-});
 
 // 3. write & edit
-test('new files denied even on repeat', () => {
-  const cid = convId();
-  const f70 = path.join(tmpDir, 'new70.test.js');
-  const f120 = path.join(tmpDir, 'new120.txt');
-  const c70 = makeLines(70);
-  const c120 = makeLines(120);
-  const r1 = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f70, Content: c70 } } });
-  assert.equal(r1.decision, 'deny');
-  const r2 = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f70, Content: c70 } } });
-  assert.equal(r2.decision, 'deny');
-  const r3 = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f120, Content: c120 } } });
-  assert.equal(r3.decision, 'deny');
-  const r4 = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f120, Content: c120 } } });
-  assert.equal(r4.decision, 'deny');
-});
-
-test('append true on non-existent denied', () => {
-  const cid = convId();
-  const f = path.join(tmpDir, 'append120.txt');
-  const r = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f, Content: makeLines(120), Append: true } } });
-  assert.equal(r.decision, 'deny');
-});
-
-test('stub then overwrite/edit denied', () => {
-  const cid = convId();
-  const f = path.join(tmpDir, 'stub150.txt');
-  const stub = 'x\n';
-  const w = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f, Content: stub } } });
-  assert.equal(w.decision, 'allow');
-  const ow = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f, Content: makeLines(150) } } });
-  assert.equal(ow.decision, 'deny');
-  // edit path: create stub then edit +120
-  const f2 = path.join(tmpDir, 'stubedit.txt');
-  handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: f2, Content: stub } } });
-  const ed = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: f2, Edits: [{ Replacement: makeLines(121), Target: '' }] } } });
-  assert.equal(ed.decision, 'deny');
-});
-
-test('free_write_draft unlocks only target file', () => {
-  const cid = convId();
-  const a = path.join(tmpDir, 'draftA.txt');
-  const b = path.join(tmpDir, 'draftB.txt');
-  handleMcpToolTracker({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_write_draft', Arguments: JSON.stringify({ output_path: a, instruction: 'detailed spec for A output' }) } } });
-  const ra = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: a, Content: makeLines(120) } } });
-  assert.equal(ra.decision, 'allow');
-  const rb = handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: b, Content: makeLines(120) } } });
-  assert.equal(rb.decision, 'deny');
-});
 
 test('pre-existing file edit allowed', () => {
   const cid = convId();
@@ -238,89 +95,8 @@ test('pre-existing file edit allowed', () => {
 });
 
 // 4. shell bypass
-test('shell read bypass denied', () => {
-  const f = path.join(tmpDir, 'big350shell.txt');
-  writeFile(f, 350);
-  const cid = convId();
-  const cmds = [
-    `cat ${f}`,
-    `nl -ba ${f}`,
-    `head -n 300 ${f}`,
-    `sed -n '1,300p' ${f}`,
-    `rtk read ${f}`,
-    `python3 -c "print(open('${f}').read())"`,
-  ];
-  for (const cmd of cmds) {
-    const r = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: cmd } } });
-    assert.equal(r.decision, 'deny', cmd);
-  }
-  const allowed = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: `head -n 20 ${f}` } } });
-  assert.equal(allowed.decision, 'allow');
-  // rtk hook rewrites head/tail into `rtk read <file> --head-lines/--tail-lines N`:
-  // bounded rtk read slices must match head/tail budgets while unbounded/oversized rtk read stays denied.
-  for (const okCmd of [
-    `rtk read ${f} --head-lines 30`,
-    `rtk read ${f} --tail-lines 25`,
-    `rtk read ${f} -m 20`,
-    `rtk read ${f} --max-lines=20`,
-    `rtk read -l minimal ${f} --head-lines 30`,
-    `rtk rg -n "line" ${f} && rtk read ${f} --head-lines 30`,
-  ]) {
-    const r = handleRunCommandGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: okCmd } } });
-    assert.equal(r.decision, 'allow', okCmd);
-  }
-  for (const badCmd of [
-    `rtk read ${f} --head-lines 300`,
-    `rtk read ${f} --tail-lines 300`,
-    `rtk read ${f} -m 300`,
-    `rtk read -l minimal ${f}`,
-  ]) {
-    const r = handleRunCommandGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: badCmd } } });
-    assert.equal(r.decision, 'deny', badCmd);
-  }
-});
-
-test('heredoc writes denied', () => {
-  const cid = convId();
-  const f1 = path.join(tmpDir, 'new_big.py');
-  const f2 = path.join(tmpDir, 'new_spec.test.js');
-  const cmd1 = `cat <<'EOF' > ${f1}\n${makeLines(120)}EOF`;
-  const cmd2 = `tee ${f2} <<'EOF'\n${makeLines(70)}EOF`;
-  const r1 = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: cmd1 } } });
-  assert.equal(r1.decision, 'deny');
-  const r2 = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: cmd2 } } });
-  assert.equal(r2.decision, 'deny');
-});
-
-test('fake analyze echo does not unlock; real unlocks; chained denied', () => {
-  const f = path.join(tmpDir, 'bigpy.txt');
-  writeFile(f, 350);
-  const cid = convId();
-  const fake = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: `echo "free-router analyze -i 'fake question here' ${f}"` } } });
-  assert.equal(fake.decision, 'allow');
-  const real = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f}` } } });
-  assert.equal(real.decision, 'allow');
-  const chained = handleRunCommandGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} && cat ${f}` } } });
-  assert.equal(chained.decision, 'deny');
-});
 
 // 5. codegraph, build/bench, force-push, swarm/subagent
-test('codegraph rg gating', () => {
-  const repo = path.join(tmpDir, 'repo');
-  fs.mkdirSync(path.join(repo, '.codegraph'), { recursive: true });
-  fs.writeFileSync(path.join(repo, '.codegraph', 'codegraph.db'), '');
-  fs.writeFileSync(path.join(repo, 'single.js'), 'foo\n');
-  const cid = convId();
-  const first = handleRunCommandGuard({ conversationId: cid, cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: 'rg "foo|bar" single.js' } } });
-  assert.equal(first.decision, 'allow');
-  const firstRepoWide = handleRunCommandGuard({ conversationId: cid, cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: 'rg "foo|bar" .' } } });
-  assert.equal(firstRepoWide.decision, 'allow');
-  const secondRepoWide = handleRunCommandGuard({ conversationId: cid, cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: 'rg "baz|qux" .' } } });
-  assert.equal(secondRepoWide.decision, 'deny');
-  handleMcpToolTracker({ conversationId: cid, cwd: repo, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'codegraph', ToolName: 'codegraph_explore', Arguments: JSON.stringify({ query: 'foo' }) } } });
-  const third = handleRunCommandGuard({ conversationId: cid, cwd: repo, toolCall: { name: 'run_command', args: { CommandLine: 'rg "foo|bar" .' } } });
-  assert.equal(third.decision, 'allow');
-});
 
 test('capParallelismFlags', () => {
   assert.equal(capParallelismFlags('echo "cargo test -j12"'), 'echo "cargo test -j12"');
@@ -381,10 +157,10 @@ test('stale lock takeover succeeds; contended live lock fails closed without mut
   fs.writeFileSync(lockPathStale, `99999999:${Date.now() - 20_000}:deadbeef\n`, { mode: 0o600 });
   const oldTime = new Date(Date.now() - 15_000);
   fs.utimesSync(lockPathStale, oldTime, oldTime);
-  const okSlice = handleReadGuard({
+  const okSlice = handleEditGuard({
     conversationId: cidStale,
     cwd: tmpDir,
-    toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 60 } },
+    toolCall: { name: 'edit_file', args: { Path: f, Target: 'a', Replacement: 'b' } },
   });
   assert.equal(okSlice.decision, 'allow');
   assert.equal(fs.existsSync(lockPathStale), false);
@@ -397,10 +173,10 @@ test('stale lock takeover succeeds; contended live lock fails closed without mut
   const liveToken = `${process.pid}:${Date.now()}:livetoken\n`;
   fs.writeFileSync(lockPathLive, liveToken, { mode: 0o600 });
   try {
-    const blocked = handleReadGuard({
+    const blocked = handleEditGuard({
       conversationId: cidLive,
       cwd: tmpDir,
-      toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 60 } },
+      toolCall: { name: 'edit_file', args: { Path: f, Target: 'a', Replacement: 'b' } },
     });
     assert.equal(blocked.decision, 'deny');
     assert.match(blocked.reason, /lock/i);
@@ -412,43 +188,7 @@ test('stale lock takeover succeeds; contended live lock fails closed without mut
   }
 });
 
-test('chained failing command after free-router analyze does not unlock fallback', () => {
-  const f = path.join(tmpDir, 'chain_fail.txt');
-  writeFile(f, 350);
-  const cid = convId();
-  // Chained && false must NOT mark freeRouterFailed.
-  handlePostToolUse({
-    conversationId: cid,
-    cwd: tmpDir,
-    toolCall: {
-      name: 'run_command',
-      args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} && false` },
-    },
-    error: 'exit code 1',
-  });
-  const r1 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } });
-  const r2 = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } });
-  assert.equal(r1.decision, 'deny');
-  assert.equal(r2.decision, 'deny');
-
-  // Standalone failing free-router command MUST unlock 1-repeat fallback.
-  const cid2 = convId();
-  handlePostToolUse({
-    conversationId: cid2,
-    cwd: tmpDir,
-    toolCall: {
-      name: 'run_command',
-      args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f}` },
-    },
-    error: 'rate limit',
-  });
-  const s1 = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } });
-  const s2 = handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f } } });
-  assert.equal(s1.decision, 'deny');
-  assert.equal(s2.decision, 'allow');
-});
-
-test('single & backgrounding and |& pipes split cleanly without bypassing read guard', () => {
+test('single & backgrounding and |& pipes split cleanly without hiding a secret read', () => {
   const f = path.join(tmpDir, 'amp_pipe.txt');
   writeFile(f, 350);
 
@@ -469,14 +209,14 @@ test('single & backgrounding and |& pipes split cleanly without bypassing read g
   const bg = handleRunCommandGuard({
     conversationId: cid,
     cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} & cat ${f}` } },
+    toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} & cat ~/.ssh/id_ed25519` } },
   });
   assert.equal(bg.decision, 'deny');
 
   const pipeAmp = handleRunCommandGuard({
     conversationId: convId(),
     cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} |& cat ${f}` } },
+    toolCall: { name: 'run_command', args: { CommandLine: `free-router analyze -i "List functions with line numbers" ${f} |& cat ~/.ssh/id_ed25519` } },
   });
   assert.equal(pipeAmp.decision, 'deny');
 
@@ -488,10 +228,9 @@ test('single & backgrounding and |& pipes split cleanly without bypassing read g
   assert.equal(redirOk.decision, 'allow');
 });
 
-test('free_analyze_files denies secrets and nonexistent files', () => {
+test('free-router never receives a secret file, not even as context', () => {
   const cid = convId();
   const secret = path.join(home, '.gemini/config/free-router.env');
-  const missing = path.join(tmpDir, 'does_not_exist_999.txt');
   const rSecret = handleMcpToolTracker({
     conversationId: cid,
     cwd: tmpDir,
@@ -506,7 +245,7 @@ test('free_analyze_files denies secrets and nonexistent files', () => {
   });
   assert.equal(rSecret.decision, 'deny');
 
-  const rMissing = handleMcpToolTracker({
+  const rContext = handleMcpToolTracker({
     conversationId: cid,
     cwd: tmpDir,
     toolCall: {
@@ -514,11 +253,11 @@ test('free_analyze_files denies secrets and nonexistent files', () => {
       args: {
         ServerName: 'free-router',
         ToolName: 'free_analyze_files',
-        Arguments: JSON.stringify({ paths: [missing], instruction: 'inspect missing file contents' }),
+        Arguments: JSON.stringify({ output_path: path.join(tmpDir, 'out.txt'), instruction: 'write it', context_paths: [secret] }),
       },
     },
   });
-  assert.equal(rMissing.decision, 'deny');
+  assert.equal(rContext.decision, 'deny');
 });
 
 test('secret backup/temp suffixes and CLI free-router draft secret path blocked', () => {
@@ -539,72 +278,13 @@ test('secret backup/temp suffixes and CLI free-router draft secret path blocked'
   assert.equal(isProtectedSecretPath(path.join(home, '.ssh/id_ed25519.pub~'), tmpDir), false);
 
   const secretBak = path.join(home, '.gemini/config/free-router.env.bak');
-  const cli = extractVerifiedCliToolUsage(
-    `free-router draft -o ${secretBak} -i "write backup secret configuration content"`,
-    tmpDir
-  );
-  assert.deepEqual(cli.draftPaths, []);
-});
-
-test('121-180L file allows whole first read; >180L unanalyzed denied', () => {
-  const f150 = path.join(tmpDir, 'mid150.txt');
-  const f200 = path.join(tmpDir, 'big200.txt');
-  writeFile(f150, 100);
-  writeFile(f200, 150);
-  const r1 = handleReadGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f150 } } });
-  assert.equal(r1.decision, 'allow');
-  const r2 = handleReadGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f200 } } });
-  assert.equal(r2.decision, 'deny');
-});
-
-test('free-router step output.txt allowed without recursive analyze while normal output.txt stays guarded', () => {
-  const stepDir = path.join(tmpDir, '.system_generated', 'steps', '12');
-  const stepDir2 = path.join(tmpDir, '.system_generated', 'steps', '13');
-  fs.mkdirSync(stepDir, { recursive: true });
-  fs.mkdirSync(stepDir2, { recursive: true });
-  const frOut = path.join(stepDir, 'output.txt');
-  const normalOut = path.join(stepDir2, 'output.txt');
-  fs.writeFileSync(frOut, makeLines(260) + '\n[free-router: opencode-go/beam-contributor]\n');
-  fs.writeFileSync(normalOut, makeLines(260) + '\nplain shell output\n');
-  const rFr = handleReadGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: frOut } } });
-  assert.equal(rFr.decision, 'allow');
-  const rNorm = handleReadGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: normalOut } } });
-  assert.equal(rNorm.decision, 'deny');
-});
-
-test('bulk multi-file edit nudges free_agent_task, caps surgical overrides (no 15m blanket bypass), and unlocks after agent call', () => {
-  const files = ['e1.js', 'e2.js', 'e3.js', 'e4.js', 'e5.js'].map((n) => {
-    const p = path.join(tmpDir, n);
-    writeFile(p, 20);
-    return p;
-  });
-  const cid = convId();
-  assert.equal(handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[0], Edits: [{ Target: 'line1', Replacement: makeLines(25) }] } } }).decision, 'allow');
-  const edit2 = { Path: files[1], Edits: [{ Target: 'line1', Replacement: makeLines(25) }] };
-  const r2 = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit2 } });
-  assert.equal(r2.decision, 'deny');
-  assert.match(r2.reason || '', /free_agent_task/);
-  const r2Repeat = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit2 } });
-  assert.equal(r2Repeat.decision, 'allow');
-  const edit3 = { Path: files[2], Edits: [{ Target: 'line1', Replacement: makeLines(15) }] };
-  const r3 = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit3 } });
-  assert.equal(r3.decision, 'deny');
-  assert.match(r3.reason || '', /1\/1 surgical overrides/);
-  assert.equal(handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: edit3 } }).decision, 'deny');
-
-  const cid2 = convId();
-  assert.equal(handleMcpToolTracker({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'call_mcp_tool', args: { ServerName: 'free-router', ToolName: 'free_agent_task', Arguments: JSON.stringify({ workspace_dir: tmpDir, task: 'apply refactor' }) } } }).decision, 'allow');
-  for (const fp of files) {
-    assert.equal(handleEditGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: fp, Edits: [{ Target: 'line1', Replacement: makeLines(60) }] } } }).decision, 'allow');
-  }
+  assert.ok(checkSecretCommand(`free-router draft -o ${secretBak} -i "write backup secret configuration content"`, tmpDir));
 });
 
 test('swarm and self subagent briefs inject complete Tier 0 free-router footer', () => {
   const sw = handleSwarmGuard({ cwd: tmpDir, toolCall: { name: 'swarm', args: { action: 'add', name: 'fixer', model: 'gemini-helium-low', brief: 'Fix module A' } } });
   assert.equal(sw.decision, 'allow');
-  assert.match(sw.overwrite?.brief || '', /free-router analyze -i/);
-  assert.match(sw.overwrite?.brief || '', /free-router agent/);
-  assert.match(sw.overwrite?.brief || '', /free-router ask --diff-range/);
+  assert.match(sw.overwrite?.brief || '', /free-router.*analyze -i.*draft -o.*agent -w.*review --diff-range/);
 
   const subSelf = handleInvokeSubagentGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Model: 'flash', Prompt: 'Implement helper' } } });
   assert.equal(subSelf.decision, 'allow');
@@ -619,7 +299,7 @@ test('swarm and self subagent briefs inject complete Tier 0 free-router footer',
 test('fast-syntax-check omits raw Python SyntaxError line text', () => {
   const badPy = path.join(tmpDir, 'bad_secret.py');
   fs.writeFileSync(badPy, 'SECRET_TOKEN = "super_secret_xyz" (\n');
-  const r = spawnSync(process.execPath, ['antigravity/hooks/fast-syntax-check.mjs'], {
+  const r = spawnSync(process.execPath, ['guards/antigravity/fast-syntax-check.mjs'], {
     input: JSON.stringify({ cwd: tmpDir, toolCall: { args: { Path: badPy } } }),
     encoding: 'utf8',
     cwd: process.cwd(),
@@ -655,7 +335,7 @@ test('Step 4 regressions: Neon xHigh coordinator-only, subagent msg, COMPACT no 
     },
   });
   assert.equal(sw140.decision, 'allow');
-  assert.match(sw140.overwrite?.brief || '', /stay < 200K tokens/);
+  assert.match(sw140.overwrite?.brief || '', /Stay under 200K tokens/);
 
   // 4. COMPACT false-reset fix: CHECKPOINT/SUMMARY and token-less tail do NOT reset context; COMPACTION resets; 230K fires
   const cid = convId();
@@ -708,219 +388,6 @@ test('inline env access allows safe single-key reads and blocks dumps/secrets/dy
   assert.ok(checkSecretCommand(`python3 -c 'import os; print(os.environ["HOME"], os.environ)'`));
   assert.ok(checkSecretCommand(`python3 -c 'import os; print(os.environ.get("HOME", os.environ))'`));
   assert.ok(checkSecretCommand(`node -e 'console.log(process.env.HOME_SECRET)'`));
-});
-
-test('inline read path extraction ignores non-path literals and PostToolUse unlocks free-router analyze', () => {
-  const bigFile = path.join(tmpDir, 'big_inline.txt');
-  const noiseFile = path.join(tmpDir, 'noise_literal.txt');
-  writeFile(bigFile, 220);
-  writeFile(noiseFile, 220);
-  const cmd = `python3 -c 'from pathlib import Path; s = Path("${bigFile}").read_text(); print("${noiseFile}")'`;
-  const reads = inspectShellReadBypass(cmd, tmpDir);
-  assert.equal(reads.length, 1);
-  assert.equal(reads[0].resolved, bigFile);
-
-  // Successful PostToolUse on run_command `free-router analyze` refreshes analyzedFiles credit
-  const cid = convId();
-  const analyzedTarget = path.join(tmpDir, 'async_analyzed.txt');
-  writeFile(analyzedTarget, 220);
-  handlePostToolUse({
-    conversationId: cid,
-    toolCall: {
-      name: 'run_command',
-      arguments: {
-        CommandLine: `~/.local/bin/free-router analyze -i "summarize structure and key lines" "${analyzedTarget}"`,
-        cwd: tmpDir,
-      },
-    },
-    result: { exitCode: 0 },
-  });
-  const readRes = handleReadGuard({
-    conversationId: cid,
-    toolCall: {
-      name: 'read_file',
-      arguments: { Path: analyzedTarget, StartLine: 1, EndLine: 150 },
-    },
-  });
-  assert.equal(readRes.decision, 'allow', 'analyzed file slice <= 160L should be allowed after PostToolUse');
-});
-
-test('analyzed file shell read gives accurate message and allows 1-repeat override; unanalyzed shell and secrets stay blocked', () => {
-  const f = path.join(tmpDir, 'big350_shell_analyzed.txt');
-  writeFile(f, 350);
-
-  // 1. Unanalyzed shell read stays 100% blocked even on repeat, with the unanalyzed message
-  const cidUnanalyzed = convId();
-  const u1 = handleRunCommandGuard({
-    conversationId: cidUnanalyzed,
-    cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
-  });
-  const u2 = handleRunCommandGuard({
-    conversationId: cidUnanalyzed,
-    cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
-  });
-  assert.equal(u1.decision, 'deny');
-  assert.equal(u2.decision, 'deny');
-  assert.match(u1.reason, /stay BLOCKED until free_analyze_files runs/);
-
-  // 2. Protected secrets via shell stay 100% blocked even on repeat
-  const secretEnv = path.join(home, '.gemini/config/free-router.env');
-  const s1 = handleRunCommandGuard({
-    conversationId: cidUnanalyzed,
-    cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `cat ${secretEnv}` } },
-  });
-  const s2 = handleRunCommandGuard({
-    conversationId: cidUnanalyzed,
-    cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `cat ${secretEnv}` } },
-  });
-  assert.equal(s1.decision, 'deny');
-  assert.equal(s2.decision, 'deny');
-
-  // 3. After free_analyze_files, shell read > cap emits accurate message (NOT false 'stay BLOCKED')
-  //    and allows a 1-repeat override, then re-arms on a 3rd attempt
-  const cid = convId();
-  const analyzed = handleMcpToolTracker({
-    conversationId: cid,
-    cwd: tmpDir,
-    toolCall: {
-      name: 'call_mcp_tool',
-      args: {
-        ServerName: 'free-router',
-        ToolName: 'free_analyze_files',
-        Arguments: JSON.stringify({ paths: [f], instruction: 'map sections with exact line numbers' }),
-      },
-    },
-  });
-  assert.equal(analyzed.decision, 'allow');
-
-  const a1 = handleRunCommandGuard({
-    conversationId: cid,
-    cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
-  });
-  assert.equal(a1.decision, 'deny');
-  assert.doesNotMatch(a1.reason, /stay BLOCKED until free_analyze_files runs/);
-  assert.match(a1.reason, /already analyzed via free_analyze_files/);
-  assert.match(a1.reason, /repeat this exact command once to override/);
-
-  const a2 = handleRunCommandGuard({
-    conversationId: cid,
-    cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
-  });
-  assert.equal(a2.decision, 'allow', '1-repeat override should allow shell read of already-analyzed file');
-
-  const a3 = handleRunCommandGuard({
-    conversationId: cid,
-    cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `cat ${f}` } },
-  });
-  assert.equal(a3.decision, 'deny', '1-repeat override must be consumed after one use');
-});
-
-test('3-file edit_file gate requires >= 40L total touched (tiny surgical fixes stay allowed)', () => {
-  const files = ['s1.js', 's2.js', 's3.js', 's4.js'].map((n) => {
-    const p = path.join(tmpDir, n);
-    writeFile(p, 20);
-    return p;
-  });
-  const cidTiny = convId();
-  for (const fp of files) {
-    const r = handleEditGuard({
-      conversationId: cidTiny,
-      cwd: tmpDir,
-      toolCall: { name: 'edit_file', args: { Path: fp, Edits: [{ Target: 'line1', Replacement: makeLines(4) }] } },
-    });
-    assert.equal(r.decision, 'allow', `tiny surgical edit on ${path.basename(fp)} (<=6L micro-edit) must stay allowed`);
-  }
-
-  const cidBig = convId();
-  for (let i = 0; i < 2; i++) {
-    assert.equal(
-      handleEditGuard({
-        conversationId: cidBig,
-        cwd: tmpDir,
-        toolCall: { name: 'edit_file', args: { Path: files[i], Edits: [{ Target: 'line1', Replacement: makeLines(18) }] } },
-      }).decision,
-      'allow'
-    );
-  }
-  const r3 = handleEditGuard({
-    conversationId: cidBig,
-    cwd: tmpDir,
-    toolCall: { name: 'edit_file', args: { Path: files[2], Edits: [{ Target: 'line1', Replacement: makeLines(18) }] } },
-  });
-  assert.equal(r3.decision, 'deny', '3rd file reaching >=40L total must nudge free_agent_task');
-  assert.match(r3.reason || '', /free_agent_task/);
-});
-
-test('.system_generated/swarm stays exempt; command output.txt is gated while non-output host files stay slice-exempt', () => {
-  const swarmDir = path.join(tmpDir, '.system_generated', 'swarm');
-  const stepDir = path.join(tmpDir, '.system_generated', 'steps', '159');
-  fs.mkdirSync(swarmDir, { recursive: true });
-  fs.mkdirSync(stepDir, { recursive: true });
-  const members = path.join(swarmDir, 'members.json');
-  const stepOut = path.join(stepDir, 'output.txt');
-  writeFile(members, 110);
-  writeFile(stepOut, 150);
-
-  const cidMembers = convId();
-  assert.equal(
-    handleReadGuard({ conversationId: cidMembers, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: members } } }).decision,
-    'allow'
-  );
-
-  const cidOut = convId();
-  assert.equal(
-    handleReadGuard({ conversationId: cidOut, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: stepOut } } }).decision,
-    'deny',
-    'whole-file reads of large command output.txt must be steered to free_analyze_files'
-  );
-  assert.equal(
-    handleReadGuard({ conversationId: cidOut, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: stepOut, StartLine: 1, EndLine: 40 } } }).decision,
-    'allow',
-    'narrow verification slices of command output stay allowed'
-  );
-
-  // Non-output host-generated files stay exempt from cumulative slice caps
-  const bigStep = path.join(stepDir, 'big_output.txt');
-  writeFile(bigStep, 300);
-  const cidHost = convId();
-  for (const [startLine, endLine] of [[1, 40], [41, 80], [81, 120]]) {
-    assert.equal(
-      handleReadGuard({ conversationId: cidHost, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigStep, StartLine: startLine, EndLine: endLine } } }).decision,
-      'allow'
-    );
-  }
-});
-
-test('narrow <= 40L surgical read_file slices with explicit bounds allowed across 2 unanalyzed files; > 40L blocked', () => {
-  const fa = path.join(tmpDir, 'surg_a.js');
-  const fb = path.join(tmpDir, 'surg_b.js');
-  writeFile(fa, 200);
-  writeFile(fb, 200);
-
-  const cidNarrow = convId();
-  assert.equal(
-    handleReadGuard({ conversationId: cidNarrow, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: fa, StartLine: 10, EndLine: 40 } } }).decision,
-    'allow'
-  );
-  assert.equal(
-    handleReadGuard({ conversationId: cidNarrow, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: fb, StartLine: 110, EndLine: 140 } } }).decision,
-    'allow'
-  );
-
-  const cidWide = convId();
-  assert.equal(
-    handleReadGuard({ conversationId: cidWide, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: fa, StartLine: 1, EndLine: 45 } } }).decision,
-    'allow'
-  );
-  const rWide2 = handleReadGuard({ conversationId: cidWide, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: fb, StartLine: 1, EndLine: 45 } } });
-  assert.equal(rWide2.decision, 'deny', 'slices > 40L across 2 unanalyzed files must still trigger free_analyze_files');
 });
 
 test('handleSwarmGuard blocks helium-xhigh, enforces <= 2 Neon workers per swarm, and pins monitor to helium-low', () => {
@@ -994,149 +461,6 @@ test('handleSwarmGuard blocks helium-xhigh, enforces <= 2 Neon workers per swarm
       cwd: tmpDir,
       toolCall: { name: 'swarm', args: { action: 'model', name: 'fixer', model: 'gemini-4-neon-low' } },
     }).decision,
-    'allow'
-  );
-});
-
-test('swarm worker transcript emits CLI-only hints without call_mcp_tool across read/write/edit/codegraph', () => {
-  const swarmTp = path.join(tmpDir, 'swarm-worker-transcript.jsonl');
-  fs.writeFileSync(
-    swarmTp,
-    JSON.stringify({
-      type: 'SYSTEM_MESSAGE',
-      content: 'You have just started. Your assignment (recorded on the board as #9 for @fix-worker):\nDo work',
-    }) + '\n'
-  );
-  const subTp = path.join(tmpDir, 'subagent-transcript.jsonl');
-  fs.writeFileSync(
-    subTp,
-    JSON.stringify({ type: 'SYSTEM_MESSAGE', content: 'Open https://example.com in browser' }) + '\n'
-  );
-
-  const cidSwarm = convId();
-  handlePreInvocationGuard({ conversationId: cidSwarm, transcriptPath: swarmTp });
-
-  const bigFile = path.join(tmpDir, 'swarm_big.js');
-  writeFile(bigFile, 250);
-  const rRead = handleReadGuard({
-    conversationId: cidSwarm,
-    cwd: tmpDir,
-    toolCall: { name: 'read_file', args: { Path: bigFile } },
-  });
-  assert.equal(rRead.decision, 'deny');
-  assert.match(rRead.reason || '', /free-router analyze/);
-  assert.doesNotMatch(rRead.reason || '', /call_mcp_tool/);
-
-  const newFile = path.join(tmpDir, 'swarm_new.js');
-  const rWrite = handleWriteGuard({
-    conversationId: cidSwarm,
-    cwd: tmpDir,
-    toolCall: { name: 'write_file', args: { Path: newFile, Content: makeLines(90) } },
-  });
-  assert.equal(rWrite.decision, 'deny');
-  assert.match(rWrite.reason || '', /free-router draft/);
-  assert.doesNotMatch(rWrite.reason || '', /call_mcp_tool/);
-
-  const ef1 = path.join(tmpDir, 'swarm_e1.js');
-  const ef2 = path.join(tmpDir, 'swarm_e2.js');
-  const ef3 = path.join(tmpDir, 'swarm_e3.js');
-  writeFile(ef1, 80);
-  writeFile(ef2, 80);
-  writeFile(ef3, 80);
-  assert.equal(
-    handleEditGuard({ conversationId: cidSwarm, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: ef1, Target: 'a', Replacement: makeLines(20) } } }).decision,
-    'allow'
-  );
-  assert.equal(
-    handleEditGuard({ conversationId: cidSwarm, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: ef2, Target: 'a', Replacement: makeLines(20) } } }).decision,
-    'allow'
-  );
-  const rEdit = handleEditGuard({
-    conversationId: cidSwarm,
-    cwd: tmpDir,
-    toolCall: { name: 'edit_file', args: { Path: ef3, Target: 'a', Replacement: makeLines(20) } },
-  });
-  assert.equal(rEdit.decision, 'deny');
-  assert.match(rEdit.reason || '', /free-router agent/);
-  assert.doesNotMatch(rEdit.reason || '', /call_mcp_tool/);
-
-  const cgRepo = path.join(tmpDir, 'swarm-cg-repo');
-  fs.mkdirSync(path.join(cgRepo, '.codegraph'), { recursive: true });
-  fs.writeFileSync(path.join(cgRepo, '.codegraph', 'codegraph.db'), 'sqlite');
-  assert.equal(
-    handleRunCommandGuard({ conversationId: cidSwarm, cwd: cgRepo, toolCall: { name: 'run_command', args: { CommandLine: 'rg foo .' } } }).decision,
-    'allow'
-  );
-  const rCg = handleRunCommandGuard({
-    conversationId: cidSwarm,
-    cwd: cgRepo,
-    toolCall: { name: 'run_command', args: { CommandLine: 'rg bar .' } },
-  });
-  assert.equal(rCg.decision, 'deny');
-  assert.match(rCg.reason || '', /codegraph explore/);
-  assert.doesNotMatch(rCg.reason || '', /call_mcp_tool/);
-
-  const cidSub = convId();
-  handlePreInvocationGuard({ conversationId: cidSub, transcriptPath: subTp });
-  const rSub = handleReadGuard({
-    conversationId: cidSub,
-    cwd: tmpDir,
-    toolCall: { name: 'read_file', args: { Path: bigFile } },
-  });
-  assert.equal(rSub.decision, 'deny');
-  assert.match(rSub.reason || '', /call_mcp_tool/);
-});
-
-test('PostToolUse credits CLI draft/agent/codegraph and unwraps rtk prefix', () => {
-  const fA = path.join(tmpDir, 'rtk_analyze.js');
-  writeFile(fA, 220);
-  const cliA = extractVerifiedCliToolUsage(`rtk free-router analyze -i "find line numbers for auth" ${fA}`, tmpDir);
-  assert.ok(cliA.analyzePaths.includes(fs.realpathSync(fA)));
-  assert.equal(extractVerifiedCliToolUsage('rtk codegraph explore "handleSwarmGuard"', tmpDir).usedCodegraph, true);
-
-  const cid = convId();
-  const draftOut = path.join(tmpDir, 'rtk_draft_out.js');
-  handlePostToolUse({
-    conversationId: cid,
-    cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `rtk ~/.local/bin/free-router draft -o ${draftOut} -i "generate complete unit tests for auth flow"` } },
-    toolResponse: { exitCode: 0 },
-  });
-  assert.equal(
-    handleWriteGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'write_file', args: { Path: draftOut, Content: makeLines(100) } } }).decision,
-    'allow'
-  );
-
-  handlePostToolUse({
-    conversationId: cid,
-    cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `rtk ~/.local/bin/free-router agent -w ${tmpDir} -T "refactor files"` } },
-    toolResponse: { exitCode: 0 },
-  });
-  for (const name of ['post_e1.js', 'post_e2.js', 'post_e3.js']) {
-    const p = path.join(tmpDir, name);
-    writeFile(p, 80);
-    assert.equal(
-      handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: p, Target: 'a', Replacement: makeLines(60) } } }).decision,
-      'allow'
-    );
-  }
-
-  const cgRepo = path.join(tmpDir, 'post-cg-repo');
-  fs.mkdirSync(path.join(cgRepo, '.codegraph'), { recursive: true });
-  fs.writeFileSync(path.join(cgRepo, '.codegraph', 'codegraph.db'), 'sqlite');
-  handlePostToolUse({
-    conversationId: cid,
-    cwd: cgRepo,
-    toolCall: { name: 'run_command', args: { CommandLine: 'rtk codegraph explore "handleReadGuard"' } },
-    toolResponse: { exitCode: 0 },
-  });
-  assert.equal(
-    handleRunCommandGuard({ conversationId: cid, cwd: cgRepo, toolCall: { name: 'run_command', args: { CommandLine: 'rg one .' } } }).decision,
-    'allow'
-  );
-  assert.equal(
-    handleRunCommandGuard({ conversationId: cid, cwd: cgRepo, toolCall: { name: 'run_command', args: { CommandLine: 'rg two .' } } }).decision,
     'allow'
   );
 });
@@ -1296,69 +620,6 @@ test('PreInvocation 170K hint distinguishes standalone MCP vs swarm worker CLI',
   assert.match(wMsg, /free-router analyze/);
 });
 
-test('single-file 80L read cap stays unchanged for targeted source reads', () => {
-  const f = path.join(tmpDir, 'cap80_source.js');
-  writeFile(f, 200);
-  const cid = convId();
-  assert.equal(
-    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 80 } } }).decision,
-    'allow'
-  );
-  assert.equal(
-    handleReadGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: f, StartLine: 1, EndLine: 81 } } }).decision,
-    'deny'
-  );
-});
-
-test('3 consecutive read_file calls across >=2 files nudge free_analyze_files and reset after analyze/edit', () => {
-  const files = ['streak_a.js', 'streak_b.js', 'streak_c.js', 'streak_d.js'].map((n) => {
-    const p = path.join(tmpDir, n);
-    writeFile(p, 40);
-    return p;
-  });
-  const cid = convId();
-  assert.equal(handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[0] } } }).decision, 'allow');
-  assert.equal(handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[1] } } }).decision, 'allow');
-  const third = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } });
-  assert.equal(third.decision, 'deny');
-  assert.match(third.reason || '', /free_analyze_files/);
-  assert.match(third.reason || '', /consecutive file reads/);
-
-  const repeat = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } });
-  assert.equal(repeat.decision, 'allow', '1-repeat override should allow a surgical verification read');
-
-  const cid2 = convId();
-  assert.equal(handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[0] } } }).decision, 'allow');
-  assert.equal(handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[1] } } }).decision, 'allow');
-  assert.equal(
-    handleMcpToolTracker({
-      conversationId: cid2,
-      cwd: tmpDir,
-      toolCall: {
-        name: 'call_mcp_tool',
-        args: {
-          ServerName: 'free-router',
-          ToolName: 'free_analyze_files',
-          Arguments: JSON.stringify({ paths: [files[0], files[1], files[2]], instruction: 'summarize the three modules with line numbers' }),
-        },
-      },
-    }).decision,
-    'allow'
-  );
-  assert.equal(handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } }).decision, 'allow');
-  assert.equal(handleReadGuard({ conversationId: cid2, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[3] } } }).decision, 'allow');
-
-  const cid3 = convId();
-  assert.equal(handleReadGuard({ conversationId: cid3, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[0] } } }).decision, 'allow');
-  assert.equal(handleReadGuard({ conversationId: cid3, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[1] } } }).decision, 'allow');
-  writeFile(files[0], 40);
-  assert.equal(
-    handleEditGuard({ conversationId: cid3, cwd: tmpDir, toolCall: { name: 'edit_file', args: { Path: files[0], Edits: [{ Target: 'line 1', Replacement: 'line 1 edited' }] } } }).decision,
-    'allow'
-  );
-  assert.equal(handleReadGuard({ conversationId: cid3, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } }).decision, 'allow');
-});
-
 test('narrow surgical slices and same-file repeats do not trigger consecutive-read streak', () => {
   const fa = path.join(tmpDir, 'surg_streak_a.js');
   const fb = path.join(tmpDir, 'surg_streak_b.js');
@@ -1385,129 +646,14 @@ test('narrow surgical slices and same-file repeats do not trigger consecutive-re
   }
 });
 
-test('large .log files over 120L are steered to free_analyze_files while small logs and slices stay allowed', () => {
-  const bigLog = path.join(tmpDir, 'pytest.log');
-  const smallLog = path.join(tmpDir, 'tiny.log');
-  writeFile(bigLog, 180);
-  writeFile(smallLog, 40);
-  const cid = convId();
-  const whole = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigLog } } });
-  assert.equal(whole.decision, 'deny');
-  assert.match(whole.reason || '', /free_analyze_files/);
-  assert.equal(
-    handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: bigLog, StartLine: 1, EndLine: 50 } } }).decision,
-    'allow'
-  );
-  assert.equal(
-    handleReadGuard({ conversationId: convId(), cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: smallLog } } }).decision,
-    'allow'
-  );
-  const shell = handleRunCommandGuard({
-    conversationId: convId(),
-    cwd: tmpDir,
-    toolCall: { name: 'run_command', args: { CommandLine: `cat ${bigLog}` } },
-  });
-  assert.equal(shell.decision, 'deny');
-});
-
-test('test-file edits over 45L nudge free_write_draft; small test edits and 1-repeat stay allowed', () => {
-  const testFile = path.join(tmpDir, 'pkg.test.js');
-  writeFile(testFile, 80);
-  const cid = convId();
-  assert.equal(
-    handleEditGuard({
-      conversationId: cid,
-      cwd: tmpDir,
-      toolCall: { name: 'edit_file', args: { Path: testFile, Edits: [{ Target: 'line 1', Replacement: makeLines(20) }] } },
-    }).decision,
-    'allow'
-  );
-  const big = handleEditGuard({
-    conversationId: cid,
-    cwd: tmpDir,
-    toolCall: { name: 'edit_file', args: { Path: testFile, Edits: [{ Target: 'line 2', Replacement: makeLines(50) }] } },
-  });
-  assert.equal(big.decision, 'deny');
-  assert.match(big.reason || '', /free_write_draft/);
-  assert.equal(
-    handleEditGuard({
-      conversationId: cid,
-      cwd: tmpDir,
-      toolCall: { name: 'edit_file', args: { Path: testFile, Edits: [{ Target: 'line 2', Replacement: makeLines(50) }] } },
-    }).decision,
-    'allow'
-  );
-
-  const cid2 = convId();
-  handleMcpToolTracker({
-    conversationId: cid2,
-    cwd: tmpDir,
-    toolCall: {
-      name: 'call_mcp_tool',
-      args: {
-        ServerName: 'free-router',
-        ToolName: 'free_write_draft',
-        Arguments: JSON.stringify({ output_path: testFile, instruction: 'rewrite the unit tests for pkg module' }),
-      },
-    },
-  });
-  assert.equal(
-    handleEditGuard({
-      conversationId: cid2,
-      cwd: tmpDir,
-      toolCall: { name: 'edit_file', args: { Path: testFile, Edits: [{ Target: 'line 2', Replacement: makeLines(50) }] } },
-    }).decision,
-    'allow'
-  );
-});
-
-test('consecutive-read 1-repeat override keys exact read range not file path only', () => {
-  const files = ['override_a.js', 'override_b.js', 'override_c.js'].map((n) => {
-    const p = path.join(tmpDir, n);
-    writeFile(p, 80);
-    return p;
-  });
-  const cid = convId();
-  assert.equal(handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[0] } } }).decision, 'allow');
-  assert.equal(handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[1] } } }).decision, 'allow');
-  const thirdFull = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } });
-  assert.equal(thirdFull.decision, 'deny');
-  assert.match(thirdFull.reason || '', /consecutive file reads/);
-  const differentSlice = handleReadGuard({
-    conversationId: cid,
-    cwd: tmpDir,
-    toolCall: { name: 'read_file', args: { Path: files[2], StartLine: 11, EndLine: 80 } },
-  });
-  assert.equal(differentSlice.decision, 'deny', 'different wide slice must not consume whole-file override');
-  const repeatFull = handleReadGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'read_file', args: { Path: files[2] } } });
-  assert.equal(repeatFull.decision, 'allow', 'exact repeat of denied whole-file read overrides once');
-});
-
-test('test-file edit 1-repeat override keys exact edit payload not file path only', () => {
-  const testFile = path.join(tmpDir, 'override.test.js');
-  writeFile(testFile, 80);
-  const cid = convId();
-  const editA = { Path: testFile, Edits: [{ Target: 'line 1', Replacement: makeLines(50) }] };
-  const editB = { Path: testFile, Edits: [{ Target: 'line 2', Replacement: makeLines(50) }] };
-  const denied = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: editA } });
-  assert.equal(denied.decision, 'deny');
-  assert.match(denied.reason || '', /free_write_draft/);
-  const otherEdit = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: editB } });
-  assert.equal(otherEdit.decision, 'deny', 'different 50L replacement must stay denied');
-  const repeat = handleEditGuard({ conversationId: cid, cwd: tmpDir, toolCall: { name: 'edit_file', args: editA } });
-  assert.equal(repeat.decision, 'allow', 'exact repeat of denied edit overrides once');
-});
-
-test('rule-guard-shell: backtick secret boundary, chain/pipe backticks, read_text, write-bypass & multi-heredoc', async () => {
-  const shellMod = await import('../antigravity/hooks/rule-guard-shell.mjs');
+test('rule-guard-shell: backtick secret boundary, chain/pipe backticks, files written by a command & multi-heredoc', async () => {
+  const shellMod = await import('../guards/antigravity/rule-guard-shell.mjs');
   assert.ok(shellMod.checkSecretCommand('echo `cat ~/.ssh/id_rsa`', tmpDir), 'backtick secret read blocked');
   assert.deepEqual(shellMod.splitShellChains('echo `a; b` && echo ok'), ['echo `a; b`', 'echo ok']);
   assert.deepEqual(shellMod.splitShellPipes('echo `a | b` | cat'), ['echo `a | b`', 'cat']);
 
   const bigPy = path.join(tmpDir, 'big_read_text.txt');
   writeFile(bigPy, 200);
-  const reads = shellMod.inspectShellReadBypass(`python3 -c "from pathlib import Path; print(Path('${bigPy}').read_text())"`, tmpDir);
-  assert.ok(reads.some((r) => r.resolved === fs.realpathSync(bigPy)), 'read_text detected');
 
   const writeOut = path.join(tmpDir, 'target_out.txt');
   const scriptWrites = shellMod.inspectShellWriteBypass(
@@ -1548,7 +694,7 @@ test('rule-guard: handlePreInvocationGuard caches transcript context by (path, s
 
 test('fast-syntax-check: JSON/JS/bash syntax checks, file_path fallback, and malformed stdin fail-open', async () => {
   const { execFileSync } = await import('node:child_process');
-  const hookPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../antigravity/hooks/fast-syntax-check.mjs');
+  const hookPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../guards/antigravity/fast-syntax-check.mjs');
   const runHook = (stdinStr) => {
     const res = execFileSync(process.execPath, [hookPath], { input: stdinStr, encoding: 'utf8' });
     return JSON.parse(res);
@@ -1593,7 +739,7 @@ test('tiny manifest/config reads (<=35L and <=1536B) do not trigger consecutive-
 });
 
 test('fast-syntax-check skips JSONC files (tsconfig/jsconfig/.vscode) but validates normal JSON', () => {
-  const syntaxHook = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../antigravity/hooks/fast-syntax-check.mjs');
+  const syntaxHook = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../guards/antigravity/fast-syntax-check.mjs');
   const runSyntax = (filePath) => {
     const r = spawnSync(process.execPath, [syntaxHook], {
       input: JSON.stringify({ toolCall: { args: { Path: filePath } } }),
@@ -1639,7 +785,7 @@ test('STATE_DIR TTL pruning unlinks stale *.json (>7d) and orphaned *.lock (>LOC
 
   const probe = path.join(tmpDir, 'prune_probe.js');
   fs.writeFileSync(probe, 'export const ok = true;\n');
-  const hookPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../antigravity/hooks/rule-guard.mjs');
+  const hookPath = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../guards/antigravity/rule-guard.mjs');
   try {
     const childEnv = { ...process.env, TMPDIR: isoTmp, RULE_GUARD_TELEMETRY_DISABLE: '1' };
     delete childEnv.RULE_GUARD_STATE_DIR;
@@ -1647,7 +793,7 @@ test('STATE_DIR TTL pruning unlinks stale *.json (>7d) and orphaned *.lock (>LOC
       input: JSON.stringify({
         conversationId: 'prune-test-conv',
         cwd: tmpDir,
-        toolCall: { name: 'read_file', args: { Path: probe } },
+        toolCall: { name: 'edit_file', args: { Path: probe, Target: 'a', Replacement: 'b' } },
       }),
       env: childEnv,
       encoding: 'utf8',

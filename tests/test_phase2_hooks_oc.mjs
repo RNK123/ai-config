@@ -5,10 +5,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { spawnSync } from 'node:child_process'
 import { pathToFileURL } from 'node:url'
-import { detectUnboundedRootScan, isReadOnlyShellCommand } from '../opencode/plugins/delegation-guard/index.ts'
+import { detectUnboundedRootScan, isReadOnlyShellCommand } from '../opencode-plugins/delegation-guard/index.ts'
 
 const ROOT = path.resolve(import.meta.dirname ?? path.dirname(new URL(import.meta.url).pathname), '..')
-const HOOKS = path.join(ROOT, 'antigravity', 'hooks')
+const HOOKS = path.join(ROOT, 'guards', 'antigravity')
 
 function tmpdir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phase2-regression-'))
@@ -80,7 +80,7 @@ test('rule-guard: STATE_DIR TTL pruning and 500-entry eviction', (t) => {
     cwd: dir,
     encoding: 'utf8',
     input: JSON.stringify({
-      toolCall: { name: 'read_file', args: { Path: small } },
+      toolCall: { name: 'edit_file', args: { Path: small, Target: 'a', Replacement: 'b' } },
       conversationId: 'phase2-state-prune-test',
       cwd: dir,
     }),
@@ -97,23 +97,8 @@ test('rule-guard: STATE_DIR TTL pruning and 500-entry eviction', (t) => {
   assert.ok(jsonFiles.length <= 500, `expected <=500 json state files, got ${jsonFiles.length}`)
 })
 
-test('rule-guard-shell: bounded git diff flags and head/tail/wc never measure diff lines', async () => {
-  const { inspectShellLargeDiffBypass } = await import(pathToFileURL(path.join(HOOKS, 'rule-guard-shell.mjs')).href)
-  const spy = {
-    measureGitDiffLines: () => {
-      throw new Error('measureGitDiffLines must not be called for bounded diff flags')
-    },
-  }
-  const pipes = ['', ' | head -40', ' | tail -40', ' | wc -l']
-  for (const flag of ['--stat', '--shortstat', '--numstat', '--name-only', '--name-status', '--summary']) {
-    for (const pipe of pipes) {
-      assert.deepEqual(inspectShellLargeDiffBypass(`git diff ${flag}${pipe}`, process.cwd(), spy), [])
-    }
-  }
-})
-
 test('subagent-model-guard: O_EXCL reclaim mutex + inode/token recheck + cold-cache backoff contract', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'opencode', 'plugins', 'subagent-model-guard', 'index.ts'), 'utf8')
+  const src = fs.readFileSync(path.join(ROOT, 'opencode-plugins', 'subagent-model-guard', 'index.ts'), 'utf8')
   assert.match(src, /withCooldownsFileLock/)
   assert.match(src, /\.reclaim/)
   assert.match(src, /['"]wx['"]/)
@@ -138,19 +123,3 @@ test('delegation-guard: env -S, time -o, and command -v/-V handling', () => {
   assert.equal(detectUnboundedRootScan('command -V grep -r foo /'), null)
 })
 
-test('rule-guard-shell: patch flags are not compact while git show --stat/--name-only are compact', async () => {
-  const { inspectShellLargeDiffBypass } = await import(pathToFileURL(path.join(HOOKS, 'rule-guard-shell.mjs')).href)
-  const bigSpy = { measureGitDiffLines: () => ({ diffLines: 400, fileCount: 3 }) }
-  assert.equal(inspectShellLargeDiffBypass('git diff --stat -p', process.cwd(), bigSpy).length, 1)
-  assert.equal(inspectShellLargeDiffBypass('git diff --numstat --patch', process.cwd(), bigSpy).length, 1)
-  assert.equal(inspectShellLargeDiffBypass('git show --stat -p HEAD', process.cwd(), bigSpy).length, 1)
-  assert.equal(inspectShellLargeDiffBypass('git show --stat HEAD', process.cwd(), bigSpy).length, 0)
-  assert.equal(inspectShellLargeDiffBypass('git show --name-only HEAD', process.cwd(), bigSpy).length, 0)
-  const neverSpy = {
-    measureGitDiffLines: () => {
-      throw new Error('measureGitDiffLines must not be called for git show -s / --no-patch')
-    },
-  }
-  assert.deepEqual(inspectShellLargeDiffBypass('git show -s --stat HEAD', process.cwd(), neverSpy), [])
-  assert.deepEqual(inspectShellLargeDiffBypass('git show --no-patch HEAD', process.cwd(), neverSpy), [])
-})

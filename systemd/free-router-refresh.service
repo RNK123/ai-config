@@ -1,0 +1,12 @@
+[Unit]
+Description=Read the remaining quotas of the free models again
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/free-router refresh
+Nice=15
+MemoryMax=256M
+TimeoutStartSec=120
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077

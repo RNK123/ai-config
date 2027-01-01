@@ -4,10 +4,10 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import { createLoopGuard } from "../opencode/plugins/delegation-guard/loop-guard.ts"
-import delegationGuard from "../opencode/plugins/delegation-guard/index.ts"
-import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
-import * as ruleGuard from "../antigravity/hooks/rule-guard.mjs"
+import { createLoopGuard } from "../opencode-plugins/delegation-guard/loop-guard.ts"
+import delegationGuard from "../opencode-plugins/delegation-guard/index.ts"
+import subagentModelGuard from "../opencode-plugins/subagent-model-guard/index.ts"
+import * as ruleGuard from "../guards/antigravity/rule-guard.mjs"
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "behavioral-loop-guards-"))
 after(() => fs.rmSync(tmpDir, { recursive: true, force: true }))
@@ -369,28 +369,6 @@ test("fileEditBursts warning after >=8 edits", () => {
   const r = ruleGuard.handleEditGuard({ conversationId: cid, cwd, toolCall: { name: "edit_file", args: { Path: f, Target: "l0", Replacement: "l1" } } })
   const ctx = r.additionalContext || r.systemMessage || ""
   assert.match(String(ctx), /Edit-thrash|edited/i)
-})
-
-test("draftedFiles read credit allows reading large file", () => {
-  const cid = convId()
-  const cwd = tmpDir
-  const f = makeFile(190)
-  const r0 = ruleGuard.handleReadGuard({ conversationId: convId(), cwd, toolCall: { name: "read_file", args: { Path: f, StartLine: 1, EndLine: 130 } } })
-  assert.equal(r0.decision, "deny")
-  ruleGuard.handleMcpToolTracker({
-    conversationId: cid,
-    cwd,
-    toolCall: {
-      name: "call_mcp_tool",
-      args: {
-        ServerName: "free-router",
-        ToolName: "free_write_draft",
-        Arguments: JSON.stringify({ output_path: f, instruction: "draft something long enough here" }),
-      },
-    },
-  })
-  const r = ruleGuard.handleReadGuard({ conversationId: cid, cwd, toolCall: { name: "read_file", args: { Path: f, StartLine: 1, EndLine: 130 } } })
-  assert.equal(r.decision, "allow")
 })
 
 test("STEP_OUTPUT_PATH_RE excludes multi-read blocks", () => {

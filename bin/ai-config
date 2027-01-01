@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Run the ai-config command of the repository this machine was installed from."""
+
+import json
+import os
+import sys
+from pathlib import Path
+
+state = Path.home() / ".local/state/ai-config/state.json"
+try:
+    command = Path(json.loads(state.read_text(encoding="utf-8"))["repo"], "installer/ai_config.py").resolve(strict=True)
+except (OSError, ValueError, KeyError):
+    sys.exit("Dépôt introuvable. Depuis son dossier : python3 installer/ai_config.py apply")
+os.execv(sys.executable, [sys.executable, str(command), *sys.argv[1:]])

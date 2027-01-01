@@ -1,0 +1,57 @@
+# Small programs the assistants use. `ai-config tools` installs and updates them, every week.
+# To go back to the previous version: rename <name>.prev to <name>, and add  skip = "<bad version>"  here.
+
+min_age_days = 3 # leave others time to notice a bad release
+
+[tool.blood-browser]
+github = "context-dot-dev/blood-browser"
+asset = 'blood-browser-linux-x64\.gz'
+to = ".local/libexec/blood-browser/blood-browser"
+wrapper = "~/.local/bin/blood-browser" # our sandbox
+wrapper_env = "BLOOD_BROWSER_BIN"
+check = [
+  { args = ["--no-net", "--sandbox-info"], expect = "sandbox=bwrap" },
+  { args = ["--no-net", "markdown", "--html", "<h1>works</h1>"], expect = "works" },
+  { args = ["--no-net", "screenshot", "--html", "<h1>works</h1>", "-o", "{dir}/page.png"], makes = "page.png" },
+]
+
+[tool.uq]
+github = "kaumnen/uq"
+asset = 'uq_linux_amd64\.tar\.gz'
+check = [{ args = [".a.b[1]"], input = "a:\n  b: [1, 2]\n", expect = "2" }]
+
+[tool.bgrep]
+manifest = "https://anoma.ly/release/bgrep/cli/stable.json"
+check = [{ args = ["needle", "{dir}/sample.txt"], expect = "needle" }]
+
+[tool.bfd]
+manifest = "https://anoma.ly/release/bfd/cli/stable.json"
+check = [{ args = ["-t", "f", ".", "{dir}"], expect = "sample.txt" }]
+
+[tool.bjq]
+manifest = "https://anoma.ly/release/bjq/cli/stable.json"
+check = [{ args = [".a"], input = '{"a":42}', expect = "42" }]
+
+[tool.bdu]
+manifest = "https://anoma.ly/release/bdu/cli/stable.json"
+check = [{ args = ["-s", "{dir}"] }]
+
+[tool.rtk]
+github = "rtk-ai/rtk"
+asset = 'rtk-x86_64-unknown-linux-musl\.tar\.gz'
+check = [{ args = ["gain", "--help"] }]
+
+[tool.ast-grep]
+github = "ast-grep/ast-grep"
+asset = 'app-x86_64-unknown-linux-gnu\.zip'
+
+[tool.sccache]
+github = "mozilla/sccache"
+asset = 'sccache-v[\d.]+-x86_64-unknown-linux-musl\.tar\.gz'
+
+[tool.mold]
+github = "rui314/mold"
+asset = 'mold-[\d.]+-x86_64-linux\.tar\.gz'
+to = ".local/opt/mold"
+program = "bin/mold"
+links = ["bin/mold", "bin/ld.mold"]

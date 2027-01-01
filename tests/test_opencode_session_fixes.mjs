@@ -9,9 +9,9 @@ import delegationGuard, {
   detectOpenCodeSecretScrape,
   isOpenCodeSessionControl,
   isReadOnlyShellCommand,
-} from "../opencode/plugins/delegation-guard/index.ts";
+} from "../opencode-plugins/delegation-guard/index.ts";
 
-import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts";
+import subagentModelGuard from "../opencode-plugins/subagent-model-guard/index.ts";
 
 function makeCtx(sessionGet) {
   const toolHooks = {};
@@ -166,7 +166,7 @@ test("subagent-model-guard onRetry FreeLimitGoActiveError", async () => {
       opencodeCooldownsPath: cooldownsPath,
       routerStatePath,
       sharedState: false,
-      configPath: join(process.cwd(), "opencode/opencode.json.template"),
+      configPath: join(process.cwd(), "settings/opencode.json"),
     },
     location: { directory: dir },
     session: {

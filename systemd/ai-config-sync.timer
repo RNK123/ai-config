@@ -1,10 +1,9 @@
 [Unit]
-Description=Run sanitized ai-config Git sync every 6 hours (staggered 30m after free-router-sync)
+Description=Save AI settings once a day
 
 [Timer]
-OnBootSec=30min
-OnCalendar=*-*-* 00,06,12,18:30:00
-RandomizedDelaySec=5min
+OnCalendar=*-*-* 12:30:00
+RandomizedDelaySec=10min
 Persistent=true
 
 [Install]

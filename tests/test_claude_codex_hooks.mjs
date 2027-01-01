@@ -7,9 +7,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CLAUDE = path.join(ROOT, 'claude-code/hooks/claude-guard.mjs');
-const CODEX = path.join(ROOT, 'codex/hooks/codex-guard.mjs');
-const CORE = path.join(ROOT, 'shared/hooks-lib/guard-core.mjs');
+const CLAUDE = path.join(ROOT, 'guards/claude-guard.mjs');
+const CODEX = path.join(ROOT, 'guards/codex-guard.mjs');
+const CORE = path.join(ROOT, 'guards/lib/guard-core.mjs');
 
 let tmpRoot;
 let stateDir;

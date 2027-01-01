@@ -4,12 +4,12 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
-import * as detector from "../opencode/plugins/refusal-fallback/detector.ts"
-import refusalFallback from "../opencode/plugins/refusal-fallback/index.ts"
-import { markProcessed, isProcessed } from "../opencode/plugins/refusal-fallback/runtime.mjs"
-import { isReadOnlyShellCommand } from "../opencode/plugins/delegation-guard/index.ts"
-import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
-import * as rtk from "../opencode/plugins/rtk/index.ts"
+import * as detector from "../opencode-plugins/refusal-fallback/detector.ts"
+import refusalFallback from "../opencode-plugins/refusal-fallback/index.ts"
+import { markProcessed, isProcessed } from "../opencode-plugins/refusal-fallback/runtime.mjs"
+import { isReadOnlyShellCommand } from "../opencode-plugins/delegation-guard/index.ts"
+import subagentModelGuard from "../opencode-plugins/subagent-model-guard/index.ts"
+import * as rtk from "../opencode-plugins/rtk/index.ts"
 
 function makeTmpDir(t, prefix = "opencode-perf-sec-") {
   const dir = mkdtempSync(join(tmpdir(), prefix))

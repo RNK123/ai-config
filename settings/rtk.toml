@@ -1,0 +1,31 @@
+# Lean RTK configuration for AI coding agents (Antigravity + OpenCode + Claude Code + Codex).
+# Strips decorative ANSI/emoji/promo tokens and disables telemetry.
+
+[tracking]
+enabled = true
+history_days = 90
+
+[display]
+colors = false
+emoji = false
+max_width = 120
+pro_hint = false
+
+[telemetry]
+enabled = false
+
+[hooks]
+exclude_commands = ["bench-run", "free-router", "ai-config", "agy-guard"]
+transparent_prefixes = ["bg-build"]
+suppress_hook_warning = true
+wrap_fish_scripts = false
+
+[limits]
+grep_max_results = 200
+grep_max_per_file = 25
+status_max_files = 15
+status_max_untracked = 10
+passthrough_max_chars = 2000
+
+[awareness]
+level = "default"

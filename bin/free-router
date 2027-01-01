@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""Send routine work to free models. See `free-router --help`."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.home() / ".gemini/config/free-router"))
+
+import cli
+
+sys.exit(cli.main(sys.argv[1:]))

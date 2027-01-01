@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Before pushing ai-config, check the repository: secrets, syntax, tests. Does nothing in other repositories.
+set -euo pipefail
+
+if [[ "${AI_CONFIG_SKIP_PRE_PUSH:-0}" == "1" ]]; then
+  exit 0
+fi
+
+TOPLEVEL="$(git rev-parse --show-toplevel 2>/dev/null || true)"
+if [[ -z "$TOPLEVEL" ]]; then
+  exit 0
+fi
+
+# Strip git hook repo-override variables so unit tests creating temporary git repos
+# cannot mutate the parent repository's .git/config, index, or refs.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
+      GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES \
+      GIT_NAMESPACE GIT_PREFIX \
+      GIT_CONFIG_GLOBAL GIT_CONFIG_SYSTEM GIT_CEILING_DIRECTORIES
+
+if [[ -f "$TOPLEVEL/ai-config.toml" && -f "$TOPLEVEL/installer/ai_config.py" ]]; then
+  echo "[pre-push] Checking ai-config..." >&2
+  if ! check_out="$(python3 "$TOPLEVEL/installer/ai_config.py" check --repo </dev/null 2>&1)"; then
+    printf '%s\n' "$check_out" >&2
+    exit 1
+  fi
+fi
+
+# Chain repo-local pre-push hook (matching post-commit/post-merge/post-checkout).
+hook_name="pre-push"
+git_dir="$(git rev-parse --git-dir 2>/dev/null || true)"
+git_common_dir="$(git rev-parse --git-common-dir 2>/dev/null || true)"
+self_path="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+for dir in "$git_dir" "$git_common_dir"; do
+  [[ -z "$dir" ]] && continue
+  candidate="$dir/hooks/$hook_name"
+  [[ -x "$candidate" ]] || continue
+  local_path="$(readlink -f "$candidate" 2>/dev/null || echo "$candidate")"
+  if [[ "$local_path" != "$self_path" ]]; then
+    "$candidate" "$@" || exit $?
+    break
+  fi
+done

@@ -4,8 +4,8 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
-import subagentModelGuard from "../opencode/plugins/subagent-model-guard/index.ts"
-import { adaptiveRankScore } from "../opencode/plugins/subagent-model-guard/adaptive-routes.ts"
+import subagentModelGuard from "../opencode-plugins/subagent-model-guard/index.ts"
+import { adaptiveRankScore } from "../opencode-plugins/subagent-model-guard/adaptive-routes.ts"
 
 function makeTempEnv(opencodeObj) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "smg-custom-"))

@@ -1,0 +1,42 @@
+# This file is the whole routing policy of free-router.
+# For each role, models are tried in order and the first healthy one answers.
+# It is edited by hand and nothing rewrites it.
+# Rule for entering: free at the point of use and proven on real calls.
+# Paid providers are not listed and an unlisted model cannot be called,
+# so the router has no way to spend money.
+# Base URLs and keys come from ~/.config/opencode/opencode.json and,
+# for opencode-go, from OPENCODE_GO_API_KEY in free-router.env.
+
+[roles]
+# short questions
+ask = ["groq/openai/gpt-oss-120b", "gemini/gemini-3.1-flash-lite-preview", "opencode-go/beam-contributor", "vercel/openai/gpt-5.4-nano"]
+# reading files and logs; groq is skipped automatically when the input is too big
+analyze = ["groq/openai/gpt-oss-120b", "gemini/gemini-3.1-flash-lite-preview", "opencode-go/beam-contributor", "vercel/openai/gpt-5.4-nano"]
+# writing a complete file
+draft = ["opencode-go/beam-contributor", "gemini/gemini-3.1-flash-lite-preview", "vercel/openai/gpt-5.4-nano"]
+# adversarial review of a diff
+review = ["opencode-go/beam-contributor", "gemini/gemini-3.1-flash-lite-preview", "vercel/openai/gpt-5.4-nano"]
+# autonomous multi-file edits through OpenCode
+agent = ["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"]
+
+[limits]
+first_token_s = 35 # silent model
+answer_start_s = 60 # thinking model must start answering
+total_s = 170 # longest whole request because MCP clients cut at about 180 s
+max_input_bytes = 1_600_000 # largest input
+
+# only what differs from the defaults (rpm = 15, no token limit)
+[providers.groq]
+rpm = 9
+tokens_per_minute = 7500 # input plus answer must fit
+
+[providers.gemini]
+rpm = 12
+
+[providers.vercel]
+rpm = 5
+
+[providers.opencode-go]
+rpm = 25
+base_url = "https://opencode.ai/zen/go/v1"
+key_env = "OPENCODE_GO_API_KEY"

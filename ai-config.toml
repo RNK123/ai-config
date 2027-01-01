@@ -1,0 +1,224 @@
+# What is installed, and where. `ai-config` compares each line with this machine.
+#
+# how:    copy     the whole file is ours (the usual case)
+#         merge    only our settings in a file shared with a program
+#         secrets  the whole file is ours, except the keys, which stay on the machine
+#         seed     created once, then never touched
+# merge:  default  set when missing, then the user's choice wins
+#         union    lists we add to
+#         groups   lists where only the entries containing this text are ours
+# needs:  skipped when this is missing
+# mask:   text that stays on the machine, written <YOURS> here
+
+timers = [
+  "ai-config-sync.timer",
+  "ai-config-tools.timer",
+  "free-router-refresh.timer",
+  "agy-disk-cleanup.timer",
+]
+
+# Left by earlier versions: removed from the machine, `ai-config undo` brings them back.
+gone = [
+  "~/.config/systemd/user/ai-config-devtools-update.*",
+  "~/.config/systemd/user/free-router-bench.*",
+  "~/.config/systemd/user/free-router-onboard.*",
+  "~/.config/systemd/user/free-router-sync.*",
+  "~/.local/bin/ai-config-sync*",
+  "~/.local/bin/ai-config-update-devtools*",
+  "~/.local/bin/ai-config-verify*",
+  "~/.local/bin/agy-disk-cleanup.bak*",
+  "~/.local/bin/bench-run.bak*",
+  "~/.local/bin/bg-build.bak*",
+  "~/.local/bin/blood-browser.bak*",
+  "~/.local/bin/free-router.bak*",
+  "~/.cursor/AGENTS.md*",
+  "~/.gemini/config/free-router/*.bak*",
+  "~/.gemini/config/free-router/autoconfig.py",
+  "~/.gemini/config/free-router/bench*.py",
+  "~/.gemini/config/free-router/catalog.py",
+  "~/.gemini/config/free-router/client_model_sync.py",
+  "~/.gemini/config/free-router/common.py",
+  "~/.gemini/config/free-router/go_sync.py",
+  "~/.gemini/config/free-router/ledger.py",
+  "~/.gemini/config/free-router/opencode_catalog.py",
+  "~/.gemini/config/free-router/optimize.py",
+  "~/.gemini/config/free-router/policy.py",
+  "~/.gemini/config/free-router/pricing.py",
+  "~/.gemini/config/free-router/qualify.py",
+  "~/.gemini/config/free-router/quota.py",
+  "~/.gemini/config/free-router/router.py",
+  "~/.gemini/config/free-router/routes_sync.py",
+  "~/.gemini/config/free-router/symbiosis.py",
+  "~/.gemini/config/free-router/versions.py",
+]
+
+# Instructions: one common part, and what is particular to each assistant
+
+[[install]]
+from = ["instructions/common.md", "instructions/claude.md"]
+to = "~/.claude/CLAUDE.md"
+
+[[install]]
+from = ["instructions/common.md", "instructions/codex.md"]
+to = "~/.codex/AGENTS.md"
+
+[[install]]
+from = ["instructions/common.md", "instructions/antigravity.md"]
+to = "~/.gemini/config/GEMINI.md"
+
+[[install]]
+from = ["instructions/common.md", "instructions/opencode.md"]
+to = "~/.config/opencode/AGENTS.md"
+
+[[install]]
+from = ["instructions/cursor.md", "instructions/common.md"]
+to = "~/.cursor/rules/global.mdc"
+
+[[install]]
+from = "skills/blood-browser"
+to = [
+  "~/.agents/skills/blood-browser",
+  "~/.claude/skills/blood-browser",
+  "~/.codex/skills/blood-browser",
+  "~/.gemini/config/skills/blood-browser",
+]
+
+[[install]]
+from = "skills/budget-models"
+to = [
+  "~/.agents/skills/budget-models",
+  "~/.claude/skills/budget-models",
+  "~/.codex/skills/budget-models",
+  "~/.gemini/config/skills/budget-models",
+]
+
+[[install]]
+from = "skills/swarm-routing"
+to = "~/.gemini/config/skills/swarm-routing"
+
+# Free models
+
+[[install]]
+from = "router"
+to = "~/.gemini/config/free-router"
+
+[[install]]
+from = "settings/free-router.env.template"
+to = "~/.gemini/config/free-router.env"
+how = "seed"
+
+[[install]]
+from = "settings/mcp.json"
+to = ["~/.claude.json", "~/.cursor/mcp.json", "~/.gemini/config/mcp_config.json"]
+how = "merge"
+
+[[install]]
+from = "settings/mcp.json"
+to = "~/.config/Claude/claude_desktop_config.json"
+how = "merge"
+needs = "~/.config/Claude"
+
+# Guards
+
+[[install]]
+from = "guards/lib/guard-core.mjs"
+to = "~/.local/share/ai-config/hooks-lib/guard-core.mjs"
+
+[[install]]
+from = "guards/lib/guard.mjs"
+to = "~/.local/share/ai-config/hooks-lib/guard.mjs"
+
+[[install]]
+from = "guards/lib/economy.mjs"
+to = "~/.local/share/ai-config/hooks-lib/economy.mjs"
+
+[[install]]
+from = "guards/claude-guard.mjs"
+to = "~/.claude/hooks/claude-guard.mjs"
+
+[[install]]
+from = "guards/codex-guard.mjs"
+to = "~/.codex/hooks/codex-guard.mjs"
+
+[[install]]
+from = "guards/codex.rules"
+to = "~/.codex/rules/ai-config.rules"
+
+[[install]]
+from = "guards/antigravity"
+to = "~/.gemini/config/hooks"
+
+[[install]]
+from = "guards/git"
+to = "~/.local/share/git-hooks"
+
+# Settings of each program
+
+[[install]]
+from = "settings/claude.json"
+to = "~/.claude/settings.json"
+how = "merge"
+default = ["$schema", "model", "effortLevel", "env"]
+union = ["permissions.deny"]
+groups = { hooks = "claude-guard.mjs" }
+
+[[install]]
+from = "settings/codex.toml"
+to = "~/.codex/config.toml"
+how = "merge"
+default = ["model_reasoning_effort", "profiles", "agents"]
+
+[[install]]
+from = "settings/codex-hooks.json"
+to = "~/.codex/hooks.json"
+how = "merge"
+groups = { hooks = "codex-guard.mjs" }
+
+[[install]]
+from = "settings/antigravity-hooks.json"
+to = "~/.gemini/config/hooks.json"
+
+[[install]]
+from = "settings/agy-guard.json"
+to = "~/.gemini/config/agy-guard.json"
+
+[[install]]
+from = "settings/opencode.json"
+to = "~/.config/opencode/opencode.json"
+how = "secrets"
+
+[[install]]
+from = "opencode-plugins"
+to = "~/.config/opencode/plugins"
+
+[[install]]
+from = "settings/t3-code.json"
+to = "~/.t3/userdata/settings.json"
+how = "merge"
+default = ["mcpServers"] # T3 Code manages these itself once they exist
+needs = "~/.t3/userdata"
+
+[[install]]
+from = "settings/t3-theme.json"
+to = "~/.t3/userdata/themes/freerouter.json"
+needs = "~/.t3/userdata"
+
+[[install]]
+from = "settings/dsh.yml"
+to = "~/.dsh/profiles/desktop/cordis.patch.yml"
+mask = "DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}"
+needs = "~/.dsh/profiles/desktop"
+
+[[install]]
+from = "settings/rtk.toml"
+to = "~/.config/rtk/config.toml"
+
+# Commands and timers
+
+[[install]]
+from = "bin"
+to = "~/.local/bin"
+
+[[install]]
+from = "systemd"
+to = "~/.config/systemd/user"

@@ -15,20 +15,18 @@ import {
   handleRunCommandGuard,
   handleWriteGuard,
   summarizeTelemetry,
-} from '../antigravity/hooks/rule-guard.mjs';
+} from '../guards/antigravity/rule-guard.mjs';
 import {
   checkDestructiveCommand,
   checkSecretCommand,
-  extractStandaloneFreeRouterTargets,
-  extractVerifiedCliToolUsage,
   isCircuitBreakerPath,
   isProtectedSecretPath,
   normalizeCommandSignature,
-} from '../antigravity/hooks/rule-guard-shell.mjs';
+} from '../guards/antigravity/rule-guard-shell.mjs';
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rule-guard-test-'));
 const tmpLog = path.join(tmpDir, 'telemetry.jsonl');
-const guardPath = fileURLToPath(new URL('../antigravity/hooks/rule-guard.mjs', import.meta.url));
+const guardPath = fileURLToPath(new URL('../guards/antigravity/rule-guard.mjs', import.meta.url));
 process.env.RULE_GUARD_TELEMETRY_PATH = tmpLog;
 delete process.env.RULE_GUARD_AUDIT_ONLY;
 
@@ -137,17 +135,19 @@ test('3: circuit-breaker paths ask and sanctioned/non-live targets allow', () =>
     assert.equal(handleWriteGuard(payload('write_file', { Path: file, Content: 'x' })).decision, 'ask');
     assert.equal(handleEditGuard(payload('edit_file', { Path: file, Replacement: 'x' })).decision, 'ask');
   }
-  assert.equal(isCircuitBreakerPath('/tmp/ai-config/antigravity/hooks/rule-guard.mjs', tmpDir), false);
+  assert.equal(isCircuitBreakerPath('/tmp/ai-config/guards/antigravity/rule-guard.mjs', tmpDir), false);
   const cp = handleRunCommandGuard(runPayload(`cp ${home}/.gemini/config/hooks/rule-guard.mjs /tmp/b.mjs`));
   assert.notEqual(cp.decision, 'ask');
-  const deploy = handleRunCommandGuard(runPayload('python3 scripts/apply-config.py'));
+  const deploy = handleRunCommandGuard(runPayload('ai-config apply'));
   assert.notEqual(deploy.decision, 'ask');
 });
 
 test('4: audit-only downgrades behavioral deny but preserves hard safety', () => {
-  const large = write('large.txt', `${'line\n'.repeat(181)}`);
   const id = convId();
-  const behavioral = cli('PreToolUse', payload('read_file', { Path: large }, id), {
+  for (let again = 0; again < 2; again += 1) {
+    cli('PostToolUse', { ...runPayload('false', id), error: 'exit status 1' });
+  }
+  const behavioral = cli('PreToolUse', runPayload('false', id), {
     RULE_GUARD_AUDIT_ONLY: '1',
   });
   assert.equal(behavioral.json.decision, 'allow');
@@ -214,13 +214,6 @@ test('6: 2-strike loop guard supports both failure forms, override, and reset', 
   assert.equal(handleRunCommandGuard(runPayload(command, id)).decision, 'allow');
   handlePostToolUse({ ...runPayload(command, id), error: 'failed' });
   assert.equal(handleRunCommandGuard(runPayload(command, id)).decision, 'deny');
-});
-
-test('7: free-router review diff is credited and standalone target is ask', () => {
-  const command = 'free-router review --diff';
-  const usage = extractVerifiedCliToolUsage(command, tmpDir);
-  assert.equal(usage.usedAskDiff, true);
-  assert.deepEqual(extractStandaloneFreeRouterTargets(command, tmpDir), ['__ask__']);
 });
 
 test('8: PreInvocation warns at 200K and 230K with uncertainties/dead ends', () => {

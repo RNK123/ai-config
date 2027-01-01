@@ -7,7 +7,6 @@ import crypto from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
 
 import {
-  inspectShellLargeDiffBypass,
   countLinesFast,
   getProtectedSecretAbsSet,
   getSshDirAbs,
@@ -15,15 +14,15 @@ import {
   getProtectedSecretCmdRe,
   isProtectedSecretPath,
   PROTECTED_SECRET_REL_PATHS,
-} from '../antigravity/hooks/rule-guard-shell.mjs';
+} from '../guards/antigravity/rule-guard-shell.mjs';
 
 import {
   appendTelemetryEvent,
   classifyGuardResult,
   getTelemetryPath,
-} from '../antigravity/hooks/rule-guard.mjs';
+} from '../guards/antigravity/rule-guard.mjs';
 
-const HOOKS_DIR = path.resolve(new URL('.', import.meta.url).pathname, '../antigravity/hooks');
+const HOOKS_DIR = path.resolve(new URL('.', import.meta.url).pathname, '../guards/antigravity');
 const HOOK_PATH = path.join(HOOKS_DIR, 'rule-guard.mjs');
 const RULE_GUARD_SRC = fs.readFileSync(HOOK_PATH, 'utf8');
 
@@ -65,89 +64,6 @@ function stateDirFor(tmp) {
 // ---------------------------------------------------------------------------
 // H1: inspectShellLargeDiffBypass
 // ---------------------------------------------------------------------------
-
-test('H1: unsafe git diff/show flags bypass the measure spy entirely', () => {
-  const cmds = [
-    'git diff --output=/tmp/x',
-    'git diff --output /tmp/x',
-    'git diff --ext-diff',
-    'git diff --textconv',
-    'git diff --no-index a b',
-    'git diff -c core.fsmonitor=echo',
-    'git diff --exec-path=/tmp',
-    'git diff --git-dir=/tmp',
-    'git diff --work-tree=/tmp',
-    'git diff --config-env=A=B',
-    'git diff --paginate',
-    'git diff --no-pager',
-    'git show --output=/tmp/x',
-  ];
-  let calls = 0;
-  const spy = () => {
-    calls += 1;
-    return { diffLines: 500, fileCount: 4 };
-  };
-  for (const cmd of cmds) {
-    const out = inspectShellLargeDiffBypass(cmd, os.tmpdir(), { measureGitDiffLines: spy });
-    assert.deepEqual(out, [], `expected bypass for: ${cmd}`);
-  }
-  assert.equal(calls, 0, 'measure spy must not be called for unsafe/compact flags');
-});
-
-test('H1: real defaultMeasureGitDiffLines skips --output= before running git', (t) => {
-  const dir = makeTmpDir(t);
-  execFileSync('git', ['init', '-q'], { cwd: dir });
-  execFileSync('git', ['config', 'user.email', 'rg@test.local'], { cwd: dir });
-  execFileSync('git', ['config', 'user.name', 'rg'], { cwd: dir });
-  const tracked = path.join(dir, 'tracked.txt');
-  fs.writeFileSync(tracked, Array.from({ length: 180 }, (_, i) => `base line ${i}`).join('\n') + '\n');
-  execFileSync('git', ['add', 'tracked.txt'], { cwd: dir });
-  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: dir });
-  fs.writeFileSync(
-    tracked,
-    Array.from({ length: 360 }, (_, i) => `changed line ${i}`).join('\n') + '\n'
-  );
-
-  const outFile = path.join(dir, 'diff-out.patch');
-  const res = inspectShellLargeDiffBypass(`git diff --output=${outFile}`, dir);
-  assert.deepEqual(res, [], '--output= form must short-circuit measurement');
-  assert.equal(fs.existsSync(outFile), false, 'git must not have produced the --output file');
-});
-
-test('H1: safe git diff still invokes spy and flags >150 lines', () => {
-  let calls = 0;
-  let seenArgs = null;
-  const spy = (repoDir, subcmd, cleanSubArgs) => {
-    calls += 1;
-    seenArgs = { repoDir, subcmd, cleanSubArgs };
-    return { diffLines: 200, fileCount: 2 };
-  };
-  const out = inspectShellLargeDiffBypass('git diff', os.tmpdir(), { measureGitDiffLines: spy });
-  assert.equal(calls, 1);
-  assert.equal(seenArgs.subcmd, 'diff');
-  assert.equal(out.length, 1);
-  assert.equal(out[0].subcmd, 'diff');
-  assert.equal(out[0].diffLines, 200);
-  assert.equal(out[0].fileCount, 2);
-});
-
-test('H1: pathspec containing --output= after "--" is passed through to the spy', () => {
-  let seen = null;
-  const spy = (_repoDir, subcmd, cleanSubArgs) => {
-    seen = { subcmd, cleanSubArgs: [...cleanSubArgs] };
-    return { diffLines: 160, fileCount: 1 };
-  };
-  const out = inspectShellLargeDiffBypass('git diff HEAD -- --output=foo', os.tmpdir(), {
-    measureGitDiffLines: spy,
-  });
-  assert.ok(seen, 'spy should be invoked when the unsafe-looking token follows "--"');
-  assert.ok(
-    seen.cleanSubArgs.includes('--output=foo'),
-    `pathspec must reach the spy unchanged: ${JSON.stringify(seen.cleanSubArgs)}`
-  );
-  assert.equal(out.length, 1);
-  assert.equal(out[0].diffLines, 160);
-});
 
 // ---------------------------------------------------------------------------
 // H2: lazy secret init
@@ -392,19 +308,6 @@ test('H8: sleepMs uses Atomics.wait, not a busy while (Date.now() < end) loop', 
   );
 });
 
-test('H11: hasFreeRouterInstalled caches through a Map keyed by resolved FREE_ROUTER_BIN', () => {
-  assert.ok(/_freeRouterInstalledCache\s*=\s*new Map\(\)/.test(RULE_GUARD_SRC), 'cache Map must exist');
-  assert.ok(
-    /path\.resolve\(FREE_ROUTER_BIN\)/.test(RULE_GUARD_SRC),
-    'cache key must be path.resolve(FREE_ROUTER_BIN)'
-  );
-  assert.ok(
-    /_freeRouterInstalledCache\.has\(/.test(RULE_GUARD_SRC) &&
-      /_freeRouterInstalledCache\.set\(/.test(RULE_GUARD_SRC),
-    'cache must be read and written via the Map API'
-  );
-});
-
 test('H6: readLockInfo uses O_NOFOLLOW/fstatSync and unlinkIfSameInode uses lstatSync', () => {
   assert.ok(/O_NOFOLLOW/.test(RULE_GUARD_SRC), 'lock open must pass O_NOFOLLOW');
   assert.ok(/fs\.fstatSync\(fd\)/.test(RULE_GUARD_SRC), 'readLockInfo must fstatSync the fd');
@@ -511,7 +414,7 @@ test('P2: maybePruneStateDir keeps stale live-PID locks and removes dead/orphan 
   fs.writeFileSync(small, 'a\nb\n');
   const res = runHook(
     'PreToolUse',
-    { hookEventName: 'PreToolUse', conversationId: 'rg-prune-check', cwd: tmp, toolCall: { name: 'read_file', args: { Path: small } } },
+    { hookEventName: 'PreToolUse', conversationId: 'rg-prune-check', cwd: tmp, toolCall: { name: 'edit_file', args: { Path: small, Target: 'a', Replacement: 'b' } } },
     env
   );
   assert.equal(res.status, 0, `hook should fail-open: ${res.stderr}`);

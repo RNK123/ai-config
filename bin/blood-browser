@@ -5,7 +5,7 @@ RAW_BIN="${BLOOD_BROWSER_BIN:-$HOME/.local/libexec/blood-browser/blood-browser}"
 
 if [[ ! -x "$RAW_BIN" ]]; then
     printf 'blood-browser: real binary not found or not executable: %s\n' "$RAW_BIN" >&2
-    printf 'Run: python3 ~/.gemini/antigravity/scratch/ai-config/scripts/apply-config.py --only devtools\n' >&2
+    printf 'Run: ai-config tools\n' >&2
     exit 127
 fi
 

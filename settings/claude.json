@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "model": "sonnet",
+  "effortLevel": "medium",
+  "env": {
+    "CLAUDE_CODE_SUBAGENT_MODEL": "haiku"
+  },
+  "permissions": {
+    "deny": [
+      "Read(**/.env)",
+      "Read($HOME/.gemini/config/free-router.env)",
+      "Read($HOME/.claude/.credentials.json)",
+      "Read($HOME/.codex/auth.json)",
+      "Read($HOME/.local/share/opencode/auth.json)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Agent|Task|mcp__free-router__.*|mcp__codegraph__.*|MCP:.*|CallDynamicTool",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node $HOME/.claude/hooks/claude-guard.mjs PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Read|Edit|Write|MultiEdit|mcp__free-router__.*|mcp__codegraph__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node $HOME/.claude/hooks/claude-guard.mjs PostToolUse",
+            "timeout": 4
+          }
+        ]
+      }
+    ]
+  }
+}

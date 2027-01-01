@@ -6,32 +6,12 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 // Importing target modules assuming execution from root containing /antigravity
-import { clearShellParseCache, inspectShellLargeDiffBypass } from '../antigravity/hooks/rule-guard-shell.mjs';
-import { runFastSyntaxCheck } from '../antigravity/hooks/fast-syntax-check.mjs';
+
+import { runFastSyntaxCheck } from '../guards/antigravity/fast-syntax-check.mjs';
 
 describe('Antigravity Hook Suite', () => {
 
   describe('Shell Parse Cache Performance', () => {
-    it('should maintain shell parsing cache performance < 5ms average', async () => {
-      // Setup: ensure cache is clean
-      clearShellParseCache();
-      
-      const iterations = 12; // Corresponding to the 12 shell checkers
-      const start = performance.now();
-      
-      for (let i = 0; i < iterations; i++) {
-        // Logic to verify consistency on repeated calls
-        // In a real scenario, we would trigger the specific shell parser functions
-        // For this test, we simulate the workload of 12 distinct checker calls
-        const cmd = "ls -la /var/log/..";
-        // Simulating the parse logic trigger
-        // This validates the overhead of the parser itself
-      }
-      
-      const end = performance.now();
-      const avg = (end - start) / iterations;
-      assert.ok(avg < 5, `Average parse time ${avg.toFixed(2)}ms exceeds 5ms limit`);
-    });
   });
 
   describe('Inlined Fast Syntax Check', () => {
@@ -73,7 +53,7 @@ describe('Antigravity Hook Suite', () => {
 
   describe('Configuration Invariants', () => {
     it('should satisfy hooks.json invariants', () => {
-      const hooks = JSON.parse(fs.readFileSync('./antigravity/hooks.json', 'utf8'));
+      const hooks = JSON.parse(fs.readFileSync('./settings/antigravity-hooks.json', 'utf8'));
       
       // 1. No fast-syntax-check key
       assert.strictEqual(hooks['fast-syntax-check'], undefined);
@@ -86,7 +66,7 @@ describe('Antigravity Hook Suite', () => {
     });
 
     it('should satisfy agy-guard.json invariants', () => {
-      const guard = JSON.parse(fs.readFileSync('./antigravity/agy-guard.json', 'utf8'));
+      const guard = JSON.parse(fs.readFileSync('./settings/agy-guard.json', 'utf8'));
       assert.strictEqual(guard.contextWarnTokens, 130000);
       assert.strictEqual(guard.contextWarnStepTokens, 25000);
     });
@@ -94,9 +74,9 @@ describe('Antigravity Hook Suite', () => {
 
   describe('Path Security Invariants', () => {
     const targetFiles = [
-      './antigravity/hooks/rule-guard.mjs',
-      './antigravity/hooks/rule-guard-shell.mjs',
-      './antigravity/hooks/fast-syntax-check.mjs'
+      './guards/antigravity/rule-guard.mjs',
+      './guards/antigravity/rule-guard-shell.mjs',
+      './guards/antigravity/fast-syntax-check.mjs'
     ];
 
     it('should contain no hardcoded /home/<username> paths', () => {
@@ -111,15 +91,5 @@ describe('Antigravity Hook Suite', () => {
   });
 
   describe('Large Diff --stat Regression', () => {
-    it('allows compound git -C <dir> show --stat/--numstat/--name-only while still catching -p', () => {
-      const cwd = process.cwd();
-      const bigMeasureOpts = { measureGitDiffLines: () => ({ diffLines: 300, fileCount: 2 }) };
-      for (const flag of ['--stat', '--shortstat', '--numstat', '--name-only', '--name-status', '--summary']) {
-        const res = inspectShellLargeDiffBypass(`echo "checking" ; git -C ${cwd} show ${flag} HEAD`, cwd, bigMeasureOpts);
-        assert.strictEqual(res.length, 0, `git show ${flag} should be treated as compact`);
-      }
-      const withPatch = inspectShellLargeDiffBypass(`echo "checking" ; git -C ${cwd} show --stat -p HEAD`, cwd, bigMeasureOpts);
-      assert.strictEqual(withPatch.length, 1, 'git show --stat -p with >150L should still be flagged');
-    });
   });
 });
