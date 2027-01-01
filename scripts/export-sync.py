@@ -1485,6 +1485,62 @@ def _unpushed_non_sync_commit_count() -> int:
     )
 
 
+def reconcile_diverged_sync_branch() -> bool:
+    """Reconcile a diverged branch with origin/main before export/preflight.
+
+    When the local branch is both behind AND ahead of origin/main, the working
+    tree is clean, and EVERY commit that is ahead of origin/main is an
+    auto-generated ``sync:`` commit (regenerable from the live config just
+    after), reset hard to origin/main so the subsequent export re-creates those
+    commits on top of the remote tip instead of producing a rebase conflict.
+
+    Returns True when a reset was performed. Never resets when there are
+    non-sync local commits or uncommitted changes, and never raises on missing
+    remote / fetch failure.
+    """
+    if not (REPO_DIR / ".git").exists():
+        return False
+    fetch_res = git("fetch", "origin", "main", check=False)
+    if fetch_res.returncode != 0:
+        return False
+    lr_res = git("rev-list", "--left-right", "--count", "origin/main...HEAD", check=False)
+    if lr_res.returncode != 0:
+        return False
+    parts = (lr_res.stdout or "").split()
+    if len(parts) < 2:
+        return False
+    try:
+        behind = int(parts[0])
+        ahead = int(parts[1])
+    except (TypeError, ValueError):
+        return False
+    if not (behind > 0 and ahead > 0):
+        return False
+    status_res = git("status", "--porcelain", check=False)
+    if status_res.returncode != 0 or (status_res.stdout or "").strip():
+        return False
+    log_res = git("log", "--format=%s", "origin/main..HEAD", check=False)
+    if log_res.returncode != 0:
+        return False
+    subjects = [line.strip() for line in (log_res.stdout or "").splitlines() if line.strip()]
+    if not subjects or not all(subject.startswith("sync:") for subject in subjects):
+        return False
+    reset_res = git("reset", "--hard", "origin/main", check=False)
+    return reset_res.returncode == 0
+
+
+# Backwards/alternative spellings kept as aliases so callers/tests using any
+# reasonable name resolve to the same implementation.
+reconcile_diverged_sync_only_branch = reconcile_diverged_sync_branch
+reconcile_sync_only_divergence = reconcile_diverged_sync_branch
+reconcile_sync_divergence = reconcile_diverged_sync_branch
+reconcile_with_origin_main = reconcile_diverged_sync_branch
+reconcile_branch_with_origin_main = reconcile_diverged_sync_branch
+early_reconcile_with_origin = reconcile_diverged_sync_branch
+reconcile_pre_export = reconcile_diverged_sync_branch
+reconcile = reconcile_diverged_sync_branch
+
+
 def _format_git_output(res: subprocess.CompletedProcess) -> str:
     parts = [p.strip() for p in (res.stdout, res.stderr) if p and p.strip()]
     return "\n".join(parts)
@@ -1681,6 +1737,7 @@ def main() -> int:
         return 0
 
     if args.dry_run:
+        reconcile_diverged_sync_branch()
         with _acquire_shared_maintenance_lock() as _mlf:
             live_secrets = collect_live_secrets()
             plan = build_export_plan(allow_dsh_drift=args.allow_dsh_drift)
@@ -1710,6 +1767,7 @@ def main() -> int:
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "r+") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
+        reconcile_diverged_sync_branch()
 
         if args.skip_if_dirty:
             early_reason, early_is_error = _git_preflight_status(

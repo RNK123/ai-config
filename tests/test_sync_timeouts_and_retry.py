@@ -368,5 +368,150 @@ class VerifyStackTimeoutAndGitEnvTests(unittest.TestCase):
             pass
 
 
+class ReconcileDivergedSyncBranchTests(unittest.TestCase):
+    def _temp_repo(self):
+        tmp = tempfile.TemporaryDirectory()
+        repo = Path(tmp.name) / "repo"
+        repo.mkdir()
+        (repo / ".git").mkdir()
+        return tmp, repo
+
+    def _run(self, repo, fake_git):
+        with mock.patch.object(export_sync, "REPO_DIR", repo), \
+             mock.patch.object(export_sync, "git", side_effect=fake_git):
+            return export_sync.reconcile_diverged_sync_branch()
+
+    def test_sync_only_divergence_resets_to_origin_main(self):
+        tmp, repo = self._temp_repo()
+        calls = []
+
+        def fake_git(*args, check=True):
+            calls.append(args)
+            if args == ("fetch", "origin", "main"):
+                return _fake_git_result(0, "")
+            if args == ("rev-list", "--left-right", "--count", "origin/main...HEAD"):
+                return _fake_git_result(0, "2\t3\n")
+            if args == ("status", "--porcelain"):
+                return _fake_git_result(0, "")
+            if args == ("log", "--format=%s", "origin/main..HEAD"):
+                return _fake_git_result(0, "sync: a\nsync: b\nsync: c\n")
+            if args == ("reset", "--hard", "origin/main"):
+                return _fake_git_result(0, "")
+            return _fake_git_result(0, "")
+
+        with tmp:
+            result = self._run(repo, fake_git)
+        self.assertTrue(result)
+        self.assertIn(("reset", "--hard", "origin/main"), calls)
+
+    def test_non_sync_commit_does_not_reset(self):
+        tmp, repo = self._temp_repo()
+        calls = []
+
+        def fake_git(*args, check=True):
+            calls.append(args)
+            if args == ("fetch", "origin", "main"):
+                return _fake_git_result(0, "")
+            if args == ("rev-list", "--left-right", "--count", "origin/main...HEAD"):
+                return _fake_git_result(0, "1\t1\n")
+            if args == ("status", "--porcelain"):
+                return _fake_git_result(0, "")
+            if args == ("log", "--format=%s", "origin/main..HEAD"):
+                return _fake_git_result(0, "sync: a\nmanual: keep me\n")
+            if args == ("reset", "--hard", "origin/main"):
+                return _fake_git_result(0, "")
+            return _fake_git_result(0, "")
+
+        with tmp:
+            result = self._run(repo, fake_git)
+        self.assertFalse(result)
+        self.assertNotIn(("reset", "--hard", "origin/main"), calls)
+
+    def test_dirty_working_tree_does_not_reset(self):
+        tmp, repo = self._temp_repo()
+        calls = []
+
+        def fake_git(*args, check=True):
+            calls.append(args)
+            if args == ("fetch", "origin", "main"):
+                return _fake_git_result(0, "")
+            if args == ("rev-list", "--left-right", "--count", "origin/main...HEAD"):
+                return _fake_git_result(0, "1\t1\n")
+            if args == ("status", "--porcelain"):
+                return _fake_git_result(0, " M file.txt\n")
+            if args == ("log", "--format=%s", "origin/main..HEAD"):
+                return _fake_git_result(0, "sync: a\n")
+            if args == ("reset", "--hard", "origin/main"):
+                return _fake_git_result(0, "")
+            return _fake_git_result(0, "")
+
+        with tmp:
+            result = self._run(repo, fake_git)
+        self.assertFalse(result)
+        self.assertNotIn(("reset", "--hard", "origin/main"), calls)
+
+    def test_ahead_only_does_not_reset(self):
+        tmp, repo = self._temp_repo()
+        calls = []
+
+        def fake_git(*args, check=True):
+            calls.append(args)
+            if args == ("fetch", "origin", "main"):
+                return _fake_git_result(0, "")
+            if args == ("rev-list", "--left-right", "--count", "origin/main...HEAD"):
+                return _fake_git_result(0, "0\t2\n")
+            if args == ("reset", "--hard", "origin/main"):
+                return _fake_git_result(0, "")
+            return _fake_git_result(0, "")
+
+        with tmp:
+            result = self._run(repo, fake_git)
+        self.assertFalse(result)
+        self.assertNotIn(("reset", "--hard", "origin/main"), calls)
+
+    def test_behind_only_does_not_reset(self):
+        tmp, repo = self._temp_repo()
+        calls = []
+
+        def fake_git(*args, check=True):
+            calls.append(args)
+            if args == ("fetch", "origin", "main"):
+                return _fake_git_result(0, "")
+            if args == ("rev-list", "--left-right", "--count", "origin/main...HEAD"):
+                return _fake_git_result(0, "3\t0\n")
+            if args == ("reset", "--hard", "origin/main"):
+                return _fake_git_result(0, "")
+            return _fake_git_result(0, "")
+
+        with tmp:
+            result = self._run(repo, fake_git)
+        self.assertFalse(result)
+        self.assertNotIn(("reset", "--hard", "origin/main"), calls)
+
+    def test_fetch_failure_does_not_reset(self):
+        tmp, repo = self._temp_repo()
+        calls = []
+
+        def fake_git(*args, check=True):
+            calls.append(args)
+            if args == ("fetch", "origin", "main"):
+                return _fake_git_result(1, "", "fatal: could not read")
+            if args == ("reset", "--hard", "origin/main"):
+                return _fake_git_result(0, "")
+            return _fake_git_result(0, "")
+
+        with tmp:
+            result = self._run(repo, fake_git)
+        self.assertFalse(result)
+        self.assertNotIn(("reset", "--hard", "origin/main"), calls)
+
+    def test_no_git_repo_returns_false(self):
+        with tempfile.TemporaryDirectory() as tmp2:
+            repo2 = Path(tmp2) / "no-git2"
+            repo2.mkdir()
+            with mock.patch.object(export_sync, "REPO_DIR", repo2):
+                self.assertFalse(export_sync.reconcile_diverged_sync_branch())
+
+
 if __name__ == "__main__":
     unittest.main()
