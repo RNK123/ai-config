@@ -41,6 +41,7 @@ ALL_COMPONENTS = (
     "claude-code",
     "codex",
     "t3-code",
+    "grok-build",
     "free-router",
     "opencode",
     "dsh",
@@ -2081,6 +2082,89 @@ _DYNAMIC_ENV_CHAIN_KEYS: frozenset[str] = frozenset({
 })
 
 
+def apply_grok_build(tr: Tracker, *, planned_components: set[str] | None = None) -> None:
+    planned = set(planned_components or ())
+    src_dir = REPO_DIR / "grok-build"
+    dst_dir = HOME / ".cursor"
+
+    src = src_dir / "AGENTS.md"
+    if src.is_file() and not src.is_symlink():
+        content = expand_home(read_text_safe(src) or "")
+        tr.write(dst_dir / "AGENTS.md", content)
+
+    rules_src = src_dir / "rules"
+    if rules_src.is_dir():
+        for rule_file in sorted(rules_src.rglob("*")):
+            if rule_file.is_symlink() or not rule_file.is_file():
+                continue
+            rel = rule_file.relative_to(rules_src)
+            content = expand_home(read_text_safe(rule_file) or "")
+            tr.write(dst_dir / "rules" / rel, content)
+
+    mcp_src = src_dir / "mcp_config.free-router.json"
+    mcp_dst = dst_dir / "mcp.json"
+    if _is_regular_non_symlink(mcp_src):
+        try:
+            template = json.loads(read_text_safe(mcp_src) or "{}")
+        except json.JSONDecodeError:
+            print(f"{tr.prefix}[WARN] failed to parse {mcp_src}", file=sys.stderr)
+            template = None
+        if isinstance(template, dict):
+            template = _expand_json(template)
+            template_servers = template.get("mcpServers", {})
+            if not isinstance(template_servers, dict):
+                template_servers = {}
+            managed_servers = _filter_managed_mcp_servers(
+                template_servers,
+                tr,
+                planned_components=planned,
+                target_label="Grok Build",
+            )
+
+            existing: dict[str, Any] = {}
+            if mcp_dst.is_symlink():
+                tr.record_error(f"refusing symlink {mcp_dst}")
+                return
+            if _is_regular_non_symlink(mcp_dst):
+                raw_existing = read_text_safe(mcp_dst)
+                if raw_existing is None:
+                    tr.record_error(f"failed to read {mcp_dst}; refusing to overwrite.")
+                    return
+                try:
+                    parsed_existing = json.loads(raw_existing)
+                except json.JSONDecodeError as exc:
+                    tr.record_error(f"malformed JSON in {mcp_dst} ({exc}); refusing to overwrite.")
+                    return
+                if not isinstance(parsed_existing, dict):
+                    tr.record_error(f"expected JSON object in {mcp_dst}; refusing to overwrite.")
+                    return
+                existing = parsed_existing
+
+            raw_servers = existing.get("mcpServers")
+            if raw_servers is None:
+                existing_servers: dict[str, Any] = {}
+            elif isinstance(raw_servers, dict):
+                existing_servers = raw_servers
+            else:
+                tr.record_error(f"expected 'mcpServers' object in {mcp_dst}; refusing to overwrite.")
+                return
+
+            for key, val in managed_servers.items():
+                if isinstance(val, dict) and isinstance(existing_servers.get(key), dict):
+                    val = _merge_dict(
+                        val,
+                        existing_servers[key],
+                        tr,
+                        prefix=f"mcp.json:{key}",
+                        preserve_extra_local=True,
+                        preserve_all_extra=True,
+                    )
+                existing_servers[key] = val
+            existing["mcpServers"] = existing_servers
+            content = json.dumps(existing, indent=2, ensure_ascii=False) + "\n"
+            tr.write(mcp_dst, content, mode=0o600)
+
+
 def apply_free_router(tr: Tracker, *, force_templates: bool = False, discovered_keys: dict[str, str] | None = None) -> None:
     src_dir = REPO_DIR / "free-router"
     dst_dir = HOME / ".gemini/config/free-router"
@@ -2767,6 +2851,8 @@ def main() -> int:
                 apply_codex(tr, planned_components=set(components))
             elif comp == "t3-code":
                 apply_t3_code(tr)
+            elif comp == "grok-build":
+                apply_grok_build(tr, planned_components=set(components))
             elif comp == "free-router":
                 apply_free_router(tr, force_templates=args.force_templates, discovered_keys=discovered_keys)
             elif comp == "opencode":

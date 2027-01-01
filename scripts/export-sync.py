@@ -338,6 +338,16 @@ def collect_live_secrets() -> set[str]:
             print(f"[WARN] Failed to parse {mcp_path} while harvesting live secrets ({exc}); falling back to regex harvest.", file=sys.stderr)
             harvest_raw_json_secrets(raw_mcp)
 
+    # 4b) Grok Build Cursor MCP (harvest any secret env/header values)
+    cursor_mcp_path = HOME / ".cursor/mcp.json"
+    if cursor_mcp_path.is_file():
+        raw_cursor_mcp = cursor_mcp_path.read_text(encoding="utf-8", errors="ignore")
+        try:
+            walk_json(json.loads(raw_cursor_mcp))
+        except Exception as exc:
+            print(f"[WARN] Failed to parse {cursor_mcp_path} while harvesting live secrets ({exc}); falling back to regex harvest.", file=sys.stderr)
+            harvest_raw_json_secrets(raw_cursor_mcp)
+
     # 5) dsh cordis.patch.yml (harvest DSH Go account IDs + any literal YAML secrets)
     cordis_path = HOME / ".dsh/profiles/desktop/cordis.patch.yml"
     if cordis_path.is_file():
@@ -1084,6 +1094,23 @@ def build_export_plan(allow_dsh_drift: bool = False) -> dict[str, tuple[str, boo
                 f"t3-code/themes/{theme_file.name}",
                 normalize_home(json.dumps(scrubbed_theme, indent=2) + "\n"),
             )
+
+
+    # 10) Grok Build (Cursor) — managed files only (AGENTS.md, rules, sanitized MCP config)
+    cursor_agents = HOME / ".cursor/AGENTS.md"
+    if cursor_agents.is_file() and not cursor_agents.is_symlink():
+        add_file("grok-build/AGENTS.md", sanitize_text_file(cursor_agents))
+
+    cursor_rules_dir = HOME / ".cursor/rules"
+    if cursor_rules_dir.is_dir() and not cursor_rules_dir.is_symlink():
+        for rule_src in sorted(cursor_rules_dir.iterdir()):
+            if rule_src.is_symlink() or not rule_src.is_file():
+                continue
+            add_file(f"grok-build/rules/{rule_src.name}", sanitize_text_file(rule_src))
+
+    cursor_mcp = HOME / ".cursor/mcp.json"
+    if cursor_mcp.is_file() and not cursor_mcp.is_symlink():
+        add_file("grok-build/mcp_config.free-router.json", sanitize_mcp_config(cursor_mcp))
 
     return plan
 

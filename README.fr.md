@@ -21,14 +21,14 @@ Les assistants IA facturent chaque demande en quota, et la plupart des demandes 
 
 ## Comment ça se passe, une fois installé
 
-1. **Tu installes** avec `python3 scripts/apply-config.py` (ou de façon ciblée avec `--only claude-code` ou `--only codex` ; le CLI et l’application Desktop sont configurés ensemble). Le script regarde d’abord les configurations déjà présentes sur ta machine : si des accès API ou préférences y sont déjà configurés, il les réutilise et les préserve tels quels, sans les écraser. Dans Codex, valide les hooks une première fois via `/hooks`.
+1. **Tu installes** avec `python3 scripts/apply-config.py` (ou de façon ciblée avec `--only claude-code`, `--only codex` ou `--only grok-build` ; le CLI et l’application Desktop sont configurés ensemble). Le script regarde d’abord les configurations déjà présentes sur ta machine : si des accès API ou préférences y sont déjà configurés, il les réutilise et les préserve tels quels, sans les écraser. Dans Codex, valide les hooks une première fois via `/hooks`.
 2. **Tu complètes si tu veux.** S’il manque des accès, le résumé d’installation indique lesquels. Tu peux alors ajouter tes propres clés, notamment pour des fournisseurs gratuits — c’est toi qui choisis lesquels brancher.
 3. **Les assistants délèguent.** Une fois en place, les tâches qui n’ont pas besoin du modèle principal sont réparties entre plusieurs fournisseurs gratuits et leurs modèles gratuits, selon leur disponibilité et leur fiabilité du moment. Le modèle principal garde le pilotage et les problèmes difficiles, pendant que le travail courant est fait ailleurs, sans consommer son quota.
 
 ## Ce qu’il y a dedans
 
 - `free-router/` — le routeur qui choisit le modèle, avec ses benchmarks
-- `antigravity/`, `claude-code/`, `codex/`, `t3-code/`, `opencode/`, `dsh/` — les assistants (CLI & GUI), leurs instructions et leurs garde-fous
+- `antigravity/`, `claude-code/`, `codex/`, `t3-code/`, `opencode/`, `dsh/`, `grok-build/` — les assistants (CLI & GUI), leurs instructions et leurs garde-fous
 - `shared/hooks-lib/` — noyau partagé des garde-fous pour Claude Code et Codex
 - `rtk/` — la compression des sorties de commandes
 - `scripts/`, `bin/`, `systemd/` — installation, sauvegarde et vérification de l’ensemble

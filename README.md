@@ -21,14 +21,14 @@ AI assistants charge every request against a quota, and most requests don't need
 
 ## How it works once installed
 
-1. **You install** with `python3 scripts/apply-config.py` (or target a single assistant with `--only claude-code` or `--only codex`; both CLI and Desktop GUI are configured automatically). The script first looks at the configurations already on your machine: if API access or preferences are already set up there, it reuses and preserves them as-is, without overwriting them. On Codex, approve the installed hooks once with `/hooks` on first launch.
+1. **You install** with `python3 scripts/apply-config.py` (or target a single assistant with `--only claude-code`, `--only codex`, or `--only grok-build`; both CLI and Desktop GUI are configured automatically). The script first looks at the configurations already on your machine: if API access or preferences are already set up there, it reuses and preserves them as-is, without overwriting them. On Codex, approve the installed hooks once with `/hooks` on first launch.
 2. **You add your own if you want.** If some access is missing, the install summary says which. You can then add your own keys, including for free providers — you choose which ones to plug in.
 3. **The assistants delegate.** Once running, tasks that don't need the main model are spread across several free providers and their free models, depending on who's available and reliable at the time. The main model keeps steering and handling the hard problems, while everyday work happens elsewhere, without burning its quota.
 
 ## What's inside
 
 - `free-router/` — the router that picks the model, with its benchmarks
-- `antigravity/`, `claude-code/`, `codex/`, `t3-code/`, `opencode/`, `dsh/` — the assistants (CLI & GUI), their instructions and guardrails
+- `antigravity/`, `claude-code/`, `codex/`, `t3-code/`, `opencode/`, `dsh/`, `grok-build/` — the assistants (CLI & GUI), their instructions and guardrails
 - `shared/hooks-lib/` — shared guard core for Claude Code and Codex hooks
 - `rtk/` — command-output compression
 - `scripts/`, `bin/`, `systemd/` — install, backup and verification for the whole setup

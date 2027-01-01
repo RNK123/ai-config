@@ -1607,6 +1607,28 @@ def check_parity() -> CheckResult:
                     _dst = HOME / ".agents" / "skills" / _skill / _rel
                     compare_text(str(_src.relative_to(REPO_DIR)), _dst)
 
+    # Grok Build (Cursor) parity
+    if (REPO_DIR / "grok-build/AGENTS.md").is_file():
+        compare_text("grok-build/AGENTS.md", HOME / ".cursor/AGENTS.md")
+    if (REPO_DIR / "grok-build/rules/global.mdc").is_file():
+        compare_text("grok-build/rules/global.mdc", HOME / ".cursor/rules/global.mdc")
+    grok_mcp_tmpl = REPO_DIR / "grok-build/mcp_config.free-router.json"
+    grok_mcp_live = HOME / ".cursor/mcp.json"
+    if grok_mcp_tmpl.is_file() and grok_mcp_live.is_file():
+        try:
+            tmpl_mcp = json.loads(_read_text(grok_mcp_tmpl))
+            live_mcp = json.loads(_read_text(grok_mcp_live))
+            tmpl_servers = tmpl_mcp.get("mcpServers") if isinstance(tmpl_mcp, dict) else None
+            live_servers = live_mcp.get("mcpServers") if isinstance(live_mcp, dict) else None
+            if isinstance(tmpl_servers, dict) and isinstance(live_servers, dict):
+                missing_srv = sorted(set(tmpl_servers.keys()) - set(live_servers.keys()))
+                if missing_srv:
+                    problems.append(
+                        f"template key drift: .cursor/mcp.json missing server(s): {', '.join(missing_srv[:8])}"
+                    )
+        except (OSError, json.JSONDecodeError) as exc:
+            problems.append(f"invalid .cursor/mcp.json parity check: {exc}")
+
     if problems:
         return _fail(name, problems[:20])
     return _pass(name, "all managed repo files match live installation")
