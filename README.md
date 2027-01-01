@@ -8,33 +8,56 @@
   <strong>English</strong> · <a href="README.fr.md">Français</a>
 </p>
 
-**AI coding that burns far less quota, without lowering quality.**
+**Code with AI on far less quota, without lowering quality.**
 
 AI assistants charge every request against a quota, and most requests don't need the most expensive model: searching code, summarizing a file, running tests, fixing a simple error… This repo holds my AI coding environment, tuned to spend quota only where it actually matters.
 
 ## How it saves quota
 
-- **The right model for each task.** A router sends everyday work to free or cheap models and saves the powerful ones for problems that deserve them. Regular benchmarks check that the chosen free models are fast and reliable — a free model that fails and needs a retry saves nothing.
-- **Less text sent to the model.** Verbose command output is compressed before it reaches the assistant, instructions stay short, and specialized knowledge loads only when it's needed. Less context = less quota per request.
-- **Fewer wasted calls.** Guardrails check work before expensive calls, keep sub-agents off models that are too costly for their task, and watch consumption so a day's quota doesn't burn in an hour.
-- **Quality stays the criterion.** The goal isn't the cheapest model everywhere, it's the cheapest model that does the job right. Hard tasks go to a model that can nail them first try.
+- **The right model for each task.** A small router sends everyday work to a few free models and leaves the hard problems to the main one. The list is short and chosen by hand: a model enters it only if it is free and has proven itself on real requests. When one fails, the next one answers.
+- **Less text sent to the model.** Command output is compressed before it reaches the assistant, instructions fit on one page, and specialized knowledge loads only when it's needed.
+- **A reminder, not a wall.** When an assistant is about to do a big routine job itself, a guard mentions the free option once, then lets it choose. Blocking more often cost more quota than it saved.
+- **Quality stays the criterion.** The goal isn't the cheapest model everywhere, it's the cheapest model that does the job right. The main model checks what the others produce.
 
-## How it works once installed
+The same guards also protect the machine: they refuse reading key files, destructive commands, and any quiet edit of the guards themselves.
 
-1. **You install** with `python3 scripts/apply-config.py` (or target a single assistant with `--only claude-code`, `--only codex`, or `--only grok-build`; both CLI and Desktop GUI are configured automatically). The script first looks at the configurations already on your machine: if API access or preferences are already set up there, it reuses and preserves them as-is, without overwriting them. On Codex, approve the installed hooks once with `/hooks` on first launch.
-2. **You add your own if you want.** If some access is missing, the install summary says which. You can then add your own keys, including for free providers — you choose which ones to plug in.
-3. **The assistants delegate.** Once running, tasks that don't need the main model are spread across several free providers and their free models, depending on who's available and reliable at the time. The main model keeps steering and handling the hard problems, while everyday work happens elsewhere, without burning its quota.
+## Install
+
+You need Git, Python 3.11 or later, Node, and the assistants you use.
+
+```sh
+git clone https://github.com/RNK123/ai-config.git && cd ai-config
+python3 installer/ai_config.py apply
+```
+
+- **Nothing is overwritten silently.** A file that already exists and differs is reported and left alone. `ai-config diff` shows the difference, `ai-config apply --force` takes the repository's version. Your keys and your other preferences stay in place.
+- **Everything can be undone.** `ai-config undo` puts the machine back as it was before the last install.
+- **Keys stay with you.** `free-router status` tells which free services still need one.
+- On Codex, approve the guards once with `/hooks`.
+
+## Day to day
+
+| Command | What it does |
+|---|---|
+| `ai-config` | Tells what differs between the repository and the machine |
+| `ai-config apply` | Installs what changed in the repository |
+| `ai-config sync` | Takes settings changed on the machine, commits and pushes them (runs by itself every day) |
+| `ai-config undo` | Reverts the last install |
+| `ai-config check` | Checks everything: secrets, files, tests, services |
+| `ai-config tools` | Updates the small programs (runs by itself every week) |
+| `free-router status` | Shows what the free models are doing |
+
+The repository is searched for keys and personal data before every push.
 
 ## What's inside
 
-- `free-router/` — the router that picks the model, with its benchmarks
-- `antigravity/`, `claude-code/`, `codex/`, `t3-code/`, `opencode/`, `dsh/`, `grok-build/` — the assistants (CLI & GUI), their instructions and guardrails
-- `shared/hooks-lib/` — shared guard core for Claude Code and Codex hooks
-- `rtk/` — command-output compression
-- `scripts/`, `bin/`, `systemd/` — install, backup and verification for the whole setup
+- `ai-config.toml` — the list of everything that is installed, and where
+- `instructions/` — one common part, then a few lines per assistant
+- `router/` — the router; `router/router.toml` holds its whole policy
+- `guards/` — the guards
+- `settings/`, `skills/`, `opencode-plugins/`, `dashboard/` — settings and extensions of the assistants
+- `bin/`, `systemd/`, `installer/` — commands, scheduled jobs and the installer
 
-## Also
-
-The whole environment is versioned in Git: I can reinstall it on another machine with one command (`python3 scripts/apply-config.py`), back it up with `ai-config-sync`, and roll back if a tweak makes results worse. Backups are checked before sending so nothing personal gets published.
+Assistants covered: Antigravity, Claude Code, Codex, Grok Build (Cursor), OpenCode, T3 Code and dsh.
 
 A personal setup, tuned to how I work — but if your quotas melt too fast, the ideas are reusable as-is.

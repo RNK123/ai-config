@@ -20,7 +20,7 @@ blood-browser screenshot <url> -o /tmp/page.png --full-page   # or: pdf <url> -o
 blood-browser screenshot --no-net --html '<h1>hi</h1>' -o /tmp/offline.png
 blood-browser serve --cdp --host 127.0.0.1 --port 9222   # Playwright/Puppeteer; stop when done
 ```
-Useful flags: `--timeout-ms 15000`, `--wait-until networkidle2`, `--wait-for <css>`, `--viewport 1280x720`, `--no-javascript`, `--allow-private-networks` (trusted localhost/LAN), `--sandbox-info`.
+Useful flags: `--timeout-ms 15000`, `--wait-until networkidle2`, `--wait-for <css>`, `--viewport 1280x720`, `--no-javascript`, `--block-private-networks` (untrusted pages), `--sandbox-info`.
 
 ## Security Invariants (Pre-Alpha / Unaudited TLS)
 - Runs inside `bubblewrap` (`bwrap`) by default: `$HOME`, secrets, env vars, and host workspace are invisible; `-o` / `--ca-file` / `run FILE.js` are marshalled strictly per-file.

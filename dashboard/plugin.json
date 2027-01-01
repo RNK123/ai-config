@@ -1,8 +1,8 @@
 {
   "name": "free-router-dashboard",
   "displayName": "Free Router",
-  "version": "1.2.0",
-  "description": "Tableau de bord clair et interactif pour suivre les quotas live, l'utilisation quotidienne, les modèles, les chaînes de routage et la santé de vos APIs Free Router.",
+  "version": "2.0.0",
+  "description": "Ce que font les modèles gratuits : réponses du jour, activité, quotas restants et ordre des modèles.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Ouvre le tableau de bord Free Router",

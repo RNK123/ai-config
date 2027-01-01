@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="fr" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Free Router</title>
+<style>
+  :root {
+    --bg-1: var(--color-background-primary, #0b101b);
+    --bg-2: var(--color-background-secondary, #111827);
+    --bg-3: var(--color-background-tertiary, #182235);
+    --tx-1: var(--color-text-primary, #f1f5f9);
+    --tx-2: var(--color-text-secondary, #94a3b8);
+    --bd: var(--color-border-primary, rgba(148, 163, 184, 0.16));
+    --ok: var(--color-text-success, #34d399);
+    --warn: var(--color-text-warning, #fbbf24);
+    --err: var(--color-text-danger, #f87171);
+    --info: var(--color-text-info, #38bdf8);
+    --ring: var(--color-ring-primary, #6366f1);
+    --font: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif);
+  }
+  [data-theme="light"] {
+    --bg-1: var(--color-background-primary, #f6f8fb);
+    --bg-2: var(--color-background-secondary, #ffffff);
+    --bg-3: var(--color-background-tertiary, #eef2f7);
+    --tx-1: var(--color-text-primary, #0f172a);
+    --tx-2: var(--color-text-secondary, #475569);
+    --bd: var(--color-border-primary, rgba(15, 23, 42, 0.13));
+    --ok: var(--color-text-success, #059669);
+    --warn: var(--color-text-warning, #b45309);
+    --err: var(--color-text-danger, #dc2626);
+    --info: var(--color-text-info, #0284c7);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg-1); color: var(--tx-1); font: 14px/1.5 var(--font); font-variant-numeric: tabular-nums; }
+  main { max-width: 1080px; margin: 0 auto; padding: 18px 20px 32px; display: grid; gap: 16px; }
+  header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  header svg { width: 36px; height: 36px; flex: none; }
+  h1 { font-size: 16px; margin: 0; letter-spacing: -0.02em; }
+  h2 { font-size: 14px; margin: 0 0 12px; }
+  .soft { color: var(--tx-2); font-size: 12.5px; }
+  .push { margin-left: auto; display: flex; gap: 8px; }
+  button { font: inherit; font-weight: 600; font-size: 13px; color: inherit; background: var(--bg-3); border: 1px solid var(--bd); border-radius: 9px; padding: 7px 13px; cursor: pointer; }
+  button:hover { border-color: var(--ring); }
+  button:disabled { opacity: 0.5; cursor: default; }
+  button:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  .row { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); }
+  .card { background: var(--bg-2); border: 1px solid var(--bd); border-radius: 14px; padding: 16px; min-width: 0; }
+  .big { font-size: 30px; font-weight: 700; letter-spacing: -0.03em; line-height: 1.2; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin-right: 7px; }
+  .meter { height: 8px; border-radius: 99px; background: var(--bg-3); overflow: hidden; margin: 6px 0 2px; }
+  .meter i { display: block; height: 100%; border-radius: inherit; background: var(--ok); }
+  .bars { display: flex; align-items: flex-end; gap: 6px; height: 120px; }
+  .bars div { flex: 1; display: flex; flex-direction: column; justify-content: flex-end; height: 100%; }
+  .bars i { display: block; background: var(--info); border-radius: 4px 4px 0 0; min-height: 2px; }
+  .bars i.bad { background: var(--err); border-radius: 0; min-height: 0; }
+  .bars span { text-align: center; color: var(--tx-2); font-size: 11px; padding-top: 5px; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; color: var(--tx-2); font-size: 12px; font-weight: 500; padding: 0 8px 8px 0; }
+  td { padding: 8px 8px 8px 0; border-top: 1px solid var(--bd); overflow-wrap: anywhere; }
+  td.n, th.n { text-align: right; padding-right: 0; white-space: nowrap; }
+  ol { margin: 0; padding-left: 20px; }
+  li { padding: 2px 0; overflow-wrap: anywhere; }
+  li::marker { color: var(--tx-2); }
+  .warn { color: var(--warn); } .err { color: var(--err); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="ring" x1="14" y1="12" x2="50" y2="52" gradientUnits="userSpaceOnUse"><stop stop-color="#34D399"/><stop offset=".5" stop-color="#22D3EE"/><stop offset="1" stop-color="#818CF8"/></linearGradient></defs><rect x="1" y="1" width="62" height="62" rx="15" fill="#0a101d"/><path d="M48 22.75L32 13.5L16 22.75V41.25L32 50.5L48 41.25" fill="none" stroke="url(#ring)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M33 20.75C34 28 37 31 44.25 32C37 33 34 36 33 43.25C32 36 29 33 21.75 32C29 31 32 28 33 20.75Z" fill="#a7f3d0"/></svg>
+    <div><h1>Free Router</h1><div class="soft" id="state"></div></div>
+    <div class="push">
+      <button id="reset" hidden>Lever les pauses</button>
+      <button id="refresh" disabled>Actualiser</button>
+    </div>
+  </header>
+  <section class="row" id="summary" aria-label="Résumé"></section>
+  <section class="card"><h2>Activité sur 14 jours</h2><div class="bars" id="days"></div></section>
+  <section class="card"><h2>Modèles, sur 7 jours</h2><table><thead><tr><th>Modèle</th><th class="n">Réponses</th><th class="n">Réussite</th><th class="n">Temps moyen</th></tr></thead><tbody id="models"></tbody></table></section>
+  <section class="card"><h2>Qui est essayé en premier</h2><div class="row" id="roles"></div></section>
+</main>
+<script>
+let data = /*SNAPSHOT*/null;
+const $ = (id) => document.getElementById(id);
+const number = (value) => Math.round(value || 0).toLocaleString('fr-FR');
+const short = (value) => (value >= 1e6 ? `${(value / 1e6).toFixed(1).replace('.', ',')} M` : value >= 1e3 ? `${Math.round(value / 1e3)} k` : number(value));
+const rate = ({ ok, err }) => (ok + err ? `${Math.round((100 * ok) / (ok + err))} %` : '–');
+const ROLES = { ask: 'Répondre à une question', analyze: 'Lire des fichiers', draft: 'Écrire un fichier', review: 'Relire des changements', agent: 'Modifier plusieurs fichiers' };
+
+/** Builds an element: text is always set as text, never as HTML. */
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter((child) => child !== null));
+  return node;
+}
+
+function meter(label, used, note) {
+  const fill = el('i');
+  fill.style.width = `${Math.min(100, Math.max(0, used))}%`;
+  fill.style.background = used >= 90 ? 'var(--err)' : used >= 70 ? 'var(--warn)' : 'var(--ok)';
+  return el('div', {}, el('div', { className: 'soft', textContent: `${label} : ${Math.round(used)} % utilisés${note}` }), el('div', { className: 'meter' }, fill));
+}
+
+function card(title, ...children) {
+  return el('div', { className: 'card' }, el('div', { className: 'soft', textContent: title }), ...children);
+}
+
+function render() {
+  if (!data) return;
+  const today = data.days.at(-1);
+  const pauses = data.pauses;
+  const time = new Date(data.at * 1000).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+  const dot = el('span', { className: 'dot' });
+  if (pauses.length) dot.style.background = 'var(--warn)';
+  $('state').replaceChildren(dot, pauses.length ? `${pauses.length} en pause` : 'Tout fonctionne', ` · ${time}`);
+  $('reset').hidden = !pauses.length || !connected;
+
+  const windows = data.go ? [['5 heures', data.go.rolling], ['Semaine', data.go.weekly], ['Mois', data.go.monthly]] : [];
+  const left = (entry) => {
+    const hours = entry.reset_ts ? (entry.reset_ts - Date.now() / 1000) / 3600 : 0;
+    return hours <= 0 ? '' : hours < 48 ? `, retour dans ${Math.ceil(hours)} h` : `, retour dans ${Math.round(hours / 24)} j`;
+  };
+  $('summary').replaceChildren(
+    card('Aujourd’hui', el('div', { className: 'big', textContent: number(today.ok) }), el('div', { className: 'soft', textContent: `réponses · ${short(today.in + today.out)} tokens` })),
+    card('Réussite aujourd’hui', el('div', { className: 'big', textContent: rate(today) }), el('div', { className: 'soft', textContent: `${number(today.err)} échecs, repris par le modèle suivant` })),
+    card('OpenCode Go', ...(windows.length ? windows.map(([label, entry]) => meter(label, entry?.percent || 0, left(entry || {}))) : [el('div', { className: 'soft', textContent: 'Quota inconnu' })])),
+    ...(pauses.length ? [card('En pause', ...pauses.map((pause) => el('div', { className: 'warn', textContent: `${pause.name} : encore ${pause.minutes} min` })))] : []),
+  );
+
+  const top = Math.max(1, ...data.days.map((day) => day.ok + day.err));
+  $('days').replaceChildren(...data.days.map((day) => {
+    const good = el('i');
+    good.style.height = `${(100 * day.ok) / top}%`;
+    const bad = el('i', { className: 'bad' });
+    bad.style.height = `${(100 * day.err) / top}%`;
+    return el('div', { title: `${day.day} : ${number(day.ok)} réponses, ${number(day.err)} échecs` }, bad, good, el('span', { textContent: day.day.slice(8) }));
+  }));
+
+  $('models').replaceChildren(...data.models.map((model) => el('tr', {},
+    el('td', { textContent: model.name }),
+    el('td', { className: 'n', textContent: number(model.ok) }),
+    el('td', { className: `n ${model.ok + model.err > 4 && model.ok < model.err ? 'err' : ''}`, textContent: rate(model) }),
+    el('td', { className: 'n', textContent: model.ok ? `${(model.seconds / model.ok).toFixed(1).replace('.', ',')} s` : '–' }),
+  )));
+
+  $('roles').replaceChildren(...Object.entries(data.roles).map(([role, models]) =>
+    el('div', {}, el('div', { className: 'soft', textContent: ROLES[role] || role }), el('ol', {}, ...models.map((name) => el('li', { textContent: name })))),
+  ));
+  tell('ui/notifications/size-changed', { height: Math.ceil(document.documentElement.getBoundingClientRect().height) });
+}
+
+/* The page talks to its host (MCP Apps) through messages. */
+let connected = false;
+let lastId = 0;
+const waiting = new Map();
+const send = (message) => window.parent !== window && window.parent.postMessage({ jsonrpc: '2.0', ...message }, '*');
+const tell = (method, params) => connected && send({ method, params });
+const ask = (method, params) => new Promise((resolve, reject) => {
+  lastId += 1;
+  waiting.set(lastId, { resolve, reject });
+  send({ id: lastId, method, params });
+});
+
+function dress(context) {
+  if (context?.theme) document.documentElement.dataset.theme = context.theme;
+  for (const [name, value] of Object.entries(context?.styles?.variables || {})) if (value) document.documentElement.style.setProperty(name, value);
+}
+
+function show(result) {
+  if (!result?.structuredContent) return;
+  data = result.structuredContent;
+  render();
+}
+
+window.addEventListener('message', ({ source, data: message }) => {
+  if (source !== window.parent || message?.jsonrpc !== '2.0') return;
+  if (!message.method) {
+    const call = waiting.get(message.id);
+    waiting.delete(message.id);
+    if (message.error) call?.reject(new Error(message.error.message));
+    else call?.resolve(message.result);
+  } else if (message.method === 'ui/notifications/tool-result') show(message.params);
+  else if (message.method === 'ui/notifications/host-context-changed') dress(message.params);
+  else if (message.id !== undefined) send({ id: message.id, result: {} });
+});
+
+const load = (name) => ask('tools/call', { name, arguments: {} }).then(show).catch(() => undefined);
+for (const [id, tool] of [['refresh', 'app_refresh_quotas'], ['reset', 'app_reset_cooldowns']]) {
+  $(id).addEventListener('click', async () => {
+    $(id).disabled = true;
+    await load(tool);
+    $(id).disabled = false;
+  });
+}
+
+render();
+ask('ui/initialize', { protocolVersion: '2026-01-26', appInfo: { name: 'Free Router', version: '2.0.0' }, appCapabilities: {} }).then((host) => {
+  connected = true;
+  send({ method: 'ui/notifications/initialized', params: {} });
+  dress(host?.hostContext);
+  $('refresh').disabled = false;
+  render();
+  setInterval(() => document.hidden || load('app_get_snapshot'), 60_000);
+}).catch(() => undefined);
+</script>
+</body>
+</html>

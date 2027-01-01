@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from "node:fs"
+import { fileURLToPath } from "node:url"
 import {
   PAID_P2_KEYS,
   PAID_P1_KEYS,
@@ -12,7 +13,8 @@ import {
   BUILTIN_AGENT_DEFAULTS,
 } from "./routes.ts"
 
-export const DEFAULT_DYNAMIC_ROUTES_PATH = `${process.env.HOME ?? ""}/.gemini/config/free-router/dynamic-routes.json`
+/** The models OpenCode may use, kept by hand in routes.json next to this file. */
+export const DEFAULT_DYNAMIC_ROUTES_PATH = fileURLToPath(new URL("./routes.json", import.meta.url))
 
 export interface PeakMultiplierRule {
   when?: Record<string, any>
@@ -163,8 +165,8 @@ export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now())
   const raw = loadJson(target)
   if (!raw || typeof raw !== "object") return STATIC_ROUTE_OVERLAY
 
-  const generatedAt = Number(raw.generated_at || 0)
-  if (!(generatedAt > 0) || (nowMs / 1000) - generatedAt > 7 * 86400) return STATIC_ROUTE_OVERLAY
+  // A generated list expires after a week; the one kept by hand has no date.
+  if ("generated_at" in raw && !((nowMs / 1000) - Number(raw.generated_at) <= 7 * 86400)) return STATIC_ROUTE_OVERLAY
 
   const staticPaidP1Routes = [...PAID_P1_ROUTES]
   const staticPaidP2RouteStrings = STATIC_PAID_P2_ROUTES

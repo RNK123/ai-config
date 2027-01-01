@@ -274,6 +274,11 @@ class Tools(RouterTest):
 
 
 class Usage(RouterTest):
+    def test_the_status_names_providers_without_a_key(self):
+        with mock.patch.object(engine, "connections", dict), contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(cli.main(["status"]), 0)
+        self.assertIn("Sans clé : ", shown.getvalue())
+
     def test_quotas_are_saved_in_the_shape_the_plugins_read(self):
         window = {"status": "ok", "percent": 40, "resets_at": "2027-01-04T00:00:00Z"}
 

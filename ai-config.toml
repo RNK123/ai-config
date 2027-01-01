@@ -50,6 +50,47 @@ gone = [
   "~/.gemini/config/free-router/routes_sync.py",
   "~/.gemini/config/free-router/symbiosis.py",
   "~/.gemini/config/free-router/versions.py",
+  "~/.gemini/config/free-router/.[!r]*.lock", # not .router-state.lock, still in use
+  "~/.gemini/config/free-router/.quota-state.json.*.tmp",
+  "~/.gemini/config/free-router/*.log",
+  "~/.gemini/config/free-router/agentrouter-credit.json",
+  "~/.gemini/config/free-router/bench*.json",
+  "~/.gemini/config/free-router/candidate-cache.json",
+  "~/.gemini/config/free-router/dynamic-routes.json",
+  "~/.gemini/config/free-router/maintenance-state.json",
+  "~/.gemini/config/free-router/model-demotions.json",
+  "~/.gemini/config/free-router/opencode-catalog.json",
+  "~/.gemini/config/free-router/price-history.json",
+  "~/.gemini/config/free-router/public-benchmarks.json",
+  "~/.gemini/config/free-router/slots/*",
+  "~/.gemini/config/free-router/task-ledger.json",
+  "~/.gemini/config/plugins/free-router-dashboard/plugin.json.bak*",
+  "~/.gemini/config/plugins/free-router-dashboard/bin/*.bak*",
+  "~/.gemini/config/plugins/free-router-dashboard/bin/__pycache__/*",
+  "~/.gemini/config/plugins/free-router-dashboard/ui/*.bak*",
+  "~/.gemini/config/plugins/free-router-dashboard/ui/vendor/*",
+  "~/.local/state/ai-config/devtools-adaptations.md",
+  "~/.local/state/ai-config/devtools-state.json",
+  "~/.local/state/ai-config/failures.log",
+  "~/.claude/*.bak",
+  "~/.claude/hooks/*.bak",
+  "~/.claude/skills/*/SKILL.md.bak",
+  "~/.codex/*.bak",
+  "~/.codex/hooks/*.bak",
+  "~/.codex/rules/*.bak",
+  "~/.codex/skills/*/SKILL.md.bak",
+  "~/.config/opencode/*.bak*",
+  "~/.config/opencode/plugins/*/*.bak",
+  "~/.config/rtk/*.bak",
+  "~/.config/systemd/user/agy-disk-cleanup.*.bak",
+  "~/.config/systemd/user/ai-config-sync.*.bak",
+  "~/.dsh/profiles/desktop/*.bak",
+  "~/.gemini/config/*.bak*",
+  "~/.gemini/config/hooks/*.bak",
+  "~/.gemini/config/skills/*/SKILL.md.bak",
+  "~/.local/share/ai-config/hooks-lib/*.bak",
+  "~/.local/share/git-hooks/*.bak",
+  "~/.t3/userdata/settings.json.bak",
 ]
 
 # Instructions: one common part, and what is particular to each assistant
@@ -101,6 +142,10 @@ to = "~/.gemini/config/skills/swarm-routing"
 [[install]]
 from = "router"
 to = "~/.gemini/config/free-router"
+
+[[install]]
+from = "dashboard"
+to = "~/.gemini/config/plugins/free-router-dashboard"
 
 [[install]]
 from = "settings/free-router.env.template"

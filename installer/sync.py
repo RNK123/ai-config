@@ -45,13 +45,13 @@ class Change(NamedTuple):
     detail: str = ""
 
 
-def write(path: Path, content: str, mode: int) -> None:
+def write(path: Path, content: str | bytes, mode: int) -> None:
     """Replace a file in one step."""
     path.parent.mkdir(parents=True, exist_ok=True)
     handle, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as fh:
-            fh.write(content)
+        with os.fdopen(handle, "wb") as fh:
+            fh.write(content if isinstance(content, bytes) else content.encode())
             fh.flush()
             os.fsync(fh.fileno())
         os.chmod(tmp, mode)
@@ -59,6 +59,16 @@ def write(path: Path, content: str, mode: int) -> None:
     except BaseException:
         os.unlink(tmp)
         raise
+
+
+def delete(path: Path) -> None:
+    """Delete a file, and the folders that held nothing else."""
+    path.unlink(missing_ok=True)
+    for folder in path.parents:
+        try:
+            folder.rmdir()
+        except OSError:
+            return
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -281,7 +291,7 @@ class Stack:
             if path.is_file() and not path.is_symlink() and self.name(path) not in current:
                 self._unit("disable", path)
                 backup.keep(path)
-                path.unlink()
+                delete(path)
                 removed.append(path)
         return removed
 
@@ -363,9 +373,9 @@ class Backup:
             path = Path(name)
             if copy:
                 kept = self.folder / copy
-                write(path, kept.read_text(encoding="utf-8"), stat.S_IMODE(kept.stat().st_mode))
+                write(path, kept.read_bytes(), stat.S_IMODE(kept.stat().st_mode))
             else:
-                path.unlink(missing_ok=True)
+                delete(path)
         self.folder.rename(self.folder.with_name(f"{self.folder.name}.undone"))
         return [Path(name) for name in self.index]
 

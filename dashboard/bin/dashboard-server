@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""Free Router dashboard for Antigravity: an MCP server with one page and the numbers it shows."""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+PLUGIN = Path(__file__).resolve().parents[1]
+ROUTERS = (PLUGIN.parent / "router", Path.home() / ".gemini/config/free-router")
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(next((folder for folder in ROUTERS if (folder / "engine.py").is_file()), ROUTERS[-1])))
+
+import engine  # noqa: E402
+import state  # noqa: E402
+import usage  # noqa: E402
+
+PAGE_URI = "ui://free-router/dashboard.html"
+PAGE_TYPE = "text/html;profile=mcp-app"
+PAGE_META = {"ui": {"prefersBorder": False}}
+DAYS = 14
+
+
+def _total(rows: dict[str, Any]) -> dict[str, float]:
+    values = [row for row in rows.values() if isinstance(row, dict)]
+    return {key: sum(row.get(key, 0) for row in values) for key in ("ok", "err", "in", "out")}
+
+
+def snapshot() -> dict[str, Any]:
+    """Everything the page shows."""
+    engine.policy.cache_clear()
+    now, current, quota = time.time(), state.load(), state.read_json(state.QUOTA_FILE) or {}
+    today = datetime.now(timezone.utc).date()
+    dates = [(today - timedelta(days=back)).isoformat() for back in reversed(range(DAYS))]
+    week, roles = state.usage(7), engine.policy()["roles"]
+    pauses = [
+        {"name": name, "minutes": int((entry["until"] - now) / 60) + 1, "reason": entry.get("reason", "")}
+        for entries in (current["provider_cooldowns"], current["model_cooldowns"])
+        for name, entry in entries.items()
+        if entry.get("until", 0) > now
+    ]
+    routed = list(dict.fromkeys(label for models in roles.values() for label in models))
+    labels = routed + sorted(set(week) - {label.lower() for label in routed})
+    return {
+        "at": now,
+        "days": [{"day": day, **_total(current["daily"].get(day, {}))} for day in dates],
+        "models": [{"name": label, **week.get(label.lower(), {"ok": 0, "err": 0, "in": 0, "out": 0, "seconds": 0})} for label in labels],
+        "roles": roles,
+        "pauses": pauses,
+        "go": quota.get("opencode_go"),
+    }
+
+
+def page() -> str:
+    """The page, with today's numbers already in it: it shows something even before the host answers."""
+    data = json.dumps(snapshot(), ensure_ascii=False).replace("<", "\\u003c")
+    return (PLUGIN / "ui/app.html").read_text(encoding="utf-8").replace("/*SNAPSHOT*/null", data)
+
+
+def _refresh() -> dict[str, Any]:
+    usage.refresh()
+    return snapshot()
+
+
+def _reset() -> dict[str, Any]:
+    state.reset()
+    return snapshot()
+
+
+FOR_PAGE = {"ui": {"visibility": ["app"]}}
+TOOLS: dict[str, tuple[Any, str, dict[str, Any]]] = {
+    "open_free_router_dashboard": (
+        snapshot,
+        "Open the Free Router dashboard: requests, success rate, remaining quota, pauses and model order.",
+        {
+            "ui": {"resourceUri": PAGE_URI},
+            "com.google.antigravity/ui": {
+                "entrypoints": [{"type": "aux_pane", "title": "Free Router"}, {"type": "global", "title": "Free Router"}]
+            },
+        },
+    ),
+    "app_get_snapshot": (snapshot, "For the page only: current numbers.", FOR_PAGE),
+    "app_refresh_quotas": (_refresh, "For the page only: read the remaining quotas again.", FOR_PAGE),
+    "app_reset_cooldowns": (_reset, "For the page only: end every pause.", FOR_PAGE),
+}
+
+
+def _summary(data: dict[str, Any]) -> str:
+    last = data["days"][-1]
+    return f"Free Router: {last['ok']} requests answered today, {last['err']} errors, {len(data['pauses'])} on pause."
+
+
+def answer(method: str, params: dict[str, Any]) -> dict[str, Any]:
+    if method == "initialize":
+        return {
+            "protocolVersion": params.get("protocolVersion") or "2025-06-18",
+            "capabilities": {"tools": {}, "resources": {}},
+            "serverInfo": {"name": "free-router-dashboard", "version": "2.0.0"},
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        empty = {"type": "object", "properties": {}}
+        return {"tools": [{"name": name, "description": about, "inputSchema": empty, "_meta": meta} for name, (_, about, meta) in TOOLS.items()]}
+    if method == "tools/call":
+        try:
+            data = TOOLS[params.get("name", "")][0]()
+        except Exception as exc:  # noqa: BLE001 - shown on the page
+            return {"content": [{"type": "text", "text": f"Error: {type(exc).__name__}"}], "isError": True}
+        return {"content": [{"type": "text", "text": _summary(data)}], "structuredContent": data}
+    described = {"uri": PAGE_URI, "mimeType": PAGE_TYPE, "_meta": PAGE_META}
+    if method == "resources/list":
+        return {"resources": [{**described, "name": "Free Router"}]}
+    if method == "resources/read" and params.get("uri") == PAGE_URI:
+        return {"contents": [{**described, "text": page()}]}
+    raise LookupError(f"not found: {method}")
+
+
+def main() -> None:
+    for line in sys.stdin:
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict) or "id" not in message or "method" not in message:
+            continue
+        reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+        try:
+            reply["result"] = answer(message["method"], message.get("params") or {})
+        except LookupError as exc:
+            reply["error"] = {"code": -32601, "message": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - one bad request must not stop the server
+            reply["error"] = {"code": -32603, "message": type(exc).__name__}
+        print(json.dumps(reply), flush=True)
+
+
+if __name__ == "__main__":
+    main()

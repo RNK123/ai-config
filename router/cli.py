@@ -103,6 +103,9 @@ def _status(ns: argparse.Namespace) -> str:
         lines.append(f"  {label:<42} {row['ok']:>5} réussies {row['err']:>4} échecs  {speed}")
     for name, entry in resting.items():
         lines.append(f"En pause encore {int((entry['until'] - now) / 60) + 1} min : {name} ({entry['reason']})")
+    listed = {state.provider_of(label) for models in engine.policy()["roles"].values() for label in models}
+    if missing := sorted(listed - engine.connections().keys()):
+        lines.append(f"Sans clé : {', '.join(missing)}")
     if go := quota.get("opencode_go"):
         used = {name: go.get(name, {}).get("percent", 0) for name in ("rolling", "weekly", "monthly")}
         lines.append(f"OpenCode Go utilisé : {used['rolling']:.0f} % sur 5 h, {used['weekly']:.0f} % semaine, {used['monthly']:.0f} % mois")

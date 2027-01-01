@@ -14,27 +14,50 @@ Les assistants IA facturent chaque demande en quota, et la plupart des demandes 
 
 ## Comment ça économise le quota
 
-- **Le bon modèle pour chaque tâche.** Un routeur envoie le travail courant vers des modèles gratuits ou peu coûteux, et ne réserve les modèles puissants qu’aux problèmes qui le méritent. Des benchmarks réguliers vérifient que les modèles gratuits choisis sont rapides et fiables — un modèle gratuit qui échoue et qu’il faut relancer ne fait rien économiser.
-- **Moins de texte envoyé au modèle.** Les sorties de commandes verbeuses sont compressées avant d’atteindre l’assistant, les instructions sont courtes, et les connaissances spécialisées ne sont chargées que lorsqu’elles servent. Moins de contexte = moins de quota par demande.
-- **Moins d’appels gâchés.** Des garde-fous vérifient le travail avant les appels coûteux, empêchent les sous-agents de partir sur des modèles trop chers pour leur tâche, et surveillent la consommation pour ne pas brûler le quota d’une journée en une heure.
-- **La qualité reste le critère.** L’objectif n’est pas d’utiliser le modèle le moins cher partout, mais le moins cher qui fait le travail correctement. Quand une tâche est difficile, elle va au modèle capable de la réussir du premier coup.
+- **Le bon modèle pour chaque tâche.** Un petit routeur envoie le travail courant vers quelques modèles gratuits et laisse les problèmes difficiles au modèle principal. La liste est courte et choisie à la main : un modèle n’y entre que s’il est gratuit et s’il a fait ses preuves sur de vraies demandes. Si l’un échoue, le suivant répond.
+- **Moins de texte envoyé au modèle.** Les sorties de commandes sont compressées avant d’atteindre l’assistant, les instructions tiennent en une page, et les connaissances spécialisées ne sont chargées que lorsqu’elles servent.
+- **Un rappel, pas une barrière.** Quand un assistant s’apprête à faire lui-même un gros travail de routine, un garde-fou lui rappelle une fois l’option gratuite, puis le laisse choisir. Bloquer plus souvent coûtait plus de quota que ça n’en économisait.
+- **La qualité reste le critère.** L’objectif n’est pas le modèle le moins cher partout, mais le moins cher qui fait le travail correctement. Le modèle principal vérifie ce que les autres produisent.
 
-## Comment ça se passe, une fois installé
+Les mêmes garde-fous protègent aussi la machine : ils refusent de lire les fichiers de clés, les commandes destructrices, et toute modification discrète des garde-fous eux-mêmes.
 
-1. **Tu installes** avec `python3 scripts/apply-config.py` (ou de façon ciblée avec `--only claude-code`, `--only codex` ou `--only grok-build` ; le CLI et l’application Desktop sont configurés ensemble). Le script regarde d’abord les configurations déjà présentes sur ta machine : si des accès API ou préférences y sont déjà configurés, il les réutilise et les préserve tels quels, sans les écraser. Dans Codex, valide les hooks une première fois via `/hooks`.
-2. **Tu complètes si tu veux.** S’il manque des accès, le résumé d’installation indique lesquels. Tu peux alors ajouter tes propres clés, notamment pour des fournisseurs gratuits — c’est toi qui choisis lesquels brancher.
-3. **Les assistants délèguent.** Une fois en place, les tâches qui n’ont pas besoin du modèle principal sont réparties entre plusieurs fournisseurs gratuits et leurs modèles gratuits, selon leur disponibilité et leur fiabilité du moment. Le modèle principal garde le pilotage et les problèmes difficiles, pendant que le travail courant est fait ailleurs, sans consommer son quota.
+## Installer
+
+Il faut Git, Python 3.11 ou plus, Node, et les assistants que tu utilises.
+
+```sh
+git clone https://github.com/RNK123/ai-config.git && cd ai-config
+python3 installer/ai_config.py apply
+```
+
+- **Rien n’est écrasé en silence.** Un fichier déjà présent et différent est signalé et laissé tel quel. `ai-config diff` montre l’écart, `ai-config apply --force` prend la version du dépôt. Tes clés et tes autres préférences restent en place.
+- **Tout se défait.** `ai-config undo` remet la machine dans l’état d’avant la dernière installation.
+- **Les clés restent chez toi.** `free-router status` indique quels services gratuits attendent encore une clé.
+- Dans Codex, valide les garde-fous une fois avec `/hooks`.
+
+## Au quotidien
+
+| Commande | Effet |
+|---|---|
+| `ai-config` | Dit ce qui diffère entre le dépôt et la machine |
+| `ai-config apply` | Installe ce qui a changé dans le dépôt |
+| `ai-config sync` | Reprend les réglages modifiés sur la machine, les enregistre et les publie (fait chaque jour tout seul) |
+| `ai-config undo` | Annule la dernière installation |
+| `ai-config check` | Vérifie tout : secrets, fichiers, tests, services |
+| `ai-config tools` | Met à jour les petits programmes (fait chaque semaine tout seul) |
+| `free-router status` | Montre ce que font les modèles gratuits |
+
+Avant chaque publication, le dépôt est fouillé à la recherche de clés et de données personnelles.
 
 ## Ce qu’il y a dedans
 
-- `free-router/` — le routeur qui choisit le modèle, avec ses benchmarks
-- `antigravity/`, `claude-code/`, `codex/`, `t3-code/`, `opencode/`, `dsh/`, `grok-build/` — les assistants (CLI & GUI), leurs instructions et leurs garde-fous
-- `shared/hooks-lib/` — noyau partagé des garde-fous pour Claude Code et Codex
-- `rtk/` — la compression des sorties de commandes
-- `scripts/`, `bin/`, `systemd/` — installation, sauvegarde et vérification de l’ensemble
+- `ai-config.toml` — la liste de tout ce qui est installé, et où
+- `instructions/` — une partie commune, puis quelques lignes par assistant
+- `router/` — le routeur ; `router/router.toml` contient toute sa politique
+- `guards/` — les garde-fous
+- `settings/`, `skills/`, `opencode-plugins/`, `dashboard/` — les réglages et extensions des assistants
+- `bin/`, `systemd/`, `installer/` — les commandes, les tâches régulières et l’installation
 
-## Et aussi
-
-Tout l’environnement est versionné dans Git : je peux le réinstaller sur une autre machine en une commande (`python3 scripts/apply-config.py`), le sauvegarder avec `ai-config-sync`, et revenir en arrière si un réglage dégrade les résultats. La sauvegarde est vérifiée avant envoi pour ne rien publier de personnel.
+Assistants concernés : Antigravity, Claude Code, Codex, Grok Build (Cursor), OpenCode, T3 Code et dsh.
 
 Setup personnel, réglé pour ma façon de travailler — mais si vos quotas fondent trop vite, les idées sont réutilisables telles quelles.
