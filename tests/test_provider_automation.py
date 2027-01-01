@@ -404,6 +404,80 @@ class TestCatalogAndQualificationAutomation(unittest.TestCase):
             self.assertEqual([m for _, m, _, _ in q_http], ["zzz/nemotron-free"])
             self.assertFalse(any("short-circuit" in n.lower() for n in notes))
 
+    def test_vercel_qualification_discovers_models_beyond_top_portfolio(self) -> None:
+        oc_data = {
+            "provider": {
+                "vercel": {
+                    "options": {"baseURL": "https://ai-gateway.vercel.sh/v1", "apiKey": "fake"},
+                    "models": {},
+                }
+            }
+        }
+        catalogs: dict[str, dict[str, dict]] = {"vercel": {}}
+        # 50 cheap models (prices lowered so they outrank the Muse models in the
+        # top-16 portfolio; see adaptation note) filling the portfolio
+        for i in range(50):
+            mid = f"cheap/vendor-{i:02d}a"
+            catalogs["vercel"][mid] = {
+                "id": mid,
+                "tags": ["tool-use"],
+                "pricing": {"input": "0.02", "output": "0.05"},
+            }
+        # Eligible Vercel models ranked outside the top-16 portfolio (real prices)
+        catalogs["vercel"]["meta/muse-glimmer-1.5"] = {
+            "id": "meta/muse-glimmer-1.5",
+            "tags": ["tool-use"],
+            "pricing": {"input": "0.30", "output": "1.20"},
+        }
+        catalogs["vercel"]["meta/muse-glimmer-30b"] = {
+            "id": "meta/muse-glimmer-30b",
+            "tags": ["tool-use"],
+            "pricing": {"input": "0.35", "output": "1.50"},
+        }
+        # Unpriced entries must stay excluded (require_priced_catalog=True)
+        catalogs["vercel"]["auto"] = {"id": "auto"}
+        catalogs["vercel"]["meta/unpriced-model"] = {"id": "meta/unpriced-model"}
+
+        # Sanity: the top-16 portfolio excludes the two Muse models
+        portfolio = pricing.select_credit_pool_candidates(
+            "vercel", catalogs["vercel"], oc_provider=oc_data["provider"]["vercel"], max_candidates=16
+        )
+        portfolio_ids = [c["model_id"] for c in portfolio]
+        self.assertNotIn("meta/muse-glimmer-1.5", portfolio_ids)
+        self.assertNotIn("meta/muse-glimmer-30b", portfolio_ids)
+
+        attempted: list[str] = []
+
+        def _fake_q(_client, mid):
+            attempted.append(mid)
+            return "qualified", "ok", {"overall": 82.0}
+
+        with (
+            mock.patch.object(qualify, "load_candidate_cache", return_value={}),
+            mock.patch.object(qualify, "save_candidate_cache"),
+            mock.patch("opencode_catalog.get_go_models", return_value={}),
+            mock.patch("benchmarks.refresh_public_benchmarks", return_value={}),
+            mock.patch("benchmarks.lookup_public_scores", return_value={}),
+            mock.patch.object(qualify, "qualify_http_candidate", side_effect=_fake_q),
+            mock.patch.object(qualify, "qualify_opencode_candidate", side_effect=AssertionError("no opencode")),
+        ):
+            q_http, _, _ = catalog._qualify_new_candidates(
+                opencode_data=oc_data,
+                catalogs=catalogs,
+                errors={},
+                zen_live=[],
+                env_models={},
+                max_qualify=60,
+                dry_run=False,
+                providers_filter={"vercel"},
+            )
+        seen = {m for _, m, _, _ in q_http}
+        self.assertIn("meta/muse-glimmer-1.5", seen)
+        self.assertIn("meta/muse-glimmer-30b", seen)
+        self.assertNotIn("auto", attempted)
+        self.assertNotIn("meta/unpriced-model", attempted)
+        self.assertEqual(len(q_http), 52)
+
 
 class TestOnboardAntiLoop(unittest.TestCase):
     def test_fingerprint_and_skip_when_unchanged(self) -> None:

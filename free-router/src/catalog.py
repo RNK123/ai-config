@@ -544,6 +544,12 @@ def _qualify_new_candidates(
         pol = common.get_provider_policy(pname, pdata)
         require_priced = bool(pol.get("require_priced_catalog")) and common.is_credit_pool_provider(pname, pdata)
         if require_priced and ds_pricing is not None:
+            # Credit-pool providers with a priced catalog (e.g. Vercel) previously
+            # limited discovery to the top portfolio (~16 candidates), which hid
+            # eligible-but-lower-ranked models. Enumerate ALL catalog entries and
+            # rely on _is_free_entry(include_burn=require_priced) + should_skip_candidate
+            # + cache filters to gate qualification. Portfolio (best value) is still
+            # ordered first to prioritize the strongest candidates this cycle.
             try:
                 selected = ds_pricing.select_credit_pool_candidates(
                     pname,
@@ -555,7 +561,32 @@ def _qualify_new_candidates(
                 )
             except Exception:
                 selected = []
-            items_iter = [(c.get("model_id"), c.get("raw")) for c in (selected or []) if isinstance(c, dict)]
+            selected_mids: list[str] = []
+            for c in (selected or []):
+                if not isinstance(c, dict):
+                    continue
+                mid = c.get("model_id")
+                if mid is None or mid in selected_mids:
+                    continue
+                selected_mids.append(mid)
+            items_iter: list[tuple[Any, Any]] = []
+            seen_mids: set[str] = set()
+            for mid in selected_mids:
+                raw = catalogs[pname].get(mid)
+                if raw is None:
+                    for k, v in catalogs[pname].items():
+                        if common.normalize_catalog_model_id(pname, k) == mid:
+                            mid, raw = k, v
+                            break
+                if raw is None or mid in seen_mids:
+                    continue
+                seen_mids.add(mid)
+                items_iter.append((mid, raw))
+            for mid, raw in sorted(catalogs[pname].items()):
+                if mid in seen_mids:
+                    continue
+                seen_mids.add(mid)
+                items_iter.append((mid, raw))
             if not items_iter:
                 items_iter = sorted(catalogs[pname].items())
         else:
