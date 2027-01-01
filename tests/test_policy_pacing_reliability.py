@@ -113,15 +113,15 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
     def test_record_success_clears_provider_cooldown(self):
         self.state_path.write_text(json.dumps({
             "provider_cooldowns": {
-                "inferaft": {"until": self.now + 300, "reason": "http_429"}
+                "infron": {"until": self.now + 300, "reason": "http_429"}
             }
         }), encoding="utf-8")
         router.record_success(
-            "inferaft/deepseek-v4.1-flash", 2.0,
+            "infron/deepseek/deepseek-v4.1-flash:free", 2.0,
             state_path=self.state_path, lock_path=self.lock_path, now=self.now,
         )
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
-        self.assertNotIn("inferaft", state["provider_cooldowns"])
+        self.assertNotIn("infron", state["provider_cooldowns"])
 
     def test_flaky_32pct_model_demoted_behind_healthy_models(self):
         state = {"stats": {
@@ -147,7 +147,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         labels = [
             "tokenlab/DeepSeek-V4.1-Flash",
             "apinex/free/deepseek-v4.1-flash",
-            "inferaft/deepseek-v4.1-flash",
+            "infron/deepseek/deepseek-v4.1-flash:free",
         ]
         profiles = {
             "tokenlab/DeepSeek-V4.1-Flash": {
@@ -158,7 +158,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
                 "overall": 0.97, "consecutive_failures": 0, "latest_ok": True,
                 "avg_latency_s": 5.0, "runtime_degraded": False,
             },
-            "inferaft/deepseek-v4.1-flash": {
+            "infron/deepseek/deepseek-v4.1-flash:free": {
                 "overall": 0.97, "consecutive_failures": 0, "latest_ok": True,
                 "avg_latency_s": 5.0, "runtime_degraded": False,
             },
@@ -167,7 +167,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             labels, profiles, lambda p: p["overall"]
         )
         self.assertEqual(ranked, [
-            "inferaft/deepseek-v4.1-flash",
+            "infron/deepseek/deepseek-v4.1-flash:free",
             "apinex/free/deepseek-v4.1-flash",
             "tokenlab/DeepSeek-V4.1-Flash",
         ])
@@ -204,7 +204,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         self.assertIn("$0 (off-quota)", text)
         self.assertIn("unlimited", text)
 
-    def test_inferaft_concurrency_429_not_daily_block(self) -> None:
+    def test_token_window_concurrency_429_not_daily_block(self) -> None:
         import time as _time
         import common
 
@@ -214,13 +214,13 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         )
         self.assertTrue(common.is_concurrency_429(msg))
         self.assertTrue(common.is_concurrency_429("Too many concurrent requests. code: concurrency_limit"))
-        self.assertFalse(common.is_concurrency_429("Daily token limit of 5M tokens reached"))
+        self.assertFalse(common.is_concurrency_429("Daily token limit reached"))
 
         state_path = Path(self.tmp.name) / "quota-state.json"
         lock_path = Path(self.tmp.name) / ".quota.lock"
         now_ts = _time.time()
         entry = quota.record_token_window_429(
-            "inferaft",
+            "infron",
             msg,
             is_daily=True,
             state_path=state_path,
@@ -231,8 +231,8 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         self.assertLessEqual(entry["blocked_until"] - now_ts, 15.1)
 
         daily_entry = quota.record_token_window_429(
-            "inferaft",
-            "Daily token limit of 5M tokens reached",
+            "infron",
+            "Daily token limit reached",
             is_daily=True,
             state_path=state_path,
             lock_path=lock_path,
@@ -251,7 +251,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             "openrouter": {},
             "headers": {},
             "token_windows": {
-                "inferaft": {
+                "infron": {
                     "blocked_until": now_ts + 36000.0,
                     "blocked_reason": (
                         'Rate limit atteint (HTTP 429) sur deepseek-v4.1-flash: '
@@ -263,66 +263,67 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         }
         state_path.write_text(json.dumps(poisoned), encoding="utf-8")
         loaded = quota._read_quota_unlocked(state_path)
-        inf_entry = loaded["token_windows"]["inferaft"]
+        inf_entry = loaded["token_windows"]["infron"]
         self.assertNotIn("blocked_until", inf_entry)
         self.assertNotIn("blocked_reason", inf_entry)
-        ok, _reason = quota.can_fit_token_window("inferaft", 1000, state_path=state_path, now=now_ts)
+        ok, _reason = quota.can_fit_token_window("infron", 1000, state_path=state_path, now=now_ts)
         self.assertTrue(ok)
 
-    def test_inferaft_free_daily_busy_capacity_429_not_daily_block(self) -> None:
+    def test_transient_capacity_429_not_daily_block(self) -> None:
         import io, time as _time, urllib.error, common, server
         from email.message import Message
 
         body = (
             '{"error":{"message":"Free requests are at capacity right now. Retry in a few seconds, '
-            'or activate a plan at inferaft.com/pricing for priority.","type":"rate_limit_error","code":"free_daily_busy"}}'
+            'or activate a plan at example.com/pricing for priority.","type":"rate_limit_error","code":"free_daily_busy"}}'
         )
         msg = f"Rate limit atteint (HTTP 429) sur deepseek-v4.1-flash: {body}"
         self.assertTrue(common.is_transient_capacity_429(msg))
         self.assertFalse(common.is_daily_quota_429(msg))
-        self.assertTrue(common.is_daily_quota_429("Daily token limit of 5M tokens reached"))
+        self.assertTrue(common.is_daily_quota_429("Daily token limit reached"))
 
         now_ts = _time.time()
         q_path, q_lock = Path(self.tmp.name) / "q-cap.json", Path(self.tmp.name) / ".q-cap.lock"
         r_path, r_lock = Path(self.tmp.name) / "r-cap.json", Path(self.tmp.name) / ".r-cap.lock"
         hdrs = Message()
         hdrs["Retry-After"] = "15"
-        http_err = urllib.error.HTTPError("https://inferaft.com/v1/chat/completions", 429, "Too Many Requests", hdrs, io.BytesIO(body.encode()))
+        http_err = urllib.error.HTTPError("https://example.com/v1/chat/completions", 429, "Too Many Requests", hdrs, io.BytesIO(body.encode()))
         with self.assertRaises(server.LLMCallError) as ctx:
-            server._raise_for_http_error(http_err, "inferaft", "deepseek-v4.1-flash")
+            server._raise_for_http_error(http_err, "infron", "deepseek/deepseek-v4.1-flash:free")
         self.assertAlmostEqual(ctx.exception.retry_after_s, 15.0, delta=0.5)
 
-        entry = quota.record_token_window_429("inferaft", str(ctx.exception)[:120], retry_after_s=ctx.exception.retry_after_s, is_daily=True, state_path=q_path, lock_path=q_lock, now=now_ts)
+        entry = quota.record_token_window_429("infron", str(ctx.exception)[:120], retry_after_s=ctx.exception.retry_after_s, is_daily=True, state_path=q_path, lock_path=q_lock, now=now_ts)
         self.assertLessEqual(entry["blocked_until"] - now_ts, 60.1)
-        self.assertEqual(quota.resolve_known_reset_ts({"token_windows": {"inferaft": {"daily_reset_at": now_ts + 25000}}}, "inferaft", now=now_ts, reason="http_429", error_text=msg), 0.0)
+        self.assertEqual(quota.resolve_known_reset_ts({"token_windows": {"infron": {"daily_reset_at": now_ts + 25000}}}, "infron", now=now_ts, reason="http_429", error_text=msg), 0.0)
 
         reason, cd_s, prov_wide = router._classify_failure(msg, 429, "rate_limit", now=now_ts)
         self.assertEqual(reason, "http_429_capacity")
         self.assertFalse(prov_wide)
         self.assertLessEqual(cd_s, 60.0)
-        router.record_failure("inferaft/deepseek-v4.1-flash", msg, status_code=429, kind="rate_limit", retry_after_s=15.0, state_path=r_path, lock_path=r_lock, now=now_ts)
+        router.record_failure("infron/deepseek/deepseek-v4.1-flash:free", msg, status_code=429, kind="rate_limit", retry_after_s=15.0, state_path=r_path, lock_path=r_lock, now=now_ts)
         r_state = json.loads(r_path.read_text(encoding="utf-8"))
-        self.assertLessEqual(r_state["model_cooldowns"]["inferaft/deepseek-v4.1-flash"]["until"] - now_ts, 60.1)
-        self.assertNotIn("inferaft", r_state.get("provider_cooldowns", {}))
+        self.assertLessEqual(r_state["model_cooldowns"]["infron/deepseek/deepseek-v4.1-flash:free"]["until"] - now_ts, 60.1)
+        self.assertNotIn("infron", r_state.get("provider_cooldowns", {}))
 
-        q_path.write_text(json.dumps({"version": 1, "token_windows": {"inferaft": {"blocked_until": now_ts + 26000.0, "blocked_reason": msg[:120], "buckets": {}}}}), encoding="utf-8")
-        healed = quota._read_quota_unlocked(q_path)["token_windows"]["inferaft"]
+        q_path.write_text(json.dumps({"version": 1, "token_windows": {"infron": {"blocked_until": now_ts + 26000.0, "blocked_reason": msg[:120], "buckets": {}}}}), encoding="utf-8")
+        healed = quota._read_quota_unlocked(q_path)["token_windows"]["infron"]
         self.assertNotIn("blocked_until", healed)
         self.assertNotIn("blocked_reason", healed)
 
     def test_provider_concurrency_slot_cap(self) -> None:
         import common
 
-        self.assertEqual(common.DEFAULT_PROVIDER_CONCURRENCY_CAPS.get("inferaft"), 2)
+        self.assertNotIn("inferaft", common.DEFAULT_PROVIDER_CONCURRENCY_CAPS)
+        self.assertEqual(common.DEFAULT_PROVIDER_CONCURRENCY_CAPS.get("tokenlab"), 2)
         self.assertEqual(common.DEFAULT_PROVIDER_CONCURRENCY_CAPS.get("apinex"), 1)
         slot_dir = Path(self.tmp.name) / "slots"
-        with router.acquire_provider_slot("inferaft", wait_s=0.0, lock_dir=slot_dir) as s1:
+        with router.acquire_provider_slot("tokenlab", wait_s=0.0, lock_dir=slot_dir) as s1:
             self.assertTrue(s1)
-            with router.acquire_provider_slot("inferaft", wait_s=0.0, lock_dir=slot_dir) as s2:
+            with router.acquire_provider_slot("tokenlab", wait_s=0.0, lock_dir=slot_dir) as s2:
                 self.assertTrue(s2)
-                with router.acquire_provider_slot("inferaft", wait_s=0.0, lock_dir=slot_dir) as s3:
+                with router.acquire_provider_slot("tokenlab", wait_s=0.0, lock_dir=slot_dir) as s3:
                     self.assertFalse(s3)
-            with router.acquire_provider_slot("inferaft", wait_s=0.0, lock_dir=slot_dir) as s4:
+            with router.acquire_provider_slot("tokenlab", wait_s=0.0, lock_dir=slot_dir) as s4:
                 self.assertTrue(s4)
         with router.acquire_provider_slot("groq", wait_s=0.0, lock_dir=slot_dir) as sg:
             self.assertTrue(sg)
@@ -334,7 +335,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         lock_path = Path(self.tmp.name) / ".quota.lock"
         now_ts = _time.time()
         quota.record_response_headers(
-            "inferaft",
+            "infron",
             {"retry-after": "5"},
             status_code=429,
             state_path=state_path,
@@ -342,11 +343,11 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             now=now_ts,
         )
         data = quota._read_quota_unlocked(state_path)
-        self.assertNotIn("remaining_requests", data["headers"].get("inferaft", {}))
+        self.assertNotIn("remaining_requests", data["headers"].get("infron", {}))
 
         snapshot = {
             "headers": {
-                "inferaft": {
+                "infron": {
                     "updated_at": now_ts,
                     "remaining_requests": 0,
                     "limit_requests": None,
@@ -425,7 +426,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         ask_merged = optimize._merge_primary_go_models(
             "DEEPSEEK_ASK_PRIMARY",
             [
-                "inferaft/deepseek-v4.1-flash",
+                "infron/deepseek/deepseek-v4.1-flash:free",
                 "groq/openai/gpt-oss-120b",
                 "apinex/free/deepseek-v4.1-flash",
                 "tokenlab/Gemma-4-31B-IT",
@@ -437,7 +438,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         self.assertEqual(
             ask_merged,
             [
-                "inferaft/deepseek-v4.1-flash",
+                "infron/deepseek/deepseek-v4.1-flash:free",
                 "groq/openai/gpt-oss-120b",
                 "opencode-go/beam-contributor",
                 "opencode-go/future-free-go",
@@ -451,7 +452,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             "OPENCODE_PRIMARY_MODELS",
             [
                 "opencode/muse-ember-1.1-free",
-                "inferaft/deepseek-v4.1-flash",
+                "infron/deepseek/deepseek-v4.1-flash:free",
                 "tokenlab/Gemma-4-31B-IT",
                 "apinex/free/kimi-k3",
             ],
@@ -462,7 +463,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             oc_merged,
             [
                 "opencode/muse-ember-1.1-free",
-                "inferaft/deepseek-v4.1-flash",
+                "infron/deepseek/deepseek-v4.1-flash:free",
                 "opencode-go/beam-contributor",
                 "tokenlab/Gemma-4-31B-IT",
                 "apinex/free/kimi-k3",
@@ -474,7 +475,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         analyze_merged = optimize._merge_primary_go_models(
             "DEEPSEEK_ANALYZE_PRIMARY",
             [
-                "inferaft/deepseek-v4.1-flash",
+                "infron/deepseek/deepseek-v4.1-flash:free",
                 "groq/openai/gpt-oss-120b",
                 "apinex/free/deepseek-v4.1-flash",
                 "tokenlab/Gemma-4-31B-IT",
@@ -485,7 +486,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         self.assertEqual(
             analyze_merged,
             [
-                "inferaft/deepseek-v4.1-flash",
+                "infron/deepseek/deepseek-v4.1-flash:free",
                 "groq/openai/gpt-oss-120b",
                 "opencode-go/beam-contributor",
             ],
@@ -525,7 +526,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
             json.dumps(
                 {
                     "provider": {
-                        "inferaft": {"models": {"deepseek-v4.1-flash": {"limit": {"context": 1_000_000}}}},
+                        "infron": {"models": {"deepseek/deepseek-v4.1-flash:free": {"limit": {"context": 1_000_000}}}},
                         "apinex": {"models": {"free/minimax-m3.1-flash": {"limit": {"context": 1_000_000}}}},
                         "tokenlab": {"models": {"DeepSeek-V4-Flash": {"limit": {"context": 1_000_000}}}},
                     },
@@ -537,12 +538,12 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         env_file.write_text(
             "\n".join(
                 [
-                    "DEEPSEEK_ASK_PRIMARY=inferaft/deepseek-v4.1-flash,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
-                    "DEEPSEEK_ANALYZE_PRIMARY=inferaft/deepseek-v4.1-flash,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
-                    "DEEPSEEK_ANALYZE_MODELS=inferaft/deepseek-v4.1-flash,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash",
-                    "DEEPSEEK_ANALYZE_MEGA_PRIMARY=inferaft/deepseek-v4.1-flash,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
-                    "DEEPSEEK_ANALYZE_MEGA_MODELS=inferaft/deepseek-v4.1-flash,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash",
-                    "OPENCODE_PRIMARY_MODELS=inferaft/deepseek-v4.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
+                    "DEEPSEEK_ASK_PRIMARY=infron/deepseek/deepseek-v4.1-flash:free,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
+                    "DEEPSEEK_ANALYZE_PRIMARY=infron/deepseek/deepseek-v4.1-flash:free,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
+                    "DEEPSEEK_ANALYZE_MODELS=infron/deepseek/deepseek-v4.1-flash:free,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash",
+                    "DEEPSEEK_ANALYZE_MEGA_PRIMARY=infron/deepseek/deepseek-v4.1-flash:free,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
+                    "DEEPSEEK_ANALYZE_MEGA_MODELS=infron/deepseek/deepseek-v4.1-flash:free,apinex/free/minimax-m3.1-flash,tokenlab/DeepSeek-V4-Flash",
+                    "OPENCODE_PRIMARY_MODELS=infron/deepseek/deepseek-v4.1-flash:free,tokenlab/DeepSeek-V4-Flash,opencode-go/beam-contributor",
                 ]
             )
             + "\n",
@@ -565,7 +566,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
                 "samples": 3,
             }
             for lbl in (
-                "inferaft/deepseek-v4.1-flash",
+                "infron/deepseek/deepseek-v4.1-flash:free",
                 "apinex/free/minimax-m3.1-flash",
                 "tokenlab/DeepSeek-V4-Flash",
             )
@@ -623,11 +624,11 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         )
         self.assertEqual(
             out_env["DEEPSEEK_ANALYZE_PRIMARY"],
-            ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor"],
+            ["infron/deepseek/deepseek-v4.1-flash:free", "opencode-go/beam-contributor"],
         )
         self.assertEqual(
             out_env["DEEPSEEK_ANALYZE_MEGA_PRIMARY"],
-            ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor"],
+            ["infron/deepseek/deepseek-v4.1-flash:free", "opencode-go/beam-contributor"],
         )
         self.assertIn("apinex/free/minimax-m3.1-flash", out_env["DEEPSEEK_ANALYZE_MODELS"])
         self.assertIn("tokenlab/DeepSeek-V4-Flash", out_env["DEEPSEEK_ANALYZE_MEGA_MODELS"])
@@ -649,7 +650,7 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         now_ts = _time.time()
 
         router.record_failure(
-            "inferaft/deepseek-v4.1-flash",
+            "infron/deepseek/deepseek-v4.1-flash:free",
             'Rate limit atteint (HTTP 429) sur deepseek-v4.1-flash: {"error":{"message":"Free daily tokens run 2 requests at a time"}}',
             status_code=429,
             kind="rate_limit",
@@ -673,49 +674,59 @@ class PolicyPacingReliabilityTests(unittest.TestCase):
         self.assertEqual(st.get("stats"), {})
         self.assertEqual(st.get("provider_history"), {})
         self.assertEqual(st.get("model_history"), {})
-        for lbl in ("inferaft/deepseek-v4.1-flash", "tokenlab/Gemma-4-31B-IT"):
+        for lbl in ("infron/deepseek/deepseek-v4.1-flash:free", "tokenlab/Gemma-4-31B-IT"):
             mc = st["model_cooldowns"][lbl]
             self.assertEqual(mc["reason"], "http_429_concurrency")
             self.assertLessEqual(mc["until"] - now_ts, 15.0)
             self.assertEqual(mc["streak"], 0)
 
     def test_self_heal_stale_http_429_daily_cooldown(self) -> None:
+        import os
         import time as _time
+        from unittest import mock
 
+        # No default token-window provider remains: configure infron caps
+        # explicitly via the generic DEEPSEEK_<PROV>_*_TOKENS env knobs.
+        patcher = mock.patch.dict(
+            os.environ,
+            {"DEEPSEEK_INFRON_5H_TOKENS": "2000000", "DEEPSEEK_INFRON_DAILY_TOKENS": "5000000"},
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         now_ts = _time.time()
         state = {
             "provider_cooldowns": {
-                "inferaft": {"reason": "http_429_daily", "until": now_ts + 3600.0},
+                "infron": {"reason": "http_429_daily", "until": now_ts + 3600.0},
             }
         }
         healthy_snap = {
             "opencode_usage_synced_at": now_ts,
             "token_windows": {
-                "inferaft": {"buckets": {}},
+                "infron": {"buckets": {}},
             }
         }
         healed = router._self_heal_stale_daily_cooldowns(state, now_ts, quota_snapshot=healthy_snap)
         self.assertTrue(healed)
-        self.assertNotIn("inferaft", state["provider_cooldowns"])
+        self.assertNotIn("infron", state["provider_cooldowns"])
 
         # Should NOT clear if daily_pct >= 85% / conserve mode.
         state_high = {
             "provider_cooldowns": {
-                "inferaft": {"reason": "http_429_daily", "until": now_ts + 3600.0},
+                "infron": {"reason": "http_429_daily", "until": now_ts + 3600.0},
             }
         }
         minute_bucket = str(int(now_ts // 60))
         high_snap = {
             "opencode_usage_synced_at": now_ts,
             "token_windows": {
-                "inferaft": {
+                "infron": {
                     "buckets": {minute_bucket: 4_500_000},
                 }
             }
         }
         healed_high = router._self_heal_stale_daily_cooldowns(state_high, now_ts, quota_snapshot=high_snap)
         self.assertFalse(healed_high)
-        self.assertIn("inferaft", state_high["provider_cooldowns"])
+        self.assertIn("infron", state_high["provider_cooldowns"])
 
     def test_http_402_header_mode_and_multi_model_provider_cooldown(self) -> None:
         import time as _time

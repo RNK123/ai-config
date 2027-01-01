@@ -322,7 +322,7 @@ class VersionSupersedeTests(unittest.TestCase):
         }
         meta, peers = versions.build_supersede_bundle(opencode_data=opencode_data)
         chain = [
-            "inferaft/deepseek-v4.1-flash",
+            "infron/deepseek/deepseek-v4.1-flash:free",
             "tokenlab/DeepSeek-V4-Flash",
             "opencode-go/beam-contributor",
         ]
@@ -332,7 +332,7 @@ class VersionSupersedeTests(unittest.TestCase):
             peers=peers,
         )
         self.assertNotIn("tokenlab/DeepSeek-V4-Flash", kept)
-        self.assertIn("inferaft/deepseek-v4.1-flash", kept)
+        self.assertIn("infron/deepseek/deepseek-v4.1-flash:free", kept)
 
     def test_budget_models_skill_omits_superseded_savant_14(self) -> None:
         go_models = {

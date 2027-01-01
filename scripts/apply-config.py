@@ -116,7 +116,6 @@ def _is_usable_secret(value: Any) -> bool:
 _ENV_KEY_TO_PROVIDER: dict[str, str] = {
     "OPENCODE_GO_API_KEY": "opencode-go",
     "DEEPSEEK_API_KEY": "tokenlab",
-    "INFERAFT_API_KEY": "inferaft",
     "ARTIFICIAL_ANALYSIS_API_KEY": "artificial-analysis",
 }
 

@@ -238,7 +238,13 @@ class TestPerfSecRouter(unittest.TestCase):
             state_path = root / "router-state.json"
             lock_path = root / ".router-state.lock"
             buf = io.StringIO()
+            # No provider has a default token window anymore; configure one
+            # explicitly so the generic record_token_window_429 path runs.
             with (
+                mock.patch.dict(
+                    common.DEFAULT_PROVIDER_TOKEN_WINDOWS,
+                    {"infron": {"rolling_5h_tokens": 2_000_000, "daily_tokens": 5_000_000}},
+                ),
                 mock.patch.object(
                     quota_tracker,
                     "record_token_window_429",
@@ -247,7 +253,7 @@ class TestPerfSecRouter(unittest.TestCase):
                 mock.patch.object(sys, "stderr", buf),
             ):
                 smart_router.record_failure(
-                    "inferaft/test-model",
+                    "infron/test-model:free",
                     "http_429",
                     state_path=state_path,
                     lock_path=lock_path,

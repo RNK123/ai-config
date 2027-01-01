@@ -329,9 +329,9 @@ class OptimizeHealPreservesHighStakesGoDefaultsTests(unittest.TestCase):
         weaker = dict(healthy)
         weaker.update({"overall": 0.70, "coding": 0.70, "reasoning": 0.70, "analyze": 0.70, "agent": 0.70})
         meta = {
-            "inferaft/deepseek-v4.1-flash": {
-                "provider": "inferaft",
-                "id": "deepseek-v4.1-flash",
+            "infron/deepseek/deepseek-v4.1-flash:free": {
+                "provider": "infron",
+                "id": "deepseek/deepseek-v4.1-flash:free",
                 "ctx": 1_000_000,
                 "vision": True,
                 "uncensored": False,
@@ -347,7 +347,7 @@ class OptimizeHealPreservesHighStakesGoDefaultsTests(unittest.TestCase):
             },
         }
         profiles = {
-            "inferaft/deepseek-v4.1-flash": healthy,
+            "infron/deepseek/deepseek-v4.1-flash:free": healthy,
             "opencode-go/beam-contributor": healthy,
             "opencode-go/deepseek-v4.1-flash": weaker,
             "opencode-go/kimi-k3.2-flash": weaker,
@@ -398,7 +398,7 @@ class DraftRealWorldCodingWeightTests(unittest.TestCase):
             "groq/qwen/qwen3.8-27b",
             "groq/openai/gpt-oss-120b",
             "tokenlab/DeepSeek-V4.1-Flash",
-            "inferaft/deepseek-v4.1-flash",
+            "infron/deepseek/deepseek-v4.1-flash:free",
             "openrouter/z-ai/glm-5.3:free",
         ]
         profiles = {
@@ -421,7 +421,7 @@ class DraftRealWorldCodingWeightTests(unittest.TestCase):
                 pub_coding=0.78,
                 pub_matched=True,
             ),
-            "inferaft/deepseek-v4.1-flash": self._profile(
+            "infron/deepseek/deepseek-v4.1-flash:free": self._profile(
                 coding=0.93,
                 overall=0.92,
                 avg_latency_s=3.8,
@@ -449,7 +449,7 @@ class DraftRealWorldCodingWeightTests(unittest.TestCase):
             ranked.index("groq/qwen/qwen3.8-27b"),
         )
         self.assertLess(
-            ranked.index("inferaft/deepseek-v4.1-flash"),
+            ranked.index("infron/deepseek/deepseek-v4.1-flash:free"),
             ranked.index("groq/qwen/qwen3.8-27b"),
         )
         primaries = optimize._select_primaries(

@@ -56,7 +56,7 @@ class TestSymbiosis402AndRuntimeDemotions(unittest.TestCase):
             out = Path(td) / "dynamic-routes.json"
             meta = {
                 "apinex/free/claude-opus-4.6": {"provider": "apinex", "id": "free/claude-opus-4.6", "paid": False},
-                "inferaft/deepseek-v4.1-flash": {"provider": "inferaft", "id": "deepseek-v4.1-flash", "paid": False},
+                "infron/deepseek/deepseek-v4.1-flash:free": {"provider": "infron", "id": "deepseek/deepseek-v4.1-flash:free", "paid": False},
             }
             state = {
                 "provider_cooldowns": {"apinex": {"until": 9999999999, "reason": "http_402"}},
@@ -64,7 +64,7 @@ class TestSymbiosis402AndRuntimeDemotions(unittest.TestCase):
             symbiosis.generate_dynamic_routes({}, meta, {}, {}, output_path=out, dry_run=False, router_state=state)
             payload = json.loads(out.read_text())
             self.assertNotIn("apinex/free/claude-opus-4.6", payload["free_routes"])
-            self.assertIn("inferaft/deepseek-v4.1-flash", payload["free_routes"])
+            self.assertIn("infron/deepseek/deepseek-v4.1-flash:free", payload["free_routes"])
 
     def test_refresh_data_driven_demotions_runtime_degraded(self):
         with tempfile.TemporaryDirectory() as td:

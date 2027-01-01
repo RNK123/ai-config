@@ -63,7 +63,7 @@ class VerifyStackOpencodeModelInvariantTests(unittest.TestCase):
     def test_high_stakes_agents_may_fall_back_to_renewing_free(self) -> None:
         oc = _base_config()
         for role in verify_stack.HIGH_STAKES_METERED_AGENTS:
-            oc["agents"][role]["model"] = "inferaft/deepseek-v4.1-flash"
+            oc["agents"][role]["model"] = "infron/deepseek/deepseek-v4.1-flash:free"
         self.assertEqual(verify_stack.opencode_model_invariant_errors(policy, oc), [])
 
     def test_high_stakes_agents_reject_paid_openrouter(self) -> None:

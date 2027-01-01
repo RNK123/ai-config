@@ -527,34 +527,6 @@
         }
       }
     },
-    "inferaft": {
-      "npm": "@ai-sdk/openai-compatible",
-      "name": "Inferaft",
-      "options": {
-        "baseURL": "https://inferaft.com/v1",
-        "apiKey": "__YOUR_INFERAFT_API_KEY__"
-      },
-      "models": {
-        "deepseek-v4.1-flash": {
-          "name": "DeepSeek V4.1 Flash (Inferaft Free · 5M/j, 2M/5h)",
-          "limit": {
-            "context": 1048560,
-            "output": 393216
-          },
-          "modalities": {
-            "input": [
-              "text",
-              "image"
-            ],
-            "output": [
-              "text"
-            ]
-          },
-          "reasoning": true,
-          "tool_call": true
-        }
-      }
-    },
     "nvidia": {
       "npm": "@ai-sdk/openai-compatible",
       "name": "NVIDIA NIM",

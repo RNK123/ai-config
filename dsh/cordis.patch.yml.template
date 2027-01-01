@@ -255,21 +255,6 @@
           input:
           - text
           - image
-      inferaft:
-        displayName: Inferaft
-        apiKeyEnv: INFERAFT_API_KEY
-        api: openai-completions
-        baseURL: https://inferaft.com/v1
-        compat:
-          maxTokensField: max_tokens
-        models:
-        - id: deepseek-v4.1-flash
-          name: DeepSeek V4.1 Flash (Inferaft Free)
-          contextWindow: 1048560
-          maxTokens: 65536
-          input:
-          - text
-          - image
 - id: agent-default-model
   name: '@deepseek-ai/dsh-agent-default-model'
   config:
@@ -315,8 +300,6 @@
       model: z-ai/glm-5.3-flash-abliterated:free
     - provider: infron
       model: qwen/qwen4-35b-a3b-uncensored:free
-    - provider: inferaft
-      model: deepseek-v4.1-flash
 - id: ui-settings-account
   name: '@deepseek-ai/dsh-client-ui-settings-account'
   config:

@@ -1229,7 +1229,7 @@ def _is_paid_last_resort_label(
 ) -> bool:
     if prov == "openrouter_paid":
         return True
-    if prov in ("opencode-go", "openrouter", "infron", "apinex", "routeway", "groq", "inferaft", "cheapllm", "requesty"):
+    if prov in ("opencode-go", "openrouter", "infron", "apinex", "routeway", "groq", "cheapllm", "requesty"):
         return False
     oc_prov, _mdata = _resolve_oc_model_meta_for_label(label, prov, oc_providers)
     try:

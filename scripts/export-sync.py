@@ -35,8 +35,6 @@ import claude_codex_support  # noqa: E402
 # Explicit non-secret env keys that might match broad patterns (e.g. RPM limits)
 ENV_NON_SECRET_KEYS = {
     "DEEPSEEK_TOKENLAB_RPM",
-    "DEEPSEEK_INFERAFT_5H_TOKENS",
-    "DEEPSEEK_INFERAFT_DAILY_TOKENS",
 }
 # Known camelCase schema keys that are NOT secret values
 NON_SECRET_KEYS_LOWER = {
@@ -64,7 +62,7 @@ HARD_SECRET_REGEXES: list[tuple[str, re.Pattern[str]]] = [
     ("Anthropic key", re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}")),
     ("OpenAI key", re.compile(r"sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}")),
     ("Groq key", re.compile(r"gsk_[A-Za-z0-9]{20,}")),
-    ("Inferaft API key", re.compile(r"\brl_[A-Za-z0-9_-]{24,}")),
+    ("rl_ API key", re.compile(r"\brl_[A-Za-z0-9_-]{24,}")),
     ("xAI key", re.compile(r"xai-[A-Za-z0-9_-]{20,}")),
     ("Perplexity key", re.compile(r"pplx-[A-Za-z0-9_-]{20,}")),
     ("GitHub token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}")),
@@ -107,7 +105,7 @@ _HARD_SECRET_PREFILTERS: dict[str, tuple[str, ...]] = {
     "Anthropic key": ("sk-ant-",),
     "OpenAI key": ("sk-",),
     "Groq key": ("gsk_",),
-    "Inferaft API key": ("rl_",),
+    "rl_ API key": ("rl_",),
     "xAI key": ("xai-",),
     "Perplexity key": ("pplx-",),
     "GitHub token": ("ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"),

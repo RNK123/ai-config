@@ -48,10 +48,7 @@ export const GO_HEAVY_ROUTES = [
   "opencode-go/gemini-4-argon",
 ]
 
-export const INFERAFT_FREE_MODELS = new Set(["deepseek-v4.1-flash"])
-
 export const PRIMARY_ROUTES = [
-  "inferaft/deepseek-v4.1-flash",
   "opencode/muse-ember-1.1-free",
   "opencode/hy4-flash-free",
   "opencode/deepseek-v4.1-flash-free",
@@ -83,7 +80,6 @@ export const ZEN_FREE_ROUTES = [
 ]
 
 export const CODING_WORKER_ROUTES = [
-  "inferaft/deepseek-v4.1-flash",
   "opencode/muse-ember-1.1-free",
   "opencode/hy4-flash-free",
   "opencode/deepseek-v4.1-flash-free",
@@ -121,7 +117,6 @@ export const ARCHITECT_ROUTES = [
   "opencode-go/kimi-k3.1-pro",
   "opencode-go/beam-contributor",
   "opencode-go/iceman-contributor-free",
-  "inferaft/deepseek-v4.1-flash",
   "opencode-go/glm-5.3",
   "opencode-go/muse-ember-1.1",
   "opencode-go/mimo-v2.6-pro",
@@ -141,7 +136,6 @@ export const VISION_ROUTES = [
   "opencode/hy4-flash-free",
   "opencode/muse-ember-1.1-free",
   "opencode/mimo-v2.6-flash-free",
-  "inferaft/deepseek-v4.1-flash",
   "gemini/gemini-3.5-flash-lite",
   "gemini/gemini-3.6-flash",
   "opencode-go/subq-savant-1.5",
@@ -171,7 +165,6 @@ export const MEGA_ROUTES = [
   "opencode-go/iceman-contributor-free",
   "opencode/muse-ember-1.1-free",
   "tokenlab/DeepSeek-V4.1-Flash",
-  "inferaft/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/hy4-flash",
   "opencode/hy4-flash-free",
@@ -179,7 +172,6 @@ export const MEGA_ROUTES = [
 ]
 
 export const FAST_ROUTES = [
-  "inferaft/deepseek-v4.1-flash",
   "opencode/hy4-flash-free",
   "opencode/deepseek-v4.1-flash-free",
   "opencode/muse-ember-1.1-free",
@@ -204,7 +196,6 @@ export const UNCENSORED_ROUTES = [
 ]
 
 export const SUMMARIZER_ROUTES = [
-  "inferaft/deepseek-v4.1-flash",
   "opencode/muse-ember-1.1-free",
   "opencode/hy4-flash-free",
   "opencode-go/hy4-flash",
@@ -273,7 +264,6 @@ export const REVIEWER_FREE_ROUTES = [
   "opencode-go/step-5",
   "opencode/muse-ember-1.1-free",
   "tokenlab/DeepSeek-V4.1-Flash",
-  "inferaft/deepseek-v4.1-flash",
   "opencode/deepseek-v4.1-flash-free",
 ]
 

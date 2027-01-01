@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 RENEWING_FREE_PROVIDERS: frozenset[str] = frozenset(
-    {"inferaft", "infron", "opencode", "openrouter", "groq", "routeway", "requesty"}
+    {"infron", "opencode", "openrouter", "groq", "routeway", "requesty"}
 )
 FINITE_OR_CAPPED_FREE_PROVIDERS: frozenset[str] = frozenset(
     {"apinex", "tokenlab", "cheapllm"}
@@ -141,17 +141,6 @@ PROVIDER_POLICIES: dict[str, dict[str, Any]] = {
         "auto_bench": True,
         "auto_sync": True,
         "budget_note": "Infron AI :free models only ($0 guaranteed), 1000 RPD shared (700 RPD primary cap).",
-    },
-    "inferaft": {
-        "display_name": "Inferaft",
-        "free_mode": "allowlist",
-        "rpm": 15,
-        "concurrency": 2,
-        "reset_policy": "rolling_5h",
-        "auto_qualify": True,
-        "auto_bench": True,
-        "auto_sync": True,
-        "budget_note": "Inferaft free allowlist (deepseek-v4.1-flash): 5M tokens/day UTC, 2M tokens/5h rolling.",
     },
     "tokenlab": {
         "display_name": "AMD TokenLab",
@@ -461,7 +450,7 @@ DEFAULT_PROVIDER_RPM_CAPS: dict[str, int] = {
     "anthropic": 15, "agentrouter": 100000, "apinex": 4, "cerebras": 15, "cheapllm": 10,
     "cloudflare": 10, "cohere": 15, "deepseek": 20, "fireworks": 15,
     "gemini": 12, "groq": 9, "huggingface": 10,
-    "inferaft": 15, "infron": 15, "llm7": 8, "lmstudio": 60,
+    "infron": 15, "llm7": 8, "lmstudio": 60,
     "mistral": 10, "modelscope": 20, "moonshot": 15, "nvidia": 30,
     "ollama": 60, "ollama-cloud": 10, "openai": 20, "opencode": 15,
     "opencode-go": 25, "openrouter": 15, "openrouter_paid": 6,
@@ -490,18 +479,12 @@ DEFAULT_PROVIDER_HARD_RPD_CAPS: dict[str, int] = {
     "openrouter_paid": 25,
     "requesty": 195,
 }
-DEFAULT_PROVIDER_TOKEN_WINDOWS: dict[str, dict[str, int]] = {
-    "inferaft": {
-        "rolling_5h_tokens": 2_000_000,
-        "daily_tokens": 5_000_000,
-    },
-}
+DEFAULT_PROVIDER_TOKEN_WINDOWS: dict[str, dict[str, int]] = {}
 DEFAULT_PROVIDER_CONCURRENCY_CAPS: dict[str, int] = {
     "amd-radeon": 2,
     "agentrouter": 1000,
     "apinex": 1,
     "gemini": 2,
-    "inferaft": 2,
     "llm7": 2,
     "mistral": 1,
     "modelscope": 2,
@@ -960,7 +943,6 @@ def get_managed_free_providers(
         return []
     priority_order = [
         "infron",
-        "inferaft",
         "openrouter",
         "requesty",
         "tokenlab",
@@ -1207,11 +1189,7 @@ def get_effective_provider_caps(
 ZERO_COST_FREE_ONLY_PROVIDERS: frozenset[str] = frozenset({"infron"})
 ZERO_COST_FREE_ONLY_HOSTS: tuple[str, ...] = ("infron.ai",)
 INFRON_ALLOW_PAID: bool = False
-INFERAFT_DEFAULT_FREE_MODELS: frozenset[str] = frozenset({"deepseek-v4.1-flash"})
-INFERAFT_HOSTS: tuple[str, ...] = ("inferaft.com", "inferaft.ai")
-FREE_ALLOWLIST_PROVIDERS: dict[str, frozenset[str]] = {
-    "inferaft": INFERAFT_DEFAULT_FREE_MODELS,
-}
+FREE_ALLOWLIST_PROVIDERS: dict[str, frozenset[str]] = {}
 
 OPENROUTER_DEFAULT_PAID_ALLOWLIST: frozenset[str] = frozenset(
     {

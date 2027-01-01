@@ -1468,69 +1468,90 @@ class QuotaPacingTests(unittest.TestCase):
                 self.assertEqual(p_off["rank"], 0)
 
 
-class TestInferaftTokenWindowAndGuards(unittest.TestCase):
-    def test_inferaft_free_only_guardrail(self):
-        self.assertTrue(server._is_zero_cost_allowed("inferaft", "deepseek-v4.1-flash"))
-        self.assertTrue(server._is_zero_cost_allowed("https://inferaft.com/v1", "deepseek-v4.1-flash"))
-        self.assertFalse(server._is_zero_cost_allowed("inferaft", "kimi-k3.1-pro"))
-        self.assertFalse(server._is_zero_cost_allowed("inferaft", "qwen4-35b"))
-        self.assertFalse(server._is_zero_cost_allowed("https://inferaft.com/v1", "glm-5.3"))
-        self.assertEqual(qualify.should_skip_candidate("inferaft", "kimi-k3.1-pro"), "non_free_inferaft")
-        self.assertIsNone(qualify.should_skip_candidate("inferaft", "deepseek-v4.1-flash"))
-        self.assertTrue(common.is_free_provider_model("inferaft", "deepseek-v4.1-flash"))
-        self.assertFalse(common.is_free_provider_model("inferaft", "glm-5.3"))
+class TestRemovedProviderAndTokenWindowGuards(unittest.TestCase):
+    def test_removed_provider_is_absent_and_classified_paid(self):
+        # Inferaft was removed everywhere functional: no registry entry, no
+        # caps, no free allowlist, no default token window, no constants.
+        self.assertNotIn("inferaft", common.RENEWING_FREE_PROVIDERS)
+        self.assertNotIn("inferaft", common.PROVIDER_POLICIES)
+        self.assertNotIn("inferaft", common.DEFAULT_PROVIDER_RPM_CAPS)
+        self.assertNotIn("inferaft", common.DEFAULT_PROVIDER_CONCURRENCY_CAPS)
+        self.assertNotIn("inferaft", common.FREE_ALLOWLIST_PROVIDERS)
+        self.assertEqual(common.DEFAULT_PROVIDER_TOKEN_WINDOWS, {})
+        self.assertFalse(hasattr(common, "INFERAFT_DEFAULT_FREE_MODELS"))
+        self.assertFalse(hasattr(common, "INFERAFT_HOSTS"))
+        self.assertFalse(hasattr(server, "_inferaft_free_models"))
+        # Its former free model is now unknown/paid like any other provider.
+        self.assertFalse(common.is_free_provider_model("inferaft", "deepseek-v4.1-flash"))
+        self.assertEqual(
+            common.provider_cost_bucket("inferaft/deepseek-v4.1-flash"),
+            common.BUCKET_PAID,
+        )
+        self.assertTrue(optimize._is_paid_label("inferaft/deepseek-v4.1-flash"))
+        self.assertEqual(
+            qualify.should_skip_candidate("inferaft", "deepseek-v4.1-flash"),
+            "non_free_inferaft",
+        )
 
-    def test_inferaft_5h_and_daily_token_windows(self):
+    def test_configured_5h_and_daily_token_windows(self):
+        # No default token-window provider remains: configure infron caps
+        # explicitly via the generic DEEPSEEK_<PROV>_*_TOKENS env knobs.
+        patcher = mock.patch.dict(
+            os.environ,
+            {"DEEPSEEK_INFRON_5H_TOKENS": "2000000", "DEEPSEEK_INFRON_DAILY_TOKENS": "5000000"},
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "quota-state.json"
             lp = Path(td) / ".quota-state.lock"
             # Base timestamp: 2026-12-23 10:00:00 UTC
             t0 = 1798020000.0
-            quota.record_token_usage("inferaft", 1_000_000, prompt_tokens=800_000, completion_tokens=200_000, state_path=sp, lock_path=lp, now=t0)
+            quota.record_token_usage("infron", 1_000_000, prompt_tokens=800_000, completion_tokens=200_000, state_path=sp, lock_path=lp, now=t0)
             snap = quota.get_quota_snapshot(refresh_async=False, state_path=sp, lock_path=lp, now=t0)
-            p_norm = quota.get_provider_pacing(snap, "inferaft", "inferaft/deepseek-v4.1-flash", now=t0)
+            p_norm = quota.get_provider_pacing(snap, "infron", "infron/deepseek/deepseek-v4.1-flash:free", now=t0)
             self.assertEqual(p_norm["mode"], "normal")
             self.assertFalse(p_norm["hard_block"])
 
             # Push to 1.75M / 2.0M in 5h (87.5%) -> conserve + demote_primary
-            quota.record_token_usage("inferaft", 750_000, state_path=sp, lock_path=lp, now=t0 + 600)
+            quota.record_token_usage("infron", 750_000, state_path=sp, lock_path=lp, now=t0 + 600)
             snap = quota.get_quota_snapshot(refresh_async=False, state_path=sp, lock_path=lp, now=t0 + 600)
-            p_cons = quota.get_provider_pacing(snap, "inferaft", "inferaft/deepseek-v4.1-flash", now=t0 + 600)
+            p_cons = quota.get_provider_pacing(snap, "infron", "infron/deepseek/deepseek-v4.1-flash:free", now=t0 + 600)
             self.assertEqual(p_cons["mode"], "conserve")
             self.assertTrue(p_cons["demote_primary"])
             self.assertFalse(p_cons["hard_block"])
 
             # Push to 1.97M / 2.0M in 5h (98.5%) -> hard_block
-            quota.record_token_usage("inferaft", 220_000, state_path=sp, lock_path=lp, now=t0 + 1200)
+            quota.record_token_usage("infron", 220_000, state_path=sp, lock_path=lp, now=t0 + 1200)
             snap = quota.get_quota_snapshot(refresh_async=False, state_path=sp, lock_path=lp, now=t0 + 1200)
-            p_blk = quota.get_provider_pacing(snap, "inferaft", "inferaft/deepseek-v4.1-flash", now=t0 + 1200)
+            p_blk = quota.get_provider_pacing(snap, "infron", "infron/deepseek/deepseek-v4.1-flash:free", now=t0 + 1200)
             self.assertTrue(p_blk["hard_block"])
-            fits, _ = quota.can_fit_token_window("inferaft", 50_000, snapshot=snap, now=t0 + 1200)
+            fits, _ = quota.can_fit_token_window("infron", 50_000, snapshot=snap, now=t0 + 1200)
             self.assertFalse(fits)
 
             # 5h + 2m after t0: first 1M rolled off -> 5h drops to 970K (normal), daily stays 1.97M
             t_roll = t0 + 18120
-            p_roll = quota.get_provider_pacing(snap, "inferaft", "inferaft/deepseek-v4.1-flash", now=t_roll)
+            p_roll = quota.get_provider_pacing(snap, "infron", "infron/deepseek/deepseek-v4.1-flash:free", now=t_roll)
             self.assertEqual(p_roll["mode"], "normal")
             self.assertFalse(p_roll["hard_block"])
 
             # Add 2.95M more across a second 5h window (same UTC day -> daily 4.92M / 5M = 98.4% -> hard_block!)
-            quota.record_token_usage("inferaft", 1_500_000, state_path=sp, lock_path=lp, now=t_roll)
-            quota.record_token_usage("inferaft", 1_450_000, state_path=sp, lock_path=lp, now=t_roll + 18120)
+            quota.record_token_usage("infron", 1_500_000, state_path=sp, lock_path=lp, now=t_roll)
+            quota.record_token_usage("infron", 1_450_000, state_path=sp, lock_path=lp, now=t_roll + 18120)
             snap2 = quota.get_quota_snapshot(refresh_async=False, state_path=sp, lock_path=lp, now=t_roll + 18120)
-            p_day_blk = quota.get_provider_pacing(snap2, "inferaft", "inferaft/deepseek-v4.1-flash", now=t_roll + 18120)
+            p_day_blk = quota.get_provider_pacing(snap2, "infron", "infron/deepseek/deepseek-v4.1-flash:free", now=t_roll + 18120)
             self.assertTrue(p_day_blk["hard_block"])
             self.assertIn("daily", p_day_blk["reason"])
 
             # Next UTC day (> 5h later): both 5h and daily reset to 0 -> normal
             t_next = t0 + 24 * 3600
-            p_next = quota.get_provider_pacing(snap2, "inferaft", "inferaft/deepseek-v4.1-flash", now=t_next)
+            p_next = quota.get_provider_pacing(snap2, "infron", "infron/deepseek/deepseek-v4.1-flash:free", now=t_next)
             self.assertEqual(p_next["mode"], "normal")
             self.assertFalse(p_next["hard_block"])
 
-            # format_quota_lines includes inferaft summary
+            # format_quota_lines includes the token-window summary
             lines = quota.format_quota_lines(snap2, now=t_roll + 18120)
-            self.assertTrue(any("inferaft" in ln and "5h=" in ln and "day=" in ln for ln in lines))
+            self.assertTrue(any("infron" in ln and "5h=" in ln and "day=" in ln for ln in lines))
 
 
 class OpencodeHeadlessIsolationTests(unittest.TestCase):
@@ -1854,7 +1875,7 @@ class OpenCodeSharedCooldownTests(unittest.TestCase):
                         }
                     },
                     "provider_cooldowns": {
-                        "inferaft": {"until": self.now + 180, "reason": "inferaft-rate-limit"}
+                        "infron": {"until": self.now + 180, "reason": "infron-rate-limit"}
                     },
                 }
             ),
@@ -1863,7 +1884,7 @@ class OpenCodeSharedCooldownTests(unittest.TestCase):
         plan, claimed = router.plan_and_claim_first(
             [
                 "opencode-go/beam-contributor",
-                "inferaft/deepseek-v4.1-flash",
+                "infron/deepseek/deepseek-v4.1-flash:free",
                 "tokenlab/DeepSeek-V4.1-Flash",
             ],
             [],
@@ -1877,7 +1898,7 @@ class OpenCodeSharedCooldownTests(unittest.TestCase):
         self.assertEqual(claimed, "tokenlab/DeepSeek-V4.1-Flash")
         self.assertEqual(labels[0], "tokenlab/DeepSeek-V4.1-Flash")
         self.assertNotEqual(labels[0], "opencode-go/beam-contributor")
-        self.assertNotIn("inferaft/deepseek-v4.1-flash", labels[:1])
+        self.assertNotIn("infron/deepseek/deepseek-v4.1-flash:free", labels[:1])
 
     def test_expired_missing_and_malformed_opencode_cooldowns_are_ignored(self) -> None:
         plan_missing, claimed_missing = router.plan_and_claim_first(

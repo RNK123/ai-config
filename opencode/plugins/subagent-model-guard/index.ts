@@ -33,9 +33,9 @@
 //     Duplicate / same-provider / capacity conflicts rewrite to another healthy
 //     allowed route when one exists; otherwise they throw.
 //  4. Provider retry fallback (main sessions AND subagents): classify hard
-//     limits vs transient errors across every provider (`inferaft`,
-//     `openrouter`, `infron`, `groq`, `apinex`, `routeway`, `tokenlab`,
-//     `cheapllm`, `opencode`, `opencode-go`). Hard limits (daily/5h/RPD/
+//     limits vs transient errors across every provider (`openrouter`,
+//     `infron`, `groq`, `apinex`, `routeway`, `tokenlab`, `cheapllm`,
+//     `opencode`, `opencode-go`). Hard limits (daily/5h/RPD/
 //     token-window quota, HTTP 402/404, Zen `free-limit`/`go-active`, Go
 //     quota exhaustion) record cooldown immediately and switch on
 //     `attempt >= 1`. Transient errors (plain 429/overload, 5xx, transport)
@@ -45,9 +45,7 @@
 //     quota exhaustion cools metered Go models and still allows off-quota
 //     routes. Pre-spawn reroutes cooling models/providers using local state,
 //     `opencode-cooldowns.json`, and every `router-state.json`
-//     `provider_cooldowns` / `model_cooldowns` entry. Inferaft token-window
-//     `hardBlock` reroutes instead of throwing when a healthy alternative
-//     exists.
+//     `provider_cooldowns` / `model_cooldowns` entry.
 //  4b. Worker diversity: `worker` / `explore` / `fast` / `general` apply a
 //     soft ranking penalty when a candidate matches the primary session's
 //     exact `provider/model` (variant stripped). A healthy distinct free/eco
@@ -93,7 +91,7 @@
 
 import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
-import { CAPPED_PROVIDERS, INFERAFT_FREE_MODELS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
+import { CAPPED_PROVIDERS, PROVIDER_CAPS_DEFAULT } from "./routes.ts"
 import { getGoPeakMultiplier, readDynamicRoutes, STATIC_ROUTE_OVERLAY, type DynamicRouteOverlay } from "./dynamic-routes.ts"
 import { NORMAL_PACING, isConcurrency429, isDailyQuotaText, isTransientCapacity429, knownResetMsForProvider, readQuotaPacing } from "./quota.ts"
 import {
@@ -107,7 +105,7 @@ import {
   rankAdaptiveRoutes,
 } from "./adaptive-routes.ts"
 
-const MANAGED_POLICY_PROVIDERS = new Set(['infron','inferaft','openrouter','opencode','opencode-go','groq','routeway','apinex','tokenlab','cheapllm'])
+const MANAGED_POLICY_PROVIDERS = new Set(['infron','openrouter','opencode','opencode-go','groq','routeway','apinex','tokenlab','cheapllm'])
 
 function isLocalBaseUrl(rawUrl: any): boolean {
   const url = String(rawUrl ?? "").trim()
@@ -699,7 +697,6 @@ function classifyRetryError(err: any, route: ParsedRoute): RetryErrorClass | nul
   }
   if (hardQuota) {
     const providerWide =
-      route.provider === "inferaft" ||
       route.provider === "groq" ||
       route.provider === "opencode" ||
       route.provider === "apinex" ||
@@ -714,9 +711,6 @@ function classifyRetryError(err: any, route: ParsedRoute): RetryErrorClass | nul
       reason: groqDaily ? "groq-daily-limit" : "hard-quota",
       retryAfterMs: retry,
     }
-  }
-  if (route.provider === "inferaft" && is429) {
-    return { kind: "hard", providerWide: true, coolMeteredGo: false, reason: "inferaft-rate-limit", retryAfterMs: retry }
   }
   if (groqShort && is429) {
     return { kind: "hard", providerWide: true, coolMeteredGo: false, reason: "groq-short-limit", retryAfterMs: retry }
@@ -915,9 +909,6 @@ function classifyRoute(route: ParsedRoute, overlay: DynamicRouteOverlay = STATIC
   if (isForbiddenInfronRoute(provider, key, (route as any)?.id)) {
     return { kind: "forbidden", reason: "budget Infron strictement $0 : seuls les modèles `infron/...:free` sont autorisés (jamais de modèle Infron payant)." }
   }
-  if (provider === "inferaft" && !INFERAFT_FREE_MODELS.has(key.slice("inferaft/".length))) {
-    return { kind: "forbidden", reason: "budget Inferaft strictement $0 : seul `inferaft/deepseek-v4.1-flash` est gratuit (5M tok/j, 2M/5h ; les autres modèles exigent un abonnement)." }
-  }
   if (overlay.paidP2Keys.has(key)) return { kind: "paid-p2" }
   if (overlay.paidP1Keys.has(key)) return { kind: "paid-p1" }
   if (overlay.freeKeys.has(key)) return { kind: "free-known" }
@@ -997,8 +988,7 @@ export default {
       if (
         classified.reason === "hard-quota" ||
         classified.reason === "groq-daily-limit" ||
-        classified.reason === "opencode-go-quota" ||
-        classified.reason === "inferaft-rate-limit"
+        classified.reason === "opencode-go-quota"
       ) {
         if (classified.reason === "hard-quota" || classified.reason === "groq-daily-limit") {
           const midnight = Date.UTC(
@@ -1150,14 +1140,12 @@ export default {
       primaryModelKey?: string,
     ) {
       refreshLatencySources(now)
-      const inferaft = pacing.tokenWindows?.inferaft
       return {
         agent,
         mode: pacing.mode,
         paceLimited: pacing.paceLimited,
         goActive: pacing.goActive === true,
         zenBlocked: Boolean(activeZenCooldown(now)),
-        inferaftBlocked: Boolean(inferaft?.hardBlock || inferaft?.demotePrimary),
         nowMs: now,
         peakMultiplier: (routeKey: string) => getGoPeakMultiplier(routeKey, overlay, now),
         slowDemoted: (routeKey: string) => latencyTracker.isSlowDemoted(routeKey, now),

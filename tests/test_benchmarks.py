@@ -58,7 +58,7 @@ class PublicNameAndAliasTests(unittest.TestCase):
             "cheapllm/qwen4-35b-a3b": "qwen4-35b-a3b",
             "opencode-go/hy4-flash": "hy4-flash",
             "opencode-go/glm-5.3": "glm-5-3",
-            "inferaft/deepseek-v4.1-flash": "deepseek-v4-1-flash",
+            "infron/deepseek/deepseek-v4.1-flash:free": "deepseek-v4-1-flash",
             "tokenlab/DeepSeek-V4.1-Flash": "deepseek-v4-1-flash",
             "infron/z-ai/glm-5.3-flash-abliterated:free": "glm-5-3-flash",
         }

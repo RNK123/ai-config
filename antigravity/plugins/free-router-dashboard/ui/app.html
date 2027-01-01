@@ -2767,7 +2767,7 @@ function renderProviderMeter(p, maxToday) {
     `;
   }
 
-  // 4. Token window (Inferaft)
+  // 4. Token window (rolling token windows)
   if (lq?.kind === "token_window") {
     const wins = [
       { label: "Fenêtre 5 h", w: lq.five_hour },

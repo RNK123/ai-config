@@ -64,8 +64,8 @@ describe("zero-maint: adaptive-routes.ts", () => {
   test("conserve mode ranks unknown routes worse than metered Go", () => {
     const unknownScore = adaptiveRankScore("unknown/mystery-paid", { mode: "conserve" })
     const meteredGoScore = adaptiveRankScore("opencode-go/glm-5.3", { mode: "conserve" })
-    assert.ok(unknownScore >= 10, `expected unknown route score >= 10, got ${unknownScore}`)
-    assert.equal(meteredGoScore, 8)
+    assert.ok(unknownScore >= 9, `expected unknown route score >= 9, got ${unknownScore}`)
+    assert.equal(meteredGoScore, 7)
     assert.ok(unknownScore > meteredGoScore)
   })
 })

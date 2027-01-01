@@ -746,11 +746,29 @@ describe("plugin behavior smoke tests", () => {
     }
   })
 
-  test("inferaft free-only guardrail and 5h/daily token-window blocking", async () => {
-    const tmpDir = mkdtempSync(join(tmpdir(), "oc-inferaft-"))
+  test("removed inferaft routes are unknown and rerouted, stale token window does not resurrect them", async () => {
+    // Complete Inferaft removal: no dedicated export and no static route in
+    // any routes.ts collection (arrays, sets, pools, defaults).
+    assert.equal(routes.INFERAFT_FREE_MODELS, undefined)
+    const staticRoutes = Object.values(routes).flatMap((v) =>
+      Array.isArray(v)
+        ? v
+        : v instanceof Set
+          ? [...v]
+          : v && typeof v === "object"
+            ? Object.values(v).flatMap((x) => (Array.isArray(x) ? x : [x]))
+            : [],
+    )
+    assert.ok(
+      staticRoutes.every((r) => typeof r !== "string" || !r.toLowerCase().startsWith("inferaft/")),
+      "no static route may reference the removed inferaft provider",
+    )
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-removed-provider-"))
     const quotaPath = join(tmpDir, "quota-state.json")
     const nowSec = Math.floor(Date.now() / 1000)
     const minBucket = String(Math.floor(nowSec / 60))
+    // Stale saturated window for the removed provider, as an old
+    // quota-state.json on disk would still contain.
     writeFileSync(
       quotaPath,
       JSON.stringify({
@@ -791,24 +809,23 @@ describe("plugin behavior smoke tests", () => {
       event: { subscribe: async () => ({ dispose() {} }) },
     })
     try {
-      const paidInferaft = {
-        tool: "task",
-        sessionID: "s_inf1",
-        messageID: "m1",
-        input: { agent: "worker", model: "inferaft/kimi-k3.1-pro" },
+      // Neither the formerly-free route nor a paid one is known any more:
+      // both classify as unknown (no free-only guardrail) and reroute.
+      for (const [sessionID, model] of [
+        ["s_removed1", "inferaft/kimi-k3.1-pro"],
+        ["s_removed2", "inferaft/deepseek-v4.1-flash"],
+      ]) {
+        const event = {
+          tool: "task",
+          sessionID,
+          messageID: `m_${sessionID}`,
+          input: { agent: "worker", model },
+        }
+        await assert.doesNotReject(() => beforeHook(event))
+        assert.notEqual(event.input.model, model)
+        assert.ok(!String(event.input.model).startsWith("inferaft/"), `expected a non-inferaft reroute, got "${event.input.model}"`)
+        assert.ok(event.input.model.includes("/"), `expected a healthy reroute, got "${event.input.model}"`)
       }
-      await assert.doesNotReject(() => beforeHook(paidInferaft))
-      assert.notEqual(paidInferaft.input.model, "inferaft/kimi-k3.1-pro")
-      assert.ok(paidInferaft.input.model.includes("/"), `expected a healthy reroute, got "${paidInferaft.input.model}"`)
-      const saturated = {
-        tool: "task",
-        sessionID: "s_inf2",
-        messageID: "m2",
-        input: { agent: "worker", model: "inferaft/deepseek-v4.1-flash" },
-      }
-      await assert.doesNotReject(() => beforeHook(saturated))
-      assert.notEqual(saturated.input.model, "inferaft/deepseek-v4.1-flash")
-      assert.ok(saturated.input.model.includes("/"), `expected a healthy reroute, got "${saturated.input.model}"`)
     } finally {
       dispose()
       rmSync(tmpDir, { recursive: true, force: true })
@@ -878,8 +895,7 @@ describe("plugin behavior smoke tests", () => {
       await assert.doesNotReject(() => beforeHook(paced))
       assert.notEqual(paced.input.model, "opencode-go/deepseek-v4.1-flash")
       assert.ok(
-        paced.input.model === "inferaft/deepseek-v4.1-flash" ||
-          paced.input.model.startsWith("opencode/") ||
+        paced.input.model.startsWith("opencode/") ||
           paced.input.model === "opencode-go/beam-contributor" ||
           paced.input.model === "opencode-go/iceman-contributor-free" ||
           paced.input.model.startsWith("tokenlab/"),
@@ -914,14 +930,14 @@ describe("plugin behavior smoke tests", () => {
           go_reviewer: ["opencode-go/qwen4-max"],
           go_heavy: ["opencode-go/gemini-4-argon"],
           go_peak_multipliers: {},
-          free_routes: ["inferaft/deepseek-v4.1-flash", "groq/openai/gpt-oss-120b"],
+          free_routes: ["tokenlab/deepseek-v4.1-flash", "groq/openai/gpt-oss-120b"],
           suggestion_pools: {
-            worker: ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor"],
+            worker: ["tokenlab/deepseek-v4.1-flash", "opencode-go/beam-contributor"],
             vision: ["opencode-go/beam-contributor"],
           },
           builtin_agent_defaults: {
-            default: "inferaft/deepseek-v4.1-flash",
-            worker: "inferaft/deepseek-v4.1-flash",
+            default: "tokenlab/deepseek-v4.1-flash",
+            worker: "tokenlab/deepseek-v4.1-flash",
           },
         }),
       )
@@ -930,10 +946,10 @@ describe("plugin behavior smoke tests", () => {
       assert.equal(overlay.stale, false)
       assert.deepEqual(
         [...overlay.freeUnionRoutes].sort(),
-        ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor", "opencode-go/future-eco-v9"],
+        ["opencode-go/beam-contributor", "opencode-go/future-eco-v9", "tokenlab/deepseek-v4.1-flash"],
       )
       assert.equal(overlay.goProKeys.size, 0, "explicit empty go_pro must not leak static GO_PRO_KEYS")
-      assert.deepEqual(overlay.suggestionPools.worker, ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor"])
+      assert.deepEqual(overlay.suggestionPools.worker, ["tokenlab/deepseek-v4.1-flash", "opencode-go/beam-contributor"])
       for (const r of overlay.suggestionPools.architect ?? []) {
         assert.ok(overlay.freeKeys.has(r), `omitted agent pool must not leak retired route ${r}`)
       }
@@ -1000,7 +1016,7 @@ describe("plugin behavior smoke tests", () => {
       assert.equal(dynMod.readDynamicRoutes(join(tmpDir, "missing.json"), nowSec * 1000).stale, true)
 
       const stalePath = join(tmpDir, "stale.json")
-      writeFileSync(stalePath, JSON.stringify({ version: 1, generated_at: nowSec - 8 * 86400, free_routes: ["inferaft/deepseek-v4.1-flash"] }))
+      writeFileSync(stalePath, JSON.stringify({ version: 1, generated_at: nowSec - 8 * 86400, free_routes: ["tokenlab/deepseek-v4.1-flash"] }))
       assert.equal(dynMod.readDynamicRoutes(stalePath, nowSec * 1000).stale, true)
 
       const emptyPath = join(tmpDir, "empty.json")
@@ -1032,10 +1048,10 @@ describe("plugin behavior smoke tests", () => {
           go_pro: [],
           go_reviewer: ["opencode-go/qwen4-max"],
           go_heavy: [],
-          free_routes: ["inferaft/deepseek-v4.1-flash"],
+          free_routes: ["tokenlab/deepseek-v4.1-flash"],
           suggestion_pools: {
             worker: ["opencode-go/beam-contributor"],
-            reviewer: ["inferaft/deepseek-v4.1-flash"],
+            reviewer: ["tokenlab/deepseek-v4.1-flash"],
           },
         }),
       )
@@ -1082,7 +1098,7 @@ describe("plugin behavior smoke tests", () => {
         await assert.doesNotReject(() => beforeHook(workerP1))
         assert.notEqual(workerP1.input.model, "opencode-go/qwen4-max")
         assert.ok(
-          workerP1.input.model === "inferaft/deepseek-v4.1-flash" || workerP1.input.model === "opencode-go/beam-contributor",
+          workerP1.input.model === "tokenlab/deepseek-v4.1-flash" || workerP1.input.model === "opencode-go/beam-contributor",
           `worker P1 request must silently reroute onto the live worker pool, got "${workerP1.input.model}"`,
         )
       } finally {
@@ -1118,7 +1134,7 @@ describe("plugin behavior smoke tests", () => {
         JSON.stringify({
           version: 1,
           generated_at: nowSec,
-          free_routes: ["inferaft/deepseek-v4.1-flash"],
+          free_routes: ["tokenlab/deepseek-v4.1-flash"],
           go_off_quota: "bad",
           go_pro: null,
           go_eco: [],
@@ -1126,7 +1142,7 @@ describe("plugin behavior smoke tests", () => {
       )
       const overlay = dynMod.readDynamicRoutes(partialLive, nowSec * 1000)
       assert.equal(overlay.stale, false)
-      assert.deepEqual([...overlay.freeUnionRoutes], ["inferaft/deepseek-v4.1-flash"])
+      assert.deepEqual([...overlay.freeUnionRoutes], ["tokenlab/deepseek-v4.1-flash"])
     } finally {
       rmSync(tmpDir, { recursive: true, force: true })
     }
@@ -1143,7 +1159,7 @@ describe("plugin behavior smoke tests", () => {
         JSON.stringify({
           version: 1,
           generated_at: nowSec,
-          free_routes: ["inferaft/deepseek-v4.1-flash", "example/plain-free"],
+          free_routes: ["tokenlab/deepseek-v4.1-flash", "example/plain-free"],
           go_off_quota: [],
           go_eco: [],
           go_pro: [],
@@ -1323,13 +1339,17 @@ describe("subagent-model-guard Zen free cooldown", () => {
       `expected the cooled Zen model to be rerouted, got "${cooled.input.model}"`,
     )
 
+    const { beforeHook: siblingHook } = await setupGuard(t, {
+      opencodeCooldownsPath: cooldownPath,
+      routerStatePath: join(tmpDir, "router-state.json"),
+    })
     const sibling = {
       tool: "subagent",
       sessionID: "sess_zen_sibling",
       messageID: "m_zen_sibling",
       input: { agent: "worker", model: "opencode/big-pickle" },
     }
-    await assert.doesNotReject(() => beforeHook(sibling))
+    await assert.doesNotReject(() => siblingHook(sibling))
     assert.equal(
       sibling.input.model,
       "opencode/big-pickle",
@@ -1558,7 +1578,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
     return { beforeHook, retryHook, switches }
   }
 
-  test("retry hook switches iceman-contributor-free to Inferaft on attempt >= 2 and cools only that model", async (t) => {
+  test("retry hook switches iceman-contributor-free to fast Zen free on attempt >= 2 and cools only that model", async (t) => {
     const { beforeHook, retryHook, switches } = await setupGuard(t)
     const event = {
       sessionID: "sess_overload_retry",
@@ -1571,7 +1591,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
     await retryHook(event)
     assert.equal(switches.length, 1)
     assert.equal(switches[0].sessionID, "sess_overload_retry")
-    assert.equal(`${switches[0].model.providerID}/${switches[0].model.id}`, "inferaft/deepseek-v4.1-flash")
+    assert.equal(`${switches[0].model.providerID}/${switches[0].model.id}`, "opencode/muse-ember-1.1-free")
     assert.deepEqual(event.decision, { retry: true, delay: 250 })
 
     const beamSpawn = {
@@ -1599,7 +1619,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
       input: { agent: "explore", model: "opencode-go/iceman-contributor-free" },
     }
     await cooled.beforeHook(spawn)
-    assert.equal(spawn.input.model, "inferaft/deepseek-v4.1-flash")
+    assert.equal(spawn.input.model, "opencode/muse-ember-1.1-free")
 
     const flashGuard = await setupGuard(t)
     await flashGuard.retryHook({
@@ -1636,7 +1656,10 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
         },
       }),
     )
-    for (const agent of ["explore", "fast"]) {
+    for (const [agent, expected] of [
+      ["explore", "opencode/muse-ember-1.1-free"],
+      ["fast", "opencode/hy4-flash-free"],
+    ]) {
       const { beforeHook } = await setupGuard(t, { routerStatePath: routerPath })
       const event = {
         tool: "subagent",
@@ -1647,7 +1670,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
       await beforeHook(event)
       assert.equal(
         event.input.model,
-        "inferaft/deepseek-v4.1-flash",
+        expected,
         `${agent} iceman must reroute while cooling`,
       )
     }
@@ -1730,7 +1753,7 @@ describe("subagent-model-guard OpenCode Go overload fallback", () => {
 })
 
 // ---------------------------------------------------------------------------
-// All-provider retry fallback, shared cooldowns, Inferaft reroute
+// All-provider retry fallback and shared cooldowns
 // ---------------------------------------------------------------------------
 
 describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
@@ -1778,13 +1801,13 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
     return { beforeHook, retryHook, switches, dispose }
   }
 
-  test("inferaft hard limit / 429 switches on attempt 1 for main sessions and subagents and cools the provider", async (t) => {
+  test("tokenlab hard limit / 429 switches on attempt 1 for main sessions and subagents and cools the provider", async (t) => {
     const tmpDir = makeTempDir(t)
     const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
-    const inferaft429 = {
+    const tokenlab429 = {
       type: "provider.rate-limit",
       status: 429,
-      message: "Inferaft 5h token limit reached",
+      message: "Tokenlab 5h token limit reached",
     }
 
     for (const [label, sessionInfo] of [
@@ -1797,21 +1820,21 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
         sessionInfo,
       )
       const event = {
-        sessionID: `sess_inferaft_${label}`,
+        sessionID: `sess_tokenlab_${label}`,
         agent: sessionInfo.agent,
-        model: { providerID: "inferaft", id: "deepseek-v4.1-flash" },
-        error: inferaft429,
+        model: { providerID: "tokenlab", id: "DeepSeek-V4.1-Flash" },
+        error: tokenlab429,
         attempt: 1,
         decision: { retry: true, delay: 8000 },
       }
       await retryHook(event)
       assert.equal(switches.length, 1, `${label} session must switch on attempt 1`)
-      assert.notEqual(switches[0].model.providerID, "inferaft")
+      assert.notEqual(switches[0].model.providerID, "tokenlab")
       assert.deepEqual(event.decision, { retry: true, delay: 250 })
     }
 
     const persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
-    assert.ok(persisted.provider_cooldowns?.inferaft?.until > Math.floor(Date.now() / 1000))
+    assert.ok(persisted.provider_cooldowns?.tokenlab?.until > Math.floor(Date.now() / 1000))
   })
 
   test("apinex 402 switches on attempt 1 and cools provider apinex", async (t) => {
@@ -1894,17 +1917,18 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
     const routerPath = join(tmpDir, "router-state.json")
     writeFileSync(
       routerPath,
-      JSON.stringify({ provider_cooldowns: { inferaft: { until: nowSec + 1800, reason: "http_429_5h" } } }),
+      JSON.stringify({ provider_cooldowns: { tokenlab: { until: nowSec + 1800, reason: "http_429_5h" } } }),
     )
     const fromRouter = await setupGuard(t, { routerStatePath: routerPath, opencodeCooldownsPath: "" })
-    const inferaftSpawn = {
+    const tokenlabSpawn = {
       tool: "subagent",
       sessionID: "s_provider_cd_router",
       messageID: "m_provider_cd_router",
-      input: { agent: "worker", model: "inferaft/deepseek-v4.1-flash" },
+      input: { agent: "worker", model: "tokenlab/DeepSeek-V4.1-Flash" },
     }
-    await assert.doesNotReject(() => fromRouter.beforeHook(inferaftSpawn))
-    assert.notEqual(inferaftSpawn.input.model, "inferaft/deepseek-v4.1-flash")
+    await assert.doesNotReject(() => fromRouter.beforeHook(tokenlabSpawn))
+    assert.notEqual(tokenlabSpawn.input.model, "tokenlab/DeepSeek-V4.1-Flash")
+    assert.ok(!String(tokenlabSpawn.input.model).startsWith("tokenlab/"))
 
     const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
     writeFileSync(
@@ -1925,7 +1949,7 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
     assert.ok(!String(apinexSpawn.input.model).startsWith("apinex/"))
   })
 
-  test("execute.before reroutes instead of throwing when Inferaft token budget is saturated", async (t) => {
+  test("execute.before reroutes instead of throwing when tokenlab token budget is saturated", async (t) => {
     const tmpDir = makeTempDir(t)
     const quotaPath = join(tmpDir, "quota-state.json")
     const nowSec = Math.floor(Date.now() / 1000)
@@ -1936,7 +1960,7 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
         version: 1,
         updated_at: nowSec,
         token_windows: {
-          inferaft: {
+          tokenlab: {
             rolling_5h_limit: 2000000,
             daily_limit: 5000000,
             buckets: { [minBucket]: 1980000 },
@@ -1952,12 +1976,12 @@ describe("subagent-model-guard all-provider retry and shared cooldowns", () => {
     })
     const event = {
       tool: "subagent",
-      sessionID: "s_inferaft_hardblock",
-      messageID: "m_inferaft_hardblock",
-      input: { agent: "worker", model: "inferaft/deepseek-v4.1-flash" },
+      sessionID: "s_tokenlab_hardblock",
+      messageID: "m_tokenlab_hardblock",
+      input: { agent: "worker", model: "tokenlab/DeepSeek-V4.1-Flash" },
     }
     await assert.doesNotReject(() => beforeHook(event))
-    assert.notEqual(event.input.model, "inferaft/deepseek-v4.1-flash")
+    assert.notEqual(event.input.model, "tokenlab/DeepSeek-V4.1-Flash")
   })
 
   test("cooldown persistence round-trip via opencode-cooldowns.json", async (t) => {
@@ -2039,7 +2063,7 @@ describe("subagent-model-guard known reset cooldowns", () => {
     return { beforeHook, retryHook, switches }
   }
 
-  test("inferaft 5h hard limit cools until quota free-up, not a blind 1h", async (t) => {
+  test("tokenlab 5h hard limit cools until quota free-up, not a blind 1h", async (t) => {
     const tmpDir = makeTempDir(t)
     const quotaPath = join(tmpDir, "quota-state.json")
     const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
@@ -2052,7 +2076,7 @@ describe("subagent-model-guard known reset cooldowns", () => {
         version: 1,
         updated_at: nowSec,
         token_windows: {
-          inferaft: {
+          tokenlab: {
             rolling_5h_limit: 2000000,
             daily_limit: 5000000,
             buckets: {
@@ -2072,40 +2096,40 @@ describe("subagent-model-guard known reset cooldowns", () => {
       routerStatePath: join(tmpDir, "router-state.json"),
     })
     await retryHook({
-      sessionID: "sess_inferaft_reset",
+      sessionID: "sess_tokenlab_reset",
       agent: "worker",
-      model: { providerID: "inferaft", id: "deepseek-v4.1-flash" },
-      error: { status: 429, message: "Inferaft 5h token limit reached" },
+      model: { providerID: "tokenlab", id: "DeepSeek-V4.1-Flash" },
+      error: { status: 429, message: "Tokenlab 5h token limit reached" },
       attempt: 1,
       decision: { retry: true, delay: 8000 },
     })
     const persisted = JSON.parse(readFileSync(cooldownPath, "utf8"))
-    const until = persisted.provider_cooldowns?.inferaft?.until
+    const until = persisted.provider_cooldowns?.tokenlab?.until
     assert.ok(until >= freeUp - 5, `expected cooldown until ~${freeUp}, got ${until}`)
-    assert.ok(until <= freeUp + 120, `inferaft cooldown must follow the 5h free-up, not UTC midnight; got ${until}`)
-    assert.ok(until > nowSec + 4 * 3600, "inferaft cooldown must outlast a blind 1h retry")
+    assert.ok(until <= freeUp + 120, `tokenlab cooldown must follow the 5h free-up, not UTC midnight; got ${until}`)
+    assert.ok(until > nowSec + 4 * 3600, "tokenlab cooldown must outlast a blind 1h retry")
   })
 
-  test("inferaft free_daily_busy capacity 429 is transient and self-heals stale block", async (t) => {
+  test("free_daily_busy capacity 429 is transient and self-heals stale block", async (t) => {
     const tmpDir = makeTempDir(t)
     const quotaPath = join(tmpDir, "quota-state.json")
     const cooldownPath = join(tmpDir, "opencode-cooldowns.json")
     const nowMs = Date.now(), nowSec = nowMs / 1000
     const busyMsg =
-      '{"error":{"message":"Free requests are at capacity right now. Retry in a few seconds, or activate a plan at inferaft.com/pricing for priority.","type":"rate_limit_error","code":"free_daily_busy"}}'
+      '{"error":{"message":"Free requests are at capacity right now. Retry in a few seconds, or activate a plan for priority.","type":"rate_limit_error","code":"free_daily_busy"}}'
     writeFileSync(quotaPath, JSON.stringify({
       version: 1,
-      token_windows: { inferaft: { rolling_5h_limit: 2e6, daily_limit: 5e6, daily_reset_at: nowSec + 26000, blocked_until: nowSec + 26000, blocked_reason: `Rate limit atteint (HTTP 429) sur deepseek-v4.1-flash: ${busyMsg}`.slice(0, 120), buckets: {} } },
+      token_windows: { tokenlab: { rolling_5h_limit: 2e6, daily_limit: 5e6, daily_reset_at: nowSec + 26000, blocked_until: nowSec + 26000, blocked_reason: `Rate limit atteint (HTTP 429) sur DeepSeek-V4.1-Flash: ${busyMsg}`.slice(0, 120), buckets: {} } },
     }))
     const pacing = readQuotaPacing(quotaPath, nowMs)
-    assert.equal(pacing.tokenWindows.inferaft?.hardBlock, false)
-    assert.equal(knownResetMsForProvider(pacing, "inferaft", nowMs, `http_429 ${busyMsg}`), 0)
+    assert.equal(pacing.tokenWindows.tokenlab?.hardBlock, false)
+    assert.equal(knownResetMsForProvider(pacing, "tokenlab", nowMs, `http_429 ${busyMsg}`), 0)
     const { retryHook } = await setupGuard(t, { quotaStatePath: quotaPath, opencodeCooldownsPath: cooldownPath, routerStatePath: join(tmpDir, "router-state.json") })
-    await retryHook({ sessionID: "sess_inferaft_busy", agent: "worker", model: { providerID: "inferaft", id: "deepseek-v4.1-flash" }, error: { status: 429, message: busyMsg }, attempt: 1, decision: { retry: true, delay: 8000 } })
+    await retryHook({ sessionID: "sess_tokenlab_busy", agent: "worker", model: { providerID: "tokenlab", id: "DeepSeek-V4.1-Flash" }, error: { status: 429, message: busyMsg }, attempt: 1, decision: { retry: true, delay: 8000 } })
     let persisted = {}
     try { persisted = JSON.parse(readFileSync(cooldownPath, "utf8")) } catch {}
-    assert.equal(persisted.provider_cooldowns?.inferaft, undefined)
-    const modelUntil = persisted.model_cooldowns?.["inferaft/deepseek-v4.1-flash"]?.until || 0
+    assert.equal(persisted.provider_cooldowns?.tokenlab, undefined)
+    const modelUntil = persisted.model_cooldowns?.["tokenlab/deepseek-v4.1-flash"]?.until || 0
     assert.ok(modelUntil - nowSec <= 65, `expected short transient cooldown, got ${modelUntil - nowSec}s`)
   })
 
@@ -2241,7 +2265,7 @@ describe("subagent-model-guard known reset cooldowns", () => {
       quotaPath,
       JSON.stringify({
         token_windows: {
-          inferaft: {
+          tokenlab: {
             rolling_5h_limit: 2000000,
             daily_limit: 5000000,
             buckets: { [String(Math.floor(nowSec / 60))]: 1980000 },
@@ -2265,10 +2289,10 @@ describe("subagent-model-guard known reset cooldowns", () => {
       tool: "subagent",
       sessionID: "parent_follow",
       messageID: "m_follow_up",
-      input: { agent: "worker", sessionID: "child_follow_1", model: "inferaft/deepseek-v4.1-flash" },
+      input: { agent: "worker", sessionID: "child_follow_1", model: "tokenlab/DeepSeek-V4.1-Flash" },
     }
     await assert.doesNotReject(() => beforeHook(follow))
-    assert.notEqual(follow.input.model, "inferaft/deepseek-v4.1-flash")
+    assert.notEqual(follow.input.model, "tokenlab/DeepSeek-V4.1-Flash")
     assert.ok(switches.length >= 1, "follow-up must switch the child model instead of throwing")
   })
 
@@ -2348,23 +2372,22 @@ describe("subagent-model-guard adaptive routing", () => {
     "opencode-go/beam-contributor",
     "opencode-go/hy4-flash",
     "opencode/hy4-flash-free",
-    "inferaft/deepseek-v4.1-flash",
     "tokenlab/DeepSeek-V4.1-Flash",
     "opencode-go/deepseek-v4.1-flash",
     "opencode-go/qwen3.8-flash",
   ]
 
-  test("normal pace prefers Inferaft, fast Zen, then cheap Go Eco", () => {
+  test("normal pace prefers fast Zen, then cheap Go Eco", () => {
     const ranked = rankAdaptiveRoutes(pool, { agent: "worker", mode: "normal" })
-    assert.equal(ranked[0], "inferaft/deepseek-v4.1-flash")
+    assert.equal(ranked[0], "opencode/hy4-flash-free")
     assert.ok(ranked.indexOf("opencode/hy4-flash-free") < ranked.indexOf("opencode-go/hy4-flash"))
     assert.ok(ranked.indexOf("opencode-go/hy4-flash") < ranked.indexOf("opencode-go/beam-contributor"))
     assert.ok(ranked.indexOf("opencode-go/hy4-flash") < ranked.indexOf("opencode-go/qwen3.8-flash"))
   })
 
-  test("conserve and pace-limited prefer Inferaft, Zen, then off-quota Go", () => {
+  test("conserve and pace-limited prefer Zen, then off-quota Go", () => {
     const ranked = rankAdaptiveRoutes(pool, { agent: "worker", mode: "conserve", paceLimited: true })
-    assert.equal(ranked[0], "inferaft/deepseek-v4.1-flash")
+    assert.equal(ranked[0], "opencode/hy4-flash-free")
     assert.ok(ranked.indexOf("opencode/hy4-flash-free") < ranked.indexOf("opencode-go/beam-contributor"))
     assert.ok(ranked.indexOf("opencode-go/beam-contributor") < ranked.indexOf("tokenlab/DeepSeek-V4.1-Flash"))
     assert.ok(ranked.indexOf("tokenlab/DeepSeek-V4.1-Flash") < ranked.indexOf("opencode-go/hy4-flash"))
@@ -2600,8 +2623,7 @@ describe("subagent-model-guard silent reroute and worker diversity", () => {
     await assert.doesNotReject(() => beforeHook(clone))
     assert.notEqual(clone.input.model, "opencode-go/deepseek-v4.1-flash")
     assert.ok(
-      clone.input.model === "inferaft/deepseek-v4.1-flash" ||
-        clone.input.model === "opencode-go/hy4-flash" ||
+      clone.input.model === "opencode-go/hy4-flash" ||
         clone.input.model === "opencode/hy4-flash-free" ||
         clone.input.model === "opencode/muse-ember-1.1-free" ||
         clone.input.model === "opencode-go/muse-ember-1.1" ||
@@ -2907,16 +2929,16 @@ describe("subagent-model-guard extra behavioral", () => {
     const v1 = {
       version: 1,
       generated_at: nowSec,
-      free_routes: ["inferaft/deepseek-v4.1-flash"],
+      free_routes: ["tokenlab/deepseek-v4.1-flash"],
       go_off_quota: [],
       go_eco: [],
       go_pro: [],
-      suggestion_pools: { worker: ["inferaft/deepseek-v4.1-flash"] },
+      suggestion_pools: { worker: ["tokenlab/deepseek-v4.1-flash"] },
     }
     writeFileSync(p, JSON.stringify(v1))
     utimesSync(p, mtime, mtime)
     const first = readDynamicRoutes(p, nowSec * 1000)
-    assert.deepEqual(first.suggestionPools.worker, ["inferaft/deepseek-v4.1-flash"])
+    assert.deepEqual(first.suggestionPools.worker, ["tokenlab/deepseek-v4.1-flash"])
 
     const v2 = {
       version: 1,
@@ -2944,13 +2966,13 @@ describe("subagent-model-guard extra behavioral", () => {
       JSON.stringify({
         version: 1,
         generated_at: nowSec,
-        free_routes: ["inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor"],
+        free_routes: ["tokenlab/deepseek-v4.1-flash", "opencode-go/beam-contributor"],
         go_off_quota: [],
         go_eco: [],
         go_pro: [],
         suggestion_pools: {
-          __proto__: ["inferaft/deepseek-v4.1-flash"],
-          "Bad Key!": ["inferaft/deepseek-v4.1-flash"],
+          __proto__: ["tokenlab/deepseek-v4.1-flash"],
+          "Bad Key!": ["tokenlab/deepseek-v4.1-flash"],
           worker: ["opencode-go/beam-contributor"],
         },
       }),

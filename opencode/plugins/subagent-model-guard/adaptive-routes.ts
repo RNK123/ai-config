@@ -1,5 +1,5 @@
 // Adaptive speed + quota-cost ranking for subagent-model-guard.
-// High-volume agents prefer Inferaft / fast Zen / cheap Go Eco while Go pace is
+// High-volume agents prefer fast Zen / cheap Go Eco while Go pace is
 // healthy, and fall back to off-quota Go when conserve/pace-limited. Slow models
 // (median TTFT > 8s or turn > 15s over >= 5 recent turns) are temporarily
 // demoted, then re-probed after a 30–60 minute cooldown.
@@ -85,7 +85,6 @@ export interface AdaptiveRankContext {
   paceLimited?: boolean
   goActive?: boolean
   zenBlocked?: boolean
-  inferaftBlocked?: boolean
   nowMs?: number
   peakMultiplier?: (routeKey: string) => number
   slowDemoted?: (routeKey: string) => boolean
@@ -94,7 +93,6 @@ export interface AdaptiveRankContext {
   fastZenFree?: readonly string[]
   healthyGoEcoFallbacks?: readonly string[]
   offQuotaRoutes?: readonly string[]
-  inferaftRoutes?: ReadonlySet<string>
 }
 
 function median(values: number[]): number {
@@ -346,10 +344,6 @@ function isZenFree(route: string): boolean {
   return key.startsWith("opencode/") && (key.endsWith("-free") || key.endsWith("/big-pickle"))
 }
 
-function isInferaft(route: string): boolean {
-  return routeKey(route) === "inferaft/deepseek-v4.1-flash"
-}
-
 function isTokenlabFlash(route: string): boolean {
   return routeKey(route) === "tokenlab/deepseek-v4.1-flash"
 }
@@ -387,9 +381,6 @@ export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}):
       ? ctx.healthyGoEcoFallbacks
       : HEALTHY_GO_ECO_FALLBACKS
   const offQuotaList = ctx.offQuotaRoutes && ctx.offQuotaRoutes.length > 0 ? ctx.offQuotaRoutes : OFF_QUOTA_ROUTES
-  const inferaftMatch = ctx.inferaftRoutes
-    ? key.startsWith("inferaft/") && ctx.inferaftRoutes.has(key.slice("inferaft/".length))
-    : isInferaft(key)
   const offQuotaMatch = offQuotaList.includes(key)
   const localFreeMatch = key.startsWith("ollama/") || key.startsWith("lmstudio/")
   const meteredGoMatch = key.startsWith("opencode-go/") && !offQuotaMatch
@@ -398,30 +389,27 @@ export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}):
   if (specialist) {
     score = 20
   } else if (conserveMode(ctx)) {
-    if (inferaftMatch && !ctx.inferaftBlocked) score = 0
-    else if (isZenFree(key) && !ctx.zenBlocked) score = 1
-    else if (offQuotaMatch || localFreeMatch) score = 2
-    else if (isTokenlabFlash(key)) score = 3
-    else if (key === LAST_RESORT_GO) score = 4
-    else if (meteredGoMatch) score = 8
-    else score = 10
+    if (isZenFree(key) && !ctx.zenBlocked) score = 0
+    else if (offQuotaMatch || localFreeMatch) score = 1
+    else if (isTokenlabFlash(key)) score = 2
+    else if (key === LAST_RESORT_GO) score = 3
+    else if (meteredGoMatch) score = 7
+    else score = 9
   } else {
-    if (inferaftMatch && !ctx.inferaftBlocked) score = 0
-    else if (fastZen.includes(key) && !ctx.zenBlocked) score = 1
-    else if ((isZenFree(key) && !ctx.zenBlocked) || localFreeMatch) score = 2
-    else if (key === preferredGo[0]) score = 3
-    else if (key === preferredGo[1]) score = peak > 1 ? 7 : 4
-    else if (preferredGo.slice(2).includes(key)) score = 5
-    else if (healthyFallback.includes(key)) score = 6
-    else if (offQuotaMatch) score = 7
-    else if (isTokenlabFlash(key)) score = 8
-    else if (meteredGoMatch) score = 9
-    else score = 10
+    if (fastZen.includes(key) && !ctx.zenBlocked) score = 0
+    else if ((isZenFree(key) && !ctx.zenBlocked) || localFreeMatch) score = 1
+    else if (key === preferredGo[0]) score = 2
+    else if (key === preferredGo[1]) score = peak > 1 ? 6 : 3
+    else if (preferredGo.slice(2).includes(key)) score = 4
+    else if (healthyFallback.includes(key)) score = 5
+    else if (offQuotaMatch) score = 6
+    else if (isTokenlabFlash(key)) score = 7
+    else if (meteredGoMatch) score = 8
+    else score = 9
   }
 
   if (isWeak(key)) score += 20
   if (slow) score += 30
-  if (ctx.inferaftBlocked && inferaftMatch) score += 25
   if (ctx.zenBlocked && isZenFree(key)) score += 25
   const primaryKey = ctx.primaryModelKey ? routeKey(ctx.primaryModelKey) : ""
   if (primaryKey && key === primaryKey && DIVERSITY_AGENTS.has(String(ctx.agent || "").toLowerCase())) {

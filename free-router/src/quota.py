@@ -1128,7 +1128,7 @@ def _decode_json_payload(data_raw: Any) -> dict[str, Any] | None:
 
 
 def opencode_message_token_total(payload: dict[str, Any] | None) -> int:
-    """Count Inferaft-style tokens: input + cache read + output + reasoning."""
+    """Count token-window style tokens: input + cache read + output + reasoning."""
     if not isinstance(payload, dict):
         return 0
     tokens = payload.get("tokens") if isinstance(payload.get("tokens"), dict) else {}
@@ -2922,7 +2922,7 @@ def get_provider_pacing(
             return {**default, "reason": reason}
         return default
 
-    # Client-side token-window providers (e.g. Inferaft: 2M tok / 5h, 5M tok / UTC day)
+    # Client-side token-window providers (rolling 5h + UTC-day token caps)
     tw_entry = (snapshot.get("token_windows") or {}).get(prov)
     if prov in common.DEFAULT_PROVIDER_TOKEN_WINDOWS or isinstance(tw_entry, dict):
         twp = compute_token_window_pacing(prov, tw_entry if isinstance(tw_entry, dict) else None, ts, cfg=cfg)
@@ -3217,7 +3217,7 @@ def check_maintenance_headroom(
                     except (TypeError, ValueError):
                         pass
 
-    # 4. Token-window providers (infron, inferaft, ...): maintenance must NOT
+    # 4. Token-window providers: maintenance must NOT
     #    enter the last ``reserve_frac`` (30%) of the 5h or daily token window.
     if p in common.DEFAULT_PROVIDER_TOKEN_WINDOWS:
         ok_tw, reason_tw = can_fit_token_window(

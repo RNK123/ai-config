@@ -181,12 +181,12 @@ test("O4: rollbackUnboundActive does not roll back route B when route A fails", 
   const dispose = await subagentModelGuard.setup(ctx)
   t.after(() => dispose?.())
 
-  // Spawn route B (inferaft) with NO callID so it is an unbound active entry.
+  // Spawn route B (tokenlab) with NO callID so it is an unbound active entry.
   const spawnB = {
     tool: "task",
     sessionID: "sess_o4_parent",
     messageID: "msg_o4_1",
-    input: { subagent_type: "worker", model: "inferaft/deepseek-v4.1-flash" },
+    input: { subagent_type: "worker", model: "tokenlab/DeepSeek-V4.1-Flash" },
   }
   await toolHooks["execute.before"](spawnB)
 
@@ -203,12 +203,12 @@ test("O4: rollbackUnboundActive does not roll back route B when route A fails", 
     tool: "task",
     sessionID: "sess_o4_parent",
     messageID: "msg_o4_2",
-    input: { subagent_type: "worker", model: "inferaft/deepseek-v4.1-flash" },
+    input: { subagent_type: "worker", model: "tokenlab/DeepSeek-V4.1-Flash" },
   }
   await toolHooks["execute.before"](spawnB2)
   assert.notEqual(
     spawnB2.input.model,
-    "inferaft/deepseek-v4.1-flash",
+    "tokenlab/DeepSeek-V4.1-Flash",
     "route B must remain active so concurrent same-route spawn is rerouted",
   )
 })
@@ -256,7 +256,7 @@ test("O6: isPrimarySession times out and fail-closes when session.get hangs", as
       tool: "task",
       sessionID: "sess_o6_hung",
       messageID: "msg_o6",
-      input: { subagent_type: "worker", model: "inferaft/deepseek-v4.1-flash" },
+      input: { subagent_type: "worker", model: "tokenlab/DeepSeek-V4.1-Flash" },
     })
   } catch {
     threw = true
@@ -276,7 +276,7 @@ test("O7: repeated bucketFor/execute.before calls across distinct sessions stay 
       tool: "task",
       sessionID: `sess_o7_${i}`,
       messageID: `msg_o7_${i}`,
-      input: { subagent_type: "worker", model: "inferaft/deepseek-v4.1-flash" },
+      input: { subagent_type: "worker", model: "tokenlab/DeepSeek-V4.1-Flash" },
     })
   }
   assert.ok(true)

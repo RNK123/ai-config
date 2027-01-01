@@ -124,12 +124,46 @@ class TestInfronCreditExclusion(unittest.TestCase):
             root = Path(tmp)
             oc = root / "opencode.json"
             env = root / "free-router.env"
-            oc.write_text(json.dumps({"provider": {"infron": {"models": {"paid": {}, "free": {}}}, "inferaft": {"models": {"deepseek-v4.1-flash": {}}}}}))
-            env.write_text("DEEPSEEK_ASK_PRIMARY=infron/paid,infron/free,inferaft/deepseek-v4.1-flash\nDEEPSEEK_FALLBACKS=infron/paid,openrouter/mistralai/mistral-5-flash\n")
-            with mock.patch.object(optimize, "OPENCODE_JSON", oc), mock.patch.object(optimize, "ENV_FILE", env), mock.patch.object(optimize, "CORDIS_YML", root / "cordis.yml"), mock.patch.object(optimize, "HISTORY_PATH", root / "h.json"):
-                with mock.patch("opencode_catalog.refresh_opencode_catalog", return_value={"go_models": {}}), mock.patch("qualify.list_opencode_go_models", return_value=[]), mock.patch("benchmarks.refresh_public_benchmarks", return_value={}), mock.patch("benchmarks.lookup_public_scores", return_value={}), mock.patch.object(optimize, "_heal_opencode_agents", return_value=[]), mock.patch.object(optimize, "_validate_opencode_cli", return_value=(True, "ok")):
-                    with mock.patch.object(router, "get_runtime_health", return_value={}), mock.patch.object(__import__("symbiosis"), "apply_runtime_reliability", return_value={}), mock.patch.object(__import__("symbiosis"), "heal_refusal_fallback", return_value=[]), mock.patch.object(__import__("symbiosis"), "heal_cordis_defaults", return_value=[]), mock.patch.object(__import__("symbiosis"), "generate_dynamic_routes", return_value=[]), mock.patch.object(__import__("symbiosis"), "regenerate_budget_models_skill", return_value=[]):
-                        optimize.optimize_configs(dry_run=False, zen_models=[], refresh_public=False)
+            oc.write_text(json.dumps({"provider": {"infron": {"models": {"paid": {}, "free": {}}}, "requesty": {"models": {"nvidia/nemotron-3.5-lightning-30b-a3b": {}}}}}))
+            env.write_text("DEEPSEEK_ASK_PRIMARY=infron/paid,infron/free,requesty/nvidia/nemotron-3.5-lightning-30b-a3b\nDEEPSEEK_FALLBACKS=infron/paid,openrouter/mistralai/mistral-5-flash\n")
+            # Hermetic bench profile: optimize_configs bails out with no
+            # profiles, and live history must not leak into the test.
+            fake_profiles = {
+                "requesty/nvidia/nemotron-3.5-lightning-30b-a3b": {
+                    "overall": 0.95, "coding": 0.95, "reasoning": 0.95,
+                    "analyze": 0.95, "agent": 0.95, "clean_rate": 1.0,
+                    "avg_latency_s": 4.0, "consecutive_failures": 0,
+                    "latest_ok": True, "runtime_degraded": False, "samples": 3,
+                }
+            }
+            symbiosis = __import__("symbiosis")
+            patchers = [
+                mock.patch.object(optimize, "OPENCODE_JSON", oc),
+                mock.patch.object(optimize, "ENV_FILE", env),
+                mock.patch.object(optimize, "CORDIS_YML", root / "cordis.yml"),
+                mock.patch.object(optimize, "HISTORY_PATH", root / "h.json"),
+                mock.patch.object(optimize, "ROUTES_TS", root / "routes.ts"),
+                mock.patch.object(optimize, "load_history", return_value={"runs": []}),
+                mock.patch.object(optimize, "compute_rolling_profiles", return_value=fake_profiles),
+                mock.patch("opencode_catalog.refresh_opencode_catalog", return_value={"go_models": {}}),
+                mock.patch("qualify.list_opencode_go_models", return_value=[]),
+                mock.patch("benchmarks.refresh_public_benchmarks", return_value={}),
+                mock.patch("benchmarks.lookup_public_scores", return_value={}),
+                mock.patch.object(optimize, "_heal_opencode_agents", return_value=[]),
+                mock.patch.object(optimize, "_validate_opencode_cli", return_value=(True, "ok")),
+                mock.patch("client_model_sync.sync_clients", return_value=[]),
+                mock.patch.object(router, "get_runtime_health", return_value={}),
+                mock.patch.object(symbiosis, "apply_runtime_reliability", return_value={}),
+                mock.patch.object(symbiosis, "parse_demoted_models", return_value=set()),
+                mock.patch.object(symbiosis, "heal_refusal_fallback", return_value=[]),
+                mock.patch.object(symbiosis, "heal_cordis_defaults", return_value=[]),
+                mock.patch.object(symbiosis, "generate_dynamic_routes", return_value=[]),
+                mock.patch.object(symbiosis, "regenerate_budget_models_skill", return_value=[]),
+            ]
+            for patcher in patchers:
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            optimize.optimize_configs(dry_run=False, zen_models=[], refresh_public=False)
             text = env.read_text()
             self.assertNotIn("infron/paid", text)
             self.assertNotIn("infron/free", text)
@@ -169,7 +203,7 @@ class TestOpenRouterPaidLastResort(unittest.TestCase):
         go_models = {"deepseek-v4.1-flash": {"tier": "eco", "apis": ["chat-completions"]}}
         for i in range(max(getattr(go_sync, "MIN_LIVE_GO", 5), 6)):
             go_models[f"extra-eco-{i}"] = {"tier": "eco", "apis": ["chat-completions"]}
-        res = go_sync.apply_go_chain_policy("DEEPSEEK_ASK_MODELS", ["inferaft/a", "openrouter/mistralai/mistral-5-flash"], go_models)
+        res = go_sync.apply_go_chain_policy("DEEPSEEK_ASK_MODELS", ["groq/openai/gpt-oss-120b", "openrouter/mistralai/mistral-5-flash"], go_models)
         self.assertIn("opencode-go/deepseek-v4.1-flash", res)
         self.assertIn("openrouter/mistralai/mistral-5-flash", res)
         self.assertLess(res.index("opencode-go/deepseek-v4.1-flash"), res.index("openrouter/mistralai/mistral-5-flash"))
@@ -180,13 +214,13 @@ class TestOpenRouterPaidLastResort(unittest.TestCase):
             state_path = Path(td) / "rs.json"
             lock_path = Path(td) / ".l"
             plan, claimed = router.plan_and_claim_first(
-                ["inferaft/a"], ["openrouter/mistralai/mistral-5-flash", "groq/b"], {},
+                ["infron/deepseek/deepseek-v4.1-flash:free"], ["openrouter/mistralai/mistral-5-flash", "groq/b"], {},
                 state_path=state_path, lock_path=lock_path, now=now, quota_snapshot={},
             )
             labels = [p[0] for p in plan]
             self.assertIn("openrouter/mistralai/mistral-5-flash", labels)
             self.assertEqual(labels[-1], "openrouter/mistralai/mistral-5-flash")
-            self.assertEqual(claimed, "inferaft/a")
+            self.assertEqual(claimed, "infron/deepseek/deepseek-v4.1-flash:free")
 
     def test_call_opencode_allow_paid_false(self):
         cfg = {

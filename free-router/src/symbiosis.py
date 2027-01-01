@@ -1504,7 +1504,7 @@ def regenerate_budget_models_skill(catalog, env_cfg=None, *, skill_path=BUDGET_M
     lines.append("name: budget-models")
     lines.append("description: >-")
     lines.append("  Model catalog, per-model allowances, peak windows, and RPD/token caps for OpenCode Go,")
-    lines.append("  Inferaft, Infron AI, and OpenRouter.")
+    lines.append("  Infron AI and OpenRouter.")
     lines.append("---")
     lines.append("")
     lines.append("# OpenCode Go")
@@ -1534,12 +1534,6 @@ def regenerate_budget_models_skill(catalog, env_cfg=None, *, skill_path=BUDGET_M
     lines.append(f"DEEPSEEK_OPENCODE_GO_PRIMARY_RPD={env_cfg.get('DEEPSEEK_OPENCODE_GO_PRIMARY_RPD','')}")
     lines.append(f"DEEPSEEK_INFRON_PRIMARY_RPD={env_cfg.get('DEEPSEEK_INFRON_PRIMARY_RPD','')}")
     lines.append(f"DEEPSEEK_OPENROUTER_PAID_RPD={env_cfg.get('DEEPSEEK_OPENROUTER_PAID_RPD','')}")
-    lines.append(f"DEEPSEEK_INFERAFT_5H_TOKENS={env_cfg.get('DEEPSEEK_INFERAFT_5H_TOKENS', '2000000')}")
-    lines.append(f"DEEPSEEK_INFERAFT_DAILY_TOKENS={env_cfg.get('DEEPSEEK_INFERAFT_DAILY_TOKENS', '5000000')}")
-    lines.append("")
-    lines.append("## Inferaft")
-    lines.append("Free `deepseek-v4.1-flash` only (1M ctx, vision, tools): 5M tokens/day (UTC), 2M tokens per 5h rolling window.")
-    lines.append("")
     lines.append("## Infron AI")
     lines.append("Free :free models only ($0 guaranteed, 1000 RPD shared); paid/credit Infron models are strictly excluded across all routing and fallback chains.")
     lines.append("")
@@ -1571,8 +1565,6 @@ def _pool_cost_rank(
     go_off_quota_set = set(go_off_quota or [])
     go_pro_set = set(go_pro or [])
     low = str(lbl or "").strip().lower()
-    if low.startswith("inferaft/"):
-        return 0
     if low.startswith("opencode/") and low.endswith("-free"):
         return 1
     if lbl in go_eco_set:

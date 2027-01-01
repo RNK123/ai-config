@@ -137,26 +137,26 @@ class TestServerOutputSanitizer(unittest.TestCase):
 
 class TestOptimizeRegressions(unittest.TestCase):
     def test_build_model_metadata_modalities_image_insert(self):
-        data = {"provider": {"inferaft": {"models": {"deepseek-v4.1-flash": {"modalities": {"input": ["text", "image"]}}}}}}
+        data = {"provider": {"infron": {"models": {"deepseek/deepseek-v4.1-flash:free": {"modalities": {"input": ["text", "image"]}}}}}}
         meta = optimize._build_model_metadata(data, [], [])
-        self.assertTrue(meta["inferaft/deepseek-v4.1-flash"]["vision"])
+        self.assertTrue(meta["infron/deepseek/deepseek-v4.1-flash:free"]["vision"])
 
     def test_build_model_metadata_modalities_image_update(self):
-        data = {"provider": {"inferaft": {"models": {"deepseek-v4.1-flash": {"modalities": {"input": ["text", "image"]}}}}}}
+        data = {"provider": {"infron": {"models": {"deepseek/deepseek-v4.1-flash:free": {"modalities": {"input": ["text", "image"]}}}}}}
         # seed existing entry via cordis with vision false
-        cordis = [{"id": "llm-pi-ai", "config": {"providers": {"inferaft": {"models": [{"id": "deepseek-v4.1-flash", "contextWindow": 1000, "input": ["text"]}]}}}}]
+        cordis = [{"id": "llm-pi-ai", "config": {"providers": {"infron": {"models": [{"id": "deepseek/deepseek-v4.1-flash:free", "contextWindow": 1000, "input": ["text"]}]}}}}]
         meta = optimize._build_model_metadata(data, cordis, [])
-        self.assertTrue(meta["inferaft/deepseek-v4.1-flash"]["vision"])
+        self.assertTrue(meta["infron/deepseek/deepseek-v4.1-flash:free"]["vision"])
 
     def test_heal_vision_excludes_zen_even_all_nonzen_degraded(self):
         opencode_data = {"model": "opencode-go/x", "agents": {"vision": {"model": "opencode/muse-ember-1.1-free"}}, "provider": {}}
         meta = {
-            "inferaft/deepseek-v4.1-flash": {"provider": "inferaft", "id": "deepseek-v4.1-flash", "ctx": 1000000, "vision": True, "uncensored": False, "paid": False},
+            "infron/deepseek/deepseek-v4.1-flash:free": {"provider": "infron", "id": "deepseek/deepseek-v4.1-flash:free", "ctx": 1000000, "vision": True, "uncensored": False, "paid": False},
             "opencode/muse-ember-1.1-free": {"provider": "opencode", "id": "muse-ember-1.1-free", "ctx": 1000000, "vision": True, "uncensored": False, "paid": False},
             "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {"provider": "requesty", "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", "ctx": 1000000, "vision": True, "uncensored": False, "paid": False},
         }
         profiles = {
-            "inferaft/deepseek-v4.1-flash": {"overall": 0.2, "coding": 0.2, "agent": 0.2, "analyze": 0.2, "avg_latency_s": 5.0, "consecutive_failures": 2, "latest_ok": False, "status": "unhealthy", "runtime_degraded": True},
+            "infron/deepseek/deepseek-v4.1-flash:free": {"overall": 0.2, "coding": 0.2, "agent": 0.2, "analyze": 0.2, "avg_latency_s": 5.0, "consecutive_failures": 2, "latest_ok": False, "status": "unhealthy", "runtime_degraded": True},
             "opencode/muse-ember-1.1-free": {"overall": 0.95, "coding": 0.95, "agent": 0.9, "analyze": 0.9, "avg_latency_s": 4.0, "consecutive_failures": 0, "latest_ok": True, "status": "healthy"},
             "requesty/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": {"overall": 0.85, "coding": 0.85, "agent": 0.8, "analyze": 0.8, "avg_latency_s": 6.0, "consecutive_failures": 0, "latest_ok": True, "status": "healthy", "runtime_degraded": True},
         }

@@ -63,7 +63,7 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
         labels = [
             "tokenlab/DeepSeek-V4.1-Flash",
             "groq/openai/gpt-oss-120b",
-            "inferaft/deepseek-v4.1-flash",
+            "infron/deepseek/deepseek-v4.1-flash:free",
             "openrouter/z-ai/glm-5.3:free",
             "vercel/openai/gpt-5.4-nano",
             "gemini/gemini-3.1-flash-lite-preview",
@@ -72,7 +72,7 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
         profiles = {
             "tokenlab/DeepSeek-V4.1-Flash": self._prof(coding=0.95, overall=0.95, pub_coding=0.78, pub_matched=True),
             "groq/openai/gpt-oss-120b": self._prof(coding=0.96, overall=0.95, pub_coding=0.71, pub_matched=True),
-            "inferaft/deepseek-v4.1-flash": self._prof(coding=0.94, overall=0.94, pub_coding=0.76, pub_matched=True),
+            "infron/deepseek/deepseek-v4.1-flash:free": self._prof(coding=0.94, overall=0.94, pub_coding=0.76, pub_matched=True),
             "openrouter/z-ai/glm-5.3:free": self._prof(coding=0.92, overall=0.92, pub_coding=0.69, pub_matched=True),
             "vercel/openai/gpt-5.4-nano": self._prof(coding=1.0, overall=1.0, pub_coding=0.50, pub_matched=False),
             "gemini/gemini-3.1-flash-lite-preview": self._prof(coding=1.0, overall=1.0, pub_coding=0.50, pub_matched=False),
@@ -89,7 +89,7 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
         )
         self.assertIn("tokenlab/DeepSeek-V4.1-Flash", primaries)
         self.assertIn("groq/openai/gpt-oss-120b", primaries)
-        self.assertIn("inferaft/deepseek-v4.1-flash", primaries)
+        self.assertIn("infron/deepseek/deepseek-v4.1-flash:free", primaries)
         self.assertIn("openrouter/z-ai/glm-5.3:free", primaries)
         self.assertNotIn("groq/qwen/qwen3.8-27b", primaries)
         # Unmatched nano/flash-lite models must not lock out or outrank matched strong coders.
@@ -213,8 +213,8 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
             "DEEPSEEK_BACKEND": "openai",
             "DEEPSEEK_ASK_PRIMARY": "gemini/gemini-3.1-flash-lite-preview",
             "DEEPSEEK_ASK_MODELS": "gemini/gemini-3.1-flash-lite-preview",
-            "DEEPSEEK_DRAFT_PRIMARY": "opencode-go/beam-contributor,inferaft/deepseek-v4.1-flash",
-            "DEEPSEEK_DRAFT_MODELS": "opencode-go/beam-contributor,inferaft/deepseek-v4.1-flash",
+            "DEEPSEEK_DRAFT_PRIMARY": "opencode-go/beam-contributor,infron/deepseek/deepseek-v4.1-flash:free",
+            "DEEPSEEK_DRAFT_MODELS": "opencode-go/beam-contributor,infron/deepseek/deepseek-v4.1-flash:free",
         }
         with (
             mock.patch.object(server, "load_config", return_value=cfg),
@@ -349,7 +349,7 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
                         "defaultModel": {"provider": "openrouter", "model": "recursive/flint-v1.1:free"},
                         "allowedModels": [
                             {"provider": "openrouter", "model": "recursive/flint-v1.1:free"},
-                            {"provider": "inferaft", "model": "deepseek-v4.1-flash"},
+                            {"provider": "infron", "model": "deepseek/deepseek-v4.1-flash:free"},
                         ],
                     },
                 },
@@ -357,16 +357,16 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
             cordis_p.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
             meta = {
                 "openrouter/recursive/flint-v1.1:free": {"provider": "openrouter", "paid": False, "uncensored": False},
-                "inferaft/deepseek-v4.1-flash": {"provider": "inferaft", "paid": False, "uncensored": False},
+                "infron/deepseek/deepseek-v4.1-flash:free": {"provider": "infron", "paid": False, "uncensored": False},
             }
             profiles = {
                 "openrouter/recursive/flint-v1.1:free": {"overall": 0.50, "consecutive_failures": 2},
-                "inferaft/deepseek-v4.1-flash": {"overall": 0.98, "consecutive_failures": 0},
+                "infron/deepseek/deepseek-v4.1-flash:free": {"overall": 0.98, "consecutive_failures": 0},
             }
             changes = symbiosis.heal_cordis_defaults(cordis_p, meta, profiles, dry_run=False)
             self.assertEqual(len(changes), 2)
             healed = yaml.safe_load(cordis_p.read_text(encoding="utf-8"))
-            self.assertEqual(healed[0]["config"], {"provider": "inferaft", "model": "deepseek-v4.1-flash"})
+            self.assertEqual(healed[0]["config"], {"provider": "infron", "model": "deepseek/deepseek-v4.1-flash:free"})
 
         # Verify repo template has zero orphan allowedModels providers and a valid non-orphan default
         tpl = yaml.safe_load((REPO_ROOT / "dsh" / "cordis.patch.yml.template").read_text(encoding="utf-8"))
@@ -385,10 +385,10 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
             env_path = tmp_path / "free-router.env"
             oc_path = tmp_path / "opencode.json"
             cp_path = tmp_path / "cordis.patch.yml"
-            env_path.write_text("DEEPSEEK_ASK_MODELS=inferaft/deepseek-v4.1-flash\n", encoding="utf-8")
+            env_path.write_text("DEEPSEEK_ASK_MODELS=infron/deepseek/deepseek-v4.1-flash:free\n", encoding="utf-8")
             oc_data = {
                 "provider": {
-                    "inferaft": {"models": {"deepseek-v4.1-flash": {"name": "DeepSeek V4.1 Flash"}}},
+                    "infron": {"models": {"deepseek/deepseek-v4.1-flash:free": {"name": "DeepSeek V4.1 Flash"}}},
                     "requesty": {"models": {}},
                 }
             }
@@ -399,8 +399,8 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
                     "name": "@deepseek-ai/dsh-llm-pi-ai",
                     "config": {
                         "providers": {
-                            "inferaft": {
-                                "models": [{"id": "deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash"}]
+                            "infron": {
+                                "models": [{"id": "deepseek/deepseek-v4.1-flash:free", "name": "DeepSeek V4.1 Flash"}]
                             }
                         }
                     },
@@ -410,7 +410,7 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
                     "name": "@deepseek-ai/dsh-tool-subagent/model-selection-settings",
                     "config": {
                         "allowedModels": [
-                            {"provider": "inferaft", "model": "deepseek-v4.1-flash"},
+                            {"provider": "infron", "model": "deepseek/deepseek-v4.1-flash:free"},
                             {"provider": "gemini", "model": "gemini-3.6-flash"},
                         ]
                     },
@@ -442,12 +442,12 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
                     cordis_docs=cordis_docs,
                     cordis_header="",
                     catalogs={
-                        "inferaft": {"deepseek-v4.1-flash": {"id": "deepseek-v4.1-flash"}},
+                        "infron": {"deepseek/deepseek-v4.1-flash:free": {"id": "deepseek/deepseek-v4.1-flash:free"}},
                         "requesty": {raw_req["id"]: raw_req},
                     },
                     errors={},
                     zen_live=[],
-                    env_models={"DEEPSEEK_ASK_MODELS": ["inferaft/deepseek-v4.1-flash"]},
+                    env_models={"DEEPSEEK_ASK_MODELS": ["infron/deepseek/deepseek-v4.1-flash:free"]},
                     dry_run=False,
                     qualify_new=True,
                 )
@@ -456,7 +456,7 @@ class FreeRouterQualityOptimizationTests(unittest.TestCase):
             self.assertEqual(req_entry.get("limit"), {"context": 131072, "output": 16384})
             saved_cordis = yaml.safe_load(cp_path.read_text(encoding="utf-8"))
             allowed = saved_cordis[1]["config"]["allowedModels"]
-            self.assertEqual(allowed, [{"provider": "inferaft", "model": "deepseek-v4.1-flash"}])
+            self.assertEqual(allowed, [{"provider": "infron", "model": "deepseek/deepseek-v4.1-flash:free"}])
 
 
 if __name__ == "__main__":

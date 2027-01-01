@@ -447,7 +447,7 @@ def _discovery_cache_key() -> tuple:
         sorted(
             (k, v)
             for k, v in os.environ.items()
-            if any(tok in k.upper() for tok in ("KEY", "TOKEN", "DEEPSEEK", "OPENCODE", "FREE_ROUTER", "ANTHROPIC", "INFERAFT"))
+            if any(tok in k.upper() for tok in ("KEY", "TOKEN", "DEEPSEEK", "OPENCODE", "FREE_ROUTER", "ANTHROPIC"))
         )
     )
     return (tuple(stat_parts), env_parts)
@@ -523,7 +523,7 @@ _HEADLESS_SAFE_ENV_KEYS = frozenset({
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
     "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS",
     "COLORTERM", "NO_COLOR", "FORCE_COLOR", "EDITOR", "VISUAL", "CI",
-    "OPENROUTER_API_KEY", "INFRON_API_KEY", "INFERAFT_API_KEY", "GROQ_API_KEY",
+    "OPENROUTER_API_KEY", "INFRON_API_KEY", "GROQ_API_KEY",
     "APINEX_API_KEY", "TOKENLAB_API_KEY", "ROUTEWAY_API_KEY", "CHEAPLLM_API_KEY",
 })
 _HEADLESS_SAFE_ENV_PREFIXES = ("LC_", "SSL_", "OPENCODE_", "DEEPSEEK_", "FREE_ROUTER_", "RTK_")
@@ -627,20 +627,6 @@ def load_config() -> dict:
         "DEEPSEEK_GROQ_RPM": os.environ.get("DEEPSEEK_GROQ_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["groq"])),
         "DEEPSEEK_GROQ_PRIMARY_RPD": os.environ.get("DEEPSEEK_GROQ_PRIMARY_RPD", str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["groq"])),
         "DEEPSEEK_GROQ_MAX_TPM": os.environ.get("DEEPSEEK_GROQ_MAX_TPM", "7500"),
-        "INFERAFT_API_KEY": os.environ.get("INFERAFT_API_KEY", ""),
-        "DEEPSEEK_INFERAFT_RPM": os.environ.get("DEEPSEEK_INFERAFT_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["inferaft"])),
-        "DEEPSEEK_INFERAFT_5H_TOKENS": os.environ.get(
-            "DEEPSEEK_INFERAFT_5H_TOKENS",
-            str(common.DEFAULT_PROVIDER_TOKEN_WINDOWS["inferaft"]["rolling_5h_tokens"]),
-        ),
-        "DEEPSEEK_INFERAFT_DAILY_TOKENS": os.environ.get(
-            "DEEPSEEK_INFERAFT_DAILY_TOKENS",
-            str(common.DEFAULT_PROVIDER_TOKEN_WINDOWS["inferaft"]["daily_tokens"]),
-        ),
-        "DEEPSEEK_INFERAFT_FREE_MODELS": os.environ.get(
-            "DEEPSEEK_INFERAFT_FREE_MODELS",
-            ",".join(sorted(common.INFERAFT_DEFAULT_FREE_MODELS)),
-        ),
         "DEEPSEEK_INFRON_RPM": os.environ.get("DEEPSEEK_INFRON_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["infron"])),
         "DEEPSEEK_INFRON_PRIMARY_RPD": os.environ.get("DEEPSEEK_INFRON_PRIMARY_RPD", str(common.DEFAULT_PROVIDER_PRIMARY_RPD_CAPS["infron"])),
         "DEEPSEEK_OPENCODE_RPM": os.environ.get("DEEPSEEK_OPENCODE_RPM", str(common.DEFAULT_PROVIDER_RPM_CAPS["opencode"])),
@@ -705,22 +691,9 @@ def load_config() -> dict:
         cfg["OPENCODE_GO_API_KEY"] = resolve_dsh_credential(go_key[4:].strip())
     elif _is_placeholder_key(go_key):
         cfg["OPENCODE_GO_API_KEY"] = discovered.get("opencode-go", "")
-    inf_key = cfg.get("INFERAFT_API_KEY", "")
-    if inf_key.startswith("dsh:"):
-        cfg["INFERAFT_API_KEY"] = resolve_dsh_credential(inf_key[4:].strip())
-    elif _is_placeholder_key(inf_key):
-        cfg["INFERAFT_API_KEY"] = discovered.get("inferaft", "") or resolve_dsh_credential("INFERAFT_API_KEY")
     cfg["_discovered_keys"] = dict(discovered)
     _LOAD_CONFIG_CACHE = (cache_key, dict(cfg))
     return cfg
-
-
-def _inferaft_free_models(cfg: dict | None = None) -> set[str]:
-    raw = (cfg or {}).get("DEEPSEEK_INFERAFT_FREE_MODELS")
-    if raw is None:
-        return set(common.INFERAFT_DEFAULT_FREE_MODELS)
-    parsed = {m.strip().lower() for m in str(raw).split(",") if m.strip()}
-    return parsed or set(common.INFERAFT_DEFAULT_FREE_MODELS)
 
 
 def _openrouter_paid_allowlist(cfg: dict | None = None) -> set[str]:
@@ -923,8 +896,6 @@ def _is_zero_cost_allowed(
             except (TypeError, ValueError, IndexError):
                 pass
         return True
-    if target == "inferaft" or any(h in target for h in common.INFERAFT_HOSTS):
-        return mid in _inferaft_free_models(cfg)
     if target == "openrouter" or "openrouter.ai" in target:
         if mid.endswith(":free") or mid in ("free", "openrouter/free"):
             return True
@@ -1897,12 +1868,6 @@ def _resolve_http_pools(
         go_base = (cfg.get("OPENCODE_GO_API_BASE") or "https://opencode.ai/zen/go/v1").strip().rstrip("/")
         if go_base and not _is_placeholder_key(go_key):
             providers["opencode-go"] = {"options": {"baseURL": go_base, "apiKey": go_key}}
-    if "inferaft" not in providers:
-        inf_key = (cfg.get("INFERAFT_API_KEY") or "").strip()
-        if _is_placeholder_key(inf_key):
-            inf_key = discovered.get("inferaft", "")
-        if not _is_placeholder_key(inf_key):
-            providers["inferaft"] = {"options": {"baseURL": "https://inferaft.com/v1", "apiKey": inf_key}}
     primaries: list[tuple[str, str, str, str]] = []
     fallbacks: list[tuple[str, str, str, str]] = []
     seen: set[tuple[str, str]] = set()

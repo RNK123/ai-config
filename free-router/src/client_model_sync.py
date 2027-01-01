@@ -326,7 +326,6 @@ def sync_t3_settings(
                 if _is_forbidden_or_paid_textgen(m):
                     preferred_fast = (
                         "gemini/gemini-3.5-flash-lite",
-                        "inferaft/deepseek-v4.1-flash",
                         "opencode-go/beam-contributor",
                     )
                     replacement = next((c for c in preferred_fast if c in new_fr_order or c in new_oc_order), None)

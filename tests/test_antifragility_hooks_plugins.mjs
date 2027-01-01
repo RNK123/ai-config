@@ -270,7 +270,7 @@ test('P1-12: subagent-model-guard onRetry sets retry:false on attempt 1 when alr
   const routerStatePath = path.join(dir, 'router-state.json');
   const opencodeCooldownsPath = path.join(dir, 'opencode-cooldowns.json');
   const until = Math.floor(Date.now() / 1000) + 3600;
-  const allProvs = ['apinex', 'opencode', 'opencode-go', 'inferaft', 'infron', 'openrouter', 'tokenlab', 'groq', 'routeway', 'cheapllm'];
+  const allProvs = ['apinex', 'opencode', 'opencode-go', 'infron', 'openrouter', 'tokenlab', 'groq', 'routeway', 'cheapllm'];
   const provider_cooldowns = Object.fromEntries(allProvs.map((p) => [p, { until, reason: 'all-cooling' }]));
   fs.writeFileSync(routerStatePath, JSON.stringify({ provider_cooldowns, model_cooldowns: {} }));
   fs.writeFileSync(opencodeCooldownsPath, JSON.stringify({ provider_cooldowns, model_cooldowns: {} }));

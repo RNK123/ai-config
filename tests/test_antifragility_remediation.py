@@ -117,15 +117,15 @@ class TestAntiFragilityRemediation(unittest.TestCase):
             state_path2 = scenario2 / "router-state.json"
             lock_path2 = scenario2 / ".router.lock"
             oc_path2 = scenario2 / "opencode-cooldowns.json"
-            oc_path2.write_text('{"model_cooldowns": {"inferaft/deepseek-v4.1-flash": {"until": %s, "reason": "x"}}, "provider_cooldowns": {"inferaft": {"until": %s, "reason": "x"}}}' % (ts + 3600, ts + 3600))
+            oc_path2.write_text('{"model_cooldowns": {"infron/deepseek/deepseek-v4.1-flash:free": {"until": %s, "reason": "x"}}, "provider_cooldowns": {"infron": {"until": %s, "reason": "x"}}}' % (ts + 3600, ts + 3600))
             initial2 = {
                 "version": 1,
                 "provider_rpm": {},
                 "provider_daily": {},
                 "provider_history": {},
                 "model_history": {},
-                "provider_cooldowns": {"inferaft": {"until": ts + 3600, "reason": "x"}},
-                "model_cooldowns": {"inferaft/deepseek-v4.1-flash": {"until": ts + 3600, "reason": "x"}},
+                "provider_cooldowns": {"infron": {"until": ts + 3600, "reason": "x"}},
+                "model_cooldowns": {"infron/deepseek/deepseek-v4.1-flash:free": {"until": ts + 3600, "reason": "x"}},
                 "provider_402_models": {},
                 "model_failures": {},
                 "last_used": {},
@@ -133,12 +133,12 @@ class TestAntiFragilityRemediation(unittest.TestCase):
             }
             common.atomic_write_json(state_path2, initial2, mode=0o600)
             # monkeypatch opencode cooldowns path by using same parent; record_success uses state_path parent
-            router.record_success("inferaft/deepseek-v4.1-flash", 1.0, state_path=state_path2, lock_path=lock_path2, now=ts)
+            router.record_success("infron/deepseek/deepseek-v4.1-flash:free", 1.0, state_path=state_path2, lock_path=lock_path2, now=ts)
             state2 = __import__("json").loads(state_path2.read_text())
-            self.assertNotIn("inferaft/deepseek-v4.1-flash", state2.get("model_cooldowns", {}))
-            self.assertNotIn("inferaft", state2.get("provider_cooldowns", {}))
+            self.assertNotIn("infron/deepseek/deepseek-v4.1-flash:free", state2.get("model_cooldowns", {}))
+            self.assertNotIn("infron", state2.get("provider_cooldowns", {}))
             oc2 = __import__("json").loads(oc_path2.read_text())
-            self.assertNotIn("inferaft", oc2.get("provider_cooldowns", {}))
+            self.assertNotIn("infron", oc2.get("provider_cooldowns", {}))
             self.assertEqual(oct(oc_path2.stat().st_mode & 0o777), oct(0o600))
 
     def test_router_retry_after_clamped_and_known_until_independent(self):
@@ -348,7 +348,7 @@ class TestAntiFragilityRemediation(unittest.TestCase):
                 "go_reviewer": [],
                 "go_heavy": [],
                 "go_peak_multipliers": {},
-                "free_routes": ["inferaft/deepseek-v4.1-flash"],
+                "free_routes": ["infron/deepseek/deepseek-v4.1-flash:free"],
                 "suggestion_pools": {"worker": ["opencode-go/beam-contributor"]},
                 "builtin_agent_defaults": {"default": "opencode-go/beam-contributor"},
             }
@@ -356,7 +356,7 @@ class TestAntiFragilityRemediation(unittest.TestCase):
             changes = symbiosis.generate_dynamic_routes({}, {}, {}, {}, output_path=out_path)
             self.assertEqual(changes, [])
             after = json.loads(out_path.read_text())
-            self.assertEqual(after["free_routes"], ["inferaft/deepseek-v4.1-flash"])
+            self.assertEqual(after["free_routes"], ["infron/deepseek/deepseek-v4.1-flash:free"])
             self.assertEqual(after["go_off_quota"], ["opencode-go/beam-contributor"])
 
     def test_call_opencode_decouples_attempt_timeout_and_allows_fallback(self):
@@ -530,7 +530,7 @@ class TestAntiFragilityRemediation(unittest.TestCase):
             out_path = Path(td) / "dynamic-routes.json"
             symbiosis.generate_dynamic_routes(
                 {"model": "opencode-go/beam-contributor"},
-                {"inferaft/deepseek-v4.1-flash": {"paid": False}},
+                {"infron/deepseek/deepseek-v4.1-flash:free": {"paid": False}},
                 profiles,
                 catalog,
                 output_path=out_path,
@@ -600,7 +600,7 @@ class TestAntiFragilityRemediation(unittest.TestCase):
                             "go_off_quota": ["opencode-go/beam-contributor"],
                             "go_eco": ["opencode-go/glm-5.3"],
                             "go_pro": [],
-                            "free_routes": ["inferaft/deepseek-v4.1-flash"],
+                            "free_routes": ["infron/deepseek/deepseek-v4.1-flash:free"],
                             "builtin_agent_defaults": {"default": "opencode-go/beam-contributor"},
                         }
                     )

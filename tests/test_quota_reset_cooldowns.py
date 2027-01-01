@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import sys
 import tempfile
@@ -52,9 +53,17 @@ def _write_opencode_db(path: Path, rows: list[tuple[str, int, dict]]) -> None:
 
 
 class QuotaResetCooldownTests(unittest.TestCase):
-    def test_inferaft_opencode_burst_cools_until_rolling_window_frees(self) -> None:
+    def test_token_window_opencode_burst_cools_until_rolling_window_frees(self) -> None:
         # 2026-12-24 17:22:51 Europe/Paris == 16:22:51 UTC
         start = datetime(2026, 12, 24, 16, 22, 51, tzinfo=timezone.utc).timestamp()
+        # No default token-window provider remains: configure infron caps
+        # explicitly via the generic DEEPSEEK_<PROV>_*_TOKENS env knobs.
+        patcher = mock.patch.dict(
+            os.environ,
+            {"DEEPSEEK_INFRON_5H_TOKENS": "2000000", "DEEPSEEK_INFRON_DAILY_TOKENS": "5000000"},
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             db_path = root / "opencode.db"
@@ -69,8 +78,14 @@ class QuotaResetCooldownTests(unittest.TestCase):
                 {"input": 420_000, "output": 90_000, "reasoning": 25_000, "cache": {"read": 2_036_187 - 2 * per_msg - 535_000}},
             )
             for offset, tok in zip(offsets, tokens):
-                rows.append(("inferaft", int((start + offset) * 1000), tok))
+                rows.append(("infron", int((start + offset) * 1000), tok))
             _write_opencode_db(db_path, rows)
+            # Seed the token_windows entry: sync collects providers already
+            # tracked there (there is no default token-window provider).
+            state_path.write_text(
+                json.dumps({"version": 1, "token_windows": {"infron": {"buckets": {}}}}),
+                encoding="utf-8",
+            )
 
             snap = quota.sync_opencode_token_windows(
                 state_path=state_path,
@@ -79,10 +94,10 @@ class QuotaResetCooldownTests(unittest.TestCase):
                 now=start + 300,
                 force=True,
             )
-            entry = snap["token_windows"]["inferaft"]
+            entry = snap["token_windows"]["infron"]
             used = sum(int(v) for v in (entry.get("opencode_buckets") or {}).values())
             self.assertEqual(used, 2_036_187)
-            pacing = quota.compute_token_window_pacing("inferaft", entry, start + 300)
+            pacing = quota.compute_token_window_pacing("infron", entry, start + 300)
             self.assertTrue(pacing["hard_block"])
             free_up = float(pacing["defer_until"] or pacing["rolling_5h_reset_at"])
             expected = start + 5 * 3600
@@ -92,16 +107,16 @@ class QuotaResetCooldownTests(unittest.TestCase):
             self.assertGreater(free_up - (start + 300), 4 * 3600)
             self.assertLess(free_up, quota._next_utc_midnight_ts(start + 300) - 60)
             known = quota.resolve_known_reset_ts(
-                {"token_windows": {"inferaft": entry}},
-                "inferaft",
+                {"token_windows": {"infron": entry}},
+                "infron",
                 now=start + 300,
-                error_text="Inferaft 5h token limit reached",
+                error_text="Infron 5h token limit reached",
             )
             self.assertAlmostEqual(known, free_up, delta=2.0)
 
             # A later free-router record in the same minute must add, not replace, OpenCode usage.
             quota.record_token_usage(
-                "inferaft",
+                "infron",
                 1_000,
                 state_path=state_path,
                 lock_path=lock_path,
@@ -115,17 +130,17 @@ class QuotaResetCooldownTests(unittest.TestCase):
                 force=True,
             )
             minute = str(int(start // 60))
-            self.assertGreaterEqual(int(merged["token_windows"]["inferaft"]["buckets"][minute]), per_msg)
+            self.assertGreaterEqual(int(merged["token_windows"]["infron"]["buckets"][minute]), per_msg)
 
     def test_self_heal_does_not_clear_cooldown_when_opencode_usage_was_missed(self) -> None:
         now_ts = datetime(2026, 12, 24, 18, 4, 0, tzinfo=timezone.utc).timestamp()
         state = {
             "provider_cooldowns": {
-                "inferaft": {"reason": "http_429_daily", "until": now_ts + 4 * 3600},
+                "infron": {"reason": "http_429_daily", "until": now_ts + 4 * 3600},
             }
         }
         missed_snap = {
-            "token_windows": {"inferaft": {"buckets": {}}},
+            "token_windows": {"infron": {"buckets": {}}},
         }
         with tempfile.NamedTemporaryFile() as db:
             orig = quota.opencode_db_path
@@ -135,7 +150,7 @@ class QuotaResetCooldownTests(unittest.TestCase):
             finally:
                 quota.opencode_db_path = orig  # type: ignore[assignment]
         self.assertFalse(healed)
-        self.assertIn("inferaft", state["provider_cooldowns"])
+        self.assertIn("infron", state["provider_cooldowns"])
 
     def test_daily_limit_uses_utc_midnight_or_reset_header(self) -> None:
         now_ts = datetime(2026, 12, 24, 18, 0, 0, tzinfo=timezone.utc).timestamp()

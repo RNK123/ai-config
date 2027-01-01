@@ -139,7 +139,7 @@ describe("subagent-model-guard user-configured custom models", () => {
       provider: {
         groq: { models: { "llama-test": {} } },
         infron: { models: { "paid-secret": {}, "retired-model:free": {} } },
-        inferaft: { models: { "paid-model": {} } },
+        tokenlab: { models: { "paid-model": {} } },
         openrouter: { models: { "expensive/unlisted": {} } },
       },
     })
@@ -147,7 +147,7 @@ describe("subagent-model-guard user-configured custom models", () => {
     for (const model of [
       "groq/llama-test",
       "infron/paid-secret",
-      "inferaft/paid-model",
+      "tokenlab/paid-model",
       "openrouter/expensive/unlisted",
       "infron/retired-model:free",
       "ghost-provider/fake-model",
@@ -213,12 +213,12 @@ describe("subagent-model-guard user-configured custom models", () => {
 
   test("adaptiveRankScore ranks local ollama/lmstudio models ahead of metered Go in normal and conserve modes", () => {
     for (const localRoute of ["ollama/qwen3:32b", "lmstudio/devstral"]) {
-      assert.equal(adaptiveRankScore(localRoute, { agent: "worker", mode: "normal" }), 2)
+      assert.equal(adaptiveRankScore(localRoute, { agent: "worker", mode: "normal" }), 1)
       assert.ok(
         adaptiveRankScore(localRoute, { agent: "worker", mode: "normal" }) <
           adaptiveRankScore("opencode-go/hy4-flash", { agent: "worker", mode: "normal" }),
       )
-      assert.equal(adaptiveRankScore(localRoute, { agent: "worker", mode: "conserve", paceLimited: true }), 2)
+      assert.equal(adaptiveRankScore(localRoute, { agent: "worker", mode: "conserve", paceLimited: true }), 1)
       assert.ok(
         adaptiveRankScore(localRoute, { agent: "worker", mode: "conserve", paceLimited: true }) <
           adaptiveRankScore("opencode-go/hy4-flash", { agent: "worker", mode: "conserve", paceLimited: true }),

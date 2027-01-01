@@ -37,10 +37,15 @@ class PolicyFreePaidTaxonomyTests(unittest.TestCase):
         self.assertIs(common.FREE_TIER_PROVIDERS, policy.FREE_TIER_PROVIDERS)
 
     def test_paid_and_unknown_providers_are_classified_paid(self):
-        for model in ["openai/gpt-5", "anthropic/claude-opus-4-6", "xai/grok-4", "deepseek/deepseek-reasoner", "moonshot/kimi-k2", "zai/glm-5", "together/qwen", "fireworks/llama", "perplexity/sonar", "my-custom-proxy/model", "infron/paid-model", "openrouter/anthropic/claude-opus-4.6", "inferaft/paid-model", "cerebras/llama-3.3-70b", "sambanova/llama", "huggingface/qwen", "ollama-cloud/qwen3", "ovhcloud/llama"]:
+        for model in ["openai/gpt-5", "anthropic/claude-opus-4-6", "xai/grok-4", "deepseek/deepseek-reasoner", "moonshot/kimi-k2", "zai/glm-5", "together/qwen", "fireworks/llama", "perplexity/sonar", "my-custom-proxy/model", "infron/paid-model", "openrouter/anthropic/claude-opus-4.6", "inferaft/paid-model", "inferaft/deepseek-v4.1-flash", "cerebras/llama-3.3-70b", "sambanova/llama", "huggingface/qwen", "ollama-cloud/qwen3", "ovhcloud/llama"]:
             self.assertEqual(policy.provider_cost_bucket(model), policy.BUCKET_PAID)
             provider, name = model.split("/", 1)
             self.assertFalse(policy.is_free_provider_model(provider, name))
+        # Removed provider: absent from every free registry and autoconfig.
+        self.assertNotIn("inferaft", policy.RENEWING_FREE_PROVIDERS)
+        self.assertNotIn("inferaft", policy.PROVIDER_POLICIES)
+        self.assertNotIn("inferaft", policy.FREE_ALLOWLIST_PROVIDERS)
+        self.assertNotIn("inferaft", autoconfig.KNOWN_PROVIDERS)
 
 
 class MoonshotFallbackModelsTests(unittest.TestCase):
@@ -52,8 +57,8 @@ class MoonshotFallbackModelsTests(unittest.TestCase):
 
 class OptimizeAndSymbiosisCustomModelsTests(unittest.TestCase):
     def test_is_paid_label_handles_all_user_providers_and_custom_local(self):
-        paid = ["openai/gpt-5", "anthropic/claude-opus-4-6", "xai/grok-4", "deepseek/deepseek-reasoner", "my-company-proxy/coder", "infron/paid-model", "openrouter/openai/gpt-5", "inferaft/other", "opencode-go/beam-contributor", "cerebras/llama-3.3-70b", "sambanova/llama", "huggingface/qwen", "ollama-cloud/qwen3", "ovhcloud/llama"]
-        free = ["ollama/qwen3:32b", "lmstudio/devstral", "gemini/gemini-2.5-flash", "mistral/codestral", "infron/model:free", "openrouter/model:free", "inferaft/deepseek-v4.1-flash"]
+        paid = ["openai/gpt-5", "anthropic/claude-opus-4-6", "xai/grok-4", "deepseek/deepseek-reasoner", "my-company-proxy/coder", "infron/paid-model", "openrouter/openai/gpt-5", "inferaft/other", "inferaft/deepseek-v4.1-flash", "opencode-go/beam-contributor", "cerebras/llama-3.3-70b", "sambanova/llama", "huggingface/qwen", "ollama-cloud/qwen3", "ovhcloud/llama"]
+        free = ["ollama/qwen3:32b", "lmstudio/devstral", "gemini/gemini-2.5-flash", "mistral/codestral", "infron/model:free", "openrouter/model:free", "routeway/model:free"]
         for label in paid:
             self.assertTrue(optimize._is_paid_label(label))
         for label in free:
