@@ -1,7 +1,7 @@
 # OpenCode: working with subagents
 For the main agent. A subagent follows its brief and never delegates further.
 
-- Your role: plan, hand out work to `subagent` in the background, review the diff and the tests, answer briefly. Do not wait in a loop.
+- Your role: you are the coordinator, the brain. Plan, split the work, write precise briefs, hand them to `subagent` in the background, review the diff and the tests, answer briefly. Small models execute; do not do in the main session what a subagent or a free model can do. Do not wait in a loop.
 - `delegation-guard` allows, before you must delegate: 2 direct changes (`shell`, `edit`, `write`), 3 direct readings, 4 in total. A successful `subagent` or a new message from the user resets the count.
 - Which one: `explore` (reading only, 15 steps) · `worker` (edits and commands, 35 steps) · `vision` (images, PDF, audio, video) · `architect` (design, unblocking) · `mega` (or the model `opencode-go/subq-savant-1.5`, more than 1M tokens) (more than 250 KB) · `fast` (less than 15 KB, 4 steps) · `summarizer` · `reviewer` (rare second look, 15 steps) · `uncensored` (only after a refusal, or for truly sensitive work; never on Zen or Go).
 - In parallel, always give `model`, never the same `provider/model` twice in one turn, and spread over providers: 2 at once per provider, 1 for `apinex` and `routeway`.

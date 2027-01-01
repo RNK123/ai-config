@@ -1133,7 +1133,7 @@ export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
     ...(overwrite && { overwrite }),
     ...(expensive && {
       additionalContext:
-        '[rule-guard] Tier-0 / model-ladder nudge: keep routine recon, tests and boilerplate on flash_lite / flash and on free-router, and Neon / inherit for complex core logic or subtle debugging. ' +
+        '[rule-guard] Coordinator reminder: the main session plans, briefs, controls and verifies; workers execute. Keep routine recon, tests and boilerplate on flash_lite / flash and free-router; keep Neon / inherit for coordination, hard design or bugs, integration and the final check. ' +
         'A research subagent cannot reach free-router: explore local code with codegraph_explore and free_analyze_files instead.',
     }),
   };

@@ -14,7 +14,7 @@ Les assistants IA facturent chaque demande en quota, et la plupart des demandes 
 
 ## Comment ça économise le quota
 
-- **Le bon modèle pour chaque tâche.** Un petit routeur envoie le travail courant vers quelques modèles gratuits et laisse les problèmes difficiles au modèle principal. La liste est courte et choisie à la main : un modèle n’y entre que s’il est gratuit et s’il a fait ses preuves sur de vraies demandes. Si l’un échoue, le suivant répond.
+- **Le bon modèle pour chaque tâche.** Un petit routeur envoie le travail courant vers quelques modèles gratuits ; le modèle principal, lui, coordonne : il planifie, découpe le travail, délègue l'exécution et vérifie ce qui revient. La liste est courte et choisie à la main : un modèle n’y entre que s’il est gratuit et s’il a fait ses preuves sur de vraies demandes. Si l’un échoue, le suivant répond.
 - **Moins de texte envoyé au modèle.** Les sorties de commandes sont compressées avant d’atteindre l’assistant, les instructions tiennent en une page, et les connaissances spécialisées ne sont chargées que lorsqu’elles servent.
 - **Un rappel, pas une barrière.** Quand un assistant s’apprête à faire lui-même un gros travail de routine, un garde-fou lui rappelle une fois l’option gratuite, puis le laisse choisir. Bloquer plus souvent coûtait plus de quota que ça n’en économisait.
 - **La qualité reste le critère.** L’objectif n’est pas le modèle le moins cher partout, mais le moins cher qui fait le travail correctement. Le modèle principal vérifie ce que les autres produisent.

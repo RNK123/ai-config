@@ -8,19 +8,24 @@
 - Performance: measure before and after with `~/.local/bin/bench-run` on realistic inputs. Remove real work before adding caches or threads. Never give up quality or safety without saying so.
 - Keep files focused (under about 800 lines) and project guides short (under 40 lines).
 
-# Sparing paid quota
-Free models do the routine work, through the `free-router` tools or the `~/.local/bin/free-router` command (`analyze`, `draft`, `agent`, `ask`, `review`) where those tools are missing.
+# Your role: coordinator
+You are the big model, the brain: you plan, split the work, write precise briefs, hand them to small models, review and integrate what comes back, and answer. Small models do the execution; you keep the direction and the final check.
 
-| Work | Use |
+Small models come first. Free models are the first choice, through the `free-router` tools or the `~/.local/bin/free-router` command (`analyze`, `draft`, `agent`, `ask`, `review`) where those tools are missing; the assistant's small models and subagents come next.
+
+| Work | Hand to |
 |---|---|
-| Understand code in a repository that has `.codegraph/` | `codegraph_explore`, before searching or reading |
+| Understand code in a repository that has `.codegraph/` | `codegraph_explore`, before searching or reading (local and free) |
 | Read more than 200 lines, 3 files or more, or long logs | `free_analyze_files` |
 | Write a new file of more than 80 lines | `free_write_draft` |
 | Mechanical edits in 3 files or more | `free_agent_task` |
 | First review of a diff of more than 150 lines | `free-router review --diff` |
+| Any other work a small model can do | a subagent or a small model |
 
-- Check what they produce and run the tests yourself. Design, subtle bugs, small precise edits and the final check stay with you.
-- When a free model fails or does poor work, do it directly instead of insisting.
+- Delegate before doing the work yourself. Keep for the coordinator: understanding the goal, design, splitting the work, subtle bugs, integration, reviewing what comes back and the final check. A small precise edit is fine when it is faster than a brief; routine reading, tests, drafts and boilerplate are not.
+- Brief each worker: goal, files, constraints, what "done" means and how to report back. Run independent work in the background.
+- Check what the small models produce and run the tests yourself.
+- If a small model fails or gives poor work, retry once with a clearer brief or try another small model; only do the part yourself if it still fails.
 - In a git repository of 50 to 5,000 files without `.codegraph/`, run `codegraph init --yes --local-only` once.
 - `rtk` shortens command output by itself. Prefix with `RTK_DISABLED=1` when you need all of it.
 - In T3 Code, to hand work to another subscription: `orchestrator_capabilities` gives the real models, `~/.local/bin/t3-quota` what is left, then `delegate_task` to the lightest model that is good enough. Never invent a model name.

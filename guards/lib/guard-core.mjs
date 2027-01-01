@@ -691,7 +691,7 @@ export function getSubagentNudge(toolName, toolInput = {}) {
   const ti = toolInput && typeof toolInput === 'object' ? toolInput : {};
   const model = String(ti.model || '').trim().toLowerCase();
   if (!model || model.includes('opus')) {
-    return 'Model/Tier-0 hierarchy reminder: offload bulk reads/drafts/edits to free-router, default exploratory subagents to haiku (CLAUDE_CODE_SUBAGENT_MODEL=haiku), coding subagents to sonnet, and reserve opus strictly for complex architecture, deep debugging, or security/final audits.';
+    return 'Coordinator reminder (model hierarchy): you are the big model, the brain: plan, split the work, write briefs and review what comes back; small models execute. Delegate execution first to free-router (bulk reads, drafts, mechanical edits) and to small subagents (haiku to explore, sonnet to code). Keep the big model (Opus) for coordination, hard design or bugs, integration and the final check, never for running routine work yourself.';
   }
   return null;
 }

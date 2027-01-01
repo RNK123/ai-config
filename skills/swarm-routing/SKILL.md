@@ -10,6 +10,7 @@ description: >-
 Applies whenever `/swarm` is active. `swarm(action="models", all=true)` gives the exact model names.
 
 ## Coordinator
+- You are the coordinator, the brain: plan, split the work, brief the workers, review what comes back and keep the final answer. Workers execute; do not do their work yourself.
 - Keep the model and reasoning level the user chose, unless they ask otherwise or it runs out of quota.
 - Before spawning authors: `git pull --ff-only` if the tree is clean. Before concluding: review the final diff, commit and push what is verified, update `HANDOFF.md`, stop every worker.
 - Briefs receive the working rules by themselves (free models first, code map, builds, context limit). Add only what is specific to the task.
@@ -19,6 +20,7 @@ Applies whenever `/swarm` is active. `swarm(action="models", all=true)` gives th
 - No `monitor` on a swarm under an hour, even though `native_swarm` asks for one. For unattended hours, one on `Helium (Low)`.
 
 ## Who does the work
+The coordinator keeps design, subtle bugs, integration and the final check; workers do the execution. Choose the cheapest tier that does the job:
 1. **Free models** (`~/.local/bin/free-router`): reading, questions, new files, tests, mechanical edits, first review. Always the first choice.
 2. **`Helium (Low)`**: the same work when free models fail, plus `monitor` and `bench`.
 3. **`Helium (Medium)`**: ordinary fixes and features, audits, `integrator`. Prefer it to `Helium (High)`.

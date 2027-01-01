@@ -14,7 +14,7 @@ AI assistants charge every request against a quota, and most requests don't need
 
 ## How it saves quota
 
-- **The right model for each task.** A small router sends everyday work to a few free models and leaves the hard problems to the main one. The list is short and chosen by hand: a model enters it only if it is free and has proven itself on real requests. When one fails, the next one answers.
+- **The right model for each task.** A small router sends everyday work to a few free models; the main model stays the coordinator: it plans, splits the work, delegates execution and checks what comes back. The list is short and chosen by hand: a model enters it only if it is free and has proven itself on real requests. When one fails, the next one answers.
 - **Less text sent to the model.** Command output is compressed before it reaches the assistant, instructions fit on one page, and specialized knowledge loads only when it's needed.
 - **A reminder, not a wall.** When an assistant is about to do a big routine job itself, a guard mentions the free option once, then lets it choose. Blocking more often cost more quota than it saved.
 - **Quality stays the criterion.** The goal isn't the cheapest model everywhere, it's the cheapest model that does the job right. The main model checks what the others produce.

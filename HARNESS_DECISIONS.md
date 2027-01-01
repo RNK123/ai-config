@@ -18,6 +18,7 @@ What was decided:
 | No paid model in the router | Nothing to configure wrong, nothing to spend | Free models stop being good enough for routine work |
 | One direction at a time: `apply` installs, `sync` saves | The two-way sync overwrote work in progress | Never |
 | Economy is a reminder, given once per kind and per 10 minutes | Repeated blocks cost more than they saved | The share of routine work sent to free models falls |
+| Instructions: the big model coordinates, small models execute | The owner wants the big model as the brain directing small models, not doing the work itself | Small models carry a whole task without supervision |
 | Instructions: one common part, one short part per assistant | Five long copies drifted apart | Never |
 | Tests run in a temporary home | Tests had polluted the real usage figures | Never |
 

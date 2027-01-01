@@ -134,16 +134,16 @@ function advice({ kind, files }, seen, cwd) {
   const count = new Set([...others, ...files].map(([file]) => file)).size;
   const total = own + sum(others.map(([, entry]) => entry.lines));
   if (kind === 'read' && (own > LIMITS.readLines || (count >= LIMITS.files && total > LIMITS.readLines))) {
-    return `That makes ${total} lines to read. A free model can read them and answer your question: free_analyze_files, or free-router analyze.`;
+    return `That makes ${total} lines to read. Delegate them to a free model: free_analyze_files, or free-router analyze.`;
   }
   if (kind === 'write' && own > LIMITS.writeLines) {
-    return `A new file of ${own} lines. A free model can write it from your specification: free_write_draft, or free-router draft.`;
+    return `A new file of ${own} lines. Have a free model write it from your specification: free_write_draft, or free-router draft.`;
   }
   if (kind === 'edit' && count >= LIMITS.files && total >= LIMITS.editLines) {
-    return `Edits in ${count} files, ${total} lines. If they are mechanical, a free model can make them: free_agent_task, or free-router agent.`;
+    return `Edits in ${count} files, ${total} lines. If they are mechanical, delegate them to a free model: free_agent_task, or free-router agent.`;
   }
   if (kind === 'diff' && own > LIMITS.diffLines) {
-    return `This diff changes ${own} lines. Have a free model review it first: free-router review --diff.`;
+    return `This diff changes ${own} lines. Have a free model do the first review: free-router review --diff.`;
   }
   if (kind === 'search' && count >= LIMITS.searches && hasCodeMap(cwd)) {
     return 'This repository has a code map: one codegraph_explore call usually replaces several searches.';

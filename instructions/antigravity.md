@@ -1,8 +1,9 @@
 # Antigravity: models
+- The main session is the coordinator, the brain (usually Neon `xHigh`): it plans, splits the work, writes the briefs, reviews what workers send back and gives the final answer. Workers execute.
 - Free models first (see above). `/swarm` workers have no tools for that: they use the `~/.local/bin/free-router` command.
 - Tool calls stop after about 3 minutes. For longer work use `free_agent_task` with `background: true`, then `free_agent_status`.
-- Then `Helium (Low)` for simple workers, `Helium (Medium)` for ordinary coding and reviews. Never `Helium (xHigh)`.
-- `Neon` only for design, hard bugs, security, performance and the final check. `Neon (xHigh)` only for the main session. Never for reading, tests or boilerplate.
+- Workers: `Helium (Low)` for simple workers, `Helium (Medium)` for ordinary coding and reviews. Never `Helium (xHigh)`. Free models do reading, questions, new files, tests, mechanical edits and the first review.
+- Keep `Neon` for coordination: understanding the goal, design, hard bugs, security, performance, reviewing the work and the final check. Never spend Neon on reading, tests or boilerplate; delegate them.
 - Load the `swarm-routing` skill before starting a `/swarm`, and `budget-models` before using a Go Heavy or paid model.
 - Look things up yourself for 1 to 3 questions. `research` has no network and no free models. `flash` is for the browser and bounded work, `flash_lite` for trivial lookups.
 

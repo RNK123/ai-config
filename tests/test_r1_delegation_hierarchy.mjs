@@ -39,16 +39,17 @@ async function codexPost(toolName, toolInput, resp, opts = {}) {
 
 // ---- Claude/Codex delegation tests ----
 
-test('Claude Agent omitted model -> non-blocking with additionalContext', async () => {
+test('Claude Agent omitted model -> non-blocking with coordinator reminder', async () => {
   const r = await claudePre('Agent', { prompt: 'x' }, {});
   assert.equal(r.exitCode, 0);
-  assert.match(r.stdoutObj.hookSpecificOutput.additionalContext, /hierarchy reminder/);
+  assert.match(r.stdoutObj.hookSpecificOutput.additionalContext, /Coordinator reminder/);
+  assert.match(r.stdoutObj.hookSpecificOutput.additionalContext, /small models execute/);
 });
 
-test('Claude Agent model opus -> additionalContext', async () => {
+test('Claude Agent model opus -> coordinator reminder', async () => {
   const r = await claudePre('Agent', { model: 'opus', prompt: 'x' }, {});
   assert.equal(r.exitCode, 0);
-  assert.match(r.stdoutObj.hookSpecificOutput.additionalContext, /hierarchy reminder/);
+  assert.match(r.stdoutObj.hookSpecificOutput.additionalContext, /Coordinator reminder/);
 });
 
 // OpenCode delegation-guard real hook
