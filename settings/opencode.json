@@ -359,20 +359,7 @@
           "status": "deprecated"
         },
         "deepseek-v4.1-flash-latest": {
-          "name": "deepseek-v4.1-flash-latest",
-          "limit": {
-            "context": 1048576,
-            "output": 65536
-          },
-          "modalities": {
-            "input": [
-              "text",
-              "image"
-            ],
-            "output": [
-              "text"
-            ]
-          }
+          "status": "deprecated"
         },
         "deepseek-v4.1-flash-1017": {
           "name": "deepseek-v4.1-flash-1017",
