@@ -566,7 +566,7 @@ def qualify_http_candidate(
     proceed to the remaining 3 benchmark tasks.
     Returns (verdict, reason, full_bench_result_or_none).
     """
-    r = client.call(model_id, ds_bench.BUGFIX_PROMPT, max_tokens=3072)
+    r = ds_bench._call_with_reasoning_rescue(client, model_id, ds_bench.BUGFIX_PROMPT, 3072)
     if _is_deferred_response(r):
         return "deferred", _deferred_reason(r), None
     if not r["ok"]:
@@ -576,7 +576,7 @@ def qualify_http_candidate(
         return verdict, err, None
 
     content = r["msg"].get("content") or ""
-    if not content.strip() and r["msg"].get("reasoning_content"):
+    if not content.strip() and ds_bench._reasoning_text(r["msg"]):
         return "rejected_quality", "reasoning_exhausted_on_bugfix", None
 
     code, clean = ds_bench.strip_fences(content)
@@ -598,12 +598,12 @@ def qualify_http_candidate(
         }
     }
 
-    r2 = client.call(model_id, ds_bench.CODEGEN_PROMPT, max_tokens=3072)
+    r2 = ds_bench._call_with_reasoning_rescue(client, model_id, ds_bench.CODEGEN_PROMPT, 3072)
     if _is_deferred_response(r2):
         return "deferred", _deferred_reason(r2), None
     if r2["ok"]:
         c2 = r2["msg"].get("content") or ""
-        if not c2.strip() and r2["msg"].get("reasoning_content"):
+        if not c2.strip() and ds_bench._reasoning_text(r2["msg"]):
             tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r2["latency_s"], "clean": False, "err": "reasoning_exhausted", "rtok": ds_bench._reasoning_tokens(r2["usage"])}
         else:
             code2, cl2 = ds_bench.strip_fences(c2)
@@ -621,12 +621,12 @@ def qualify_http_candidate(
     if coding_score < MIN_QUALIFY_CODING:
         return "rejected_quality", f"coding_{coding_score*100:.0f}%_below_{MIN_QUALIFY_CODING*100:.0f}%", None
 
-    r3 = client.call(model_id, ds_bench.JSON_LOG_PROMPT, max_tokens=2048)
+    r3 = ds_bench._call_with_reasoning_rescue(client, model_id, ds_bench.JSON_LOG_PROMPT, 2048)
     if _is_deferred_response(r3):
         return "deferred", _deferred_reason(r3), None
     if r3["ok"]:
         c3 = r3["msg"].get("content") or ""
-        if not c3.strip() and r3["msg"].get("reasoning_content"):
+        if not c3.strip() and ds_bench._reasoning_text(r3["msg"]):
             tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r3["latency_s"], "clean": False, "err": "reasoning_exhausted", "rtok": ds_bench._reasoning_tokens(r3["usage"])}
         else:
             p3, t3, cl3, e3 = ds_bench.eval_json_analyze(c3)
@@ -634,7 +634,7 @@ def qualify_http_candidate(
     else:
         tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r3["latency_s"], "clean": False, "err": r3["err"], "rtok": 0}
 
-    r4 = client.call(model_id, ds_bench.TOOLS_PROMPT, max_tokens=1024, tools=ds_bench.TOOLS_DEF)
+    r4 = ds_bench._call_with_reasoning_rescue(client, model_id, ds_bench.TOOLS_PROMPT, 1024, tools=ds_bench.TOOLS_DEF)
     if _is_deferred_response(r4):
         return "deferred", _deferred_reason(r4), None
     if r4["ok"]:

@@ -829,6 +829,50 @@ def is_upstream_banner(text: str) -> bool:
     return bool(UPSTREAM_BANNER_RE.search(s))
 
 
+def _reasoning_text(msg: Any) -> str:
+    if not isinstance(msg, dict):
+        return ""
+    for key in ("reasoning_content", "reasoning"):
+        val = msg.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return ""
+
+
+def _call_with_reasoning_rescue(
+    client: "ProviderClient",
+    model: str,
+    prompt: str,
+    max_tokens: int,
+    tools: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Call ``client`` and, if the model exhausted its token budget in a
+    reasoning field while leaving ``content`` empty, retry once with a lower
+    reasoning effort and a larger token budget.  Returns the original response
+    when no rescue is possible so callers can still classify the failure.
+    """
+    r = client.call(model, prompt, max_tokens=max_tokens, tools=tools)
+    if not r.get("ok") or r.get("deferred"):
+        return r
+    msg = r.get("msg") or {}
+    if str(msg.get("content") or "").strip():
+        return r
+    if not _reasoning_text(msg):
+        return r
+    r2 = client.call(
+        model,
+        prompt,
+        max_tokens=max(max_tokens, 8192),
+        tools=tools,
+        reasoning_effort="low",
+    )
+    if r2.get("ok") and not r2.get("deferred"):
+        msg2 = r2.get("msg") or {}
+        if str(msg2.get("content") or "").strip():
+            return r2
+    return r
+
+
 class ProviderClient:
     def __init__(
         self,
@@ -881,6 +925,7 @@ class ProviderClient:
         prompt: str,
         max_tokens: int,
         tools: list[dict[str, Any]] | None = None,
+        reasoning_effort: str | None = None,
     ) -> dict[str, Any]:
         pol = common.get_provider_policy(self.name)
         max_tpm = pol.get("max_tpm")
@@ -901,6 +946,8 @@ class ProviderClient:
         }
         if tools is not None:
             payload["tools"] = tools
+        if reasoning_effort is not None:
+            payload["reasoning_effort"] = reasoning_effort
 
         # Interactive-quota reserve: maintenance traffic must never consume the
         # headroom reserved for interactive calls. Claim BEFORE any pacing sleep
@@ -1102,7 +1149,7 @@ def bench_model(
     t_model_start = time.monotonic()
 
     # 1. bugfix
-    r = client.call(model_id, BUGFIX_PROMPT, max_tokens=3072)
+    r = _call_with_reasoning_rescue(client, model_id, BUGFIX_PROMPT, 3072)
     if _is_deferred(r):
         res = _deferred_result(_defer_reason(r))
         res["label"] = label
@@ -1111,7 +1158,7 @@ def bench_model(
         return res
     if r["ok"]:
         content = r["msg"].get("content") or ""
-        if not content.strip() and r["msg"].get("reasoning_content"):
+        if not content.strip() and _reasoning_text(r["msg"]):
             tasks["bugfix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
         else:
             code, clean = strip_fences(content)
@@ -1121,7 +1168,7 @@ def bench_model(
         tasks["bugfix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": r["err"], "http_ok": False, "rtok": 0}
 
     # 2. codegen
-    r = client.call(model_id, CODEGEN_PROMPT, max_tokens=3072)
+    r = _call_with_reasoning_rescue(client, model_id, CODEGEN_PROMPT, 3072)
     if _is_deferred(r):
         res = _deferred_result(_defer_reason(r))
         res["label"] = label
@@ -1130,7 +1177,7 @@ def bench_model(
         return res
     if r["ok"]:
         content = r["msg"].get("content") or ""
-        if not content.strip() and r["msg"].get("reasoning_content"):
+        if not content.strip() and _reasoning_text(r["msg"]):
             tasks["codegen"] = {"score": 0.0, "passed": 0, "total": 8, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
         else:
             code, clean = strip_fences(content)
@@ -1154,7 +1201,7 @@ def bench_model(
         if reason is not None:
             tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
-            r = client.call(model_id, JSON_LOG_PROMPT, max_tokens=2048)
+            r = _call_with_reasoning_rescue(client, model_id, JSON_LOG_PROMPT, 2048)
             if _is_deferred(r):
                 res = _deferred_result(_defer_reason(r))
                 res["label"] = label
@@ -1163,7 +1210,7 @@ def bench_model(
                 return res
             if r["ok"]:
                 content = r["msg"].get("content") or ""
-                if not content.strip() and r["msg"].get("reasoning_content"):
+                if not content.strip() and _reasoning_text(r["msg"]):
                     tasks["json_analyze"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
                 else:
                     p, t, clean, err = eval_json_analyze(content)
@@ -1176,7 +1223,7 @@ def bench_model(
         if reason is not None:
             tasks["tools"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
-            r = client.call(model_id, TOOLS_PROMPT, max_tokens=1024, tools=TOOLS_DEF)
+            r = _call_with_reasoning_rescue(client, model_id, TOOLS_PROMPT, 1024, tools=TOOLS_DEF)
             if _is_deferred(r):
                 res = _deferred_result(_defer_reason(r))
                 res["label"] = label
@@ -1195,7 +1242,7 @@ def bench_model(
         if reason is not None:
             tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
-            r = client.call(model_id, REAL_DIFF_REVIEW_PROMPT, max_tokens=2048)
+            r = _call_with_reasoning_rescue(client, model_id, REAL_DIFF_REVIEW_PROMPT, 2048)
             if _is_deferred(r):
                 res = _deferred_result(_defer_reason(r))
                 res["label"] = label
@@ -1204,7 +1251,7 @@ def bench_model(
                 return res
             if r["ok"]:
                 content = r["msg"].get("content") or ""
-                if not content.strip() and r["msg"].get("reasoning_content"):
+                if not content.strip() and _reasoning_text(r["msg"]):
                     tasks["real_diff_review"] = {"score": 0.0, "passed": 0, "total": 4, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
                 else:
                     p, t, clean, err = eval_real_diff_review(content)
@@ -1217,7 +1264,7 @@ def bench_model(
         if reason is not None:
             tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": 0.0, "clean": False, "err": reason, "http_ok": False, "rtok": 0}
         else:
-            r = client.call(model_id, REAL_POLICY_FIX_PROMPT, max_tokens=3072)
+            r = _call_with_reasoning_rescue(client, model_id, REAL_POLICY_FIX_PROMPT, 3072)
             if _is_deferred(r):
                 res = _deferred_result(_defer_reason(r))
                 res["label"] = label
@@ -1226,7 +1273,7 @@ def bench_model(
                 return res
             if r["ok"]:
                 content = r["msg"].get("content") or ""
-                if not content.strip() and r["msg"].get("reasoning_content"):
+                if not content.strip() and _reasoning_text(r["msg"]):
                     tasks["real_policy_fix"] = {"score": 0.0, "passed": 0, "total": 6, "latency_s": r["latency_s"], "clean": False, "err": "reasoning_exhausted", "http_ok": True, "rtok": _reasoning_tokens(r["usage"])}
                 else:
                     code, clean = strip_fences(content)
