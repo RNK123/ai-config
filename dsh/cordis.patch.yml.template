@@ -77,6 +77,13 @@
           input:
           - text
           - image
+        - id: Muse-Glimmer-1.5-30B
+          name: Muse Glimmer 1.5 30B
+          contextWindow: 1048576
+          maxTokens: 65536
+          input:
+          - text
+          - image
       apinex:
         displayName: APInex (5 RPM)
         apiKeyEnv: APINEX_API_KEY
@@ -300,6 +307,8 @@
       model: qwen/qwen4-35b-a3b-uncensored:free
     - provider: apinex
       model: free/hy4.1-flash
+    - provider: tokenlab
+      model: Muse-Glimmer-1.5-30B
 - id: ui-settings-account
   name: '@deepseek-ai/dsh-client-ui-settings-account'
   config:
