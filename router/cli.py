@@ -119,10 +119,9 @@ def _status(ns: argparse.Namespace) -> str:
     updated_at = quota.get("updated_at")
     if isinstance(updated_at, (int, float)) and now - updated_at > 6 * 3600:
         lines.append(f"Données de quota anciennes (relevé il y a {int((now - updated_at) // 3600)} h).")
-    probe_report = state.read_json(state.PROBE_FILE)
-    if probe_alerts := probe_report.get("alerts"):
-        if isinstance(probe_alerts, list):
-            lines.append(f"Radar modèles : {' ; '.join(str(a) for a in probe_alerts)}")
+    probe_alerts = state.read_json(state.PROBE_FILE).get("alerts")
+    if isinstance(probe_alerts, list) and probe_alerts:
+        lines.append(f"Radar modèles : {' ; '.join(str(a) for a in probe_alerts)}")
     return "\n".join(lines)
 
 

@@ -2,19 +2,12 @@
 set -euo pipefail
 
 DRY_RUN=0
-if [[ "${1:-}" == "--dry-run" ]]; then DRY_RUN=1; fi
+[[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
 
 AGY_DATA_DIR="${AGY_DATA_DIR:-$HOME/.gemini/antigravity}"
-OPENCODE_DATA_DIR="${OPENCODE_DATA_DIR:-$HOME/.local/share/opencode}"
 STAMP_DIR="${STAMP_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/agy-disk-cleanup}"
 AGY_BIN="${AGY_BIN:-$(command -v agy || echo /usr/bin/agy)}"
 BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-7}"
-SCRATCH_RETENTION_DAYS="${SCRATCH_RETENTION_DAYS:-7}"
-STEPS_RETENTION_DAYS="${STEPS_RETENTION_DAYS:-14}"
-TASK_LOG_RETENTION_DAYS="${TASK_LOG_RETENTION_DAYS:-3}"
-TASK_LOG_MAX_BYTES="${TASK_LOG_MAX_BYTES:-10485760}"
-OPENCODE_BAK_RETENTION_DAYS="${OPENCODE_BAK_RETENTION_DAYS:-3}"
-ACTIVE_SESSION_GRACE_HOURS="${ACTIVE_SESSION_GRACE_HOURS:-24}"
 
 mkdir -p "$STAMP_DIR"
 
@@ -30,84 +23,65 @@ else
   echo "[agy-disk-cleanup] agy binary not found; skipping conversation compaction." >&2
 fi
 
-DRY_RUN="$DRY_RUN" AGY_DATA_DIR="$AGY_DATA_DIR" OPENCODE_DATA_DIR="$OPENCODE_DATA_DIR" \
-SCRATCH_RETENTION_DAYS="$SCRATCH_RETENTION_DAYS" STEPS_RETENTION_DAYS="$STEPS_RETENTION_DAYS" \
-TASK_LOG_RETENTION_DAYS="$TASK_LOG_RETENTION_DAYS" TASK_LOG_MAX_BYTES="$TASK_LOG_MAX_BYTES" \
-OPENCODE_BAK_RETENTION_DAYS="$OPENCODE_BAK_RETENTION_DAYS" ACTIVE_SESSION_GRACE_HOURS="$ACTIVE_SESSION_GRACE_HOURS" \
-python3 - <<'PY'
+DRY_RUN="$DRY_RUN" AGY_DATA_DIR="$AGY_DATA_DIR" python3 - <<'PY'
 import os, time
 from pathlib import Path
 
-dry = os.environ["DRY_RUN"] == "1"
-root = Path(os.environ["AGY_DATA_DIR"]).resolve()
-opencode = Path(os.environ["OPENCODE_DATA_DIR"]).resolve()
-scratch_days = int(os.environ["SCRATCH_RETENTION_DAYS"])
-steps_days = int(os.environ["STEPS_RETENTION_DAYS"])
-task_days = int(os.environ["TASK_LOG_RETENTION_DAYS"])
-task_max = int(os.environ["TASK_LOG_MAX_BYTES"])
-bak_days = int(os.environ["OPENCODE_BAK_RETENTION_DAYS"])
-grace = int(os.environ["ACTIVE_SESSION_GRACE_HOURS"]) * 3600
+env = os.environ
+dry = env["DRY_RUN"] == "1"
+root = Path(env["AGY_DATA_DIR"]).resolve()
+opencode = Path(env.get("OPENCODE_DATA_DIR") or Path.home() / ".local/share/opencode").resolve()
+scratch_days = int(env.get("SCRATCH_RETENTION_DAYS", 7))
+steps_days = int(env.get("STEPS_RETENTION_DAYS", 14))
+task_days = int(env.get("TASK_LOG_RETENTION_DAYS", 3))
+task_max = int(env.get("TASK_LOG_MAX_BYTES", 10485760))
+bak_days = int(env.get("OPENCODE_BAK_RETENTION_DAYS", 3))
+grace = int(env.get("ACTIVE_SESSION_GRACE_HOURS", 24)) * 3600
 now = time.time()
 counts = {"scratch": 0, "task_logs": 0, "steps": 0, "opencode_baks": 0}
-
-def session_mtime(d):
-    p = d / ".system_generated" / "logs" / "transcript.jsonl"
-    if p.is_file() and not p.is_symlink():
-        return p.stat().st_mtime
-    return d.stat().st_mtime
+reclaimed_bytes = 0
 
 def safe(p):
     return not p.is_symlink() and p.resolve().is_relative_to(root)
 
-def prune_empty(base):
-    for d in sorted(base.rglob("*"), key=lambda x: len(str(x)), reverse=True):
-        if d.is_dir() and not d.is_symlink() and not any(d.iterdir()):
-            d.rmdir()
+def session_mtime(d):
+    p = d / ".system_generated" / "logs" / "transcript.jsonl"
+    return p.stat().st_mtime if p.is_file() and not p.is_symlink() else d.stat().st_mtime
 
-reclaimed_bytes = 0
+def prune_dir(base, days, key, *, recursive=True, suffix="", min_bytes=0):
+    global reclaimed_bytes
+    if not base.is_dir() or base.is_symlink():
+        return
+    for p in (base.rglob("*") if recursive else base.iterdir()):
+        if not p.is_file() or not safe(p) or (suffix and p.suffix != suffix):
+            continue
+        st = p.stat()
+        if st.st_size > min_bytes and now - st.st_mtime > days * 86400:
+            counts[key] += 1
+            reclaimed_bytes += st.st_size
+            if not dry: p.unlink()
+    if recursive and not dry:
+        for d in sorted(base.rglob("*"), key=lambda x: len(str(x)), reverse=True):
+            if d.is_dir() and not d.is_symlink() and not any(d.iterdir()):
+                d.rmdir()
 
 brain = root / "brain"
 if brain.is_dir() and not brain.is_symlink():
     for session in brain.iterdir():
-        if not session.is_dir() or session.is_symlink() or not safe(session):
+        if not session.is_dir() or not safe(session):
             continue
-        sm = session_mtime(session)
-        scratch = session / "scratch"
-        if scratch.is_dir() and not scratch.is_symlink() and now - sm >= grace:
-            for p in scratch.rglob("*"):
-                if p.is_file() and not p.is_symlink() and safe(p):
-                    st = p.stat()
-                    if now - st.st_mtime > scratch_days * 86400:
-                        counts["scratch"] += 1
-                        reclaimed_bytes += st.st_size
-                        if not dry: p.unlink()
-            if not dry: prune_empty(scratch)
-        tasks = session / ".system_generated" / "tasks"
-        if tasks.is_dir() and not tasks.is_symlink() and now - sm >= grace:
-            for p in tasks.iterdir():
-                if p.is_file() and not p.is_symlink() and p.suffix == ".log" and safe(p):
-                    st = p.stat()
-                    if st.st_size > task_max and now - st.st_mtime > task_days * 86400:
-                        counts["task_logs"] += 1
-                        reclaimed_bytes += st.st_size
-                        if not dry: p.unlink()
-        steps = session / ".system_generated" / "steps"
-        if steps.is_dir() and not steps.is_symlink() and now - sm >= steps_days * 86400:
-            for p in steps.rglob("*"):
-                if p.is_file() and not p.is_symlink() and safe(p):
-                    st = p.stat()
-                    if now - st.st_mtime > steps_days * 86400:
-                        counts["steps"] += 1
-                        reclaimed_bytes += st.st_size
-                        if not dry: p.unlink()
-            if not dry: prune_empty(steps)
+        idle = now - session_mtime(session) >= grace
+        if idle:
+            prune_dir(session / "scratch", scratch_days, "scratch")
+            prune_dir(session / ".system_generated" / "tasks", task_days, "task_logs", recursive=False, suffix=".log", min_bytes=task_max)
+        prune_dir(session / ".system_generated" / "steps", steps_days, "steps")
 
 if opencode.is_dir() and not opencode.is_symlink():
-    files = []
-    for p in opencode.iterdir():
-        if p.is_file() and not p.is_symlink() and (p.name.startswith("opencode.db.bak-") or p.name.startswith("opencode.db-wal.bak-")):
-            files.append(p)
-    baks = sorted([p for p in files if p.name.startswith("opencode.db.bak-")], key=lambda p: p.stat().st_mtime, reverse=True)
+    files = [
+        p for p in opencode.iterdir()
+        if p.is_file() and not p.is_symlink() and p.name.startswith(("opencode.db.bak-", "opencode.db-wal.bak-"))
+    ]
+    baks = sorted((p for p in files if p.name.startswith("opencode.db.bak-")), key=lambda p: p.stat().st_mtime, reverse=True)
     keep = {baks[0]} if baks else set()
     for p in files:
         if p in keep:
@@ -119,10 +93,9 @@ if opencode.is_dir() and not opencode.is_symlink():
             if not dry: p.unlink()
 
 reclaimed = reclaimed_bytes / (1024 * 1024)
-if dry:
-    print(f"[DRY-RUN] [agy-disk-cleanup] would reclaim {reclaimed:.1f} MiB (scratch={counts['scratch']}, task_logs={counts['task_logs']}, steps={counts['steps']}, opencode_baks={counts['opencode_baks']})")
-else:
-    print(f"[agy-disk-cleanup] Reclaimed {reclaimed:.1f} MiB (scratch={counts['scratch']}, task_logs={counts['task_logs']}, steps={counts['steps']}, opencode_baks={counts['opencode_baks']})")
+prefix = "[DRY-RUN] [agy-disk-cleanup] would reclaim" if dry else "[agy-disk-cleanup] Reclaimed"
+summary = ", ".join(f"{k}={v}" for k, v in counts.items())
+print(f"{prefix} {reclaimed:.1f} MiB ({summary})")
 PY
 
 exit 0

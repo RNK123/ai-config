@@ -97,13 +97,6 @@ def probe_model(label: str, timeout_s: float = 35.0) -> dict[str, Any]:
     return {"score": passed, "total": len(CHECKS), "avg_s": round(total_s / len(CHECKS), 2), "status": status, "errors": errors}
 
 
-def _num(val: Any) -> float | None:
-    try:
-        return float(val) if val is not None and not isinstance(val, bool) else None
-    except (TypeError, ValueError):
-        return None
-
-
 def _interesting(provider: str, item: dict[str, Any]) -> bool:
     model_id = str(item.get("id", ""))
     if not model_id or _EXCLUDE_RE.search(model_id):
@@ -112,8 +105,14 @@ def _interesting(provider: str, item: dict[str, Any]) -> bool:
         pricing = item.get("pricing")
         if not isinstance(pricing, dict):
             return False
-        pin, pout = _num(pricing.get("input")), _num(pricing.get("output"))
-        return pin is not None and pout is not None and pin <= 0.35e-6 and pout <= 1.5e-6
+        try:
+            vals = [pricing.get(k) for k in ("input", "output")]
+            if any(v is None or isinstance(v, bool) for v in vals):
+                return False
+            pin, pout = (float(v) for v in vals)
+        except (TypeError, ValueError):
+            return False
+        return pin <= 0.35e-6 and pout <= 1.5e-6
     return True
 
 

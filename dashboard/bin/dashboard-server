@@ -25,16 +25,11 @@ PAGE_META = {"ui": {"prefersBorder": False}}
 DAYS = 14
 
 
-def _total(rows: dict[str, Any]) -> dict[str, float]:
-    values = [row for row in rows.values() if isinstance(row, dict)]
-    return {key: sum(row.get(key, 0) for row in values) for key in ("ok", "err", "in", "out")}
-
-
 def snapshot() -> dict[str, Any]:
     """Everything the page shows."""
     engine.policy.cache_clear()
     now, current, quota = time.time(), state.load(), state.read_json(state.QUOTA_FILE) or {}
-    probe = state.read_json(getattr(state, "PROBE_FILE", state.ROOT / "probe-report.json")) or {}
+    probe = state.read_json(state.PROBE_FILE) or {}
     today = datetime.now(timezone.utc).date()
     dates = [(today - timedelta(days=back)).isoformat() for back in reversed(range(DAYS))]
     week, roles = state.usage(7), engine.policy()["roles"]
@@ -46,9 +41,13 @@ def snapshot() -> dict[str, Any]:
     ]
     routed = list(dict.fromkeys(label for models in roles.values() for label in models))
     labels = routed + sorted(set(week) - {label.lower() for label in routed})
+    days = [
+        {"day": day, **{k: sum(r.get(k, 0) for r in current["daily"].get(day, {}).values() if isinstance(r, dict)) for k in ("ok", "err", "in", "out")}}
+        for day in dates
+    ]
     return {
         "at": now,
-        "days": [{"day": day, **_total(current["daily"].get(day, {}))} for day in dates],
+        "days": days,
         "models": [{"name": label, **week.get(label.lower(), {"ok": 0, "err": 0, "in": 0, "out": 0, "seconds": 0})} for label in labels],
         "roles": roles,
         "pauses": pauses,

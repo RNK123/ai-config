@@ -1,55 +1,62 @@
 #!/usr/bin/env bash
-# Run a build/compile/test command in an isolated low-priority systemd user cgroup
-# so compilation never freezes the desktop (i5-12400F 6C/12T, 15 GiB RAM).
-# Set BG_BUILD_DISABLE=1 to bypass, or override BG_BUILD_CPU_QUOTA / BG_BUILD_JOBS / BG_BUILD_NICE.
+# Run a build/compile/test command (or benchmark when BG_BUILD_BENCH=1) in an
+# isolated low-priority systemd user cgroup, serialized via an OS-level flock.
+# Opt-outs: BG_BUILD_DISABLE=1, BG_BUILD_NO_LOCK=1, BG_BUILD_ALLOW_PARALLEL=1.
 set -euo pipefail
 
+[[ $# -gt 0 && "${1:-}" == "--" ]] && shift
 if [[ $# -eq 0 ]]; then
-    echo "Usage: bg-build [--] <command> [args...]" >&2
+    echo "Usage: $(basename "$0") [--] <command> [args...]" >&2
     exit 2
 fi
 
-if [[ "${1:-}" == "--" ]]; then
-    shift
-    if [[ $# -eq 0 ]]; then
-        echo "Usage: bg-build [--] <command> [args...]" >&2
-        exit 2
-    fi
-fi
-
+BENCH="${BG_BUILD_BENCH:-0}"
+TAG="bg-build"
 JOBS="${BG_BUILD_JOBS:-4}"
 CPU_QUOTA="${BG_BUILD_CPU_QUOTA:-500%}"
 NICE_LEVEL="${BG_BUILD_NICE:-15}"
-
-if [[ "${BG_BUILD_DISABLE:-0}" == "1" ]]; then
-    exec "$@"
+IONICE_CLASS=3
+IONICE_PRIO=0
+if [[ "$BENCH" == "1" ]]; then
+    TAG="bench-run"
+    NICE_LEVEL="${BENCH_RUN_NICE:-10}"
+    IONICE_CLASS=2
+    IONICE_PRIO=7
+    [[ "${BENCH_RUN_ACTIVE:-0}" == "1" ]] && exec "$@"
+    [[ "${BENCH_RUN_NO_LOCK:-0}" == "1" ]] && export BG_BUILD_NO_LOCK=1
 fi
+
+[[ "${BG_BUILD_DISABLE:-0}" == "1" ]] && exec "$@"
 
 if [[ "${1:-}" == "--bg-build-inner" ]]; then
     shift
-    export BG_BUILD_ACTIVE=1
-    export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$JOBS}"
-    export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$JOBS}"
-    export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-$JOBS}"
-    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$JOBS}"
-    # Ensure ~/.local/bin is visible inside systemd-run scopes for sccache/mold.
-    case ":${PATH:-}:" in
-        *":${HOME}/.local/bin:"*) ;;
-        *) export PATH="${HOME}/.local/bin:${PATH:-/usr/bin:/bin}" ;;
-    esac
-    # Shared compilation cache across rebuilds and git worktrees (opt-out: BG_BUILD_NO_CACHE=1).
-    if [[ "${BG_BUILD_NO_CACHE:-0}" != "1" ]] && sccache_bin="$(command -v sccache 2>/dev/null)"; then
-        export RUSTC_WRAPPER="${RUSTC_WRAPPER:-$sccache_bin}"
-        export CMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER:-$sccache_bin}"
-        export CMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER:-$sccache_bin}"
-        export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-4G}"
-    fi
-    # Fast native Linux x86_64 linker for Rust (target-scoped so cross-builds are untouched; opt-out: BG_BUILD_NO_MOLD=1).
-    if [[ "${BG_BUILD_NO_MOLD:-0}" != "1" && -z "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}" ]] && command -v ld.mold >/dev/null 2>&1; then
-        export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+    if [[ "$BENCH" == "1" ]]; then
+        export BENCH_RUN_ACTIVE=1
+    else
+        export BG_BUILD_ACTIVE=1
+        export CMAKE_BUILD_PARALLEL_LEVEL="${CMAKE_BUILD_PARALLEL_LEVEL:-$JOBS}"
+        export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$JOBS}"
+        export RAYON_NUM_THREADS="${RAYON_NUM_THREADS:-$JOBS}"
+        export OMP_NUM_THREADS="${OMP_NUM_THREADS:-$JOBS}"
+        # Ensure ~/.local/bin is visible inside systemd-run scopes for sccache/mold.
+        case ":${PATH:-}:" in
+            *":${HOME}/.local/bin:"*) ;;
+            *) export PATH="${HOME}/.local/bin:${PATH:-/usr/bin:/bin}" ;;
+        esac
+        # Shared compilation cache across rebuilds and git worktrees (opt-out: BG_BUILD_NO_CACHE=1).
+        if [[ "${BG_BUILD_NO_CACHE:-0}" != "1" ]] && sccache_bin="$(command -v sccache 2>/dev/null)"; then
+            export RUSTC_WRAPPER="${RUSTC_WRAPPER:-$sccache_bin}"
+            export CMAKE_C_COMPILER_LAUNCHER="${CMAKE_C_COMPILER_LAUNCHER:-$sccache_bin}"
+            export CMAKE_CXX_COMPILER_LAUNCHER="${CMAKE_CXX_COMPILER_LAUNCHER:-$sccache_bin}"
+            export SCCACHE_CACHE_SIZE="${SCCACHE_CACHE_SIZE:-4G}"
+        fi
+        # Fast native Linux x86_64 linker for Rust (opt-out: BG_BUILD_NO_MOLD=1).
+        if [[ "${BG_BUILD_NO_MOLD:-0}" != "1" && -z "${CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS:-}" ]] && command -v ld.mold >/dev/null 2>&1; then
+            export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C link-arg=-fuse-ld=mold"
+        fi
     fi
     renice -n "$NICE_LEVEL" -p "$$" >/dev/null 2>&1 || true
-    ionice -c 3 -p "$$" >/dev/null 2>&1 || true
+    ionice -c "$IONICE_CLASS" -n "$IONICE_PRIO" -p "$$" >/dev/null 2>&1 || true
     if [[ -n "${BG_BUILD_HOLDER_FILE:-}" && "${BG_BUILD_LOCK_SHARED:-0}" != "1" ]]; then
         _holder_file="$BG_BUILD_HOLDER_FILE"
         _holder_pid="$$"
@@ -65,35 +72,28 @@ if [[ "${1:-}" == "--bg-build-inner" ]]; then
     exec "$@"
 fi
 
-if [[ "${BG_BUILD_ACTIVE:-0}" == "1" ]]; then
-    exec "$@"
-fi
+[[ "${BG_BUILD_ACTIVE:-0}" == "1" ]] && exec "$@"
 
-# Serialize heavy builds/tests with benchmarks via an exclusive OS-level flock
-# (flock -o -x) so concurrent subagents/swarm workers never overlap heavy builds
-# or benchmarks on the 6C/12T host. Set BG_BUILD_ALLOW_PARALLEL=1 only to opt in
-# to shared locking (still blocks against exclusive bench-run).
+# Serialize heavy builds/tests with benchmarks via an OS-level flock.
 if [[ "${BENCH_RUN_ACTIVE:-0}" != "1" && "${BG_BUILD_NO_LOCK:-0}" != "1" && "${BG_BUILD_LOCKED:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
     RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     if [[ -n "$RUNTIME_DIR" && -d "$RUNTIME_DIR" && ! -L "$RUNTIME_DIR" && -w "$RUNTIME_DIR" ]]; then
         LOCK_FILE="${AGY_PERF_LOCK:-${RUNTIME_DIR}/agy-perf.lock}"
+    elif [[ -n "${AGY_PERF_LOCK:-}" ]]; then
+        LOCK_FILE="$AGY_PERF_LOCK"
     else
-        if [[ -z "${AGY_PERF_LOCK:-}" ]]; then
-            _fallback_dir="/tmp/agy-perf-$(id -u)"
-            mkdir -m 0700 -p "$_fallback_dir" 2>/dev/null || true
-            if [[ -d "$_fallback_dir" && ! -L "$_fallback_dir" && -O "$_fallback_dir" && -w "$_fallback_dir" ]]; then
-                chmod 0700 "$_fallback_dir" 2>/dev/null || true
-                LOCK_FILE="${_fallback_dir}/agy-perf.lock"
-            else
-                LOCK_FILE="/tmp/agy-perf-$(id -u).lock"
-            fi
+        _fallback_dir="/tmp/agy-perf-$(id -u)"
+        mkdir -m 0700 -p "$_fallback_dir" 2>/dev/null || true
+        if [[ -d "$_fallback_dir" && ! -L "$_fallback_dir" && -O "$_fallback_dir" && -w "$_fallback_dir" ]]; then
+            chmod 0700 "$_fallback_dir" 2>/dev/null || true
+            LOCK_FILE="${_fallback_dir}/agy-perf.lock"
         else
-            LOCK_FILE="$AGY_PERF_LOCK"
+            LOCK_FILE="/tmp/agy-perf-$(id -u).lock"
         fi
     fi
     HOLDER_FILE="${LOCK_FILE}.holder"
     LOCK_MODE="-x"
-    if [[ "${BG_BUILD_ALLOW_PARALLEL:-0}" == "1" ]]; then
+    if [[ "$BENCH" != "1" && "${BG_BUILD_ALLOW_PARALLEL:-0}" == "1" ]]; then
         LOCK_MODE="-s"
         export BG_BUILD_LOCK_SHARED=1
     fi
@@ -107,9 +107,9 @@ if [[ "${BENCH_RUN_ACTIVE:-0}" != "1" && "${BG_BUILD_NO_LOCK:-0}" != "1" && "${B
             fi
         fi
         if [[ -n "$holder_info" ]]; then
-            echo "[bg-build] waiting for lock held by ${holder_info}" >&2
+            echo "[$TAG] waiting for lock held by ${holder_info}" >&2
         else
-            echo "[bg-build] Waiting for active build/benchmark to finish..." >&2
+            echo "[$TAG] Waiting for active build/benchmark to finish..." >&2
         fi
     fi
     export BG_BUILD_LOCKED=1
@@ -122,12 +122,9 @@ if [[ "${BENCH_RUN_ACTIVE:-0}" != "1" ]] && command -v systemd-run >/dev/null 2>
     for arg in "$@"; do
         escaped+=("${arg//\$/\$\$}")
     done
-    exec systemd-run --user --scope --quiet \
-        -p "CPUQuota=${CPU_QUOTA}" \
-        -p "CPUWeight=20" \
-        -p "IOWeight=20" \
-        -- "$0" --bg-build-inner "${escaped[@]}"
+    scope_props=(-p "CPUWeight=20" -p "IOWeight=20")
+    [[ "$BENCH" != "1" ]] && scope_props=(-p "CPUQuota=${CPU_QUOTA}" "${scope_props[@]}")
+    exec systemd-run --user --scope --quiet "${scope_props[@]}" -- "$0" --bg-build-inner "${escaped[@]}"
 fi
 
-# Fallback if systemd user bus is unavailable
 exec "$0" --bg-build-inner "$@"

@@ -240,71 +240,36 @@ while (( i < n )); do
         break
     fi
 
-    # blocked flags
+    # blocked, output, and input flags
     case "$a" in
-        --allow-local-files|--allow-local-files=*)
+        --allow-local-files|--allow-local-files=*|--user-data-dir|--user-data-dir=*|--download-dir|--download-dir=*|--cookie-jar|--cookie-jar=*|--secret-service|--secret-service=*)
             printf 'blood-browser: blocked flag %s (use --unsafe-no-sandbox for trusted local workflows)\n' "${a%%=*}" >&2
             exit 2 ;;
-        --user-data-dir|--user-data-dir=*|--download-dir|--download-dir=*|--cookie-jar|--cookie-jar=*|--secret-service|--secret-service=*)
-            printf 'blood-browser: blocked flag %s (use --unsafe-no-sandbox for trusted local workflows)\n' "${a%%=*}" >&2
-            exit 2 ;;
-    esac
-
-    # output flags
-    case "$a" in
-        -o|--output)
+        -o|--output|--print-to-pdf|--ca-file|--token-file|--cookie-file)
             if (( i+1 >= n )); then
                 printf 'blood-browser: missing path for %s\n' "$a" >&2
                 exit 2
             fi
             p="${FWD_ARGS[$((i+1))]}"
-            stage_output "$p"
+            if [[ "$a" == -o || "$a" == --output || "$a" == --print-to-pdf ]]; then
+                stage_output "$p"
+            else
+                stage_input "$p"
+            fi
             NEW_FWD+=("$a" "$STAGED_PATH")
             i=$((i+2))
-            continue
-            ;;
-        --output=*|--print-to-pdf=*)
+            continue ;;
+        --output=*|--print-to-pdf=*|--ca-file=*|--token-file=*|--cookie-file=*)
             flag="${a%%=*}"
             p="${a#*=}"
-            stage_output "$p"
+            if [[ "$flag" == --output || "$flag" == --print-to-pdf ]]; then
+                stage_output "$p"
+            else
+                stage_input "$p"
+            fi
             NEW_FWD+=("$flag=$STAGED_PATH")
             i=$((i+1))
-            continue
-            ;;
-        --print-to-pdf)
-            if (( i+1 >= n )); then
-                printf 'blood-browser: missing path for %s\n' "$a" >&2
-                exit 2
-            fi
-            p="${FWD_ARGS[$((i+1))]}"
-            stage_output "$p"
-            NEW_FWD+=("$a" "$STAGED_PATH")
-            i=$((i+2))
-            continue
-            ;;
-    esac
-
-    # input flags
-    case "$a" in
-        --ca-file|--token-file|--cookie-file)
-            if (( i+1 >= n )); then
-                printf 'blood-browser: missing path for %s\n' "$a" >&2
-                exit 2
-            fi
-            p="${FWD_ARGS[$((i+1))]}"
-            stage_input "$p"
-            NEW_FWD+=("$a" "$STAGED_PATH")
-            i=$((i+2))
-            continue
-            ;;
-        --ca-file=*|--token-file=*|--cookie-file=*)
-            flag="${a%%=*}"
-            p="${a#*=}"
-            stage_input "$p"
-            NEW_FWD+=("$flag=$STAGED_PATH")
-            i=$((i+1))
-            continue
-            ;;
+            continue ;;
     esac
 
     # positional run file marshalling

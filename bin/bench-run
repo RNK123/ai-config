@@ -1,104 +1,13 @@
 #!/usr/bin/env bash
-# Serialize benchmarks across concurrent conversations, subagents, and heavy builds
-# using an OS-level flock (coordinated with bg-build), and isolate them at low
-# CPU/IO weight + nice 10 (without a hard CPUQuota cap) so the desktop stays
-# responsive while idle benchmarks still run at full native speed.
-# Set BENCH_RUN_NO_LOCK=1 to bypass locking, or override BENCH_RUN_NICE (default 10).
+# Serialize benchmarks with bg-build via an exclusive flock and low CPU/IO weight
+# (no CPUQuota cap, no sccache/mold, nice 10, ionice -c 2 -n 7).
+# Set BENCH_RUN_NO_LOCK=1 to bypass locking, or BENCH_RUN_NICE (default 10).
 set -euo pipefail
 
+[[ $# -gt 0 && "${1:-}" == "--" ]] && shift
 if [[ $# -eq 0 ]]; then
     echo "Usage: bench-run [--] <command> [args...]" >&2
     exit 2
 fi
 
-if [[ "${1:-}" == "--" ]]; then
-    shift
-    if [[ $# -eq 0 ]]; then
-        echo "Usage: bench-run [--] <command> [args...]" >&2
-        exit 2
-    fi
-fi
-
-NICE_LEVEL="${BENCH_RUN_NICE:-10}"
-
-if [[ "${1:-}" == "--bench-run-inner" ]]; then
-    shift
-    export BENCH_RUN_ACTIVE=1
-    renice -n "$NICE_LEVEL" -p "$$" >/dev/null 2>&1 || true
-    ionice -c 2 -n 7 -p "$$" >/dev/null 2>&1 || true
-    if [[ -n "${BENCH_RUN_HOLDER_FILE:-}" ]]; then
-        _holder_file="$BENCH_RUN_HOLDER_FILE"
-        _holder_pid="$$"
-        _holder_tmp="${_holder_file}.tmp.$$"
-        if printf 'pid=%s cwd=%s started=%s cmd=%s\n' "$_holder_pid" "$PWD" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" > "$_holder_tmp"; then
-            mv -f "$_holder_tmp" "$_holder_file"
-        else
-            rm -f "$_holder_tmp"
-        fi
-        trap 'if [[ -f "$_holder_file" ]] && grep -q "^pid=${_holder_pid} " "$_holder_file" 2>/dev/null; then rm -f "$_holder_file" 2>/dev/null || true; fi' EXIT
-        rc=0
-        "$@" || rc=$?
-        exit "$rc"
-    fi
-    exec "$@"
-fi
-
-if [[ "${BENCH_RUN_ACTIVE:-0}" == "1" ]]; then
-    exec "$@"
-fi
-
-# Acquire exclusive lock before spawning the scope so concurrent benchmarks and
-# bg-build jobs never overlap across sessions.
-if [[ "${BENCH_RUN_NO_LOCK:-0}" != "1" && "${BENCH_RUN_LOCKED:-0}" != "1" && "${BG_BUILD_ACTIVE:-0}" != "1" ]] && command -v flock >/dev/null 2>&1; then
-    RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-    if [[ -n "$RUNTIME_DIR" && -d "$RUNTIME_DIR" && ! -L "$RUNTIME_DIR" && -w "$RUNTIME_DIR" ]]; then
-        LOCK_FILE="${AGY_PERF_LOCK:-${RUNTIME_DIR}/agy-perf.lock}"
-    else
-        if [[ -z "${AGY_PERF_LOCK:-}" ]]; then
-            _fallback_dir="/tmp/agy-perf-$(id -u)"
-            mkdir -m 0700 -p "$_fallback_dir" 2>/dev/null || true
-            if [[ -d "$_fallback_dir" && ! -L "$_fallback_dir" && -O "$_fallback_dir" && -w "$_fallback_dir" ]]; then
-                chmod 0700 "$_fallback_dir" 2>/dev/null || true
-                LOCK_FILE="${_fallback_dir}/agy-perf.lock"
-            else
-                LOCK_FILE="/tmp/agy-perf-$(id -u).lock"
-            fi
-        else
-            LOCK_FILE="$AGY_PERF_LOCK"
-        fi
-    fi
-    HOLDER_FILE="${LOCK_FILE}.holder"
-    if ! flock -n -x "$LOCK_FILE" true 2>/dev/null; then
-        holder_info=""
-        if [[ -r "$HOLDER_FILE" ]]; then
-            _raw_holder="$(head -n 1 "$HOLDER_FILE" 2>/dev/null | tr '\r\n' ' ' || true)"
-            _hpid="$(printf '%s' "$_raw_holder" | sed -n 's/^pid=\([0-9][0-9]*\) .*/\1/p')"
-            if [[ -n "$_hpid" ]] && kill -0 "$_hpid" 2>/dev/null; then
-                holder_info="$_raw_holder"
-            fi
-        fi
-        if [[ -n "$holder_info" ]]; then
-            echo "[bench-run] waiting for lock held by ${holder_info}" >&2
-        else
-            echo "[bench-run] Another benchmark or heavy build is active; waiting for turn..." >&2
-        fi
-    fi
-    export BENCH_RUN_LOCKED=1
-    export BENCH_RUN_HOLDER_FILE="$HOLDER_FILE"
-    exec flock -o -x -- "$LOCK_FILE" "$0" "$@"
-fi
-
-# Run in a low-weight systemd user scope (no CPUQuota cap) so desktop/UI/audio
-# always preempt the benchmark when active, while idle benchmarks get 100% CPU.
-if [[ "${BG_BUILD_ACTIVE:-0}" != "1" ]] && command -v systemd-run >/dev/null 2>&1 && [[ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/bus" ]]; then
-    escaped=()
-    for arg in "$@"; do
-        escaped+=("${arg//\$/\$\$}")
-    done
-    exec systemd-run --user --scope --quiet \
-        -p "CPUWeight=20" \
-        -p "IOWeight=20" \
-        -- "$0" --bench-run-inner "${escaped[@]}"
-fi
-
-exec "$0" --bench-run-inner "$@"
+exec env BG_BUILD_BENCH=1 "$(dirname "$0")/bg-build" "$@"

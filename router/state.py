@@ -89,9 +89,8 @@ def _prune(state):
     now = time.time()
     for name in ("model_cooldowns", "provider_cooldowns"):
         state[name] = {k: v for k, v in _dict(state.get(name)).items() if isinstance(v, dict) and _until(v) > now}
-    state["calls"] = {k: [t for t in v if isinstance(t, (int, float)) and now - t < 60]
-                      for k, v in _dict(state.get("calls")).items() if isinstance(v, list)}
-    state["calls"] = {k: v for k, v in state["calls"].items() if v}
+    recent_calls = ((k, [t for t in v if isinstance(t, (int, float)) and now - t < 60]) for k, v in _dict(state.get("calls")).items() if isinstance(v, list))
+    state["calls"] = {k: v for k, v in recent_calls if v}
     state["recent"] = {k: v for k, v in _dict(state.get("recent")).items()
                        if isinstance(v, dict) and isinstance(v.get("at", 0), (int, float)) and v["at"] >= now - 7 * 86400}
     cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).date().isoformat()
