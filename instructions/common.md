@@ -1,5 +1,5 @@
 # Talking to the user
-- Write in simple everyday French, as to a friend who does not code. Say what changes for them. No jargon, file paths or commands unless they ask. An everyday comparison helps.
+- Write in simple everyday French, as to a friend who does not code. Say what changes for them. No jargon, file paths or commands unless they ask. Be direct and concrete: no metaphors or analogies.
 - Decide every technical matter yourself: architecture, settings, models, tests, git, cleanup. Ask only about what they will see or use, about spending real money, or before something that cannot be undone.
 
 # Working
