@@ -1,16 +1,16 @@
-import { readFileSync, statSync } from "node:fs"
 import { fileURLToPath } from "node:url"
+import { createJsonFileCache } from "./file-cache.ts"
 import {
-  PAID_P2_KEYS,
-  PAID_P1_KEYS,
-  PAID_P1_ROUTES,
+  AGENT_FREE_KEYS,
+  BUILTIN_AGENT_DEFAULTS,
   FREE_KEYS,
   FREE_UNION_ROUTES,
   GO_OFF_QUOTA_KEYS,
   GO_PRO_KEYS,
-  AGENT_FREE_KEYS,
+  PAID_P1_KEYS,
+  PAID_P1_ROUTES,
+  PAID_P2_KEYS,
   SUGGESTION_POOLS,
-  BUILTIN_AGENT_DEFAULTS,
 } from "./routes.ts"
 
 /** The models OpenCode may use, kept by hand in routes.json next to this file. */
@@ -55,8 +55,7 @@ const STATIC_GO_PEAK_MULTIPLIERS: Readonly<Record<string, readonly PeakMultiplie
   "opencode-go/deepseek-v4.1-flash-fast": DEFAULT_PEAK_RULES,
 }
 
-const STATIC_PAID_P2_ROUTES = [...PAID_P2_KEYS].map((k) => k)
-const STATIC_PAID_P1_ROUTES = [...PAID_P1_ROUTES]
+const STATIC_PAID_P2_ROUTES = [...PAID_P2_KEYS]
 
 export const STATIC_ROUTE_OVERLAY: DynamicRouteOverlay = {
   paidP2Keys: PAID_P2_KEYS,
@@ -74,10 +73,22 @@ export const STATIC_ROUTE_OVERLAY: DynamicRouteOverlay = {
 }
 
 const UTC_WEEKDAYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] as const
+const GENERAL_CAPABLE_AGENTS = new Set([
+  "general",
+  "worker",
+  "boss",
+  "architect",
+  "mega",
+  "fast",
+  "summarizer",
+  "compaction",
+  "explore",
+  "reviewer",
+])
 
 function parseHhmmMin(raw: unknown): number | null {
   if (typeof raw !== "string" || !raw.includes(":")) return null
-  const [h, m] = raw.split(":", 2).map((s) => Number(s))
+  const [h, m] = raw.split(":", 2).map(Number)
   return Number.isFinite(h) && Number.isFinite(m) ? h * 60 + m : null
 }
 
@@ -114,100 +125,46 @@ export function getGoPeakMultiplier(routeKey: string, overlay: DynamicRouteOverl
   let best = 1
   for (const rule of rules) {
     const factor = Number(rule?.factor ?? 1)
-    if (!(factor > 1) || !rule?.when) continue
-    if (evalWhenClause(rule.when, dayName, utcMin)) best = Math.max(best, factor)
+    if (factor > 1 && rule?.when && evalWhenClause(rule.when, dayName, utcMin)) best = Math.max(best, factor)
   }
   return best
 }
 
-let cachePath = ""
-let cacheMtimeMs = -1
-let cacheSize = -1
-let cacheIno = -1
-let cacheRaw: any = null
-
-function loadJson(filePath: string): any {
-  try {
-    const st = statSync(filePath)
-    if (
-      filePath === cachePath &&
-      st.mtimeMs === cacheMtimeMs &&
-      st.size === cacheSize &&
-      st.ino === cacheIno &&
-      cacheRaw !== null
-    ) {
-      return cacheRaw
-    }
-    const parsed = JSON.parse(readFileSync(filePath, "utf8"))
-    cachePath = filePath
-    cacheMtimeMs = st.mtimeMs
-    cacheSize = st.size
-    cacheIno = st.ino
-    cacheRaw = parsed
-    return parsed
-  } catch {
-    return null
-  }
-}
+const routesCache = createJsonFileCache()
 
 function optArr(v: any): string[] | null {
   return Array.isArray(v) && v.every((x) => typeof x === "string")
-    ? v.map((x) => String(x).trim().toLowerCase()).filter(Boolean)
+    ? v.map((x) => x.trim().toLowerCase()).filter(Boolean)
     : null
 }
 
-function nonGo(routes: readonly string[], prefix: string): string[] {
-  return routes.filter((r) => !r.toLowerCase().startsWith(prefix)).map((r) => r.trim().toLowerCase())
+function mergeGoTier(live: string[] | null, fallback: readonly string[]): { routes: string[]; keys: Set<string> } {
+  const nonGo = fallback.filter((r) => !r.toLowerCase().startsWith("opencode-go/")).map((r) => r.trim().toLowerCase())
+  const routes = live !== null ? [...new Set([...live, ...nonGo])] : [...fallback]
+  return { routes, keys: new Set(routes.map((r) => r.toLowerCase())) }
 }
 
 export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now()): DynamicRouteOverlay {
-  const target = filePath || DEFAULT_DYNAMIC_ROUTES_PATH
-  const raw = loadJson(target)
+  const raw = routesCache.load(filePath || DEFAULT_DYNAMIC_ROUTES_PATH)
   if (!raw || typeof raw !== "object") return STATIC_ROUTE_OVERLAY
-
   // A generated list expires after a week; the one kept by hand has no date.
-  if ("generated_at" in raw && !((nowMs / 1000) - Number(raw.generated_at) <= 7 * 86400)) return STATIC_ROUTE_OVERLAY
-
-  const staticPaidP1Routes = [...PAID_P1_ROUTES]
-  const staticPaidP2RouteStrings = STATIC_PAID_P2_ROUTES
+  if ("generated_at" in raw && !(nowMs / 1000 - Number(raw.generated_at) <= 7 * 86400)) return STATIC_ROUTE_OVERLAY
 
   const liveGoOff = optArr(raw.go_off_quota)
   const liveGoPro = optArr(raw.go_pro)
   const liveFreeRoutes = optArr(raw.free_routes)
   const liveGoEco = optArr(raw.go_eco)
-
   const goOff = new Set(liveGoOff ?? [])
   const goPro = new Set(liveGoPro ?? [])
+  const { routes: paidP1Routes, keys: paidP1Keys } = mergeGoTier(optArr(raw.go_reviewer), PAID_P1_ROUTES)
+  const { keys: paidP2Keys } = mergeGoTier(optArr(raw.go_heavy), STATIC_PAID_P2_ROUTES)
 
-  const goReviewer = optArr(raw.go_reviewer)
-  const paidP1Routes = goReviewer !== null
-    ? [...new Set([...goReviewer, ...nonGo(staticPaidP1Routes, "opencode-go/")])]
-    : [...staticPaidP1Routes]
-  const paidP1Keys = new Set(paidP1Routes.map((r) => r.toLowerCase()))
-
-  const goHeavy = optArr(raw.go_heavy)
-  const paidP2Routes = goHeavy !== null
-    ? [...new Set([...goHeavy, ...nonGo(staticPaidP2RouteStrings, "opencode-go/")])]
-    : [...staticPaidP2RouteStrings]
-  const paidP2Keys = new Set(paidP2Routes.map((r) => r.toLowerCase()))
-
-  const hasLivePool =
-    (liveFreeRoutes !== null && liveFreeRoutes.length > 0) ||
-    (liveGoOff !== null && liveGoOff.length > 0) ||
-    (liveGoEco !== null && liveGoEco.length > 0) ||
-    (liveGoPro !== null && liveGoPro.length > 0)
+  const hasLivePool = [liveFreeRoutes, liveGoOff, liveGoEco, liveGoPro].some((list) => list && list.length > 0)
   if (!hasLivePool) return STATIC_ROUTE_OVERLAY
 
   // Fresh routes.json is authoritative: do not union static FREE_UNION_ROUTES
   // so retired/removed models disappear automatically without editing routes.ts.
-  const freeRoutes = liveFreeRoutes ?? []
-  const goEco = liveGoEco ?? []
-  const union = new Set<string>([
-    ...freeRoutes,
-    ...goOff,
-    ...goEco,
-    ...goPro,
-  ])
+  const union = new Set<string>([...(liveFreeRoutes ?? []), ...goOff, ...(liveGoEco ?? []), ...goPro])
   for (const k of [...union]) {
     if (paidP1Keys.has(k) || paidP2Keys.has(k) || k.startsWith("groq/")) union.delete(k)
   }
@@ -220,36 +177,30 @@ export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now())
       ? raw.suggestion_pools
       : null
   const safePoolKeys = Object.keys(rawPools ?? {}).filter((k) => /^[a-z0-9][a-z0-9_-]*$/.test(k))
-  const poolAgents = new Set<string>([...Object.keys(SUGGESTION_POOLS), ...safePoolKeys])
   const suggestionPools: Record<string, string[]> = {}
-  for (const agent of poolAgents) {
-    const staticPool = SUGGESTION_POOLS[agent] ?? []
-    const live = optArr(rawPools?.[agent])
+  for (const agent of new Set<string>([...Object.keys(SUGGESTION_POOLS), ...safePoolKeys])) {
     const fallbackPool = agent === "vision" || agent === "uncensored" ? [] : [...freeUnionRoutes]
-    if (live !== null && live.length > 0) {
-      const filteredLive = [...new Set(live.filter((r) => union.has(r) || (agent === "reviewer" && paidP1Keys.has(r))))]
-      suggestionPools[agent] = filteredLive.length > 0 ? filteredLive : fallbackPool
-    } else {
-      const liveStatic = [...new Set(staticPool.map((r) => r.trim().toLowerCase()).filter((r) => union.has(r)))]
-      suggestionPools[agent] = liveStatic.length > 0 ? liveStatic : fallbackPool
-    }
+    const live = optArr(rawPools?.[agent])
+    const candidate =
+      live && live.length > 0
+        ? live.filter((r) => union.has(r) || (agent === "reviewer" && paidP1Keys.has(r)))
+        : (SUGGESTION_POOLS[agent] ?? []).map((r) => r.trim().toLowerCase()).filter((r) => union.has(r))
+    const deduped = [...new Set(candidate)]
+    suggestionPools[agent] = deduped.length > 0 ? deduped : fallbackPool
   }
 
-  const allAgents = new Set<string>([...Object.keys(AGENT_FREE_KEYS), ...Object.keys(suggestionPools)])
   const agentFreeKeys: Record<string, Set<string>> = {}
-  for (const agent of allAgents) {
-    const base = AGENT_FREE_KEYS[agent] ?? []
+  for (const agent of new Set<string>([...Object.keys(AGENT_FREE_KEYS), ...Object.keys(suggestionPools)])) {
     const set = new Set<string>()
-    // Keep specialized static capability hints (e.g. vision) only for routes still alive in union
-    for (const r of base) {
+    for (const r of AGENT_FREE_KEYS[agent] ?? []) {
       const norm = r.trim().toLowerCase()
       if (union.has(norm)) set.add(norm)
     }
     if (agent === "uncensored") {
-      for (const r of union) if (r.includes("uncensored") || r.includes("abliterated") || r.includes("darksoul") || r.includes("chimerax")) set.add(r)
-    } else if (agent === "vision") {
-      for (const r of suggestionPools[agent] ?? []) if (union.has(r)) set.add(r)
-    } else if (["general", "worker", "boss", "architect", "mega", "fast", "summarizer", "compaction", "explore", "reviewer"].includes(agent)) {
+      for (const r of union) {
+        if (/uncensored|abliterated|darksoul|chimerax/.test(r)) set.add(r)
+      }
+    } else if (GENERAL_CAPABLE_AGENTS.has(agent)) {
       for (const r of union) set.add(r)
     }
     for (const r of suggestionPools[agent] ?? []) if (union.has(r)) set.add(r)

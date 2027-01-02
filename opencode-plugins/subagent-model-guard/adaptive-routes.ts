@@ -1,8 +1,7 @@
 // Adaptive speed + quota-cost ranking for subagent-model-guard.
-// High-volume agents prefer fast Zen / cheap Go Eco while Go pace is
-// healthy, and fall back to off-quota Go when conserve/pace-limited. Slow models
-// (median TTFT > 8s or turn > 15s over >= 5 recent turns) are temporarily
-// demoted, then re-probed after a 30–60 minute cooldown.
+// High-volume agents prefer fast Zen / cheap Go Eco while Go pace is healthy,
+// falling back to off-quota Go when conserve/pace-limited. Slow models
+// (median TTFT > 8s or turn > 15s over >= 5 recent turns) are temporarily demoted.
 
 import { readFileSync, statSync } from "node:fs"
 import { createRequire } from "node:module"
@@ -18,18 +17,8 @@ export const MAX_TRACKED_MODELS = 200
 const DB_SCAN_ROW_LIMIT = 500
 
 export const HIGH_VOLUME_AGENTS = new Set([
-  "worker",
-  "general",
-  "explore",
-  "fast",
-  "summarizer",
-  "compaction",
-  "build",
-  "plan",
-  "mega",
-  "(unknown agent)",
+  "worker", "general", "explore", "fast", "summarizer", "compaction", "build", "plan", "mega", "(unknown agent)",
 ])
-
 export const SPECIALIST_AGENTS = new Set(["architect", "reviewer", "boss", "vision", "uncensored"])
 
 export const FAST_ZEN_FREE = [
@@ -37,14 +26,12 @@ export const FAST_ZEN_FREE = [
   "opencode/hy4-flash-free",
   "opencode/deepseek-v4.1-flash-free",
 ]
-
 export const PREFERRED_GO_ECO = [
   "opencode-go/hy4-flash",
   "opencode-go/deepseek-v4.1-flash",
   "opencode-go/muse-ember-1.1",
   "opencode-go/subq-savant-1.5",
 ]
-
 export const HEALTHY_GO_ECO_FALLBACKS = [
   "opencode-go/glm-5.3-flash",
   "opencode-go/claude-haiku-5-5",
@@ -57,7 +44,6 @@ export const HEALTHY_GO_ECO_FALLBACKS = [
   "opencode-go/qwen3.7-plus",
   "opencode-go/hy4",
 ]
-
 export const OFF_QUOTA_ROUTES = ["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"]
 export const LAST_RESORT_GO = "opencode-go/hy4-flash"
 export const WEAK_TOP_PRIORITY = new Set([
@@ -66,10 +52,6 @@ export const WEAK_TOP_PRIORITY = new Set([
   "opencode/nemotron-3.5-super-vl-free",
   "tokenlab/deepseek-v4-flash",
 ])
-
-// Soft tie-breaker: prefer a distinct healthy worker route over cloning the
-// primary session's exact provider/model. Smaller than slow/weak penalties so
-// the primary model still wins when every other good candidate is worse.
 export const PRIMARY_MODEL_DIVERSITY_PENALTY = 5
 export const DIVERSITY_AGENTS = new Set(["worker", "explore", "fast", "general"])
 
@@ -102,6 +84,14 @@ function median(values: number[]): number {
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid]
 }
 
+function capMapSize<K, V>(map: Map<K, V>, max = MAX_TRACKED_MODELS): void {
+  while (map.size > max) {
+    const oldest = map.keys().next().value as K | undefined
+    if (oldest === undefined) break
+    map.delete(oldest)
+  }
+}
+
 export class LatencyTracker {
   samples = new Map<string, LatencySample[]>()
   persistedSamples = new Map<string, LatencySample[]>()
@@ -122,9 +112,10 @@ export class LatencyTracker {
     const deduped: LatencySample[] = []
     for (const s of merged) {
       const id = `${s.at}:${s.turnMs}:${s.ttftMs ?? ""}`
-      if (seen.has(id)) continue
-      seen.add(id)
-      deduped.push(s)
+      if (!seen.has(id)) {
+        seen.add(id)
+        deduped.push(s)
+      }
     }
     return deduped
   }
@@ -135,11 +126,7 @@ export class LatencyTracker {
       if (fresh.length === 0) map.delete(key)
       else if (fresh.length !== list.length) map.set(key, fresh)
     }
-    while (map.size > MAX_TRACKED_MODELS) {
-      const oldest = map.keys().next().value as string | undefined
-      if (oldest === undefined) break
-      map.delete(oldest)
-    }
+    capMapSize(map)
   }
 
   pruneStale(nowMs: number = Date.now()): void {
@@ -150,28 +137,15 @@ export class LatencyTracker {
     for (const [key, until] of this.demotedUntil) {
       if (until <= nowMs) {
         this.demotedUntil.delete(key)
-        if (until > 0 && nowMs - until <= STALE_SAMPLE_AGE_MS) {
-          this.reprobeAfter.set(key, until)
-        } else {
-          this.reprobeAfter.delete(key)
-        }
+        if (until > 0 && nowMs - until <= STALE_SAMPLE_AGE_MS) this.reprobeAfter.set(key, until)
+        else this.reprobeAfter.delete(key)
       }
     }
     for (const [key, since] of this.reprobeAfter) {
-      if (nowMs - since > STALE_SAMPLE_AGE_MS && !this.demotedUntil.has(key)) {
-        this.reprobeAfter.delete(key)
-      }
+      if (nowMs - since > STALE_SAMPLE_AGE_MS && !this.demotedUntil.has(key)) this.reprobeAfter.delete(key)
     }
-    while (this.demotedUntil.size > MAX_TRACKED_MODELS) {
-      const oldest = this.demotedUntil.keys().next().value as string | undefined
-      if (oldest === undefined) break
-      this.demotedUntil.delete(oldest)
-    }
-    while (this.reprobeAfter.size > MAX_TRACKED_MODELS) {
-      const oldest = this.reprobeAfter.keys().next().value as string | undefined
-      if (oldest === undefined) break
-      this.reprobeAfter.delete(oldest)
-    }
+    capMapSize(this.demotedUntil)
+    capMapSize(this.reprobeAfter)
   }
 
   record(routeKey: string, turnMs: number, ttftMs?: number, nowMs: number = Date.now()): void {
@@ -182,11 +156,7 @@ export class LatencyTracker {
     while (list.length > RECENT_SAMPLE_LIMIT) list.shift()
     this.samples.delete(key)
     this.samples.set(key, list)
-    while (this.samples.size > MAX_TRACKED_MODELS) {
-      const oldest = this.samples.keys().next().value as string | undefined
-      if (oldest === undefined) break
-      this.samples.delete(oldest)
-    }
+    capMapSize(this.samples)
     this.refreshDemotion(key, nowMs)
   }
 
@@ -201,11 +171,10 @@ export class LatencyTracker {
     const since = this.reprobeAfter.get(key) ?? 0
     const recent = this.allSamples(key).filter((s) => s.at > since && nowMs - s.at <= 6 * 3600_000)
     if (recent.length < MIN_SLOW_SAMPLES) return
-    const turns = recent.map((s) => s.turnMs)
     const ttfts = recent.map((s) => s.ttftMs).filter((v): v is number => typeof v === "number" && v > 0)
-    const slowTurn = median(turns) > SLOW_TURN_MS
-    const slowTtft = ttfts.length >= MIN_SLOW_SAMPLES && median(ttfts) > SLOW_TTFT_MS
-    if (slowTurn || slowTtft) this.demotedUntil.set(key, nowMs + SLOW_DEMOTE_MS)
+    if (median(recent.map((s) => s.turnMs)) > SLOW_TURN_MS || (ttfts.length >= MIN_SLOW_SAMPLES && median(ttfts) > SLOW_TTFT_MS)) {
+      this.demotedUntil.set(key, nowMs + SLOW_DEMOTE_MS)
+    }
   }
 
   isSlowDemoted(routeKey: string, nowMs: number = Date.now()): boolean {
@@ -227,19 +196,12 @@ export class LatencyTracker {
         const turnMs = Number(row?.turnMs ?? row?.turn_ms ?? row?.latency_ms ?? 0)
         const ttftMs = Number(row?.ttftMs ?? row?.ttft_ms ?? 0)
         const at = Number(row?.at ?? row?.ts ?? nowMs)
-        if (turnMs > 0) {
-          parsed.push({
-            turnMs,
-            ttftMs: ttftMs > 0 ? ttftMs : undefined,
-            at: at > 0 ? at : nowMs,
-          })
-        }
+        if (turnMs > 0) parsed.push({ turnMs, ttftMs: ttftMs > 0 ? ttftMs : undefined, at: at > 0 ? at : nowMs })
       }
       if (parsed.length > 0) {
         parsed.sort((a, b) => a.at - b.at)
-        const trimmed = parsed.slice(-RECENT_SAMPLE_LIMIT)
         this.persistedSamples.delete(key)
-        this.persistedSamples.set(key, trimmed)
+        this.persistedSamples.set(key, parsed.slice(-RECENT_SAMPLE_LIMIT))
       }
       const until = Number(entry.demotedUntil ?? entry.demoted_until ?? 0)
       if (until > nowMs) this.demotedUntil.set(key, until)
@@ -265,17 +227,17 @@ export class LatencyTracker {
       const sqlite = require("node:sqlite") as { DatabaseSync: new (path: string, opts?: { readOnly?: boolean }) => any }
       const db = new sqlite.DatabaseSync(dbPath, { readOnly: true })
       try {
-        const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>
-        const names = new Set(tables.map((t) => String(t.name)))
+        const names = new Set(
+          (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as Array<{ name: string }>).map((t) => String(t.name)),
+        )
         const sql = names.has("session_message")
           ? `SELECT data FROM session_message WHERE type IN ('assistant','message') ORDER BY time_created DESC LIMIT ${DB_SCAN_ROW_LIMIT}`
           : names.has("message")
             ? `SELECT data FROM message ORDER BY time_created DESC LIMIT ${DB_SCAN_ROW_LIMIT}`
             : ""
         if (!sql) return
-        const rows = db.prepare(sql).all() as Array<{ data: string }>
         const rebuilt = new Map<string, LatencySample[]>()
-        for (const row of rows) {
+        for (const row of db.prepare(sql).all() as Array<{ data: string }>) {
           let payload: any
           try {
             payload = JSON.parse(String(row.data || ""))
@@ -286,19 +248,14 @@ export class LatencyTracker {
           const model = String(payload?.model?.id ?? payload?.modelID ?? "").trim()
           if (!provider || !model) continue
           const key = `${provider}/${model}`.toLowerCase()
-          let list = rebuilt.get(key)
-          if (list && list.length >= RECENT_SAMPLE_LIMIT) continue
+          const list = rebuilt.get(key) ?? []
+          if (list.length >= RECENT_SAMPLE_LIMIT) continue
           const created = Number(payload?.time?.created ?? 0)
           const completed = Number(payload?.time?.completed ?? 0)
           const first = Number(payload?.time?.first ?? payload?.time?.firstToken ?? payload?.time?.ttft ?? 0)
           if (!(created > 0) || !(completed >= created)) continue
-          const turnMs = completed - created
-          const ttftMs = first > created ? first - created : undefined
-          if (!list) {
-            list = []
-            rebuilt.set(key, list)
-          }
-          list.push({ turnMs, ttftMs, at: completed })
+          list.push({ turnMs: completed - created, ttftMs: first > created ? first - created : undefined, at: completed })
+          if (!rebuilt.has(key)) rebuilt.set(key, list)
         }
         this.dbSamples = rebuilt
         this.pruneStale(nowMs)
@@ -324,38 +281,8 @@ export class LatencyTracker {
   }
 }
 
-function routeKey(route: string): string {
-  return route.trim().toLowerCase()
-}
-
-function isWeak(route: string): boolean {
-  const key = routeKey(route)
-  if (WEAK_TOP_PRIORITY.has(key)) return true
-  if (key.startsWith("cheapllm/")) return true
-  return false
-}
-
-function isOffQuota(route: string): boolean {
-  return OFF_QUOTA_ROUTES.includes(routeKey(route))
-}
-
-function isZenFree(route: string): boolean {
-  const key = routeKey(route)
-  return key.startsWith("opencode/") && (key.endsWith("-free") || key.endsWith("/big-pickle"))
-}
-
-function isTokenlabFlash(route: string): boolean {
-  return routeKey(route) === "tokenlab/deepseek-v4.1-flash"
-}
-
-function isMeteredGo(route: string): boolean {
-  const key = routeKey(route)
-  return key.startsWith("opencode-go/") && !isOffQuota(key)
-}
-
-function conserveMode(ctx: AdaptiveRankContext): boolean {
-  return ctx.mode === "conserve" || ctx.paceLimited === true
-}
+const routeKey = (route: string) => route.trim().toLowerCase()
+const isZenFree = (key: string) => key.startsWith("opencode/") && (key.endsWith("-free") || key.endsWith("/big-pickle"))
 
 export function isForbiddenInfron(route: string): boolean {
   const key = routeKey(route)
@@ -371,50 +298,43 @@ export function adaptiveRankScore(route: string, ctx: AdaptiveRankContext = {}):
   const key = routeKey(route)
   if (isForbiddenInfron(key)) return 10_000
   if (isOpenRouterPaid(key)) return 500
-  const slow = ctx.slowDemoted?.(key) === true
-  const peak = ctx.peakMultiplier?.(key) ?? 1
-  const specialist = SPECIALIST_AGENTS.has(String(ctx.agent || "").toLowerCase())
-  const preferredGo = ctx.preferredGoEco && ctx.preferredGoEco.length > 0 ? ctx.preferredGoEco : PREFERRED_GO_ECO
-  const fastZen = ctx.fastZenFree && ctx.fastZenFree.length > 0 ? ctx.fastZenFree : FAST_ZEN_FREE
-  const healthyFallback =
-    ctx.healthyGoEcoFallbacks && ctx.healthyGoEcoFallbacks.length > 0
-      ? ctx.healthyGoEcoFallbacks
-      : HEALTHY_GO_ECO_FALLBACKS
-  const offQuotaList = ctx.offQuotaRoutes && ctx.offQuotaRoutes.length > 0 ? ctx.offQuotaRoutes : OFF_QUOTA_ROUTES
+  const preferredGo = ctx.preferredGoEco?.length ? ctx.preferredGoEco : PREFERRED_GO_ECO
+  const fastZen = ctx.fastZenFree?.length ? ctx.fastZenFree : FAST_ZEN_FREE
+  const healthyFallback = ctx.healthyGoEcoFallbacks?.length ? ctx.healthyGoEcoFallbacks : HEALTHY_GO_ECO_FALLBACKS
+  const offQuotaList = ctx.offQuotaRoutes?.length ? ctx.offQuotaRoutes : OFF_QUOTA_ROUTES
   const offQuotaMatch = offQuotaList.includes(key)
-  const localFreeMatch = key.startsWith("ollama/") || key.startsWith("lmstudio/")
-  const meteredGoMatch = key.startsWith("opencode-go/") && !offQuotaMatch
-  let score = 50
+  const localFree = key.startsWith("ollama/") || key.startsWith("lmstudio/")
+  const meteredGo = key.startsWith("opencode-go/") && !offQuotaMatch
+  const agent = String(ctx.agent || "").toLowerCase()
 
-  if (specialist) {
+  let score: number
+  if (SPECIALIST_AGENTS.has(agent)) {
     score = 20
-  } else if (conserveMode(ctx)) {
+  } else if (ctx.mode === "conserve" || ctx.paceLimited === true) {
     if (isZenFree(key) && !ctx.zenBlocked) score = 0
-    else if (offQuotaMatch || localFreeMatch) score = 1
-    else if (isTokenlabFlash(key)) score = 2
+    else if (offQuotaMatch || localFree) score = 1
+    else if (key === "tokenlab/deepseek-v4.1-flash") score = 2
     else if (key === LAST_RESORT_GO) score = 3
-    else if (meteredGoMatch) score = 7
+    else if (meteredGo) score = 7
     else score = 9
   } else {
     if (fastZen.includes(key) && !ctx.zenBlocked) score = 0
-    else if ((isZenFree(key) && !ctx.zenBlocked) || localFreeMatch) score = 1
+    else if ((isZenFree(key) && !ctx.zenBlocked) || localFree) score = 1
     else if (key === preferredGo[0]) score = 2
-    else if (key === preferredGo[1]) score = peak > 1 ? 6 : 3
+    else if (key === preferredGo[1]) score = (ctx.peakMultiplier?.(key) ?? 1) > 1 ? 6 : 3
     else if (preferredGo.slice(2).includes(key)) score = 4
     else if (healthyFallback.includes(key)) score = 5
     else if (offQuotaMatch) score = 6
-    else if (isTokenlabFlash(key)) score = 7
-    else if (meteredGoMatch) score = 8
+    else if (key === "tokenlab/deepseek-v4.1-flash") score = 7
+    else if (meteredGo) score = 8
     else score = 9
   }
 
-  if (isWeak(key)) score += 20
-  if (slow) score += 30
+  if (WEAK_TOP_PRIORITY.has(key) || key.startsWith("cheapllm/")) score += 20
+  if (ctx.slowDemoted?.(key) === true) score += 30
   if (ctx.zenBlocked && isZenFree(key)) score += 25
   const primaryKey = ctx.primaryModelKey ? routeKey(ctx.primaryModelKey) : ""
-  if (primaryKey && key === primaryKey && DIVERSITY_AGENTS.has(String(ctx.agent || "").toLowerCase())) {
-    score += PRIMARY_MODEL_DIVERSITY_PENALTY
-  }
+  if (primaryKey && key === primaryKey && DIVERSITY_AGENTS.has(agent)) score += PRIMARY_MODEL_DIVERSITY_PENALTY
   return score
 }
 
