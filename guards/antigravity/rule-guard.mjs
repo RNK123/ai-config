@@ -1102,7 +1102,7 @@ export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
         decision: 'deny',
         reason:
           `[rule-guard] Subagent model "${model}" violates model ladder policy (never use Carbon/Opus or Helium/Hydrogen xHigh). ` +
-          `Use "Helium (Low)" (default worker), "flash_lite" (trivial recon), "flash" (browser / bounded mid-scope), or "Helium (Medium)" (real logic).`,
+          `Use "Gemini Helium (Low)" (default worker), "flash_lite" (trivial recon), "flash" (browser / bounded mid-scope), or "Gemini Helium (Medium)" (real logic).`,
       };
     }
     const isMedia = type === 'browser' || type === 'image-generator';
@@ -1125,14 +1125,14 @@ export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
     decision: 'deny',
     reason:
       '[rule-guard] Blocked parallel `invoke_subagent` with Model="inherit" (GEMINI.md: "never parallel inherit"). ' +
-      'Use Model="flash" / "flash_lite" for bounded parallel recon, or run inherit subagents sequentially.',
+      'Use Model="Gemini Helium (Low)" (default worker) or "flash" / "flash_lite" for parallel subagents, or run inherit subagents sequentially.',
   };
   const allowed = {
     decision: 'allow',
     ...(overwrite && { overwrite }),
     ...(expensive && {
       additionalContext:
-        '[rule-guard] Coordinator reminder: the main session plans, briefs, controls and verifies; workers execute. Keep routine recon, tests and boilerplate on flash_lite / flash and free-router; keep Neon / inherit for coordination, hard design or bugs, integration and the final check. ' +
+        '[rule-guard] Coordinator reminder: the main session plans, briefs, controls and verifies; workers execute. Keep routine recon, edits, tests and boilerplate on "Gemini Helium (Low)", flash_lite / flash and free-router; keep Neon / inherit for coordination, hard design or bugs, integration and the final check. ' +
         'A research subagent cannot reach free-router: explore local code with codegraph_explore and free_analyze_files instead.',
     }),
   };
