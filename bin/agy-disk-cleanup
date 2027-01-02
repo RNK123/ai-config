@@ -48,7 +48,7 @@ def session_mtime(d):
     p = d / ".system_generated" / "logs" / "transcript.jsonl"
     return p.stat().st_mtime if p.is_file() and not p.is_symlink() else d.stat().st_mtime
 
-def prune_dir(base, days, key, *, recursive=True, suffix="", min_bytes=0):
+def prune_dir(base, days, key, *, recursive=True, suffix="", min_bytes=-1):
     global reclaimed_bytes
     if not base.is_dir() or base.is_symlink():
         return
