@@ -2799,6 +2799,58 @@ describe("desktop-notify behavioral", () => {
     const after = readFileSync(notifyLog, "utf8").trim().split("\n").filter(Boolean).length
     assert.ok(after > before, "evicted first sessionID should trigger a new notification")
   })
+
+  test("ignores T3 Code background helper sessions across all notification events", async (t) => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "oc-dn3-"))
+    t.after(() => rmSync(tmpDir, { recursive: true, force: true }))
+    const fakeBin = join(tmpDir, "bin")
+    mkdirSync(fakeBin)
+    const notifyLog = join(tmpDir, "notify.log")
+    const fakeNotify = join(fakeBin, "notify-send")
+    writeFileSync(fakeNotify, `#!/bin/sh\necho "$@" >> "${notifyLog}"\nexit 0\n`, "utf8")
+    chmodSync(fakeNotify, 0o755)
+    const origPath = process.env.PATH
+    process.env.PATH = `${fakeBin}:${origPath ?? ""}`
+    t.after(() => { process.env.PATH = origPath })
+
+    const titles = {
+      s_t3: "T3 Code generateThreadTitle",
+      s_user: "Ma discussion normale",
+    }
+    const q = makeEventQueue([])
+    const ctx = {
+      location: { directory: tmpDir },
+      session: {
+        async get({ sessionID }) {
+          return { data: { parentID: null, title: titles[sessionID] ?? sessionID } }
+        },
+      },
+      event: {
+        subscribe() {
+          return q
+        },
+      },
+    }
+    const dispose = desktopNotify.setup(ctx)
+    t.after(() => dispose())
+
+    q.push({ type: "permission.asked", data: { id: "req_t3", sessionID: "s_t3", action: "shell", resources: ["rtk git status"] } })
+    q.push({ type: "session.idle", data: { sessionID: "s_t3" } })
+    q.push({ type: "session.execution.failed", data: { sessionID: "s_t3", error: { message: "boom" } } })
+    q.push({ type: "permission.asked", data: { id: "req_user", sessionID: "s_user", action: "shell", resources: ["ls"] } })
+
+    await waitUntil(() => {
+      try {
+        return readFileSync(notifyLog, "utf8").includes("Ma discussion normale")
+      } catch {
+        return false
+      }
+    }, 2000)
+
+    const log = readFileSync(notifyLog, "utf8")
+    assert.ok(!log.includes("T3 Code generateThreadTitle"), `T3 Code helper should be silent, got:\n${log}`)
+    assert.ok(log.includes("Ma discussion normale"), "normal session should still notify")
+  })
 })
 
 // ---------------------------------------------------------------------------

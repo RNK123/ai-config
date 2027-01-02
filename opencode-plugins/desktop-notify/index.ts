@@ -17,6 +17,11 @@ const clip = (text: string, max = 160) => {
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
 }
 
+// T3 Code spawns hidden auxiliary OpenCode sessions (e.g. "T3 Code generateThreadTitle")
+// that have no user-visible prompt to approve or inspect.
+const isBackgroundT3Helper = (title: unknown): boolean =>
+  typeof title === "string" && /^T3 Code\b/.test(title.trim())
+
 export default {
   id: "desktop-notify",
   setup(ctx: any) {
@@ -118,7 +123,7 @@ export default {
               const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
               if (!sessionID) continue
               const session = await sessionInfo(sessionID)
-              if (!session || session.parentID) continue
+              if (!session || session.parentID || isBackgroundT3Helper(session.title)) continue
               if (!once(`idle:${sessionID}`)) continue
               await notify(
                 "OpenCode — tâche terminée",
@@ -132,6 +137,7 @@ export default {
               if (!reqID) continue
               const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
               const session = sessionID ? await sessionInfo(sessionID) : undefined
+              if (isBackgroundT3Helper(session?.title)) continue
               if (!once(`ask:${reqID}`)) continue
               const resources = Array.isArray(data.resources) ? data.resources : []
               const what = [data.action, ...resources].filter(Boolean).join(" ")
@@ -148,7 +154,7 @@ export default {
               const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
               if (!sessionID) continue
               const session = await sessionInfo(sessionID)
-              if (session?.parentID) continue
+              if (session?.parentID || isBackgroundT3Helper(session?.title)) continue
               if (!once(`fail:${sessionID}`)) continue
               await notify(
                 "OpenCode — échec",
