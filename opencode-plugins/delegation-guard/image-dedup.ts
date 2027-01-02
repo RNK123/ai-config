@@ -13,15 +13,11 @@ export interface ImageBackgroundNotice {
 }
 
 export function normalizeImageBasePath(rawPath: unknown): string {
-  if (typeof rawPath !== "string") return "__default__";
-  const trimmed = rawPath.trim();
-  if (trimmed === "") return "__default__";
-  return trimmed.replace(/\.(png|jpg|jpeg|webp|gif|svg|avif|heic|heif|bmp|tif|tiff)$/i, "");
+  const trimmed = typeof rawPath === "string" ? rawPath.trim() : "";
+  return trimmed ? trimmed.replace(/\.(png|jpg|jpeg|webp|gif|svg|avif|heic|heif|bmp|tif|tiff)$/i, "") : "__default__";
 }
 
-export function canonicalizeImageSignature(raw: string): string {
-  return raw.replace(/\s+/g, " ").trim();
-}
+export const canonicalizeImageSignature = (raw: string): string => raw.replace(/\s+/g, " ").trim();
 
 export function extractGenerateImageCall(toolName: string, input: any): GenerateImageCallInfo | null {
   if (!input || typeof input !== "object") return null;
@@ -97,23 +93,10 @@ export function collectImageBackgroundNotices(messages: unknown): ImageBackgroun
 
     if (!isGenerateImageSource && !hasImageBackgroundResult) continue;
 
-    let jobID = "";
-    if (typeof metadata?.jobID === "string") jobID = metadata.jobID;
-    else {
-      const idMatch = text.match(/\bid\s*=\s*"([^"]+)"/i);
-      if (idMatch?.[1]) jobID = idMatch[1];
-    }
-
-    let state = "";
-    if (typeof metadata?.state === "string") state = metadata.state.toLowerCase();
-    else {
-      const stateMatch = text.match(/\bstate\s*=\s*"([^"]+)"/i);
-      if (stateMatch?.[1]) state = stateMatch[1].toLowerCase();
-    }
-
+    const jobID = typeof metadata?.jobID === "string" ? metadata.jobID : text.match(/\bid\s*=\s*"([^"]+)"/i)?.[1] ?? "";
+    const state = (typeof metadata?.state === "string" ? metadata.state : text.match(/\bstate\s*=\s*"([^"]+)"/i)?.[1] ?? "").toLowerCase();
     const basePath = normalizeImageBasePath(metadata?.path);
     const createdAt = typeof (msg as any).time?.created === "number" ? (msg as any).time.created : 0;
-
     notices.push({ jobID, state, basePath, createdAt });
   }
 

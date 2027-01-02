@@ -1,24 +1,13 @@
-// Desktop notifications for OpenCode on Linux (KDE/GNOME via notify-send).
-//
-// - session.idle          -> top-level session finished a turn
-// - permission.asked      -> OpenCode waits for your approval (sticky notification)
-// - session.execution.failed -> a top-level turn failed
-//
-// Subagent sessions stay silent for idle/failed; permission.asked always
-// notifies because approval blocks execution until the user responds.
+// Desktop notifications for OpenCode on Linux via notify-send.
 import { execFile } from "node:child_process"
 import { basename } from "node:path"
 import { promisify } from "node:util"
 
 const run = promisify(execFile)
-
 const clip = (text: string, max = 160) => {
   const clean = String(text ?? "").replace(/\s+/g, " ").trim()
   return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
 }
-
-// T3 Code spawns hidden auxiliary OpenCode sessions (e.g. "T3 Code generateThreadTitle")
-// that have no user-visible prompt to approve or inspect.
 const isBackgroundT3Helper = (title: unknown): boolean =>
   typeof title === "string" && /^T3 Code\b/.test(title.trim())
 
@@ -41,14 +30,7 @@ export default {
         await run(
           "notify-send",
           [
-            "-a",
-            "OpenCode",
-            "-u",
-            urgency,
-            "-t",
-            String(expire),
-            "-i",
-            "utilities-terminal",
+            "-a", "OpenCode", "-u", urgency, "-t", String(expire), "-i", "utilities-terminal",
             "--",
             title,
             body,
@@ -118,49 +100,21 @@ export default {
             if (dir && event.location?.directory && event.location.directory !== dir) continue
             const data = event.data
             if (!data || typeof data !== "object") continue
+            const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
 
-            if (event.type === "session.idle") {
-              const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
-              if (!sessionID) continue
+            if (event.type === "session.idle" && sessionID) {
               const session = await sessionInfo(sessionID)
-              if (!session || session.parentID || isBackgroundT3Helper(session.title)) continue
-              if (!once(`idle:${sessionID}`)) continue
-              await notify(
-                "OpenCode — tâche terminée",
-                clip(`${session.title ?? sessionID}${dir ? ` · ${basename(dir)}` : ""}`),
-              )
-              continue
-            }
-
-            if (event.type === "permission.asked") {
-              const reqID = typeof data.id === "string" ? data.id : ""
-              if (!reqID) continue
-              const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
+              if (!session || session.parentID || isBackgroundT3Helper(session.title) || !once(`idle:${sessionID}`)) continue
+              await notify("OpenCode — tâche terminée", clip(`${session.title ?? sessionID}${dir ? ` · ${basename(dir)}` : ""}`))
+            } else if (event.type === "permission.asked" && typeof data.id === "string" && data.id) {
               const session = sessionID ? await sessionInfo(sessionID) : undefined
-              if (isBackgroundT3Helper(session?.title)) continue
-              if (!once(`ask:${reqID}`)) continue
-              const resources = Array.isArray(data.resources) ? data.resources : []
-              const what = [data.action, ...resources].filter(Boolean).join(" ")
-              await notify(
-                "OpenCode — approbation requise",
-                clip(`${session?.title ?? "Session"} : ${what || "action en attente"}`),
-                "critical",
-                0,
-              )
-              continue
-            }
-
-            if (event.type === "session.execution.failed") {
-              const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
-              if (!sessionID) continue
+              if (isBackgroundT3Helper(session?.title) || !once(`ask:${data.id}`)) continue
+              const what = [data.action, ...(Array.isArray(data.resources) ? data.resources : [])].filter(Boolean).join(" ")
+              await notify("OpenCode — approbation requise", clip(`${session?.title ?? "Session"} : ${what || "action en attente"}`), "critical", 0)
+            } else if (event.type === "session.execution.failed" && sessionID) {
               const session = await sessionInfo(sessionID)
-              if (session?.parentID || isBackgroundT3Helper(session?.title)) continue
-              if (!once(`fail:${sessionID}`)) continue
-              await notify(
-                "OpenCode — échec",
-                clip(`${session?.title ?? sessionID} : ${data.error?.message ?? "erreur"}`),
-                "critical",
-              )
+              if (session?.parentID || isBackgroundT3Helper(session?.title) || !once(`fail:${sessionID}`)) continue
+              await notify("OpenCode — échec", clip(`${session?.title ?? sessionID} : ${data.error?.message ?? "erreur"}`), "critical")
             }
           } catch (eventError) {
             console.warn("[desktop-notify] malformed event ignored:", eventError)

@@ -22,48 +22,36 @@ const EXEMPT_IDENTICAL = new Set([
   "subagent", "task", "question", "wait_agent", "wait", "sleep", "generate_image",
 ]);
 
-function sidOf(e: any): string {
-  return String(e?.sessionID ?? e?.sessionId ?? e?.session?.id ?? "");
-}
-function nameOf(e: any): string {
-  return String(e?.tool ?? e?.name ?? "").toLowerCase();
-}
-function extractArgs(e: any): any {
-  return e?.input && typeof e.input === "object" ? e.input : {};
-}
-function extractFilePath(inp: any): string {
-  return String(inp?.path ?? inp?.filePath ?? "").trim();
-}
+const sidOf = (e: any): string => String(e?.sessionID ?? e?.sessionId ?? e?.session?.id ?? "");
+const nameOf = (e: any): string => String(e?.tool ?? e?.name ?? "").toLowerCase();
+const extractArgs = (e: any): any => (e?.input && typeof e.input === "object" ? e.input : {});
+const extractFilePath = (inp: any): string => String(inp?.path ?? inp?.filePath ?? "").trim();
+const EDIT_TOOLS = new Set(["edit", "multiedit", "patch"]);
+const WRITE_TOOLS = new Set(["edit", "multiedit", "write", "patch"]);
+const EDIT_SIG_KEYS = ["oldString", "old_str", "newString", "new_str", "content", "patchText"];
+
 function normalizeToolSig(name: string, inp: any): string {
   if (name === "shell" || name === "bash") {
     const cmd = String(inp?.command ?? "").trim().replace(/\s+/g, " ");
-    if (!cmd) return "";
-    return `shell:${cmd.slice(0, 240)}`;
+    return cmd ? `shell:${cmd.slice(0, 240)}` : "";
   }
   if (name === "read") {
-    const p = String(inp?.path ?? inp?.filePath ?? "").trim();
-    if (!p) return "";
-    return `read:${p}|${inp?.offset ?? ""}|${inp?.limit ?? ""}`;
+    const p = extractFilePath(inp);
+    return p ? `read:${p}|${inp?.offset ?? ""}|${inp?.limit ?? ""}` : "";
   }
-  if (name === "edit" || name === "multiedit" || name === "write" || name === "patch") {
-    const p = String(inp?.path ?? inp?.filePath ?? "").trim();
+  if (WRITE_TOOLS.has(name)) {
+    const p = extractFilePath(inp);
     if (!p) return "";
-    const parts: string[] = [];
-    for (const k of ["oldString", "old_str", "newString", "new_str", "content", "patchText"]) {
-      if (inp?.[k] != null) parts.push(`${k}:${String(inp[k]).slice(0, 160)}`);
-    }
-    if (parts.length === 0 && !p) return "";
+    const parts = EDIT_SIG_KEYS.filter((k) => inp?.[k] != null).map((k) => `${k}:${String(inp[k]).slice(0, 160)}`);
     return `${name}:${p}|${parts.join("|")}`;
   }
   if (name === "grep" || name === "glob" || name === "search") {
     const pat = String(inp?.pattern ?? inp?.query ?? "").trim();
-    if (!pat) return "";
-    return `${name}:${pat.slice(0, 120)}|${String(inp?.path ?? "").trim()}`;
+    return pat ? `${name}:${pat.slice(0, 120)}|${String(inp?.path ?? "").trim()}` : "";
   }
   if (name === "webfetch" || name === "websearch") {
     const u = String(inp?.url ?? inp?.query ?? "").trim();
-    if (!u) return "";
-    return `${name}:${u.slice(0, 180)}`;
+    return u ? `${name}:${u.slice(0, 180)}` : "";
   }
   return "";
 }
@@ -126,7 +114,7 @@ export function createLoopGuard(options?: LoopGuardOptions) {
     }
 
     // Rule C: blind edit after consecutive failures
-    if (name === "edit" || name === "multiedit" || name === "patch") {
+    if (EDIT_TOOLS.has(name)) {
       const fp = extractFilePath(inp);
       if (fp && (st.editFailsByPath.get(fp) ?? 0) >= maxConsecEditFails) {
         throw new Error(`[loop-guard] Boucle d'édition : ${name} a échoué ${st.editFailsByPath.get(fp)} fois de suite sur "${fp}" sans relecture. Appelle \`read\` sur la zone cible avant de réessayer.`);
@@ -177,7 +165,7 @@ export function createLoopGuard(options?: LoopGuardOptions) {
       if (errKey === st.lastErrKey) st.consecSameErrCount += 1;
       else { st.lastErrKey = errKey; st.consecSameErrCount = 1; }
       st.lastFailedSig = normalizeToolSig(name, inp);
-      if (name === "edit" || name === "multiedit" || name === "patch") {
+      if (EDIT_TOOLS.has(name)) {
         const fp = extractFilePath(inp);
         if (fp) st.editFailsByPath.set(fp, (st.editFailsByPath.get(fp) ?? 0) + 1);
       }
@@ -194,7 +182,7 @@ export function createLoopGuard(options?: LoopGuardOptions) {
           const prev = st.readsBySig.get(sig)?.count ?? 0;
           st.readsBySig.set(sig, { path: fp, count: prev + 1 });
         }
-      } else if (name === "edit" || name === "multiedit" || name === "write" || name === "patch") {
+      } else if (WRITE_TOOLS.has(name)) {
         const fp = extractFilePath(inp);
         if (fp) {
           st.editFailsByPath.delete(fp);
