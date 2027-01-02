@@ -36,53 +36,50 @@ function stripBackup(p) {
   return path.join(path.dirname(p), base);
 }
 
-const ALLOWED_SECRET_TEMPLATES = new Set(['.env.template', '.env.example', '.env.sample']);
+const SPECIAL_SECRET_BASES = new Set(['free-router.env', 'service.json', 'opencode.db', '.netrc', '.npmrc', '.pypirc']);
+const PROTECTED_SECRET_REL = [
+  ['.claude', '.credentials.json'],
+  ['.codex', 'auth.json'],
+  ['.local', 'share', 'opencode', 'auth.json'],
+  ['.aws', 'credentials'],
+  ['.kube', 'config'],
+  ['.docker', 'config.json'],
+];
+const CIRCUIT_BREAKER_REL = [
+  ['.gemini', 'config', 'hooks', 'dir'],
+  ['.gemini', 'config', 'hooks.json', 'file'],
+  ['.gemini', 'config', 'agy-guard.json', 'file'],
+  ['.config', 'opencode', 'plugins', 'dir'],
+  ['.claude', 'hooks', 'dir'],
+  ['.claude', 'settings.json', 'file'],
+  ['.codex', 'hooks', 'dir'],
+  ['.codex', 'hooks.json', 'file'],
+  ['.codex', 'rules', 'dir'],
+  ['.local', 'share', 'ai-config', 'hooks-lib', 'dir'],
+  ['.local', 'share', 'git-hooks', 'dir'],
+];
 
 export function isProtectedSecretPath(rawPath, cwd = process.cwd()) {
   const p = resolveTargetPath(rawPath, cwd);
   if (!p) return null;
   const stripped = stripBackup(p);
   const base = path.basename(stripped);
-  const home = os.homedir();
-  const normHome = path.normalize(home);
+  const normHome = path.normalize(os.homedir());
 
-  // template/example/sample allow
-  if (base.endsWith('.template') || base.endsWith('.example') || base.endsWith('.sample')) return null;
-  if (ALLOWED_SECRET_TEMPLATES.has(base)) return null;
+  if (/\.(?:template|example|sample)$/.test(base)) return null;
+  if (base === '.env' || base.startsWith('.env.')) return 'protected secret path: .env';
+  if (SPECIAL_SECRET_BASES.has(base)) return `protected secret path: ${base}`;
 
-  // .env or .env.*
-  if (base === '.env' || (base.startsWith('.env.') && !ALLOWED_SECRET_TEMPLATES.has(base))) {
-    return 'protected secret path: .env';
+  if (PROTECTED_SECRET_REL.some((parts) => stripped === path.join(normHome, ...parts))) {
+    return 'protected secret path';
   }
-
-  const special = new Set(['free-router.env', 'service.json', 'opencode.db', '.netrc', '.npmrc', '.pypirc']);
-  if (special.has(base)) return `protected secret path: ${base}`;
-
-  const protectedExact = [
-    path.join(normHome, '.claude', '.credentials.json'),
-    path.join(normHome, '.codex', 'auth.json'),
-    path.join(normHome, '.local', 'share', 'opencode', 'auth.json'),
-    path.join(normHome, '.aws', 'credentials'),
-    path.join(normHome, '.kube', 'config'),
-    path.join(normHome, '.docker', 'config.json'),
-  ];
-  for (const e of protectedExact) {
-    if (stripped === e) return 'protected secret path';
+  if (stripped.startsWith(path.join(normHome, '.ssh') + path.sep) && base.startsWith('id_') && !base.endsWith('.pub')) {
+    return 'protected secret path: ssh key';
   }
-  // .ssh/id_* except *.pub
-  const sshDir = path.join(normHome, '.ssh');
-  if (stripped.startsWith(sshDir + path.sep)) {
-    const b = path.basename(stripped);
-    if (b.startsWith('id_') && !b.endsWith('.pub')) return 'protected secret path: ssh key';
-  }
-  // .gnupg/private-keys*
-  const gpgDir = path.join(normHome, '.gnupg');
-  if (stripped.startsWith(gpgDir + path.sep)) {
-    const b = path.basename(stripped);
-    if (b.startsWith('private-keys')) return 'protected secret path: gpg';
+  if (stripped.startsWith(path.join(normHome, '.gnupg') + path.sep) && base.startsWith('private-keys')) {
+    return 'protected secret path: gpg';
   }
   if (stripped === '/etc/shadow') return 'protected secret path: /etc/shadow';
-  // /proc/*/environ
   if (/^\/proc\/[^/]+\/environ$/.test(stripped)) return 'protected secret path: environ';
   return null;
 }
@@ -90,37 +87,12 @@ export function isProtectedSecretPath(rawPath, cwd = process.cwd()) {
 export function isCircuitBreakerPath(rawPath, cwd = process.cwd()) {
   const p = resolveTargetPath(rawPath, cwd);
   if (!p) return null;
-  const home = os.homedir();
-  const normHome = path.normalize(home);
-  const candidates = [
-    [path.join(normHome, '.gemini', 'config', 'hooks'), 'dir'],
-    [path.join(normHome, '.gemini', 'config', 'hooks.json'), 'file'],
-    [path.join(normHome, '.gemini', 'config', 'agy-guard.json'), 'file'],
-    [path.join(normHome, '.config', 'opencode', 'plugins'), 'dir'],
-    [path.join(normHome, '.claude', 'hooks'), 'dir'],
-    [path.join(normHome, '.claude', 'settings.json'), 'file'],
-    [path.join(normHome, '.codex', 'hooks'), 'dir'],
-    [path.join(normHome, '.codex', 'hooks.json'), 'file'],
-    [path.join(normHome, '.codex', 'rules'), 'dir'],
-    [path.join(normHome, '.local', 'share', 'ai-config', 'hooks-lib'), 'dir'],
-    [path.join(normHome, '.local', 'share', 'git-hooks'), 'dir'],
-  ];
-  for (const [base, kind] of candidates) {
-    if (kind === 'dir') {
-      if (p === base || p.startsWith(base + path.sep)) {
-        // exclude git repo working copies
-        if (p.includes('/ai-config/claude-code/hooks/') && !p.startsWith(normHome + '/.claude')) {
-          // allow only if under home live path; already checked prefix
-        }
-        return 'circuit breaker path';
-      }
-    } else {
-      if (p === base) return 'circuit breaker path';
-    }
+  const normHome = path.normalize(os.homedir());
+  for (const entry of CIRCUIT_BREAKER_REL) {
+    const kind = entry[entry.length - 1];
+    const base = path.join(normHome, ...entry.slice(0, -1));
+    if (p === base || (kind === 'dir' && p.startsWith(base + path.sep))) return 'circuit breaker path';
   }
-  // Must NOT trigger for paths inside a git repo working copy.
-  // Heuristic: if path contains a '.git' ancestor or is under a repo working copy not in home live dirs.
-  // We already only match home live dirs above, so repo copies won't match. Nothing more needed.
   return null;
 }
 
@@ -128,29 +100,20 @@ function tokenizeShell(cmd) {
   const tokens = [];
   let cur = '';
   let quote = null;
-  let i = 0;
-  while (i < cmd.length) {
-    const c = cmd[i];
+  for (const c of cmd) {
     if (quote) {
-      if (c === quote) { quote = null; }
+      if (c === quote) quote = null;
       else cur += c;
-      i++;
-      continue;
-    }
-    if (c === '"' || c === "'") { quote = c; i++; continue; }
-    if (/\s/.test(c)) {
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (/\s/.test(c)) {
       if (cur) { tokens.push(cur); cur = ''; }
-      i++;
-      continue;
-    }
-    if (c === '>' || c === '<' || c === '|' || c === ';' || c === '&' || c === '(' || c === ')') {
+    } else if ('><|;&()'.includes(c)) {
       if (cur) { tokens.push(cur); cur = ''; }
       tokens.push(c);
-      i++;
-      continue;
+    } else {
+      cur += c;
     }
-    cur += c;
-    i++;
   }
   if (cur) tokens.push(cur);
   return tokens;
@@ -211,32 +174,21 @@ export function checkDestructiveCommand(cmdLine) {
     }
   }
   // chmod/chown -R on /, ~, $HOME
-  if (/\b(chmod|chown)\s+-R\b/.test(s)) {
-    if (/\s(\/|~|\$HOME|\$\{HOME\})\s*$/.test(s) || /\s(\/|~|\$HOME|\$\{HOME\})\s/.test(s)) {
-      // check target
-      const m = s.match(/\b(chmod|chown)\s+-R\s+\S+\s+(\S+)/);
-      if (m && (m[2] === '/' || m[2] === '~' || m[2] === '$HOME' || m[2] === '${HOME}')) return 'recursive chmod/chown on root';
-    }
+  const permMatch = s.match(/\b(?:chmod|chown)\s+-R\s+\S+\s+(\S+)/);
+  if (permMatch && (permMatch[1] === '/' || permMatch[1] === '~' || permMatch[1] === '$HOME' || permMatch[1] === '${HOME}')) {
+    return 'recursive chmod/chown on root';
   }
   // git reset --hard, git clean
   if (/\bgit\s+reset\s+--hard\b/.test(s)) return 'git reset --hard';
-  if (/\bgit\s+clean\s+-[a-zA-Z]*f[a-zA-Z]*d[a-zA-Z]*x/.test(s)) return 'git clean -fdx';
-  if (/\bgit\s+clean\s+-f\s+-d\s+-x/.test(s)) return 'git clean -fdx';
-  if (/\bgit\s+clean\s+-x\s+-f\s+-d/.test(s)) return 'git clean -fdx';
+  if (/\bgit\s+clean\s+(?:-[a-zA-Z]*f[a-zA-Z]*d[a-zA-Z]*x|-f\s+-d\s+-x|-x\s+-f\s+-d)/.test(s)) return 'git clean -fdx';
   // unbounded rg/grep/find on / or ~ or $HOME
-  const unbounded = s.match(/\b(rg|grep|find)\b.*\s(\/|~|\$HOME|\$\{HOME\})\s*$/);
-  if (unbounded) {
-    // allow find . etc already not matching
-    return 'unbounded search on root';
-  }
+  if (/\b(rg|grep|find)\b.*\s(\/|~|\$HOME|\$\{HOME\})\s*$/.test(s)) return 'unbounded search on root';
   return null;
 }
 
 export function checkForcePushCommand(cmdLine) {
-  if (typeof cmdLine !== 'string') return null;
-  if (!/\bgit\s+push\b/.test(cmdLine)) return null;
-  if (/\s--force\b/.test(cmdLine) || /\s-f\b/.test(cmdLine)) return 'force push';
-  if (/\s--force-with-lease\b/.test(cmdLine)) return 'force push';
+  if (typeof cmdLine !== 'string' || !/\bgit\s+push\b/.test(cmdLine)) return null;
+  if (/\s(?:--force(?:-with-lease)?|-f)\b/.test(cmdLine)) return 'force push';
   if (/\s\+[\w./-]+/.test(cmdLine)) return 'force push refspec';
   return null;
 }
@@ -255,67 +207,43 @@ export function checkCircuitBreakerCommand(cmdLine, cwd = process.cwd()) {
   return null;
 }
 
+const PARALLEL_FLAGS = [
+  [/(--jobs)([= ])\s*\$\(.*?\)/g, '$1=$J'],
+  [/(-j)(\s*)(\d+)/g, null],
+  [/(--(?:jobs|maxWorkers|max-workers|test-threads|numprocesses))([= ])\s*(\d+)/g, null],
+  [/(-n)(\s+)(\d+)/g, null],
+  [/(CARGO_BUILD_JOBS|CMAKE_BUILD_PARALLEL_LEVEL)(=)(\d+)/g, null],
+];
+
 export function capParallelismFlags(cmdLine, maxJobs = 4) {
   if (typeof cmdLine !== 'string') return { command: cmdLine, changed: false };
-  // Process outside quotes: simple regex on whole string but skip quoted segments.
-  // We'll do char-by-char tracking.
   let out = '';
   let changed = false;
-  let i = 0;
-  let inSingle = false, inDouble = false;
-  // We'll apply regex replacements only to unquoted portions by scanning.
-  // Simpler: split into quoted/unquoted chunks.
-  const chunks = [];
+  const transform = (text) => {
+    let t = text.replace(/-j\s*\$\(\s*nproc[^)]*\)/g, () => { changed = true; return `-j${maxJobs}`; });
+    for (const [re, fixed] of PARALLEL_FLAGS) {
+      t = t.replace(re, (m, flag, sep, n) => {
+        if (fixed) { changed = true; return fixed.replace('$1', flag).replace('$J', String(maxJobs)); }
+        if (Number(n) > maxJobs) { changed = true; return `${flag}${sep === '=' ? '=' : sep}${maxJobs}`; }
+        return m;
+      });
+    }
+    return t.replace(/\$\(nproc[^)]*\)/g, () => { changed = true; return String(maxJobs); });
+  };
   let buf = '';
-  let quote = null;
   for (let k = 0; k < cmdLine.length; k++) {
     const c = cmdLine[k];
-    if (quote) {
-      buf += c;
-      if (c === quote) { quote = null; }
-      continue;
-    }
     if (c === "'" || c === '"') {
-      chunks.push({ q: false, text: buf }); buf = '';
-      chunks.push({ q: true, text: c }); // start
-      // accumulate until close
+      if (buf) { out += transform(buf); buf = ''; }
       let j = k + 1;
-      let inner = '';
-      while (j < cmdLine.length && cmdLine[j] !== c) { inner += cmdLine[j]; j++; }
-      chunks.push({ q: true, text: inner });
-      if (j < cmdLine.length) { chunks.push({ q: true, text: c }); j++; }
-      k = j - 1;
-      continue;
+      while (j < cmdLine.length && cmdLine[j] !== c) j++;
+      out += cmdLine.slice(k, j < cmdLine.length ? j + 1 : j);
+      k = j;
+    } else {
+      buf += c;
     }
-    buf += c;
   }
-  if (buf) chunks.push({ q: false, text: buf });
-
-  const transform = (text) => {
-    let t = text;
-    // -jN or -j N
-    t = t.replace(/-j\s*\$\(\s*nproc[^)]*\)/g, (m) => { changed = true; return `-j${maxJobs}`; });
-    t = t.replace(/-j(\d+)/g, (m, n) => { if (Number(n) > maxJobs) { changed = true; return `-j${maxJobs}`; } return m; });
-    t = t.replace(/-j\s+(\d+)/g, (m, n) => { if (Number(n) > maxJobs) { changed = true; return `-j ${maxJobs}`; } return m; });
-    // --jobs[= ]N
-    t = t.replace(/--jobs[= ]\s*\$\(.*?\)/g, (m) => { changed = true; return `--jobs=${maxJobs}`; });
-    t = t.replace(/--jobs[= ]\s*(\d+)/g, (m, n) => { if (Number(n) > maxJobs) { changed = true; return m.includes('=') ? `--jobs=${maxJobs}` : `--jobs ${maxJobs}`; } return m; });
-    t = t.replace(/--maxWorkers[= ]\s*(\d+)/g, (m, n) => { if (Number(n) > maxJobs) { changed = true; return m.includes('=') ? `--maxWorkers=${maxJobs}` : `--maxWorkers ${maxJobs}`; } return m; });
-    t = t.replace(/--max-workers[= ]\s*(\d+)/g, (m, n) => { if (Number(n) > maxJobs) { changed = true; return m.includes('=') ? `--max-workers=${maxJobs}` : `--max-workers ${maxJobs}`; } return m; });
-    t = t.replace(/--test-threads[= ]\s*(\d+)/g, (m, n) => { if (Number(n) > maxJobs) { changed = true; return m.includes('=') ? `--test-threads=${maxJobs}` : `--test-threads ${maxJobs}`; } return m; });
-    t = t.replace(/-n\s+(\d+)/g, (m, n) => { if (Number(n) > maxJobs) { changed = true; return `-n ${maxJobs}`; } return m; });
-    t = t.replace(/--numprocesses[= ]\s*(\d+)/g, (m, n) => { if (Number(n) > maxJobs) { changed = true; return m.includes('=') ? `--numprocesses=${maxJobs}` : `--numprocesses ${maxJobs}`; } return m; });
-    t = t.replace(/CARGO_BUILD_JOBS=(\d+)/g, (m, n) => { if (Number(n) > maxJobs) { changed = true; return `CARGO_BUILD_JOBS=${maxJobs}`; } return m; });
-    t = t.replace(/CMAKE_BUILD_PARALLEL_LEVEL=(\d+)/g, (m, n) => { if (Number(n) > maxJobs) { changed = true; return `CMAKE_BUILD_PARALLEL_LEVEL=${maxJobs}`; } return m; });
-    // handle $(nproc...) general
-    t = t.replace(/\$\(nproc[^)]*\)/g, (m) => { changed = true; return String(maxJobs); });
-    return t;
-  };
-
-  for (const c of chunks) {
-    if (c.q) out += c.text;
-    else out += transform(c.text);
-  }
+  if (buf) out += transform(buf);
   return { command: out, changed };
 }
 
@@ -335,37 +263,27 @@ function resolveCmdPrefix(binPath, env = process.env) {
   return binPath;
 }
 
+const wrapCommand = (binPath, cmd, env, hasMeta) => {
+  const prefix = resolveCmdPrefix(binPath, env);
+  return hasMeta ? `${prefix} bash -c '${cmd.replace(/'/g, "'\\''")}'` : `${prefix} ${cmd}`;
+};
+
+const BENCH_RE = /\bhyperfine\b|\bcargo\s+bench\b|pytest\b.*--benchmark|go\s+test\b.*-bench/;
+const HEAVY_BUILD_RE = /\bcargo\s+(?:build|test|clippy|check)\b|\b(?:gradle|ninja|make|pytest|jest|vitest|tsc)\b|\.\/gradlew\b|cmake\s+--build\b|npx\s+(?:jest|vitest|tsc)\b|npm\s+(?:test|run\s+(?:build|test))\b|pnpm\s+(?:test|build)\b|go\s+(?:test|build)\b/;
+
 export function rewriteBuildOrBenchCommand(cmdLine, opts = {}) {
   const bgBuildBin = opts.bgBuildBin || path.join(os.homedir(), '.local', 'bin', 'bg-build');
   const benchRunBin = opts.benchRunBin || path.join(os.homedir(), '.local', 'bin', 'bench-run');
-  const maxJobs = opts.maxJobs ?? 4;
   const env = opts.env || process.env;
   if (typeof cmdLine !== 'string') return { command: cmdLine, changed: false, reason: null };
-  // cap parallelism first
-  const capped = capParallelismFlags(cmdLine, maxJobs);
-  let cmd = capped.command;
-  let changed = capped.changed;
-  const trimmed = cmd.trim();
-  // never double wrap
-  if (/^(.*\/)?(bg-build|bench-run)\b/.test(trimmed)) {
-    return { command: cmd, changed, reason: null };
-  }
+  const { command: cmd, changed } = capParallelismFlags(cmdLine, opts.maxJobs ?? 4);
+  if (/^(.*\/)?(bg-build|bench-run)\b/.test(cmd.trim())) return { command: cmd, changed, reason: null };
   const hasMeta = /[;&|]/.test(cmd);
-  const isBench = /\bhyperfine\b/.test(cmd) || /\bcargo\s+bench\b/.test(cmd) || /pytest\b.*--benchmark/.test(cmd) || /go\s+test\b.*-bench/.test(cmd);
-  if (isBench && fileExistsExec(benchRunBin)) {
-    const prefix = resolveCmdPrefix(benchRunBin, env);
-    const wrapped = hasMeta ? `${prefix} bash -c '${cmd.replace(/'/g, "'\\''")}'` : `${prefix} ${cmd}`;
-    return { command: wrapped, changed: true, reason: 'bench' };
+  if (BENCH_RE.test(cmd) && fileExistsExec(benchRunBin)) {
+    return { command: wrapCommand(benchRunBin, cmd, env, hasMeta), changed: true, reason: 'bench' };
   }
-  const isHeavy = /\bcargo\s+(build|test|clippy|check)\b/.test(cmd) || /\bgradle\b/.test(cmd) || /\.\/gradlew\b/.test(cmd) ||
-    /cmake\s+--build\b/.test(cmd) || /\bninja\b/.test(cmd) || /\bmake\b/.test(cmd) || /\bpytest\b/.test(cmd) ||
-    /\bjest\b/.test(cmd) || /\bvitest\b/.test(cmd) || /npx\s+(jest|vitest|tsc)\b/.test(cmd) ||
-    /npm\s+(test|run\s+build|run\s+test)\b/.test(cmd) || /pnpm\s+(test|build)\b/.test(cmd) ||
-    /go\s+(test|build)\b/.test(cmd) || /\btsc\b/.test(cmd);
-  if (isHeavy && fileExistsExec(bgBuildBin)) {
-    const prefix = resolveCmdPrefix(bgBuildBin, env);
-    const wrapped = hasMeta ? `${prefix} bash -c '${cmd.replace(/'/g, "'\\''")}'` : `${prefix} ${cmd}`;
-    return { command: wrapped, changed: true, reason: 'build' };
+  if (HEAVY_BUILD_RE.test(cmd) && fileExistsExec(bgBuildBin)) {
+    return { command: wrapCommand(bgBuildBin, cmd, env, hasMeta), changed: true, reason: 'build' };
   }
   return { command: cmd, changed, reason: null };
 }
@@ -490,60 +408,39 @@ function prune(st) {
   return st;
 }
 
-export function recordCommandOutcome(harness, sessionId, cmd, failed) {
+function recordFailure(harness, sessionId, key, failed) {
   updateState(harness, sessionId, (st) => {
-    const key = `cmd:${cmd}`;
-    const e = st[key] || { failures: 0, ts: Date.now() };
-    if (failed) { e.failures = (e.failures || 0) + 1; e.ts = Date.now(); }
-    else { e.failures = 0; e.ts = Date.now(); }
+    const e = st[key] || { failures: 0, ts: 0 };
+    e.failures = failed ? (e.failures || 0) + 1 : 0;
+    e.ts = Date.now();
     st[key] = e;
   });
 }
 
-export function checkCommandLoopGuard(harness, sessionId, cmd) {
+function checkLoopGuard(harness, sessionId, key, message) {
   let result = null;
   updateState(harness, sessionId, (st) => {
-    const key = `cmd:${cmd}`;
     const e = st[key];
     if (e && e.failures >= 2) {
       e.failures = 0;
       e.ts = Date.now();
       st[key] = e;
-      result = 'loop guard: repeated command failures';
+      result = message;
     }
   });
   return result;
 }
 
-export function recordEditOutcome(harness, sessionId, filePath, failed) {
-  updateState(harness, sessionId, (st) => {
-    const key = `edit:${filePath}`;
-    const e = st[key] || { failures: 0, ts: Date.now() };
-    if (failed) { e.failures = (e.failures || 0) + 1; e.ts = Date.now(); }
-    else { e.failures = 0; e.ts = Date.now(); }
-    st[key] = e;
-  });
-}
+export const recordCommandOutcome = (harness, sessionId, cmd, failed) => recordFailure(harness, sessionId, `cmd:${cmd}`, failed);
+export const checkCommandLoopGuard = (harness, sessionId, cmd) => checkLoopGuard(harness, sessionId, `cmd:${cmd}`, 'loop guard: repeated command failures');
+export const recordEditOutcome = (harness, sessionId, filePath, failed) => recordFailure(harness, sessionId, `edit:${filePath}`, failed);
+export const checkEditLoopGuard = (harness, sessionId, filePath) => checkLoopGuard(harness, sessionId, `edit:${filePath}`, 'loop guard: repeated edit failures');
 
 export function resetEditFailures(harness, sessionId, filePath) {
   updateState(harness, sessionId, (st) => {
     const key = `edit:${filePath}`;
     if (st[key]) { st[key].failures = 0; st[key].ts = Date.now(); }
   });
-}
-
-export function checkEditLoopGuard(harness, sessionId, filePath) {
-  let result = null;
-  updateState(harness, sessionId, (st) => {
-    const key = `edit:${filePath}`;
-    const e = st[key];
-    if (e && e.failures >= 2) {
-      e.failures = 0; e.ts = Date.now();
-      st[key] = e;
-      result = 'loop guard: repeated edit failures';
-    }
-  });
-  return result;
 }
 
 function trimErr(msg) {
@@ -612,12 +509,9 @@ export function cleanPatchRawPath(raw) {
 
 export function extractPatchPaths(patchText, cwd = process.cwd()) {
   const paths = [];
-  const re = /\*\*\* (?:Update|Add|Delete) File: (.+)|\*\*\* Move to: (.+)/g;
-  let m;
-  while ((m = re.exec(patchText)) !== null) {
-    const raw = cleanPatchRawPath(m[1] || m[2] || '');
-    if (!raw) continue;
-    paths.push(resolveTargetPath(raw, cwd));
+  for (const entry of parsePatchFileDetails(patchText, cwd)) {
+    paths.push(entry.path);
+    if (entry.moveTo) paths.push(entry.moveTo);
   }
   return paths;
 }
@@ -630,10 +524,7 @@ export function isFreeRouterInstalled(opts = {}) {
   const home = os.homedir();
   const binPath = opts.freeRouterBin || path.join(home, '.local', 'bin', 'free-router');
   const srvPath = opts.freeRouterServer || path.join(home, '.gemini', 'config', 'free-router', 'server.py');
-  try {
-    if (fs.existsSync(binPath) || fs.existsSync(srvPath)) return true;
-  } catch {}
-  return false;
+  return fs.existsSync(binPath) || fs.existsSync(srvPath);
 }
 
 export function parsePatchFileDetails(patchText, cwd = process.cwd()) {
@@ -641,22 +532,10 @@ export function parsePatchFileDetails(patchText, cwd = process.cwd()) {
   const entries = [];
   let cur = null;
   for (const line of patchText.split(/\r?\n/)) {
-    const addM = line.match(/^\*\*\* Add File: (.+)$/);
-    if (addM) {
+    const hdr = line.match(/^\*\*\* (Add|Update|Delete) File: (.+)$/);
+    if (hdr) {
       if (cur) entries.push(cur);
-      cur = { kind: 'add', path: resolveTargetPath(cleanPatchRawPath(addM[1]), cwd), addedLines: 0, changedLines: 0 };
-      continue;
-    }
-    const updM = line.match(/^\*\*\* Update File: (.+)$/);
-    if (updM) {
-      if (cur) entries.push(cur);
-      cur = { kind: 'update', path: resolveTargetPath(cleanPatchRawPath(updM[1]), cwd), addedLines: 0, changedLines: 0 };
-      continue;
-    }
-    const delM = line.match(/^\*\*\* Delete File: (.+)$/);
-    if (delM) {
-      if (cur) entries.push(cur);
-      cur = { kind: 'delete', path: resolveTargetPath(cleanPatchRawPath(delM[1]), cwd), addedLines: 0, changedLines: 0 };
+      cur = { kind: hdr[1].toLowerCase(), path: resolveTargetPath(cleanPatchRawPath(hdr[2]), cwd), addedLines: 0, changedLines: 0 };
       continue;
     }
     const movM = line.match(/^\*\*\* Move to: (.+)$/);
@@ -668,8 +547,7 @@ export function parsePatchFileDetails(patchText, cwd = process.cwd()) {
       if (cur) { entries.push(cur); cur = null; }
       continue;
     }
-    if (!cur) continue;
-    if (line.startsWith('@@')) continue;
+    if (!cur || line.startsWith('@@')) continue;
     if (cur.kind === 'add') {
       if (line.length > 0 || cur.addedLines > 0) {
         cur.addedLines += 1;
