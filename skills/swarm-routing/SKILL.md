@@ -22,9 +22,9 @@ Applies whenever `/swarm` is active. `swarm(action="models", all=true)` gives th
 ## Who does the work
 The coordinator keeps design, subtle bugs, integration and the final check; workers do the execution. Choose the cheapest tier that does the job:
 1. **Free models** (`~/.local/bin/free-router`): reading, questions, new files, tests, mechanical edits, first review. Always the first choice.
-2. **`Helium (Low)`**: the same work when free models fail, plus `monitor` and `bench`.
-3. **`Helium (Medium)`**: ordinary fixes and features, audits, `integrator`. Prefer it to `Helium (High)`.
+2. **`Helium (Low)`**: the default worker (docs, configs, small edits, tests, `monitor`, `bench`, and routine work when free models fail).
+3. **`Helium (Medium)`**: step-up only for real logic, multi-file features, deep audits or `integrator`. Prefer it to `Helium (High)`. (`Hydrogen` only as fallback when `Helium` is unavailable.)
 4. **`Neon (Low/Medium)`**: complex logic, subtle bugs, independent `verifier`. Two at most per swarm, never for routine reading, tests or boilerplate.
 5. **`Neon (High)`**: one at most, for a deep design or bug question. **`Neon (xHigh)`**: the coordinator only.
 
-Never Carbon, Opus or `Helium (xHigh)`. Never paid Infron models; OpenRouter paid models only as a last resort for a final review.
+Never Carbon, Opus, `Helium (xHigh)` or `Hydrogen (xHigh)`. Never paid Infron models; OpenRouter paid models only as a last resort for a final review.

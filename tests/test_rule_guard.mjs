@@ -138,6 +138,38 @@ test('swarm/subagent model blocks', () => {
   assert.equal(flash.decision, 'allow');
 });
 
+test('Hydrogen xHigh blocked in swarm and subagent while Helium/Hydrogen Low allowed', () => {
+  const cid = convId();
+  const swDeny = handleSwarmGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-h', model: 'Gemini Hydrogen (XHigh)', brief: 'Work' } },
+  });
+  assert.equal(swDeny.decision, 'deny');
+  const subDeny = handleInvokeSubagentGuard({
+    conversationId: cid,
+    cwd: tmpDir,
+    toolCall: { name: 'invoke_subagent', args: { TypeName: 'general', Model: 'Gemini Hydrogen (XHigh)' } },
+  });
+  assert.equal(subDeny.decision, 'deny');
+  assert.match(subDeny.reason || '', /Hydrogen/i);
+
+  for (const okModel of ['Gemini Helium (Low)', 'Gemini Hydrogen (Low)']) {
+    const swOk = handleSwarmGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'swarm', args: { action: 'add', name: 'worker-ok', model: okModel, brief: 'Work' } },
+    });
+    assert.equal(swOk.decision, 'allow', `${okModel} must be allowed in swarm`);
+    const subOk = handleInvokeSubagentGuard({
+      conversationId: cid,
+      cwd: tmpDir,
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'general', Model: okModel } },
+    });
+    assert.equal(subOk.decision, 'allow', `${okModel} must be allowed in invoke_subagent`);
+  }
+});
+
 // 6. Phase 2 regression tests
 function stateFileForTest(cid) {
   const safe = crypto.createHash('sha256').update(String(cid || 'default')).digest('hex').slice(0, 32);

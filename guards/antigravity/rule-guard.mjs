@@ -84,7 +84,7 @@ const STATE_MAX_ENTRIES = 500;
 const STATE_DIR = process.env.RULE_GUARD_STATE_DIR || path.join(os.tmpdir(), `agy-rule-guard-${process.getuid?.() ?? 'user'}`);
 
 // [workaround:forbidden-swarm-models|added:2026-12|prune:when swarm-routing policy ships in the upstream model catalog] See HARNESS_DECISIONS.md.
-const FORBIDDEN_SWARM_MODEL_RE = /\b(carbon|opus)\b|helium.*xhigh|xhigh.*helium/i;
+const FORBIDDEN_SWARM_MODEL_RE = /\b(carbon|opus)\b|helium.*xhigh|xhigh.*helium|hydrogen.*xhigh|xhigh.*hydrogen/i;
 const NEON_XHIGH_RE = /\bneon\b.*xhigh|xhigh.*\bneon\b/i;
 const NEON_MODEL_RE = /\bneon\b/i;
 const HELIUM_LOW_RE = /helium.*low|low.*helium/i;
@@ -1101,8 +1101,8 @@ export function handleInvokeSubagentGuard(payload, nowMs = Date.now()) {
       return {
         decision: 'deny',
         reason:
-          `[rule-guard] Subagent model "${model}" violates model ladder policy (never use Carbon/Opus or Helium xHigh). ` +
-          `Use "flash_lite" (trivial recon), "flash" (browser / bounded mid-scope), or "inherit" (sequentially; never parallel).`,
+          `[rule-guard] Subagent model "${model}" violates model ladder policy (never use Carbon/Opus or Helium/Hydrogen xHigh). ` +
+          `Use "Helium (Low)" (default worker), "flash_lite" (trivial recon), "flash" (browser / bounded mid-scope), or "Helium (Medium)" (real logic).`,
       };
     }
     const isMedia = type === 'browser' || type === 'image-generator';

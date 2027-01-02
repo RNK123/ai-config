@@ -50,7 +50,7 @@ What was decided:
 | `opencode-universal-loop-guard` | Models repeated the same call or the same failing edit | Stopped after 2 to 4 repeats | The figures show no more loops |
 | `opencode-edit-lineno-and-recon-root-causes` | Line numbers copied from a read broke the edits | Removed when the result is unique | OpenCode stops numbering lines |
 | `claude-codex-single-hook-rtk-chain` | Two hooks changing the same command cancelled each other | One hook does everything in order | Both tools chain hooks reliably |
-| `swarm-model-caps` | Costly subagents emptied a 5-hour quota | At most two Neon workers; Carbon, Opus and Helium xHigh refused | Quotas or model names change |
+| `swarm-model-caps` | Costly subagents emptied a 5-hour quota | At most two Neon workers; Helium (Low) is default worker (Medium only for real logic/audits); Carbon, Opus, Helium xHigh and Hydrogen xHigh refused | Quotas or model names change |
 | `rule-guard-2strike` | The same failing command was run again and again | The third identical run pauses once | The figures show it is useless |
 | `rule-guard-compact-and-read-root-causes` | Context warnings stayed on after a compaction | Reset by `/compact` | Antigravity changes its transcript format |
 | `cross-subscription-t3-delegation` | Work stayed on the subscription that was running out | In T3 Code: read what is available, then `t3-quota`, then delegate | T3 Code balances by itself |
