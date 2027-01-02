@@ -27,6 +27,15 @@ WRITER = "Output only the raw content of the requested file, ready to be saved a
 NO_VERDICT = "[VERDICT: CHANGES_REQUESTED] (added by free-router: the reviewer gave no verdict)"
 
 
+def _role(base: str, quality: str) -> str:
+    if quality not in ("", "fast", "thorough"):
+        raise ValueError(f"unknown quality: {quality} (expected fast or thorough)")
+    roles = engine.policy()["roles"]
+    if quality and f"{base}_{quality}" in roles:
+        return f"{base}_{quality}"
+    return base
+
+
 def ask(
     prompt: str,
     system: str = "",
@@ -34,24 +43,31 @@ def ask(
     mode: str = "default",
     exclude_model: str = "",
     total_s: float | None = None,
+    quality: str = "",
 ) -> str:
     excluded = _labels_matching(exclude_model)
     if mode == "critic":
         rules = f"{CRITIC}\n\n{system}" if system else CRITIC
-        answer = engine.ask("review", _chat(rules, f"Review the following.\n\n{prompt}"), max_tokens, excluded, total_s)
+        answer = engine.ask(_role("review", quality), _chat(rules, f"Review the following.\n\n{prompt}"), max_tokens, excluded, total_s)
         if not text.verdict(answer.text):
             answer = answer._replace(text=f"{answer.text}\n\n{NO_VERDICT}")
         return _signed(answer)
     messages = [{"role": "system", "content": system}] if system else []
     messages.append({"role": "user", "content": prompt})
-    return _signed(engine.ask("ask", messages, max_tokens, excluded, total_s))
+    return _signed(engine.ask(_role("ask", quality), messages, max_tokens, excluded, total_s))
 
 
-def analyze(paths: list[str], instruction: str, max_tokens: int = 6144, total_s: float | None = None) -> str:
+def analyze(
+    paths: list[str],
+    instruction: str,
+    max_tokens: int = 6144,
+    total_s: float | None = None,
+    quality: str = "",
+) -> str:
     if not any(Path(p).expanduser().is_file() for p in paths):
         raise ValueError(f"no readable file among: {', '.join(paths) or 'nothing given'}")
     files = text.read_files(paths, engine.policy()["limits"]["max_input_bytes"] - 20_000, numbered=True)
-    return _signed(engine.ask("analyze", _chat(ANALYST, f"{instruction}\n\n{files}"), max_tokens, (), total_s))
+    return _signed(engine.ask(_role("analyze", quality), _chat(ANALYST, f"{instruction}\n\n{files}"), max_tokens, (), total_s))
 
 
 def draft(
@@ -60,13 +76,14 @@ def draft(
     context_paths: list[str] | None = None,
     max_tokens: int = 8192,
     total_s: float | None = None,
+    quality: str = "",
 ) -> str:
     path = Path(output_path).expanduser().absolute()
     text.check_draft_target(path)
     request = f"File to write: {path}\n\n{instruction}"
     if context_paths:
         request += "\n\nContext files:\n" + text.read_files(context_paths, 600_000)
-    answer = engine.ask("draft", _chat(WRITER, request), max_tokens, (), total_s)
+    answer = engine.ask(_role("draft", quality), _chat(WRITER, request), max_tokens, (), total_s)
     if answer.truncated:
         raise engine.NoAnswer(f"{answer.label} ran out of room, nothing was written: raise max_tokens or ask for less")
     body = text.strip_fence(answer.text).rstrip() + "\n"

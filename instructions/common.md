@@ -22,6 +22,7 @@ Small models come first. Free models are the first choice, through the `free-rou
 | First review of a diff of more than 150 lines | `free-router review --diff` |
 | Any other work a small model can do | a subagent or a small model |
 
+- On `free_ask`, `free_analyze_files` and `free_write_draft`, pick the calibre yourself: `quality="fast"` for quick lookups, logs or boilerplate, `quality="thorough"` for deep code audits, bug hunts or tricky files.
 - Delegate before doing the work yourself. Keep for the coordinator: understanding the goal, design, splitting the work, subtle bugs, integration, reviewing what comes back and the final check. A small precise edit is fine when it is faster than a brief; routine reading, tests, drafts and boilerplate are not.
 - Brief each worker: goal, files, constraints, what "done" means and how to report back. Run independent work in the background.
 - Check what the small models produce and run the tests yourself.

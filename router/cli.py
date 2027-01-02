@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import engine
+import probe
 import state
 import text
 import tools
@@ -56,7 +57,7 @@ def _ask(ns: argparse.Namespace) -> str:
     prompt = (ns.prompt or "Explain these changes.") if wants_diff else _given(ns.prompt, ns.prompt_file, "the question")
     if wants_diff:
         prompt += f"\n\n{_diff(ns)}"
-    return tools.ask(prompt, ns.system or "", ns.max_tokens, total_s=TOTAL_S)
+    return tools.ask(prompt, ns.system or "", ns.max_tokens, total_s=TOTAL_S, quality=ns.quality)
 
 
 def _review(ns: argparse.Namespace) -> str:
@@ -64,17 +65,21 @@ def _review(ns: argparse.Namespace) -> str:
     if not body.strip():
         raise ValueError("nothing to review")
     request = f"{ns.instruction or ''}\n\n{body}".strip()
-    return tools.ask(request, max_tokens=ns.max_tokens, mode="critic", exclude_model=ns.exclude_model, total_s=TOTAL_S)
+    return tools.ask(request, max_tokens=ns.max_tokens, mode="critic", exclude_model=ns.exclude_model, total_s=TOTAL_S, quality=ns.quality)
 
 
 def _analyze(ns: argparse.Namespace) -> str:
     wanted = _given(ns.instruction, ns.instruction_file, "the instruction (-i)")
-    return tools.analyze(ns.paths + ns.more_paths, wanted, ns.max_tokens, TOTAL_S)
+    return tools.analyze(ns.paths + ns.more_paths, wanted, ns.max_tokens, TOTAL_S, quality=ns.quality)
 
 
 def _draft(ns: argparse.Namespace) -> str:
     wanted = _given(ns.instruction, ns.instruction_file, "the instruction (-i)")
-    return tools.draft(ns.output, wanted, ns.context, ns.max_tokens, TOTAL_S)
+    return tools.draft(ns.output, wanted, ns.context, ns.max_tokens, TOTAL_S, quality=ns.quality)
+
+
+def _probe(ns: argparse.Namespace) -> str:
+    return probe.format_report(probe.run(ns.try_models, notify=ns.notify))
 
 
 def _agent(ns: argparse.Namespace) -> str:
@@ -114,6 +119,10 @@ def _status(ns: argparse.Namespace) -> str:
     updated_at = quota.get("updated_at")
     if isinstance(updated_at, (int, float)) and now - updated_at > 6 * 3600:
         lines.append(f"Données de quota anciennes (relevé il y a {int((now - updated_at) // 3600)} h).")
+    probe_report = state.read_json(state.PROBE_FILE)
+    if probe_alerts := probe_report.get("alerts"):
+        if isinstance(probe_alerts, list):
+            lines.append(f"Radar modèles : {' ; '.join(str(a) for a in probe_alerts)}")
     return "\n".join(lines)
 
 
@@ -138,12 +147,14 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_argument("prompt", nargs="?")
     sub.add_argument("--prompt-file", help="- for standard input")
     sub.add_argument("-s", "--system")
+    sub.add_argument("-q", "--quality", choices=["fast", "thorough"], default="")
     diff_options(sub)
 
     sub = command("review", _review, "adversarial review of a diff or of files", 4096)
     sub.add_argument("--files", nargs="+")
     sub.add_argument("-i", "--instruction")
     sub.add_argument("--exclude-model", default="", help="the author of the code")
+    sub.add_argument("-q", "--quality", choices=["fast", "thorough"], default="")
     diff_options(sub)
 
     sub = command("analyze", _analyze, "question about local files", 6144)
@@ -151,12 +162,14 @@ def _parser() -> argparse.ArgumentParser:
     sub.add_argument("-p", "--paths", nargs="+", action="extend", default=[])
     sub.add_argument("-i", "--instruction")
     sub.add_argument("--instruction-file", help="- for standard input")
+    sub.add_argument("-q", "--quality", choices=["fast", "thorough"], default="")
 
     sub = command("draft", _draft, "write one complete file", 8192)
     sub.add_argument("-o", "--output", required=True)
     sub.add_argument("-c", "--context", nargs="+", action="extend", default=[])
     sub.add_argument("-i", "--instruction")
     sub.add_argument("--instruction-file", help="- for standard input")
+    sub.add_argument("-q", "--quality", choices=["fast", "thorough"], default="")
 
     sub = command("agent", _agent, "delegate a multi-file task")
     sub.add_argument("task_text", nargs="?", metavar="task")
@@ -169,6 +182,10 @@ def _parser() -> argparse.ArgumentParser:
     sub = command("agent-status", lambda ns: tools.agent_status(ns.job_id, ns.action), "follow a background task")
     sub.add_argument("job_id")
     sub.add_argument("action", nargs="?", choices=["status", "cancel"], default="status")
+
+    sub = command("probe", _probe, "check active models and discover new candidates")
+    sub.add_argument("--try", dest="try_models", nargs="+", default=[], metavar="provider/model")
+    sub.add_argument("--notify", action="store_true")
 
     command("status", _status, "what worked lately, and what is resting").add_argument("--json", action="store_true")
     command("refresh", _refresh, "read the remaining quotas again")

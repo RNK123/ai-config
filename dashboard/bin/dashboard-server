@@ -34,6 +34,7 @@ def snapshot() -> dict[str, Any]:
     """Everything the page shows."""
     engine.policy.cache_clear()
     now, current, quota = time.time(), state.load(), state.read_json(state.QUOTA_FILE) or {}
+    probe = state.read_json(getattr(state, "PROBE_FILE", state.ROOT / "probe-report.json")) or {}
     today = datetime.now(timezone.utc).date()
     dates = [(today - timedelta(days=back)).isoformat() for back in reversed(range(DAYS))]
     week, roles = state.usage(7), engine.policy()["roles"]
@@ -54,6 +55,8 @@ def snapshot() -> dict[str, Any]:
         "go": quota.get("opencode_go"),
         "quota_errors": quota.get("errors") or {},
         "quota_updated_at": quota.get("updated_at"),
+        "probe_alerts": probe.get("alerts") or [],
+        "probe_at": probe.get("at"),
     }
 
 

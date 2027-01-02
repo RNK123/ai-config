@@ -1,0 +1,16 @@
+[Unit]
+Description=Weekly health and discovery probe for free-router models
+After=network-online.target
+Wants=network-online.target
+OnFailure=ai-config-notify-failure@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/free-router probe --notify
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=512M
+TimeoutStartSec=300
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077

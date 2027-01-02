@@ -14,8 +14,8 @@ What was decided:
 
 | Decision | Reason | Reconsider when |
 |---|---|---|
-| Models are listed by hand in `router.toml`, no benchmark, no discovery | The automatic choice cost more care than it brought | A listed provider disappears more than once a month |
-| No paid or credit-pool model in the router | Nothing to configure wrong, nothing to spend (Vercel $5 pool replaced by off-quota `iceman-contributor-free`) | Free models stop being good enough for routine work |
+| Models are listed by hand in `router.toml`; weekly `free-router probe` watches active providers for removed, new or degraded models without touching real stats or config | The automatic choice cost more care than it brought; coordinator picks `fast` vs `thorough` | A listed provider disappears more than once a month |
+| No card-billed model in the router | Nothing to spend: free tiers (`groq`, `gemini`, `opencode-go` off-quota) plus free monthly allowances (`vercel` $5/mo, protected by 24h HTTP 402 quarantine) | Free models stop being good enough for routine work |
 | One direction at a time: `apply` installs, `sync` saves | The two-way sync overwrote work in progress | Never |
 | Economy is a reminder (once per kind per 10 min) on Claude/Codex/Cursor/Antigravity; OpenCode keeps its turn-level coordinator budget (`delegation-guard`: 2 stateful / 3 recon / 4 total) | Repeated single-read blocks cost more than they saved, while OpenCode's turn budget reliably routes multi-step work to $0 off-quota `subagent` workers (`beam-contributor`) | The share of routine work sent to free models falls, or OpenCode turn caps cause wasted turns |
 | Instructions: the big model coordinates, small models execute | The owner wants the big model as the brain directing small models, not doing the work itself | Small models carry a whole task without supervision |

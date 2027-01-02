@@ -19,6 +19,11 @@ import tools
 TEXT = {"type": "string"}
 NUMBER = {"type": "integer"}
 PATHS = {"type": "array", "items": TEXT}
+QUALITY = {
+    **TEXT,
+    "enum": ["fast", "thorough"],
+    "description": "fast (quick lookups/boilerplate) or thorough (deep code audits, tricky drafts/questions)",
+}
 
 
 def _tool(call: Any, description: str, required: list[str], **properties: Any) -> dict[str, Any]:
@@ -36,6 +41,7 @@ TOOLS = {
         max_tokens={**NUMBER, "description": "default 4096"},
         mode={**TEXT, "enum": ["default", "critic"]},
         exclude_model={**TEXT, "description": "model to avoid, for example the author of the code under review"},
+        quality=QUALITY,
     ),
     "free_analyze_files": _tool(
         tools.analyze,
@@ -44,6 +50,7 @@ TOOLS = {
         paths=PATHS,
         instruction=TEXT,
         max_tokens={**NUMBER, "description": "default 6144"},
+        quality=QUALITY,
     ),
     "free_write_draft": _tool(
         tools.draft,
@@ -53,6 +60,7 @@ TOOLS = {
         instruction=TEXT,
         context_paths={**PATHS, "description": "files to read first, including output_path itself to revise it"},
         max_tokens={**NUMBER, "description": "default 8192"},
+        quality=QUALITY,
     ),
     "free_agent_task": _tool(
         tools.agent_task,

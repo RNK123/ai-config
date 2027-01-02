@@ -86,7 +86,16 @@ const $ = (id) => document.getElementById(id);
 const number = (value) => Math.round(value || 0).toLocaleString('fr-FR');
 const short = (value) => (value >= 1e6 ? `${(value / 1e6).toFixed(1).replace('.', ',')} M` : value >= 1e3 ? `${Math.round(value / 1e3)} k` : number(value));
 const rate = ({ ok, err }) => (ok + err ? `${Math.round((100 * ok) / (ok + err))} %` : '–');
-const ROLES = { ask: 'Répondre à une question', analyze: 'Lire des fichiers', draft: 'Écrire un fichier', review: 'Relire des changements', agent: 'Modifier plusieurs fichiers' };
+const ROLES = {
+  ask: 'Question (rapide)',
+  ask_thorough: 'Question (poussée)',
+  analyze: 'Lire des fichiers (rapide)',
+  analyze_thorough: 'Lire des fichiers (poussée)',
+  draft: 'Écrire un fichier (poussé)',
+  draft_fast: 'Écrire un fichier (rapide)',
+  review: 'Relire des changements',
+  agent: 'Modifier plusieurs fichiers',
+};
 
 /** Builds an element: text is always set as text, never as HTML. */
 function el(tag, props = {}, ...children) {
@@ -120,6 +129,9 @@ function render() {
   if (errEntries.length) noteParts.push(`Erreurs quota : ${errEntries.map(([k, v]) => `${k} (${v})`).join(', ')}`);
   if (typeof data.quota_updated_at === 'number' && data.at - data.quota_updated_at > 6 * 3600) {
     noteParts.push(`Données quota anciennes (${Math.floor((data.at - data.quota_updated_at) / 3600)} h)`);
+  }
+  if (Array.isArray(data.probe_alerts) && data.probe_alerts.length) {
+    noteParts.push(`Radar modèles : ${data.probe_alerts.join(' · ')}`);
   }
   $('quota-note').textContent = noteParts.join(' · ');
   $('quota-note').hidden = !noteParts.length;

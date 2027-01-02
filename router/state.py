@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = Path(os.environ.get("FREE_ROUTER_HOME") or Path.home() / ".gemini/config/free-router")
 STATE_FILE = ROOT / "router-state.json"
 QUOTA_FILE = ROOT / "quota-state.json"
+PROBE_FILE = ROOT / "probe-report.json"
 JOBS_DIR = ROOT / "agent-jobs"
 LOCK_FILE = ROOT / ".router-state.lock"
 DAY = 86400

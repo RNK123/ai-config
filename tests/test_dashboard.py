@@ -82,6 +82,24 @@ class Dashboard(unittest.TestCase):
         self.assertIn("quota-note", html)
         self.assertIn("HTTP 502", html)
 
+    def test_snapshot_includes_probe_alerts_escaped_in_page(self):
+        probe_ts = int(time.time()) - 120
+        alert = "</script><img src=x>model removed"
+        (self.home / "probe-report.json").write_text(json.dumps({"at": probe_ts, "alerts": [alert]}))
+        shown = self.ask("tools/call", name="app_get_snapshot")["structuredContent"]
+        self.assertEqual(shown["probe_alerts"], [alert])
+        self.assertEqual(shown["probe_at"], probe_ts)
+        opener = self.ask("tools/list")["tools"][0]
+        uri = opener["_meta"]["ui"]["resourceUri"]
+        html = self.ask("resources/read", uri=uri)["contents"][0]["text"]
+        script = re.search(r"<script>(.*?)</script>", html, re.DOTALL).group(1)
+        self.assertIn("\\u003c/script>", script)
+        self.assertNotIn("</script><img", script)
+        self.assertTrue(script.rstrip().endswith("undefined);"), "a probe alert must not close the script")
+        if shutil.which("node"):
+            done = subprocess.run(["node", "--check", "-"], input=script, capture_output=True, text=True, timeout=30)
+            self.assertEqual(done.returncode, 0, done.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

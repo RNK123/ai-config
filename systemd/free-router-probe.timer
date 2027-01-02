@@ -1,0 +1,10 @@
+[Unit]
+Description=Check free-router model health and new models once a week
+
+[Timer]
+OnCalendar=Sat *-*-* 04:00:00
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

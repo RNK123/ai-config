@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROUTER))
 import agent  # noqa: E402
 import cli  # noqa: E402
 import engine  # noqa: E402
+import probe  # noqa: E402
 import server  # noqa: E402
 import state  # noqa: E402
 import text  # noqa: E402
@@ -311,6 +312,25 @@ class Tools(RouterTest):
         self.assertIn("visible')", json.dumps(Fake.seen))
         self.assertNotIn("invisible", json.dumps(Fake.seen))
 
+    def test_quality_selects_expected_role_and_rejects_unknown_value(self):
+        qpolicy = POLICY.replace(
+            'agent = ["one/a", "two/b"]',
+            'agent = ["one/a", "two/b"]\nask_thorough = ["two/b"]\nanalyze_thorough = ["two/b"]\ndraft_fast = ["two/b"]',
+        )
+        (self.dir / "note.txt").write_text("hello")
+        qfile = self.dir / "router.toml"
+        qfile.write_text(qpolicy)
+        with mock.patch.object(engine, "POLICY_FILE", qfile):
+            engine.policy.cache_clear()
+            self.assertIn("[free-router: one/a]", tools.ask("hi", quality="fast"))
+            self.assertIn("[free-router: two/b]", tools.ask("hi", quality="thorough"))
+            self.assertIn("[free-router: one/a]", tools.analyze([str(self.dir / "note.txt")], "read", quality="fast"))
+            self.assertIn("[free-router: two/b]", tools.analyze([str(self.dir / "note.txt")], "read", quality="thorough"))
+            self.assertIn("via one/a", tools.draft(str(self.dir / "out1.txt"), "write", quality="thorough"))
+            self.assertIn("via two/b", tools.draft(str(self.dir / "out2.txt"), "write", quality="fast"))
+            with self.assertRaises(ValueError):
+                tools.ask("hi", quality="ultra")
+
 
 class Usage(RouterTest):
     def test_the_status_names_providers_without_a_key(self):
@@ -379,13 +399,20 @@ class Usage(RouterTest):
         self.assertIn("opencode-go", out)
         self.assertIn("anciennes", out)
 
-    def test_router_toml_has_no_vercel_and_uses_iceman(self):
+    def test_router_toml_uses_approved_providers_and_off_quota_agent(self):
         import tomllib
         real_policy = tomllib.loads((ROUTER / "router.toml").read_text(encoding="utf-8"))
-        self.assertNotIn("vercel", real_policy.get("providers", {}))
+        approved = {"groq", "gemini", "opencode-go", "vercel"}
+        self.assertTrue(set(real_policy.get("providers", {})) <= approved)
+        self.assertEqual(real_policy["providers"]["vercel"]["rpm"], 8)
         for role, models in real_policy["roles"].items():
-            self.assertFalse(any(m.startswith("vercel/") for m in models), role)
-            self.assertIn("opencode-go/iceman-contributor-free", models, role)
+            for model in models:
+                self.assertIn(state.provider_of(model), approved, f"{role}: {model}")
+        for model in real_policy["roles"]["agent"]:
+            self.assertTrue(model.startswith("opencode-go/"), model)
+        self.assertIn("ask_thorough", real_policy["roles"])
+        self.assertIn("analyze_thorough", real_policy["roles"])
+        self.assertIn("draft_fast", real_policy["roles"])
 
 
 class Agent(RouterTest):
@@ -543,6 +570,93 @@ class Server(RouterTest):
         self.assertTrue(server.call_tool("nope", {})["isError"])
         good = server.call_tool("free_ask", {"prompt": "hi", "allow_paid": True})
         self.assertEqual(good, {"content": [{"type": "text", "text": "from a\n\n[free-router: one/a]"}]})
+
+    def test_tools_list_exposes_quality_enum(self):
+        reply = server.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        by_name = {tool["name"]: tool["inputSchema"]["properties"] for tool in reply["result"]["tools"]}
+        for name in ("free_ask", "free_analyze_files", "free_write_draft"):
+            self.assertEqual(by_name[name]["quality"]["enum"], ["fast", "thorough"])
+
+
+class Probe(RouterTest):
+    def test_probe_scores_discovers_alerts_and_never_touches_router_state(self):
+        pfile = self.dir / "router.toml"
+        pfile.write_text(
+            '[roles]\nask = ["one/a", "vercel/cheap"]\n'
+            '[limits]\nfirst_token_s = 1\nanswer_start_s = 2\ntotal_s = 15\nmax_input_bytes = 100000\n'
+        )
+        conns = {"one": ("http://one", KEY), "vercel": ("http://vercel", KEY)}
+
+        def fake_call(label, messages, budget, deadline, limits):
+            prompt = messages[0]["content"]
+            if label == "vercel/cheap":
+                return "I have no idea", {}, False
+            if "cleanup" in prompt:
+                return "state.DAY is missing and unlink fails on dirs.", {}, False
+            if "host: 127.0.0.1" in prompt:
+                return '{"host": "127.0.0.1", "port": 8080}', {}, False
+            if "mutates `total`" in prompt:
+                return "6", {}, False
+            return "nope", {}, False
+
+        catalog_run1 = {
+            "http://one/models": {"data": [{"id": "a"}, {"id": "a-embed"}]},
+            "http://vercel/models": {
+                "data": [
+                    {"id": "cheap", "pricing": {"input": 0.1e-6, "output": 0.5e-6}},
+                    {"id": "expensive", "pricing": {"input": 5e-6, "output": 10e-6}},
+                ]
+            },
+        }
+        catalog_run2 = {
+            "http://one/models": {"data": [{"id": "new-one"}, {"id": "whisper-v3"}]},
+            "http://vercel/models": {
+                "data": [
+                    {"id": "cheap", "pricing": {"input": 0.1e-6, "output": 0.5e-6}},
+                    {"id": "new-cheap", "pricing": {"input": 0.2e-6, "output": 1.0e-6}},
+                    {"id": "new-expensive", "pricing": {"input": 2e-6, "output": 5e-6}},
+                ]
+            },
+        }
+
+        with (
+            mock.patch.object(engine, "POLICY_FILE", pfile),
+            mock.patch.object(engine, "connections", lambda: conns),
+            mock.patch.object(engine, "_call", side_effect=fake_call),
+            mock.patch.object(usage, "_get", side_effect=lambda url, _key: catalog_run1[url]),
+        ):
+            engine.policy.cache_clear()
+            r1 = probe.run()
+            self.assertEqual(r1["models"]["one/a"]["score"], 3)
+            self.assertEqual(r1["models"]["one/a"]["status"], "ok")
+            self.assertEqual(r1["models"]["vercel/cheap"]["score"], 0)
+            self.assertEqual(r1["models"]["vercel/cheap"]["status"], "fail")
+            # First run sets baseline without spamming new candidates
+            self.assertEqual(r1["new_candidates"], {})
+            self.assertIn("vercel", r1["known_models"])
+            self.assertEqual(r1["known_models"]["vercel"], ["cheap"])
+            self.assertEqual(r1["known_models"]["one"], ["a"])
+            self.assertTrue(any("Modèle dégradé (0/3) : vercel/cheap" in a for a in r1["alerts"]))
+            self.assertFalse(state.STATE_FILE.exists())
+
+        with (
+            mock.patch.object(engine, "POLICY_FILE", pfile),
+            mock.patch.object(engine, "connections", lambda: conns),
+            mock.patch.object(engine, "_call", side_effect=fake_call),
+            mock.patch.object(usage, "_get", side_effect=lambda url, _key: catalog_run2[url]),
+        ):
+            r2 = probe.run()
+            self.assertEqual(r2["removed"], ["one/a"])
+            self.assertEqual(r2["new_candidates"], {"one": ["new-one"], "vercel": ["new-cheap"]})
+            self.assertTrue(any("Modèle disparu : one/a" in a for a in r2["alerts"]))
+            self.assertTrue(any("Nouveaux modèles à essayer (vercel) : new-cheap" in a for a in r2["alerts"]))
+            self.assertFalse(state.STATE_FILE.exists())
+
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(cli.main(["status"]), 0)
+        self.assertIn("Radar modèles :", shown.getvalue())
+        self.assertIn("Modèle disparu : one/a", shown.getvalue())
+        self.assertFalse(state.STATE_FILE.exists())
 
 
 if __name__ == "__main__":
