@@ -43,6 +43,7 @@ What was decided:
 |---|---|---|---|
 | `groq-8k-tpm` | Groq refuses inputs above its 8,000 tokens per minute | Skipped for big inputs; not used by OpenCode subagents | Its free limit reaches 32,000 |
 | `thinking-ttft-budget-cap` | Silent models used up the time of the whole request | 35 s to start, at most 70 % of the time for one model | Thinking models answer faster |
+| `opencode-go-reasoning-effort` | `beam-contributor` timed out at 60 s on real code audits (default max reasoning), while `iceman-contributor-free` crawled/overloaded on synchronous roles | Send `reasoning_effort="medium"` on `opencode-go` chat calls and drop `iceman-contributor-free` from synchronous roles (keep as `agent` fallback only) | Default reasoning finishes well under 60 s and `iceman-contributor-free` stops stalling/overloading |
 | `zen-go-429` | OpenCode's free models refuse while OpenCode Go is active | They come last | The two limits are separated |
 | `deepseek-peak-x2` | DeepSeek costs double on OpenCode Go at peak hours | Peak hours in `routes.json` | The double price ends |
 | `low-rpm-free` | `apinex` and `routeway` allow 5 requests a minute | One subagent at a time | They allow 20 |

@@ -10,15 +10,15 @@
 [roles]
 # short questions (fast default, thorough optional)
 ask = ["groq/openai/gpt-oss-120b", "gemini/gemini-3.1-flash-lite-preview", "vercel/openai/gpt-5.4-nano", "opencode-go/beam-contributor"]
-ask_thorough = ["opencode-go/beam-contributor", "vercel/deepseek/deepseek-v4.1-flash-1214", "vercel/openai/gpt-5.4-nano", "opencode-go/iceman-contributor-free", "gemini/gemini-3.1-flash-lite-preview"]
+ask_thorough = ["opencode-go/beam-contributor", "vercel/deepseek/deepseek-v4.1-flash-1214", "vercel/openai/gpt-5.4-nano", "gemini/gemini-3.1-flash-lite-preview"]
 # reading files and logs (fast default for quick lookups; thorough for deep code audits)
 analyze = ["groq/openai/gpt-oss-120b", "gemini/gemini-3.1-flash-lite-preview", "vercel/alibaba/qwen3-next-80b-a3b-instruct", "vercel/openai/gpt-5.4-nano", "opencode-go/beam-contributor"]
-analyze_thorough = ["opencode-go/beam-contributor", "vercel/deepseek/deepseek-v4.1-flash-1214", "vercel/openai/gpt-5.4-nano", "opencode-go/iceman-contributor-free", "gemini/gemini-3.1-flash-lite-preview"]
+analyze_thorough = ["opencode-go/beam-contributor", "vercel/deepseek/deepseek-v4.1-flash-1214", "vercel/openai/gpt-5.4-nano", "gemini/gemini-3.1-flash-lite-preview"]
 # writing a complete file (thorough default; fast optional for boilerplate/docs)
-draft = ["opencode-go/beam-contributor", "vercel/deepseek/deepseek-v4.1-flash-1214", "vercel/openai/gpt-5.4-nano", "opencode-go/iceman-contributor-free", "gemini/gemini-3.1-flash-lite-preview"]
+draft = ["opencode-go/beam-contributor", "vercel/deepseek/deepseek-v4.1-flash-1214", "vercel/openai/gpt-5.4-nano", "gemini/gemini-3.1-flash-lite-preview"]
 draft_fast = ["vercel/alibaba/qwen3-next-80b-a3b-instruct", "gemini/gemini-3.1-flash-lite-preview", "vercel/openai/gpt-5.4-nano", "opencode-go/beam-contributor"]
 # adversarial review of a diff (thorough by default)
-review = ["opencode-go/beam-contributor", "vercel/deepseek/deepseek-v4.1-flash-1214", "vercel/openai/gpt-5.4-nano", "opencode-go/iceman-contributor-free", "gemini/gemini-3.1-flash-lite-preview"]
+review = ["opencode-go/beam-contributor", "vercel/deepseek/deepseek-v4.1-flash-1214", "vercel/openai/gpt-5.4-nano", "gemini/gemini-3.1-flash-lite-preview"]
 # autonomous multi-file edits through OpenCode (unlimited off-quota only)
 agent = ["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"]
 

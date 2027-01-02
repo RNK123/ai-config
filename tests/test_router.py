@@ -210,6 +210,23 @@ class Engine(RouterTest):
     def test_http_403_cools_down_the_model(self):
         self.assertEqual(state.cooldown_for(403, "forbidden", None, time.time()), (12 * 3600, False))
 
+    def test_opencode_go_caps_reasoning_effort_while_other_providers_do_not(self):
+        self.ask()
+        self.assertNotIn("reasoning_effort", Fake.seen[-1])
+        Fake.seen.clear()
+        Fake.replies["beam-contributor"] = says("ok")
+        policy_path = self.dir / "go-router.toml"
+        policy_path.write_text(
+            '[roles]\nask = ["opencode-go/beam-contributor"]\n'
+            '[limits]\nfirst_token_s = 1\nanswer_start_s = 2\ntotal_s = 15\nmax_input_bytes = 100000\n'
+            f'[providers.opencode-go]\nrpm = 25\nbase_url = "{engine.connections()["one"][0]}"\nkey_env = "OPENCODE_GO_API_KEY"\n'
+        )
+        with mock.patch.object(engine, "POLICY_FILE", policy_path):
+            engine.policy.cache_clear()
+            engine.connections.cache_clear()
+            self.assertEqual(self.ask().label, "opencode-go/beam-contributor")
+        self.assertEqual(Fake.seen[-1].get("reasoning_effort"), "medium")
+
 
 class State(RouterTest):
     def test_a_damaged_file_or_a_crash_costs_nothing(self):

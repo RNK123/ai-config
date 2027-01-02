@@ -160,10 +160,11 @@ def _call(label: str, messages: list[dict[str, str]], budget: int, deadline: flo
         "Authorization": f"Bearer {key}",
         "User-Agent": "ai-config-free-router/2",
     }
-    if provider == "opencode-go":
+    body: dict[str, Any] = {"model": model, "messages": messages, "max_tokens": budget, "stream": True}
+    if provider.lower() == "opencode-go":
         seed = f"{os.getcwd()}:{time.strftime('%Y-%m-%d')}"  # one session per day, for prompt caching
         headers["x-opencode-session"] = "ses_" + hashlib.sha256(seed.encode()).hexdigest()[:26]
-    body = {"model": model, "messages": messages, "max_tokens": budget, "stream": True}
+        body["reasoning_effort"] = "medium"  # default reasoning exceeds answer_start_s on real code audits
     try:
         try:
             return _stream(base, headers, {**body, "stream_options": {"include_usage": True}}, deadline, limits)
