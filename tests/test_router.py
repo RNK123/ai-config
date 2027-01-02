@@ -192,6 +192,23 @@ class Engine(RouterTest):
         # Seen for real: 8,400 tokens of thinking before a file of 100 lines, so 8,192 gave an empty answer.
         self.assertGreaterEqual(engine.answer_budget("large/x", 3_200, 8192), 16384)
 
+    def test_the_last_candidate_gets_the_full_remaining_budget(self):
+        deadlines = []
+
+        def fake_call(label, messages, budget, deadline, limits):
+            deadlines.append((label, deadline - time.monotonic()))
+            if label == "one/a":
+                raise engine.Failed(500, "boom")
+            return "ok", {}, False
+
+        with mock.patch.object(engine, "_call", side_effect=fake_call):
+            self.assertEqual(self.ask(total_s=20).label, "two/b")
+        self.assertLessEqual(deadlines[0][1], 14.1)
+        self.assertGreater(deadlines[1][1], 18.0)
+
+    def test_http_403_cools_down_the_model(self):
+        self.assertEqual(state.cooldown_for(403, "forbidden", None, time.time()), (12 * 3600, False))
+
 
 class State(RouterTest):
     def test_a_damaged_file_or_a_crash_costs_nothing(self):
@@ -230,6 +247,26 @@ class Text(RouterTest):
     def test_thinking_is_removed(self):
         self.assertEqual(text.clean("<think>hm</think>\nyes"), "yes")
         self.assertEqual(text.clean("<think>never closed"), "")
+
+    def test_extended_secret_patterns_are_redacted(self):
+        samples = [
+            "oc_" + "sk_" + "a1B2" * 6,
+            "vck" + "_" + "a1B2" * 6,
+            "nvapi" + "-" + "a1B2" * 6,
+            "hf" + "_" + "a1B2" * 6,
+            "csk" + "-" + "a1B2" * 6,
+            "rl" + "_" + "a1B2" * 7,
+            "xai" + "-" + "a1B2" * 6,
+            "pplx" + "-" + "a1B2" * 6,
+            "npm" + "_" + "a1B2" * 6,
+            "pypi" + "-" + "a1B2" * 6,
+            "rqsty" + "-sk-" + "a1B2" * 5,
+            "mstrl" + "_" + "a1B2" * 5,
+            "DSH_OPENCODE_GO_ACCOUNT_" + "DEAD" * 3,
+        ]
+        for sample in samples:
+            with self.subTest(sample[:6]):
+                self.assertEqual(text.redact(f"k={sample}"), "k=[REDACTED_SECRET]")
 
 
 class Tools(RouterTest):
@@ -301,6 +338,54 @@ class Usage(RouterTest):
         self.assertEqual(saved["opencode_go"]["mode"], "rate_limited")
         self.assertEqual(saved["opencode_go"]["monthly"]["percent"], 40)
         self.assertEqual(saved["opencode_go"]["monthly"]["reset_ts"], 1799020800)
+
+    def test_refresh_drops_legacy_keys_and_preserves_last_known_on_error(self):
+        old_go = {"fetched_at": 100, "mode": "normal", "rolling": {"percent": 12}}
+        state.write_json(state.QUOTA_FILE, {
+            "credit_pools": {"old": 1},
+            "headers": {"x": "y"},
+            "token_windows": {},
+            "opencode_usage_synced_at": 1,
+            "opencode_go": old_go,
+        })
+
+        def fail_all(url, key):
+            raise OSError("boom")
+
+        keys = {"opencode-go": ("http://x", KEY), "openrouter": ("http://x", KEY), "one": ("http://x", KEY)}
+        with mock.patch.object(usage, "_get", fail_all), mock.patch.object(engine, "connections", lambda: keys):
+            warnings = usage.refresh()
+        saved = state.read_json(state.QUOTA_FILE)
+        self.assertEqual(saved["version"], 2)
+        self.assertIsInstance(saved["updated_at"], int)
+        for legacy in ("credit_pools", "headers", "token_windows", "opencode_usage_synced_at"):
+            self.assertNotIn(legacy, saved)
+        self.assertEqual(saved["opencode_go"], old_go)
+        self.assertIn("opencode-go", saved["errors"])
+        self.assertIn("openrouter", saved["errors"])
+        self.assertIn("one/models", saved["errors"])
+        self.assertGreaterEqual(len(warnings), 3)
+
+    def test_status_reports_quota_errors_and_staleness(self):
+        state.write_json(state.QUOTA_FILE, {
+            "version": 2,
+            "updated_at": time.time() - 8 * 3600,
+            "errors": {"opencode-go": "HTTP 503"},
+        })
+        with contextlib.redirect_stdout(io.StringIO()) as shown:
+            self.assertEqual(cli.main(["status"]), 0)
+        out = shown.getvalue()
+        self.assertIn("Erreurs de relevé quota", out)
+        self.assertIn("opencode-go", out)
+        self.assertIn("anciennes", out)
+
+    def test_router_toml_has_no_vercel_and_uses_iceman(self):
+        import tomllib
+        real_policy = tomllib.loads((ROUTER / "router.toml").read_text(encoding="utf-8"))
+        self.assertNotIn("vercel", real_policy.get("providers", {}))
+        for role, models in real_policy["roles"].items():
+            self.assertFalse(any(m.startswith("vercel/") for m in models), role)
+            self.assertIn("opencode-go/iceman-contributor-free", models, role)
 
 
 class Agent(RouterTest):
@@ -374,6 +459,70 @@ class Agent(RouterTest):
         self.assertEqual(agent.status(job_id)["status"], "failed")
         with self.assertRaises(ValueError):
             agent.status("../../etc/passwd")
+
+    def test_start_cleans_preexisting_files_in_jobs_dir(self):
+        self.assertEqual(state.DAY, 86400)
+        state.JOBS_DIR.mkdir(parents=True, exist_ok=True)
+        stale = state.JOBS_DIR / "old.json"
+        stale.write_text("{}")
+        old_time = time.time() - 8 * state.DAY
+        os.utime(stale, (old_time, old_time))
+        fresh = state.JOBS_DIR / "fresh.json"
+        fresh.write_text("{}")
+        event = json.dumps({"type": "text", "part": {"text": "ok"}})
+        workspace = self.fake_opencode(f"cat > /dev/null; echo '{event}'")
+        job = self.wait(agent.start(str(workspace), "do it", 60)["job_id"], *agent.FINAL)
+        self.assertEqual(job["status"], "succeeded")
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+
+    def test_headless_config_filters_plugins_and_uses_env_key(self):
+        opencode_cfg = self.dir / "opencode.json"
+        opencode_cfg.write_text(json.dumps({
+            "plugins": [
+                "/path/delegation-guard",
+                {"package": "/opt/rtk/index.js"},
+                "desktop-notify",
+                {"package": "opencode-live-compact"},
+                "refusal-fallback",
+                "subagent-model-guard",
+            ],
+            "mcp": {"x": {}},
+        }))
+        workspace = self.fake_opencode(
+            'cat "$OPENCODE_CONFIG_DIR/opencode.json" > saved.json; '
+            'echo "$OPENCODE_API_KEY" > key.txt; '
+            'echo \'{"type":"text","part":{"text":"ok"}}\''
+        )
+        seen_procs = []
+        with (
+            mock.patch.object(engine, "OPENCODE_FILE", opencode_cfg),
+            mock.patch.dict(os.environ, {"OPENCODE_GO_API_KEY": "env-go-key-test"}),
+            mock.patch.object(engine, "env_keys", lambda: {}),
+        ):
+            answer, _in, _out = agent._opencode("one/a", "hi", workspace, 15, on_proc=seen_procs.append)
+        self.assertEqual(answer, "ok")
+        self.assertEqual((workspace / "key.txt").read_text().strip(), "env-go-key-test")
+        saved = json.loads((workspace / "saved.json").read_text())
+        self.assertEqual(saved["mcp"], {})
+        self.assertEqual(saved["plugins"], ["/path/delegation-guard", {"package": "/opt/rtk/index.js"}])
+        self.assertEqual(len(seen_procs), 2)
+        self.assertIsInstance(seen_procs[0], int)
+        self.assertIsNone(seen_procs[1])
+
+    def test_cancel_also_kills_recorded_child_pid(self):
+        job_id = "1" * 32
+        proc = subprocess.Popen(["sleep", "60"], start_new_session=True)
+        self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+        agent._save({
+            "job_id": job_id, "status": "running", "pid": 999999, "pid_start": agent._start_time(999999),
+            "child_pid": proc.pid, "child_pid_start": agent._start_time(proc.pid), "created_at": time.time(),
+        })
+        with mock.patch.object(agent, "status", return_value=state.read_json(agent._job_file(job_id))):
+            res = agent.cancel(job_id)
+        self.assertEqual(res["status"], "cancelled")
+        proc.wait(timeout=5)
+        self.assertEqual(agent._start_time(proc.pid), 0)
 
 
 class Server(RouterTest):

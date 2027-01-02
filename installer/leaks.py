@@ -34,7 +34,7 @@ PATTERNS = {
         "JWT": r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
         "OpenCode Go account": r"DSH_OPENCODE_GO_ACCOUNT_[0-9A-Fa-f]{8,}",
         "private key": r"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----",
-        "Bearer token": r"Bearer\s+[A-Za-z0-9._-]{24,}",
+        "Bearer token": r"Bearer\s+[A-Za-z0-9._~+/=-]{24,}",
         "Stripe key": r"\b[sr]k_live_[0-9A-Za-z]{20,}",
         "SendGrid key": r"\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}",
         "Slack webhook": r"hooks\.slack\.com/services/T[A-Z0-9]+/B[A-Z0-9]+/[A-Za-z0-9]+",
@@ -68,7 +68,8 @@ _SECRET_NAME = re.compile(
 _NAMED_VALUE = re.compile(
     r"[\"']?([A-Za-z0-9_.-]{2,64})[\"']?\s*[:=]\s*[\"']?(?:Bearer\s+)?([A-Za-z0-9._~+/=:-]{12,})"
 )
-_HARMLESS = re.compile(r"/|https?:|__YOUR_|[A-Z0-9_]+$")
+_HARMLESS = re.compile(r"/|https?:|__YOUR_|^[A-Z]+(?:_[A-Z0-9]+)+$")
+_HOME_PATH = re.compile(r"/home/(?!(?:<[^>]+>|user|example|youruser|alice)\b)[a-z_][a-z0-9_-]*/")
 
 
 def is_secret_name(name: str) -> bool:
@@ -98,7 +99,7 @@ def scan_text(name: str, content: str, secrets: set[str], home: Path) -> list[st
     problems = [f"{name}: {label}" for label, pattern in PATTERNS.items() if pattern.search(content)]
     if any(secret in content for secret in secrets):
         problems.append(f"{name}: a secret of this machine")
-    if to_portable(content, home) != content:
+    if to_portable(content, home) != content or _HOME_PATH.search(content):
         problems.append(f"{name}: a personal path (write $HOME instead)")
     return problems
 

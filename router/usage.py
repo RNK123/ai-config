@@ -63,15 +63,16 @@ def _iso_to_ts(v: Any) -> int:
 
 def refresh() -> list[str]:
     warnings: list[str] = []
-    data: dict = {}
+    prev: dict[str, Any] = {}
     try:
-        prev = state.read_json(state.QUOTA_FILE)
-        if isinstance(prev, dict):
-            data = dict(prev)
+        loaded = state.read_json(state.QUOTA_FILE)
+        if isinstance(loaded, dict):
+            prev = loaded
     except Exception:
         pass
 
     now = int(time.time())
+    data: dict[str, Any] = {"version": 2, "updated_at": now, "errors": {}}
     conns = engine.connections()
 
     # opencode-go
@@ -116,8 +117,12 @@ def refresh() -> list[str]:
                 "weekly": windows["weekly"],
                 "monthly": windows["monthly"],
             }
-        except Exception:
-            pass
+        except Exception as exc:
+            if isinstance(prev.get("opencode_go"), dict):
+                data["opencode_go"] = prev["opencode_go"]
+            msg = str(exc)[:160]
+            data["errors"]["opencode-go"] = msg
+            warnings.append(f"opencode-go quota unavailable: {msg}")
 
     # openrouter
     orr = conns.get("openrouter")
@@ -136,8 +141,12 @@ def refresh() -> list[str]:
                 "limit_remaining": limit_remaining,
                 "paid_blocked": limit_remaining is not None and limit_remaining <= 0.25,
             }
-        except Exception:
-            pass
+        except Exception as exc:
+            if isinstance(prev.get("openrouter"), dict):
+                data["openrouter"] = prev["openrouter"]
+            msg = str(exc)[:160]
+            data["errors"]["openrouter"] = msg
+            warnings.append(f"openrouter quota unavailable: {msg}")
 
     # models
     policy = engine.policy()
@@ -167,7 +176,10 @@ def refresh() -> list[str]:
             for label in dict.fromkeys(labels_by_provider.get(prov, [])):  # a model can serve several roles
                 if label.lower() not in ids:
                     warnings.append(f"{prov}/{label} is no longer offered")
-        except Exception:
+        except Exception as exc:
+            msg = str(exc)[:160]
+            data["errors"][f"{prov}/models"] = msg
+            warnings.append(f"{prov} models check failed: {msg}")
             continue
 
     state.write_json(state.QUOTA_FILE, data)

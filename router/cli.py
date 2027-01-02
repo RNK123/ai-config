@@ -109,6 +109,11 @@ def _status(ns: argparse.Namespace) -> str:
     if go := quota.get("opencode_go"):
         used = {name: go.get(name, {}).get("percent", 0) for name in ("rolling", "weekly", "monthly")}
         lines.append(f"OpenCode Go utilisé : {used['rolling']:.0f} % sur 5 h, {used['weekly']:.0f} % semaine, {used['monthly']:.0f} % mois")
+    if isinstance(errs := quota.get("errors"), dict) and errs:
+        lines.append(f"Erreurs de relevé quota : {', '.join(f'{k} ({v})' for k, v in errs.items())}")
+    updated_at = quota.get("updated_at")
+    if isinstance(updated_at, (int, float)) and now - updated_at > 6 * 3600:
+        lines.append(f"Données de quota anciennes (relevé il y a {int((now - updated_at) // 3600)} h).")
     return "\n".join(lines)
 
 

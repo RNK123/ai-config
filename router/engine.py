@@ -110,7 +110,7 @@ def ask(
     if size > limits["max_input_bytes"]:
         raise NoAnswer(f"input too large: {size} bytes")
     labels, notes = candidates(role, {e.lower() for e in exclude})
-    for label in labels:
+    for idx, label in enumerate(labels):
         left = deadline - time.monotonic()
         if left < 10:
             notes.append("out of time")
@@ -123,7 +123,8 @@ def ask(
         started = time.monotonic()
         try:
             # 70 %: a slow model must leave room for a second try.
-            raw, used, truncated = _call(label, messages, budget, started + min(left, 0.7 * total), limits)
+            budget_s = min(left, 0.7 * total) if idx < len(labels) - 1 else left
+            raw, used, truncated = _call(label, messages, budget, started + budget_s, limits)
             answer = text.clean(raw)
             if reason := text.problem(answer):
                 raise Failed(None, reason)

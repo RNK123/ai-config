@@ -198,7 +198,7 @@ export function readDynamicRoutes(filePath?: string, nowMs: number = Date.now())
     (liveGoPro !== null && liveGoPro.length > 0)
   if (!hasLivePool) return STATIC_ROUTE_OVERLAY
 
-  // Fresh dynamic-routes.json is authoritative: do not union static FREE_UNION_ROUTES
+  // Fresh routes.json is authoritative: do not union static FREE_UNION_ROUTES
   // so retired/removed models disappear automatically without editing routes.ts.
   const freeRoutes = liveFreeRoutes ?? []
   const goEco = liveGoEco ?? []

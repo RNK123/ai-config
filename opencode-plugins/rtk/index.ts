@@ -128,7 +128,7 @@ export function candidateRtkDirs(): string[] {
   const home = homedir()
   const dirs: string[] = [
     join(home, ".cargo", "bin"),
-    join(home, ".local", "bin"), // install.sh's default INSTALL_DIR
+    join(home, ".local", "bin"), // installed via ai-config.toml
     "/opt/homebrew/bin",
     "/usr/local/bin",
     "/usr/bin",

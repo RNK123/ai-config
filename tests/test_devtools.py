@@ -104,6 +104,30 @@ class Devtools(unittest.TestCase):
         self.assertEqual(self.target.resolve(), (self.home / ".local/opt/tool/bin/tool").resolve())
         self.assertEqual(self.update(**extra), "")
 
+    def test_is_version_checks_stderr_too(self):
+        script = self.home / "v.sh"
+        script.write_text('#!/bin/sh\necho "tool 2.3.4" >&2\n')
+        script.chmod(0o755)
+        self.assertTrue(devtools.is_version({}, script, "2.3.4"))
+
+    def test_dir_update_restores_old_if_rename_fails(self):
+        files = {"tool-1.0.0/bin/tool": WORKS.replace("{version}", "1.0.0")}
+        self.publish("1.0.0", files=files)
+        extra = {"to": ".local/opt/tool", "program": "bin/tool"}
+        self.assertEqual(self.update(**extra), "1.0.0")
+        self.publish("2.0.0", files={"tool-2.0.0/bin/tool": WORKS.replace("{version}", "2.0.0")})
+        real_rename = Path.rename
+
+        def fail_new_rename(self_path, target):
+            if self_path.name.startswith("tool-2.0.0"):
+                raise OSError("rename failed")
+            return real_rename(self_path, target)
+
+        with mock.patch.object(Path, "rename", fail_new_rename), self.assertRaises(OSError):
+            self.update(**extra)
+        self.assertTrue((self.home / ".local/opt/tool/bin/tool").exists())
+        self.assertIn("1.0.0", (self.home / ".local/opt/tool/bin/tool").read_text())
+
     def test_one_failure_does_not_stop_the_others(self):
         self.publish("1.0.0")
         config = self.home / "devtools.toml"

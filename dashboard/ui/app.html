@@ -69,7 +69,7 @@
 <main>
   <header>
     <svg viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="ring" x1="14" y1="12" x2="50" y2="52" gradientUnits="userSpaceOnUse"><stop stop-color="#34D399"/><stop offset=".5" stop-color="#22D3EE"/><stop offset="1" stop-color="#818CF8"/></linearGradient></defs><rect x="1" y="1" width="62" height="62" rx="15" fill="#0a101d"/><path d="M48 22.75L32 13.5L16 22.75V41.25L32 50.5L48 41.25" fill="none" stroke="url(#ring)" stroke-width="5.2" stroke-linecap="round" stroke-linejoin="round"/><path d="M33 20.75C34 28 37 31 44.25 32C37 33 34 36 33 43.25C32 36 29 33 21.75 32C29 31 32 28 33 20.75Z" fill="#a7f3d0"/></svg>
-    <div><h1>Free Router</h1><div class="soft" id="state"></div></div>
+    <div><h1>Free Router</h1><div class="soft" id="state"></div><div class="soft warn" id="quota-note" hidden></div></div>
     <div class="push">
       <button id="reset" hidden>Lever les pauses</button>
       <button id="refresh" disabled>Actualiser</button>
@@ -115,6 +115,14 @@ function render() {
   if (pauses.length) dot.style.background = 'var(--warn)';
   $('state').replaceChildren(dot, pauses.length ? `${pauses.length} en pause` : 'Tout fonctionne', ` · ${time}`);
   $('reset').hidden = !pauses.length || !connected;
+  const noteParts = [];
+  const errEntries = Object.entries(data.quota_errors || {});
+  if (errEntries.length) noteParts.push(`Erreurs quota : ${errEntries.map(([k, v]) => `${k} (${v})`).join(', ')}`);
+  if (typeof data.quota_updated_at === 'number' && data.at - data.quota_updated_at > 6 * 3600) {
+    noteParts.push(`Données quota anciennes (${Math.floor((data.at - data.quota_updated_at) / 3600)} h)`);
+  }
+  $('quota-note').textContent = noteParts.join(' · ');
+  $('quota-note').hidden = !noteParts.length;
 
   const windows = data.go ? [['5 heures', data.go.rolling], ['Semaine', data.go.weekly], ['Mois', data.go.monthly]] : [];
   const left = (entry) => {

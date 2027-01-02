@@ -1,6 +1,7 @@
 // Static routing matrix & defaults for subagent-model-guard.
-// Derived from AGENTS.md section 2 (free + OpenCode Go Eco/Pro routes,
-// plus Tier P1/Go-reviewer and Tier P2/Go-heavy). Exact ids, case-insensitive.
+// Kept in sync with routes.json and skills/budget-models/SKILL.md
+// (free + OpenCode Go Eco/Pro routes, plus Tier P1/Go-reviewer and Tier P2/Go-heavy).
+// Exact ids, case-insensitive.
 
 export const GO_OFF_QUOTA_ROUTES = [
   "opencode-go/beam-contributor",
@@ -22,7 +23,6 @@ export const GO_ECO_ROUTES = [
   "opencode-go/gpt-6-luna",
   "opencode-go/minimax-m3.1-flash",
   "opencode-go/glm-5.3",
-  "opencode-go/hy4",
 ]
 
 export const GO_PRO_ROUTES = [
@@ -33,6 +33,7 @@ export const GO_PRO_ROUTES = [
   "opencode-go/kimi-k3.1-pro",
   "opencode-go/minimax-m4",
   "opencode-go/step-5",
+  "opencode-go/hy4",
 ]
 
 export const GO_REVIEWER_ONLY_ROUTES = [

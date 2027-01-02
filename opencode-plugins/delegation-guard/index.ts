@@ -42,7 +42,8 @@ const DEFAULT_MAX_TOTAL = 4
 const MAX_TRACKED_SESSIONS = 500
 const TIER0_ANALYZE_TTL_MS = 30 * 60_000
 const TIER0_CODEGRAPH_TTL_MS = 20 * 60_000
-const TIER0_READ_LARGE_LINES = 120
+const TIER0_NUDGE_WINDOW_MS = 10 * 60_000
+const TIER0_READ_LARGE_LINES = 200
 const TIER0_READ_TINY_LINES = 35
 const TIER0_READ_TINY_BYTES = 1536
 const TIER0_READ_STREAK_DISTINCT = 3
@@ -991,6 +992,7 @@ export default {
       lastAnalyzeAllAt: number
       lastCodegraphAt: number
       lastDiffReviewAt: number
+      lastNudgeAt: Map<string, number>
     }
     const tier0BySession = new Map<string, Tier0SessionState>()
     // sessionID -> generate_image in-flight jobs & completed verbatim signatures.
@@ -1093,6 +1095,7 @@ export default {
         lastAnalyzeAllAt: 0,
         lastCodegraphAt: 0,
         lastDiffReviewAt: 0,
+        lastNudgeAt: new Map(),
       }
       tier0BySession.set(sessionID, st)
       return st
@@ -1168,6 +1171,13 @@ export default {
       return true
     }
 
+    function shouldEmitTier0Nudge(st: Tier0SessionState, kind: string, now: number): boolean {
+      const prev = st.lastNudgeAt.get(kind) ?? 0
+      if (prev > 0 && now - prev < TIER0_NUDGE_WINDOW_MS) return false
+      st.lastNudgeAt.set(kind, now)
+      return true
+    }
+
     function appendTier0Reminder(event: any, reminder: string) {
       if (typeof event?.output === "string") {
         if (!event.output.includes(reminder)) {
@@ -1233,10 +1243,14 @@ export default {
           outLines > TIER0_READ_LARGE_LINES
 
         if (!isTiny && normPath) st.recentReadPaths.add(normPath)
-        if (!isPathAnalyzed(st, normPath, now) && (isLarge || st.recentReadPaths.size >= TIER0_READ_STREAK_DISTINCT)) {
+        if (
+          !isPathAnalyzed(st, normPath, now) &&
+          (isLarge || st.recentReadPaths.size >= TIER0_READ_STREAK_DISTINCT) &&
+          shouldEmitTier0Nudge(st, "read", now)
+        ) {
           const reason = isLarge ? "large-read" : `distinct-reads=${st.recentReadPaths.size}`
           const reminder =
-            `[delegation-guard] Tier 0 ($0 quota) : pour les lectures >120L ou multi-fichiers (≥3 fichiers), ` +
+            `[delegation-guard] Tier 0 ($0 quota) : pour les lectures >200L ou multi-fichiers (≥3 fichiers), ` +
             `passe d'abord par \`~/.local/bin/free-router analyze -i "<question>" <fichiers...>\` ` +
             `(ou MCP \`free_analyze_files\`) avant de lire des tranches ciblées.`
           logInfo("tier0-nudge", `session=${sessionID}`, reason)
@@ -1253,7 +1267,11 @@ export default {
         const searchRoot = String(
           event?.cwd ?? input.path ?? input.directory ?? ctx?.directory ?? ctx?.location?.directory ?? process.cwd(),
         )
-        if (findCodegraphRoot(searchRoot) && now - st.lastCodegraphAt > TIER0_CODEGRAPH_TTL_MS) {
+        if (
+          findCodegraphRoot(searchRoot) &&
+          now - st.lastCodegraphAt > TIER0_CODEGRAPH_TTL_MS &&
+          shouldEmitTier0Nudge(st, "codegraph-before-grep", now)
+        ) {
           const reminder =
             `[delegation-guard] CodeGraph disponible (\`.codegraph/\`) : lance \`codegraph explore "<requête>"\` ` +
             `(ou MCP \`codegraph_explore\`) avant \`grep\`/\`rg\`/\`read\`.`
@@ -1269,7 +1287,11 @@ export default {
         !/--(?:stat|numstat|shortstat|name-only|name-status|quiet|check)\b/.test(cmd)
       ) {
         const outStr = typeof event?.output === "string" ? event.output : typeof event?.result?.output === "string" ? event.result.output : ""
-        if (countTextLines(outStr, TIER0_DIFF_LARGE_LINES + 1) > TIER0_DIFF_LARGE_LINES && now - st.lastDiffReviewAt > TIER0_ANALYZE_TTL_MS) {
+        if (
+          countTextLines(outStr, TIER0_DIFF_LARGE_LINES + 1) > TIER0_DIFF_LARGE_LINES &&
+          now - st.lastDiffReviewAt > TIER0_ANALYZE_TTL_MS &&
+          shouldEmitTier0Nudge(st, "large-diff-review", now)
+        ) {
           const reminder =
             `[delegation-guard] Diff >150L détecté : délègue la première passe de revue à \`~/.local/bin/free-router review --diff\` ` +
             `(ou \`free-router ask --diff\`, $0 quota).`

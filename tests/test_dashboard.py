@@ -68,6 +68,20 @@ class Dashboard(unittest.TestCase):
         self.assertEqual(self.ask("nope")["code"], -32601)
         self.assertTrue(self.ask("tools/call", name="nope")["isError"])
 
+    def test_snapshot_includes_quota_errors_and_updated_at(self):
+        old_ts = int(time.time()) - 8 * 3600
+        (self.home / "quota-state.json").write_text(
+            json.dumps({"version": 2, "updated_at": old_ts, "errors": {"opencode-go": "HTTP 502"}})
+        )
+        shown = self.ask("tools/call", name="app_get_snapshot")["structuredContent"]
+        self.assertEqual(shown["quota_errors"], {"opencode-go": "HTTP 502"})
+        self.assertEqual(shown["quota_updated_at"], old_ts)
+        opener = self.ask("tools/list")["tools"][0]
+        uri = opener["_meta"]["ui"]["resourceUri"]
+        html = self.ask("resources/read", uri=uri)["contents"][0]["text"]
+        self.assertIn("quota-note", html)
+        self.assertIn("HTTP 502", html)
+
 
 if __name__ == "__main__":
     unittest.main()

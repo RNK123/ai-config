@@ -10,3 +10,6 @@ Nice=15
 IOSchedulingClass=idle
 MemoryMax=512M
 TimeoutStartSec=300
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077

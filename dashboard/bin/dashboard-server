@@ -52,6 +52,8 @@ def snapshot() -> dict[str, Any]:
         "roles": roles,
         "pauses": pauses,
         "go": quota.get("opencode_go"),
+        "quota_errors": quota.get("errors") or {},
+        "quota_updated_at": quota.get("updated_at"),
     }
 
 
@@ -62,6 +64,8 @@ def page() -> str:
 
 
 def _refresh() -> dict[str, Any]:
+    engine.env_keys.cache_clear()
+    engine.connections.cache_clear()
     usage.refresh()
     return snapshot()
 

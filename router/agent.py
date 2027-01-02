@@ -16,7 +16,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import engine
 import state
@@ -39,7 +39,12 @@ _running: set[int] = set()
 atexit.register(lambda: [_kill_group(pgid) for pgid in list(_running)])
 
 
-def run(workspace: str, task: str, timeout_s: float) -> tuple[str, str]:
+def run(
+    workspace: str,
+    task: str,
+    timeout_s: float,
+    on_proc: Callable[[int | None], None] | None = None,
+) -> tuple[str, str]:
     """Return (summary, model). Never lets a second model build on a failed half-edit."""
     cwd = Path(workspace).expanduser().resolve()
     if not cwd.is_dir() or cwd in (Path("/"), Path.home().resolve()):
@@ -56,7 +61,10 @@ def run(workspace: str, task: str, timeout_s: float) -> tuple[str, str]:
         before, started = _fingerprint(cwd), time.monotonic()
         state.claim(label)
         try:
-            answer, tokens_in, tokens_out = _opencode(label, prompt, cwd, left)
+            if on_proc is None:
+                answer, tokens_in, tokens_out = _opencode(label, prompt, cwd, left)
+            else:
+                answer, tokens_in, tokens_out = _opencode(label, prompt, cwd, left, on_proc=on_proc)
         except RuntimeError as exc:
             reason = text.redact(str(exc), keys)[:300]
             state.record_error(label, None, reason)
@@ -102,14 +110,31 @@ def _fingerprint(cwd: Path) -> str | None:
         return None
 
 
-def _opencode(label: str, prompt: str, cwd: Path, timeout_s: float) -> tuple[str, int, int]:
+def _opencode(
+    label: str,
+    prompt: str,
+    cwd: Path,
+    timeout_s: float,
+    on_proc: Callable[[int | None], None] | None = None,
+) -> tuple[str, int, int]:
     """One OpenCode run, apart from the user's own sessions. Returns (text, tokens in, tokens out)."""
     binary = shutil.which("opencode") or str(Path.home() / ".opencode/bin/opencode")
     env = {k: v for k, v in os.environ.items() if k in ENV_NAMES or k.startswith(("LC_", "SSL_"))}
-    if key := engine.env_keys().get("OPENCODE_GO_API_KEY"):
+    if key := os.environ.get("OPENCODE_GO_API_KEY") or engine.env_keys().get("OPENCODE_GO_API_KEY"):
         env["OPENCODE_API_KEY"] = key
     with tempfile.TemporaryDirectory(prefix="free-agent-", ignore_cleanup_errors=True) as tmp:
-        state.write_json(Path(tmp, "config/opencode.json"), {**state.read_json(engine.OPENCODE_FILE), "mcp": {}})
+        cfg = {**state.read_json(engine.OPENCODE_FILE), "mcp": {}}
+        if isinstance(cfg.get("plugins"), list):
+            cfg["plugins"] = [
+                p
+                for p in cfg["plugins"]
+                if isinstance(
+                    (name := p if isinstance(p, str) else p.get("package") if isinstance(p, dict) else None),
+                    str,
+                )
+                and ("delegation-guard" in name or "/rtk" in name)
+            ]
+        state.write_json(Path(tmp, "config/opencode.json"), cfg)
         env |= {
             "OPENCODE_HEADLESS_WORKER": "1",
             "OPENCODE_CONFIG_DIR": f"{tmp}/config",
@@ -125,6 +150,8 @@ def _opencode(label: str, prompt: str, cwd: Path, timeout_s: float) -> tuple[str
         except OSError as exc:
             raise RuntimeError(f"OpenCode cannot be started: {exc.strerror}") from exc
         _running.add(proc.pid)
+        if on_proc is not None:
+            on_proc(proc.pid)
         with proc:
             try:
                 out, err = proc.communicate(prompt, timeout=timeout_s)
@@ -133,6 +160,8 @@ def _opencode(label: str, prompt: str, cwd: Path, timeout_s: float) -> tuple[str
             finally:
                 _kill_group(proc.pid)
                 _running.discard(proc.pid)
+                if on_proc is not None:
+                    on_proc(None)
     return _parse(out, err, proc.returncode)
 
 
@@ -204,6 +233,7 @@ def start(workspace: str, task: str, timeout_s: float) -> dict[str, Any]:
         "job_id": job_id, "status": "queued", "workspace_dir": workspace,
         "task": text.redact(task, engine.known_keys()), "timeout_seconds": timeout_s,
         "created_at": time.time(), "started_at": None, "finished_at": None, "pid": None, "pid_start": 0,
+        "child_pid": None, "child_pid_start": 0,
         "log_path": str(log), "status_path": str(_job_file(job_id)), "result": "", "error": "", "model": "",
     })  # fmt: skip
     command = [sys.executable, str(Path(__file__).with_name("server.py")), "--agent-job", job_id]
@@ -221,8 +251,11 @@ def work(job_id: str) -> None:
         return
     pid = os.getpid()
     _save(job, status="running", started_at=time.time(), pid=pid, pid_start=_start_time(pid))
+    def on_proc(child_pid: int | None) -> None:
+        _save(job, child_pid=child_pid, child_pid_start=_start_time(child_pid) if child_pid else 0)
+
     try:
-        answer, label = run(job["workspace_dir"], job["task"], job["timeout_seconds"])
+        answer, label = run(job["workspace_dir"], job["task"], job["timeout_seconds"], on_proc=on_proc)
         _save(job, status="succeeded", result=answer, model=label, finished_at=time.time())
     except Exception as exc:
         reason = text.redact(str(exc) or type(exc).__name__, engine.known_keys())
@@ -248,6 +281,12 @@ def cancel(job_id: str) -> dict[str, Any]:
     job = status(job_id)
     if job["status"] != "running":
         return job if job["status"] in FINAL else _save(job, status="cancelled", finished_at=time.time())
+    child_pid = job.get("child_pid")
+    child_start = job.get("child_pid_start") or 0
     _kill_group(job["pid"], grace_s=6)
+    if isinstance(child_pid, int) and child_pid > 0:
+        current_start = _start_time(child_pid)
+        if current_start and (not child_start or current_start == child_start):
+            _kill_group(child_pid, grace_s=3)
     job = state.read_json(_job_file(job_id))
     return job if job["status"] in FINAL else _save(job, status="cancelled", finished_at=time.time())

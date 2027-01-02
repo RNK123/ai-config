@@ -99,16 +99,47 @@ def project(live: dict[str, Any], ours: dict[str, Any], rules: Rules) -> dict[st
     return out
 
 
+def _same(a: Any, b: Any) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _strip_toml_comment(line: str) -> str:
+    quote: str | None = None
+    escaped = False
+    for i, ch in enumerate(line):
+        if quote == '"':
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = None
+        elif quote == "'":
+            if ch == "'":
+                quote = None
+        elif ch in ('"', "'"):
+            quote = ch
+        elif ch == "#":
+            return line[:i]
+    return line
+
+
 def toml_set(content: str, ours: dict[str, Any], rules: Rules) -> str:
     """Like overlay, but on TOML text, so that comments and layout survive."""
     before = tomllib.loads(content)
     wanted = overlay(before, ours, rules)
     for keys, _ in leaves(ours):
         value = get(wanted, keys)
-        if value != get(before, keys):
+        if not _same(value, get(before, keys)):
             content = _toml_put(content, keys, value)
     try:
-        exact = tomllib.loads(content) == wanted
+        exact = _same(tomllib.loads(content), wanted)
     except tomllib.TOMLDecodeError:
         exact = False
     if not exact:
@@ -136,7 +167,7 @@ def _toml_put(content: str, keys: Keys, value: Any) -> str:
     if len(keys) == 1:
         start = 0
     else:
-        start = next((i + 1 for i in tables if lines[i].split("#")[0].strip() == header), -1)
+        start = next((i + 1 for i in tables if _strip_toml_comment(lines[i]).strip() == header), -1)
         if start < 0:
             return "\n".join([*lines, *([""] if lines else []), header, line]) + "\n"
     end = next((i for i in tables if i >= start), len(lines))

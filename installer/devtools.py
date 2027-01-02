@@ -100,7 +100,8 @@ def run(tool: Tool, program: Path, args: list[str], text: str = "") -> subproces
 
 def is_version(tool: Tool, program: Path, version: str) -> bool:
     try:
-        return bool(re.search(rf"\b{re.escape(version)}\b", run(tool, program, ["--version"]).stdout))
+        done = run(tool, program, ["--version"])
+        return bool(re.search(rf"\b{re.escape(version)}\b", done.stdout + "\n" + done.stderr))
     except (OSError, subprocess.TimeoutExpired):
         return False
 
@@ -139,12 +140,19 @@ def update(name: str, tool: Tool, home: Path, min_age: timedelta) -> str:
             new.chmod(0o755)
         trial(tool, new / inside)
         old = target.with_name(f"{target.name}.prev")
+        moved_dir = False
         if target.is_dir():
             shutil.rmtree(old, ignore_errors=True)
             target.rename(old)
+            moved_dir = True
         elif target.exists():
             shutil.copy2(target, old)
-        new.rename(target)
+        try:
+            new.rename(target)
+        except Exception:
+            if moved_dir and old.exists() and not target.exists():
+                old.rename(target)
+            raise
     for link in tool.get("links", ()):
         path = home / ".local/bin" / Path(link).name
         path.parent.mkdir(parents=True, exist_ok=True)

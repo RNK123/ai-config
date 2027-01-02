@@ -3008,4 +3008,59 @@ describe("subagent-model-guard extra behavioral", () => {
       cleanup?.()
     }
   })
+
+  test("delegation-guard Tier-0 read nudge triggers above 200L and throttles to once per 10m per kind", async () => {
+    const hooks = {}
+    const origNow = Date.now
+    let now = origNow()
+    Date.now = () => now
+    const cleanup = delegationGuard.setup({
+      on(eventName, fn) {
+        hooks[eventName] = fn
+      },
+    })
+    try {
+      const sid = "ses_tier0_throttle"
+      const makeLines = (n) => Array.from({ length: n }, (_, i) => `line ${i + 1}`).join("\n")
+
+      // 200L read must NOT trigger the >200L Tier-0 nudge
+      const ev200 = { sessionID: sid, tool: "read", input: { filePath: "/tmp/t0-a.txt", limit: 200 }, output: makeLines(200) }
+      hooks["tool.execute.after"](ev200)
+      assert.doesNotMatch(ev200.output, /Tier 0/)
+
+      // 201L read MUST trigger the >200L Tier-0 nudge
+      const ev201 = { sessionID: sid, tool: "read", input: { filePath: "/tmp/t0-b.txt", limit: 201 }, output: makeLines(201) }
+      hooks["tool.execute.after"](ev201)
+      assert.match(ev201.output, /Tier 0.*>200L/)
+
+      // Second large read within 10 minutes must be throttled
+      now += 5 * 60_000
+      const ev201Again = { sessionID: sid, tool: "read", input: { filePath: "/tmp/t0-c.txt", limit: 250 }, output: makeLines(250) }
+      hooks["tool.execute.after"](ev201Again)
+      assert.doesNotMatch(ev201Again.output, /Tier 0/)
+
+      // Distinct-read streak shares the "read" nudge kind and stays throttled within 10 minutes
+      const evStreak = { sessionID: sid, tool: "read", input: { filePath: "/tmp/t0-d.txt", limit: 50 }, output: makeLines(50) }
+      hooks["tool.execute.after"](evStreak)
+      assert.doesNotMatch(evStreak.output, /Tier 0/)
+
+      // After 10 minutes, the nudge may fire again
+      now += 6 * 60_000
+      const evAfterWindow = { sessionID: sid, tool: "read", input: { filePath: "/tmp/t0-e.txt", limit: 220 }, output: makeLines(220) }
+      hooks["tool.execute.after"](evAfterWindow)
+      assert.match(evAfterWindow.output, /Tier 0.*>200L/)
+
+      // Independent kind ("large-diff-review") is not blocked by the "read" throttle
+      const evDiff1 = { sessionID: sid, tool: "bash", input: { command: "git diff" }, output: makeLines(180) }
+      hooks["tool.execute.after"](evDiff1)
+      assert.match(evDiff1.output, /Diff >150L/)
+
+      const evDiff2 = { sessionID: sid, tool: "bash", input: { command: "git diff" }, output: makeLines(180) }
+      hooks["tool.execute.after"](evDiff2)
+      assert.doesNotMatch(evDiff2.output, /Diff >150L/)
+    } finally {
+      Date.now = origNow
+      cleanup?.()
+    }
+  })
 })

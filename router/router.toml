@@ -9,13 +9,13 @@
 
 [roles]
 # short questions
-ask = ["groq/openai/gpt-oss-120b", "gemini/gemini-3.1-flash-lite-preview", "opencode-go/beam-contributor", "vercel/openai/gpt-5.4-nano"]
+ask = ["groq/openai/gpt-oss-120b", "gemini/gemini-3.1-flash-lite-preview", "opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"]
 # reading files and logs; groq is skipped automatically when the input is too big
-analyze = ["groq/openai/gpt-oss-120b", "gemini/gemini-3.1-flash-lite-preview", "opencode-go/beam-contributor", "vercel/openai/gpt-5.4-nano"]
+analyze = ["groq/openai/gpt-oss-120b", "gemini/gemini-3.1-flash-lite-preview", "opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"]
 # writing a complete file
-draft = ["opencode-go/beam-contributor", "gemini/gemini-3.1-flash-lite-preview", "vercel/openai/gpt-5.4-nano"]
+draft = ["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free", "gemini/gemini-3.1-flash-lite-preview"]
 # adversarial review of a diff
-review = ["opencode-go/beam-contributor", "gemini/gemini-3.1-flash-lite-preview", "vercel/openai/gpt-5.4-nano"]
+review = ["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free", "gemini/gemini-3.1-flash-lite-preview"]
 # autonomous multi-file edits through OpenCode
 agent = ["opencode-go/beam-contributor", "opencode-go/iceman-contributor-free"]
 
@@ -32,9 +32,6 @@ tokens_per_minute = 7500 # input plus answer must fit
 
 [providers.gemini]
 rpm = 12
-
-[providers.vercel]
-rpm = 5
 
 [providers.opencode-go]
 rpm = 25

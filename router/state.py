@@ -9,6 +9,7 @@ STATE_FILE = ROOT / "router-state.json"
 QUOTA_FILE = ROOT / "quota-state.json"
 JOBS_DIR = ROOT / "agent-jobs"
 LOCK_FILE = ROOT / ".router-state.lock"
+DAY = 86400
 
 
 def write_json(path, data):

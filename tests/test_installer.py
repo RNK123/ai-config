@@ -281,6 +281,13 @@ class Toml(Case):
         self.assertEqual(self.apply(force=True), {"c.toml": "broken"})
         self.assertEqual(target.read_text(), "list = [\n  2,\n  3,\n]\n")
 
+    def test_bool_and_int_are_distinct_and_hash_in_table_name_survives(self):
+        out = merge.toml_set("flag = 0\n", {"flag": False}, merge.Rules())
+        self.assertIs(tomllib.loads(out)["flag"], False)
+        text = '["a#b"]\nx = 1\n'
+        out = merge.toml_set(text, {"a#b": {"y": 2}}, merge.Rules())
+        self.assertEqual(tomllib.loads(out), {"a#b": {"x": 1, "y": 2}})
+
 
 class Secrets(Case):
     def test_keys_stay_on_the_machine(self):
@@ -338,6 +345,16 @@ class Leaks(Case):
     def test_personal_path(self):
         self.assertTrue(self.scan(f"{self.home}/x"))
         self.assertEqual(self.scan(f"{self.home}-other/x"), [])
+        self.assertTrue(self.scan("/ho" + "me/bob/notes"))
+        self.assertEqual(self.scan("/home/<user>/notes"), [])
+
+    def test_bearer_with_base64_and_uppercase_alnum_secret(self):
+        token = "Bearer " + "AbCd1234+/=_" * 3
+        self.assertTrue(self.scan(token))
+        self.put(self.home / ".gemini/config/free-router.env", "MY_API_KEY=ABCD1234EFGH5678\nSAFE_REF=OPENCODE_GO_API_KEY\n")
+        found = leaks.live_secrets(self.home)
+        self.assertIn("ABCD1234EFGH5678", found)
+        self.assertNotIn("OPENCODE_GO_API_KEY", found)
 
     def test_every_published_file_is_scanned(self):
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True)

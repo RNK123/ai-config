@@ -67,7 +67,6 @@ export {
   rewriteBuildOrBenchCommand,
 };
 
-const HIGH_CTX_MAX_READ_LINES = 80;
 // [workaround:max-neon-workers-per-swarm|added:2026-12|prune:when swarm-routing natively enforces per-model worker caps] See HARNESS_DECISIONS.md.
 const MAX_NEON_WORKERS_PER_SWARM = 2;
 const ESCAPE_TTL_MS = 3 * 60 * 1000;
@@ -1413,17 +1412,17 @@ export function handlePreInvocationGuard(payload) {
     const kLabel = `${Math.round(totalCtx / 1000)}K`;
     const urgency =
       bucket >= 230
-        ? `MID-TURN CONTEXT HARD CAP REACHED (${kLabel} >= 230K agy-guard mid-turn cap). STOP all tool expansion NOW (read cap ${HIGH_CTX_MAX_READ_LINES}L). ` +
+        ? `MID-TURN CONTEXT HARD CAP REACHED (${kLabel} >= 230K agy-guard mid-turn cap). STOP all tool expansion NOW. ` +
           `If /swarm worker or subagent: return immediately. If main session: update <project>/HANDOFF.md (< 40L covering Done, Current state, Uncertainties/Dead ends, Next), run \`agy-guard rollover --archive --prompt "<next step>"\`, reply with the new thread link and STOP (or tell the user to run /compact).`
         : bucket >= 200
-          ? `CONTEXT CAP REACHED (${kLabel} >= 200K hard limit; mid-turn cap 230K). Stop expanding context immediately: do NOT read new large files or dump verbose logs (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). ` +
+          ? `CONTEXT CAP REACHED (${kLabel} >= 200K hard limit; mid-turn cap 230K). Stop expanding context immediately: do NOT read new large files or dump verbose logs. ` +
             `If you are a /swarm worker or subagent: do NOT run agy-guard rollover; finish your current edit/check and report back NOW. ` +
             `If you are a main session: if the task is DONE (or <= 3-5 turns from finishing), finish and reply directly (update HANDOFF.md; do NOT spawn an empty rollover thread just to wait). ` +
             `Only if substantial work remains: (1) update <project>/HANDOFF.md (< 40 lines: Done, Current state, Uncertainties/Dead ends, Next), ` +
             `(2) run \`agy-guard rollover --archive --prompt "<concise next step from HANDOFF.md>"\` via run_command, ` +
             `(3) reply with the clickable \`[Ouvrir le nouveau fil](conversation://<new-id>)\` link + brief summary and STOP (no further tool calls). If rollover fails, tell the user to run /compact.`
           : bucket >= 185
-            ? `Context is at ${kLabel} / 200K (read cap tightened to ${HIGH_CTX_MAX_READ_LINES}L). Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 200K.`
+            ? `Context is at ${kLabel} / 200K. Offload analysis/new files to free-router, stop exploratory reads, and wrap up this milestone before 200K.`
             : `Context is approaching the 200K hard limit (${kLabel} / 200K). Use ${state.isSwarmWorker ? '`free-router analyze -i "<q>" <files>` / `free-router draft`' : '`free_analyze_files` / `free_write_draft`'} instead of large reads/writes, bound outputs, and plan to wrap up before 200K.`;
 
     return {

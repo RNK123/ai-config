@@ -35,7 +35,9 @@
   ],
   "go_heavy": [
     "opencode-go/gemini-4-argon",
+    "opencode-go/glm-5.3-fast",
     "opencode-go/kimi-k3",
+    "opencode-go/kimi-k3.1-pro-fast",
     "opencode-go/grok-4.7"
   ],
   "go_peak_multipliers": {

@@ -1,6 +1,6 @@
 // Dynamic quota pacing reader for subagent-model-guard.
 // Reads ~/.gemini/config/free-router/quota-state.json written by free-router's
-// quota.py. Always fails open to `normal` when missing, stale (> 2h), or corrupt.
+// router/usage.py. Always fails open to `normal` when missing, stale (> 2h), or corrupt.
 
 import { readFileSync, statSync } from "node:fs"
 
